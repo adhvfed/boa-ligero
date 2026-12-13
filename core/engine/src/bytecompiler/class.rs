@@ -1,8 +1,17 @@
 use super::{BindingAccessOpcode, ByteCompiler, Register, ToJsString};
 use crate::{
-    JsString, SpannedSourceText, js_string,
+    JsString, SpannedSourceText,
+    environments::PrivateNameCache,
+    js_string,
     optimizer::OptimizerOptions,
-    vm::{CodeBlock, CodeBlockFlags, opcode::BindingOpcode},
+    vm::{
+        CodeBlock, CodeBlockFlags,
+        opcode::{
+            BindingOpcode, DECORATOR_FLAG_PRIVATE, DECORATOR_FLAG_STATIC, DECORATOR_KIND_ACCESSOR,
+            DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD,
+            DECORATOR_KIND_SETTER,
+        },
+    },
 };
 use boa_ast::{
     Expression, LinearSpan,
@@ -83,13 +92,20 @@ fn plan_fields(elements: &[ClassElement]) -> Vec<FieldPlan> {
     let mut run = Vec::new();
     for (index, element) in elements.iter().enumerate() {
         let (initializer, scope, name_is_known) = match element {
-            ClassElement::FieldDefinition(field) => (
+            ClassElement::FieldDefinition(field) if field.decorators().is_empty() => (
                 field.initializer(),
                 field.scope(),
                 matches!(field.name(), PropertyName::Literal(_)),
             ),
-            ClassElement::PrivateFieldDefinition(field) => {
+            ClassElement::PrivateFieldDefinition(field) if field.decorators().is_empty() => {
                 (field.initializer(), field.scope(), true)
+            }
+            ClassElement::FieldDefinition(_)
+            | ClassElement::PrivateFieldDefinition(_)
+            | ClassElement::AutoAccessorDefinition(_)
+            | ClassElement::PrivateAutoAccessorDefinition(_) => {
+                close(&mut run, &mut plan);
+                continue;
             }
             // Methods and static elements are not in `[[Fields]]`, so they do not end a run.
             _ => continue,
@@ -108,6 +124,7 @@ fn plan_fields(elements: &[ClassElement]) -> Vec<FieldPlan> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ClassSpec<'a> {
     name: Option<Identifier>,
+    decorators: &'a [Expression],
     super_ref: Option<&'a Expression>,
     constructor: Option<&'a FunctionExpression>,
     elements: &'a [ClassElement],
@@ -121,6 +138,7 @@ impl<'a> From<&'a ClassDeclaration> for ClassSpec<'a> {
     fn from(class: &'a ClassDeclaration) -> Self {
         Self {
             name: Some(class.name()),
+            decorators: class.decorators(),
             super_ref: class.super_ref(),
             constructor: class.constructor(),
             elements: class.elements(),
@@ -136,6 +154,7 @@ impl<'a> From<&'a ClassExpression> for ClassSpec<'a> {
     fn from(class: &'a ClassExpression) -> Self {
         Self {
             name: class.name(),
+            decorators: class.decorators(),
             super_ref: class.super_ref(),
             constructor: class.constructor(),
             elements: class.elements(),
@@ -277,7 +296,127 @@ impl ByteCompiler<'_> {
         boa_ast::stack::maybe_grow(|| self.compile_class_impl(class, dst));
     }
 
+    /// Compiles the getter and setter functions for an auto-accessor's hidden private storage slot.
+    fn compile_auto_accessor_pair(
+        &mut self,
+        backing_name: &JsString,
+        lazy_optimizations: OptimizerOptions,
+    ) -> (Register, Register) {
+        let mut getter_compiler = ByteCompiler::new(
+            js_string!(),
+            true,
+            self.json_parse,
+            self.variable_scope.clone(),
+            self.lexical_scope.clone(),
+            false,
+            false,
+            self.interner,
+            self.in_with,
+            self.spanned_source_text.clone_only_source(),
+            self.source_path.clone(),
+        );
+        getter_compiler
+            .lazy_functions
+            .clone_from(&self.lazy_functions);
+        getter_compiler.lazy_optimizations = lazy_optimizations;
+        let constant = getter_compiler.get_or_insert_string(backing_name.clone());
+        let cache_idx = getter_compiler.private_name_caches.len() as u32;
+        getter_compiler
+            .private_name_caches
+            .push(PrivateNameCache::new(constant));
+        let this_reg = getter_compiler.register_allocator.alloc();
+        let val_reg = getter_compiler.register_allocator.alloc();
+        getter_compiler.bytecode.emit_this(this_reg.variable());
+        getter_compiler.bytecode.emit_get_private_field(
+            val_reg.variable(),
+            this_reg.variable(),
+            cache_idx.into(),
+        );
+        getter_compiler
+            .bytecode
+            .emit_set_accumulator(val_reg.variable());
+        getter_compiler.register_allocator.dealloc(val_reg);
+        getter_compiler.register_allocator.dealloc(this_reg);
+        let getter_code = Gc::new(getter_compiler.finish());
+        let getter_idx = self.push_function_to_constants(getter_code);
+        let getter_reg = self.register_allocator.alloc();
+        self.emit_get_function(&getter_reg, getter_idx);
+
+        let mut setter_compiler = ByteCompiler::new(
+            js_string!(),
+            true,
+            self.json_parse,
+            self.variable_scope.clone(),
+            self.lexical_scope.clone(),
+            false,
+            false,
+            self.interner,
+            self.in_with,
+            self.spanned_source_text.clone_only_source(),
+            self.source_path.clone(),
+        );
+        setter_compiler
+            .lazy_functions
+            .clone_from(&self.lazy_functions);
+        setter_compiler.lazy_optimizations = lazy_optimizations;
+        setter_compiler.length = 1;
+        let constant = setter_compiler.get_or_insert_string(backing_name.clone());
+        let cache_idx = setter_compiler.private_name_caches.len() as u32;
+        setter_compiler
+            .private_name_caches
+            .push(PrivateNameCache::new(constant));
+        let this_reg = setter_compiler.register_allocator.alloc();
+        let arg_reg = setter_compiler.register_allocator.alloc();
+        setter_compiler.bytecode.emit_this(this_reg.variable());
+        setter_compiler
+            .bytecode
+            .emit_get_argument(0u32.into(), arg_reg.variable());
+        setter_compiler.bytecode.emit_set_private_field(
+            arg_reg.variable(),
+            this_reg.variable(),
+            cache_idx.into(),
+        );
+        setter_compiler.register_allocator.dealloc(arg_reg);
+        setter_compiler.register_allocator.dealloc(this_reg);
+        let setter_code = Gc::new(setter_compiler.finish());
+        let setter_idx = self.push_function_to_constants(setter_code);
+        let setter_reg = self.register_allocator.alloc();
+        self.emit_get_function(&setter_reg, setter_idx);
+
+        (getter_reg, setter_reg)
+    }
+
     fn compile_class_impl(&mut self, class: ClassSpec<'_>, dst: Option<&Register>) {
+        // Class decorators are evaluated in the surrounding strictness and scope,
+        // before entering the class's strict mode, name scope, or heritage expression.
+        let mut class_decorator_regs = Vec::with_capacity(class.decorators.len());
+        for dec in class.decorators {
+            let reg = self.register_allocator.alloc();
+            self.compile_expr(dec, &reg);
+            class_decorator_regs.push(reg);
+        }
+
+        let has_any_decorators = !class.decorators.is_empty()
+            || class.elements.iter().any(|e| match e {
+                ClassElement::MethodDefinition(m) => !m.decorators().is_empty(),
+                ClassElement::FieldDefinition(f)
+                | ClassElement::StaticFieldDefinition(f)
+                | ClassElement::AutoAccessorDefinition(f)
+                | ClassElement::StaticAutoAccessorDefinition(f) => !f.decorators().is_empty(),
+                ClassElement::PrivateFieldDefinition(f)
+                | ClassElement::PrivateStaticFieldDefinition(f)
+                | ClassElement::PrivateAutoAccessorDefinition(f)
+                | ClassElement::PrivateStaticAutoAccessorDefinition(f) => {
+                    !f.decorators().is_empty()
+                }
+                ClassElement::StaticBlock(_) => false,
+            });
+        let decorator_state = has_any_decorators.then(|| {
+            let reg = self.register_allocator.alloc();
+            self.bytecode.emit_store_empty_object(reg.variable());
+            reg
+        });
+
         // 11.2.2 Strict Mode Code - <https://tc39.es/ecma262/#sec-strict-mode-code>
         //  - All parts of a ClassDeclaration or a ClassExpression are strict mode code.
         let strict = self.strict();
@@ -398,7 +537,7 @@ impl ByteCompiler<'_> {
         self.register_allocator.dealloc(prototype_register);
 
         let mut name_indices = ThinVec::new();
-        for element in class.elements {
+        for (element_index, element) in class.elements.iter().enumerate() {
             match element {
                 ClassElement::MethodDefinition(m) => {
                     if let ClassElementName::PrivateName(name) = m.name() {
@@ -410,6 +549,20 @@ impl ByteCompiler<'_> {
                 | ClassElement::PrivateStaticFieldDefinition(field) => {
                     let index = self.get_or_insert_private_name(*field.name());
                     name_indices.push(index);
+                }
+                ClassElement::AutoAccessorDefinition(_)
+                | ClassElement::StaticAutoAccessorDefinition(_) => {
+                    let backing_name = js_string!(format!("\0accessor#{element_index}"));
+                    let backing_index = self.get_or_insert_string(backing_name);
+                    name_indices.push(backing_index);
+                }
+                ClassElement::PrivateAutoAccessorDefinition(field)
+                | ClassElement::PrivateStaticAutoAccessorDefinition(field) => {
+                    let index = self.get_or_insert_private_name(*field.name());
+                    name_indices.push(index);
+                    let backing_name = js_string!(format!("\0accessor#{element_index}"));
+                    let backing_index = self.get_or_insert_string(backing_name);
+                    name_indices.push(backing_index);
                 }
                 _ => {}
             }
@@ -441,176 +594,262 @@ impl ByteCompiler<'_> {
                 }
             }
             match element {
-                ClassElement::MethodDefinition(m) => match m.name() {
-                    ClassElementName::PropertyName(PropertyName::Literal(name)) => {
-                        let index = self.get_or_insert_name(name.sym());
-                        let method = self.method(m.into(), lazy_optimizations);
-
-                        let object_register = if m.is_static() {
-                            &class_register
-                        } else {
-                            &proto_register
-                        };
-
-                        match (m.is_static(), m.kind()) {
-                            (true, MethodDefinitionKind::Get) => {
-                                self.bytecode.emit_define_class_static_getter_by_name(
-                                    method.variable(),
-                                    object_register.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (true, MethodDefinitionKind::Set) => {
-                                self.bytecode.emit_define_class_static_setter_by_name(
-                                    method.variable(),
-                                    object_register.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (true, _) => {
-                                self.bytecode.emit_define_class_static_method_by_name(
-                                    method.variable(),
-                                    object_register.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (false, MethodDefinitionKind::Get) => {
-                                self.bytecode.emit_define_class_getter_by_name(
-                                    method.variable(),
-                                    object_register.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (false, MethodDefinitionKind::Set) => {
-                                self.bytecode.emit_define_class_setter_by_name(
-                                    method.variable(),
-                                    object_register.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (false, _) => {
-                                self.bytecode.emit_define_class_method_by_name(
-                                    method.variable(),
-                                    object_register.variable(),
-                                    index.into(),
-                                );
-                            }
-                        }
-
-                        self.register_allocator.dealloc(method);
+                ClassElement::MethodDefinition(m) => {
+                    let mut elem_dec_regs = Vec::with_capacity(m.decorators().len());
+                    for dec in m.decorators() {
+                        let reg = self.register_allocator.alloc();
+                        self.compile_expr(dec, &reg);
+                        elem_dec_regs.push(reg);
                     }
-                    ClassElementName::PropertyName(PropertyName::Computed(name)) => {
-                        let key = self.register_allocator.alloc();
-                        self.compile_expr(name, &key);
-                        self.bytecode
-                            .emit_to_property_key(key.variable(), key.variable());
-                        let method = self.method(m.into(), lazy_optimizations);
-                        let object_register = if m.is_static() {
-                            &class_register
-                        } else {
-                            &proto_register
-                        };
+                    let kind_flag = match m.kind() {
+                        MethodDefinitionKind::Get => DECORATOR_KIND_GETTER,
+                        MethodDefinitionKind::Set => DECORATOR_KIND_SETTER,
+                        _ => DECORATOR_KIND_METHOD,
+                    };
+                    let static_flag = if m.is_static() {
+                        DECORATOR_FLAG_STATIC
+                    } else {
+                        0
+                    };
+                    match m.name() {
+                        ClassElementName::PropertyName(PropertyName::Literal(name)) => {
+                            let index = self.get_or_insert_name(name.sym());
+                            let method = self.method(m.into(), lazy_optimizations);
 
-                        match (m.is_static(), m.kind()) {
-                            (true, MethodDefinitionKind::Get) => {
-                                self.bytecode.emit_define_class_static_getter_by_value(
-                                    method.variable(),
-                                    key.variable(),
-                                    object_register.variable(),
-                                );
+                            if !elem_dec_regs.is_empty() {
+                                let name_reg = self.register_allocator.alloc();
+                                self.emit_store_interned_string(name.sym(), &name_reg);
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        method.variable(),
+                                        dec_reg.variable(),
+                                        name_reg.variable(),
+                                        (kind_flag | static_flag).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                                self.register_allocator.dealloc(name_reg);
                             }
-                            (true, MethodDefinitionKind::Set) => {
-                                self.bytecode.emit_define_class_static_setter_by_value(
-                                    method.variable(),
-                                    key.variable(),
-                                    object_register.variable(),
-                                );
-                            }
-                            (true, _) => {
-                                self.bytecode.emit_define_class_static_method_by_value(
-                                    method.variable(),
-                                    key.variable(),
-                                    object_register.variable(),
-                                );
-                            }
-                            (false, MethodDefinitionKind::Get) => {
-                                self.bytecode.emit_define_class_getter_by_value(
-                                    method.variable(),
-                                    key.variable(),
-                                    object_register.variable(),
-                                );
-                            }
-                            (false, MethodDefinitionKind::Set) => {
-                                self.bytecode.emit_define_class_setter_by_value(
-                                    method.variable(),
-                                    key.variable(),
-                                    object_register.variable(),
-                                );
-                            }
-                            (false, _) => {
-                                self.bytecode.emit_define_class_method_by_value(
-                                    method.variable(),
-                                    key.variable(),
-                                    object_register.variable(),
-                                );
-                            }
-                        }
 
-                        self.register_allocator.dealloc(method);
-                        self.register_allocator.dealloc(key);
-                    }
-                    ClassElementName::PrivateName(name) => {
-                        let index = self.get_or_insert_private_name(*name);
-                        let method = self.method(m.into(), lazy_optimizations);
-                        match (m.is_static(), m.kind()) {
-                            (true, MethodDefinitionKind::Get) => {
-                                self.bytecode.emit_set_private_getter(
-                                    class_register.variable(),
-                                    method.variable(),
-                                    index.into(),
-                                );
+                            let object_register = if m.is_static() {
+                                &class_register
+                            } else {
+                                &proto_register
+                            };
+
+                            match (m.is_static(), m.kind()) {
+                                (true, MethodDefinitionKind::Get) => {
+                                    self.bytecode.emit_define_class_static_getter_by_name(
+                                        method.variable(),
+                                        object_register.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (true, MethodDefinitionKind::Set) => {
+                                    self.bytecode.emit_define_class_static_setter_by_name(
+                                        method.variable(),
+                                        object_register.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (true, _) => {
+                                    self.bytecode.emit_define_class_static_method_by_name(
+                                        method.variable(),
+                                        object_register.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (false, MethodDefinitionKind::Get) => {
+                                    self.bytecode.emit_define_class_getter_by_name(
+                                        method.variable(),
+                                        object_register.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (false, MethodDefinitionKind::Set) => {
+                                    self.bytecode.emit_define_class_setter_by_name(
+                                        method.variable(),
+                                        object_register.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (false, _) => {
+                                    self.bytecode.emit_define_class_method_by_name(
+                                        method.variable(),
+                                        object_register.variable(),
+                                        index.into(),
+                                    );
+                                }
                             }
-                            (true, MethodDefinitionKind::Set) => {
-                                self.bytecode.emit_set_private_setter(
-                                    class_register.variable(),
-                                    method.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (true, _) => {
-                                self.bytecode.emit_set_private_method(
-                                    class_register.variable(),
-                                    method.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (false, MethodDefinitionKind::Get) => {
-                                self.bytecode.emit_push_class_private_getter(
-                                    class_register.variable(),
-                                    method.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (false, MethodDefinitionKind::Set) => {
-                                self.bytecode.emit_push_class_private_setter(
-                                    class_register.variable(),
-                                    method.variable(),
-                                    index.into(),
-                                );
-                            }
-                            (false, _) => {
-                                self.bytecode.emit_push_class_private_method(
-                                    class_register.variable(),
-                                    proto_register.variable(),
-                                    method.variable(),
-                                    index.into(),
-                                );
-                            }
+
+                            self.register_allocator.dealloc(method);
                         }
-                        self.register_allocator.dealloc(method);
+                        ClassElementName::PropertyName(PropertyName::Computed(name)) => {
+                            let key = self.register_allocator.alloc();
+                            self.compile_expr(name, &key);
+                            self.bytecode
+                                .emit_to_property_key(key.variable(), key.variable());
+                            let method = self.method(m.into(), lazy_optimizations);
+
+                            if !elem_dec_regs.is_empty() {
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        method.variable(),
+                                        dec_reg.variable(),
+                                        key.variable(),
+                                        (kind_flag | static_flag).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                            }
+
+                            let object_register = if m.is_static() {
+                                &class_register
+                            } else {
+                                &proto_register
+                            };
+
+                            match (m.is_static(), m.kind()) {
+                                (true, MethodDefinitionKind::Get) => {
+                                    self.bytecode.emit_define_class_static_getter_by_value(
+                                        method.variable(),
+                                        key.variable(),
+                                        object_register.variable(),
+                                    );
+                                }
+                                (true, MethodDefinitionKind::Set) => {
+                                    self.bytecode.emit_define_class_static_setter_by_value(
+                                        method.variable(),
+                                        key.variable(),
+                                        object_register.variable(),
+                                    );
+                                }
+                                (true, _) => {
+                                    self.bytecode.emit_define_class_static_method_by_value(
+                                        method.variable(),
+                                        key.variable(),
+                                        object_register.variable(),
+                                    );
+                                }
+                                (false, MethodDefinitionKind::Get) => {
+                                    self.bytecode.emit_define_class_getter_by_value(
+                                        method.variable(),
+                                        key.variable(),
+                                        object_register.variable(),
+                                    );
+                                }
+                                (false, MethodDefinitionKind::Set) => {
+                                    self.bytecode.emit_define_class_setter_by_value(
+                                        method.variable(),
+                                        key.variable(),
+                                        object_register.variable(),
+                                    );
+                                }
+                                (false, _) => {
+                                    self.bytecode.emit_define_class_method_by_value(
+                                        method.variable(),
+                                        key.variable(),
+                                        object_register.variable(),
+                                    );
+                                }
+                            }
+
+                            self.register_allocator.dealloc(method);
+                            self.register_allocator.dealloc(key);
+                        }
+                        ClassElementName::PrivateName(name) => {
+                            let index = self.get_or_insert_private_name(*name);
+                            let method = self.method(m.into(), lazy_optimizations);
+
+                            if !elem_dec_regs.is_empty() {
+                                let name_reg = self.register_allocator.alloc();
+                                let priv_str = js_string!(format!(
+                                    "#{}",
+                                    self.interner().resolve_expect(name.description())
+                                ));
+                                let str_idx = self.get_or_insert_string(priv_str);
+                                self.bytecode
+                                    .emit_store_literal(name_reg.variable(), str_idx.into());
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        method.variable(),
+                                        dec_reg.variable(),
+                                        name_reg.variable(),
+                                        (kind_flag | static_flag | DECORATOR_FLAG_PRIVATE).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                                self.register_allocator.dealloc(name_reg);
+                            }
+
+                            match (m.is_static(), m.kind()) {
+                                (true, MethodDefinitionKind::Get) => {
+                                    self.bytecode.emit_set_private_getter(
+                                        class_register.variable(),
+                                        method.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (true, MethodDefinitionKind::Set) => {
+                                    self.bytecode.emit_set_private_setter(
+                                        class_register.variable(),
+                                        method.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (true, _) => {
+                                    self.bytecode.emit_set_private_method(
+                                        class_register.variable(),
+                                        method.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (false, MethodDefinitionKind::Get) => {
+                                    self.bytecode.emit_push_class_private_getter(
+                                        class_register.variable(),
+                                        method.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (false, MethodDefinitionKind::Set) => {
+                                    self.bytecode.emit_push_class_private_setter(
+                                        class_register.variable(),
+                                        method.variable(),
+                                        index.into(),
+                                    );
+                                }
+                                (false, _) => {
+                                    self.bytecode.emit_push_class_private_method(
+                                        class_register.variable(),
+                                        proto_register.variable(),
+                                        method.variable(),
+                                        index.into(),
+                                    );
+                                }
+                            }
+                            self.register_allocator.dealloc(method);
+                        }
                     }
-                },
+                }
                 ClassElement::FieldDefinition(field) => {
+                    let mut elem_dec_regs = Vec::with_capacity(field.decorators().len());
+                    for dec in field.decorators() {
+                        let reg = self.register_allocator.alloc();
+                        self.compile_expr(dec, &reg);
+                        elem_dec_regs.push(reg);
+                    }
                     let name = self.register_allocator.alloc();
                     match field.name() {
                         PropertyName::Literal(ident) => {
@@ -618,7 +857,29 @@ impl ByteCompiler<'_> {
                         }
                         PropertyName::Computed(expr) => {
                             self.compile_expr(expr, &name);
+                            if !elem_dec_regs.is_empty() {
+                                self.bytecode
+                                    .emit_to_property_key(name.variable(), name.variable());
+                            }
                         }
+                    }
+                    if !elem_dec_regs.is_empty() {
+                        let init_list = self.register_allocator.alloc();
+                        self.bytecode.emit_store_undefined(init_list.variable());
+                        let state = decorator_state
+                            .as_ref()
+                            .expect("decorator state must exist");
+                        for dec_reg in elem_dec_regs.into_iter().rev() {
+                            self.push_from_register(state);
+                            self.bytecode.emit_apply_element_decorator(
+                                init_list.variable(),
+                                dec_reg.variable(),
+                                name.variable(),
+                                DECORATOR_KIND_FIELD.into(),
+                            );
+                            self.register_allocator.dealloc(dec_reg);
+                        }
+                        self.register_allocator.dealloc(init_list);
                     }
                     if let Some(value) = self.compile_literal_field_initializer(field.initializer())
                     {
@@ -684,6 +945,39 @@ impl ByteCompiler<'_> {
                     self.register_allocator.dealloc(dst);
                 }
                 ClassElement::PrivateFieldDefinition(field) => {
+                    if !field.decorators().is_empty() {
+                        let mut elem_dec_regs = Vec::with_capacity(field.decorators().len());
+                        for dec in field.decorators() {
+                            let reg = self.register_allocator.alloc();
+                            self.compile_expr(dec, &reg);
+                            elem_dec_regs.push(reg);
+                        }
+                        let name_reg = self.register_allocator.alloc();
+                        let priv_str = js_string!(format!(
+                            "#{}",
+                            self.interner().resolve_expect(field.name().description())
+                        ));
+                        let str_idx = self.get_or_insert_string(priv_str);
+                        self.bytecode
+                            .emit_store_literal(name_reg.variable(), str_idx.into());
+                        let init_list = self.register_allocator.alloc();
+                        self.bytecode.emit_store_undefined(init_list.variable());
+                        let state = decorator_state
+                            .as_ref()
+                            .expect("decorator state must exist");
+                        for dec_reg in elem_dec_regs.into_iter().rev() {
+                            self.push_from_register(state);
+                            self.bytecode.emit_apply_element_decorator(
+                                init_list.variable(),
+                                dec_reg.variable(),
+                                name_reg.variable(),
+                                (DECORATOR_KIND_FIELD | DECORATOR_FLAG_PRIVATE).into(),
+                            );
+                            self.register_allocator.dealloc(dec_reg);
+                        }
+                        self.register_allocator.dealloc(init_list);
+                        self.register_allocator.dealloc(name_reg);
+                    }
                     let name_index = self.get_or_insert_private_name(*field.name());
                     if let Some(value) = self.compile_literal_field_initializer(field.initializer())
                     {
@@ -740,13 +1034,62 @@ impl ByteCompiler<'_> {
                     self.register_allocator.dealloc(dst);
                 }
                 ClassElement::StaticFieldDefinition(field) => {
+                    let mut elem_dec_regs = Vec::with_capacity(field.decorators().len());
+                    for dec in field.decorators() {
+                        let reg = self.register_allocator.alloc();
+                        self.compile_expr(dec, &reg);
+                        elem_dec_regs.push(reg);
+                    }
                     let name_index = match field.name() {
                         PropertyName::Literal(name) => {
+                            if !elem_dec_regs.is_empty() {
+                                let name_reg = self.register_allocator.alloc();
+                                self.emit_store_interned_string(name.sym(), &name_reg);
+                                let init_list = self.register_allocator.alloc();
+                                self.bytecode.emit_store_undefined(init_list.variable());
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        init_list.variable(),
+                                        dec_reg.variable(),
+                                        name_reg.variable(),
+                                        (DECORATOR_KIND_FIELD | DECORATOR_FLAG_STATIC).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                                self.register_allocator.dealloc(init_list);
+                                self.register_allocator.dealloc(name_reg);
+                            }
                             StaticFieldName::Index(self.get_or_insert_name(name.sym()))
                         }
                         PropertyName::Computed(name) => {
                             let name_register = self.register_allocator.alloc();
                             self.compile_expr(name, &name_register);
+                            if !elem_dec_regs.is_empty() {
+                                self.bytecode.emit_to_property_key(
+                                    name_register.variable(),
+                                    name_register.variable(),
+                                );
+                                let init_list = self.register_allocator.alloc();
+                                self.bytecode.emit_store_undefined(init_list.variable());
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        init_list.variable(),
+                                        dec_reg.variable(),
+                                        name_register.variable(),
+                                        (DECORATOR_KIND_FIELD | DECORATOR_FLAG_STATIC).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                                self.register_allocator.dealloc(init_list);
+                            }
                             StaticFieldName::Register(name_register)
                         }
                     };
@@ -797,6 +1140,42 @@ impl ByteCompiler<'_> {
                     });
                 }
                 ClassElement::PrivateStaticFieldDefinition(field) => {
+                    if !field.decorators().is_empty() {
+                        let mut elem_dec_regs = Vec::with_capacity(field.decorators().len());
+                        for dec in field.decorators() {
+                            let reg = self.register_allocator.alloc();
+                            self.compile_expr(dec, &reg);
+                            elem_dec_regs.push(reg);
+                        }
+                        let name_reg = self.register_allocator.alloc();
+                        let priv_str = js_string!(format!(
+                            "#{}",
+                            self.interner().resolve_expect(field.name().description())
+                        ));
+                        let str_idx = self.get_or_insert_string(priv_str);
+                        self.bytecode
+                            .emit_store_literal(name_reg.variable(), str_idx.into());
+                        let init_list = self.register_allocator.alloc();
+                        self.bytecode.emit_store_undefined(init_list.variable());
+                        let state = decorator_state
+                            .as_ref()
+                            .expect("decorator state must exist");
+                        for dec_reg in elem_dec_regs.into_iter().rev() {
+                            self.push_from_register(state);
+                            self.bytecode.emit_apply_element_decorator(
+                                init_list.variable(),
+                                dec_reg.variable(),
+                                name_reg.variable(),
+                                (DECORATOR_KIND_FIELD
+                                    | DECORATOR_FLAG_STATIC
+                                    | DECORATOR_FLAG_PRIVATE)
+                                    .into(),
+                            );
+                            self.register_allocator.dealloc(dec_reg);
+                        }
+                        self.register_allocator.dealloc(init_list);
+                        self.register_allocator.dealloc(name_reg);
+                    }
                     let name_index = self.get_or_insert_private_name(*field.name());
                     let mut field_compiler = ByteCompiler::new(
                         class_name.clone(),
@@ -844,6 +1223,460 @@ impl ByteCompiler<'_> {
                         is_anonymous_function,
                     });
                 }
+                ClassElement::AutoAccessorDefinition(field)
+                | ClassElement::StaticAutoAccessorDefinition(field) => {
+                    let is_static =
+                        matches!(element, ClassElement::StaticAutoAccessorDefinition(_));
+                    let mut elem_dec_regs = Vec::with_capacity(field.decorators().len());
+                    for dec in field.decorators() {
+                        let reg = self.register_allocator.alloc();
+                        self.compile_expr(dec, &reg);
+                        elem_dec_regs.push(reg);
+                    }
+                    let backing_name = js_string!(format!("\0accessor#{element_index}"));
+                    let backing_index = self.get_or_insert_string(backing_name.clone());
+                    let (getter_reg, setter_reg) =
+                        self.compile_auto_accessor_pair(&backing_name, lazy_optimizations);
+                    let object_register = if is_static {
+                        &class_register
+                    } else {
+                        &proto_register
+                    };
+                    let static_flag = if is_static { DECORATOR_FLAG_STATIC } else { 0 };
+                    match field.name() {
+                        PropertyName::Literal(ident) => {
+                            let idx = self.get_or_insert_name(ident.sym());
+                            if !elem_dec_regs.is_empty() {
+                                let name_reg = self.register_allocator.alloc();
+                                self.emit_store_interned_string(ident.sym(), &name_reg);
+                                let acc_obj = self.register_allocator.alloc();
+                                self.bytecode.emit_store_empty_object(acc_obj.variable());
+                                let get_idx = self.get_or_insert_name(Sym::GET);
+                                let set_idx = self.get_or_insert_name(Sym::SET);
+                                self.emit_define_own_property_by_name_ic(
+                                    acc_obj.variable(),
+                                    getter_reg.variable(),
+                                    get_idx,
+                                );
+                                self.emit_define_own_property_by_name_ic(
+                                    acc_obj.variable(),
+                                    setter_reg.variable(),
+                                    set_idx,
+                                );
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        acc_obj.variable(),
+                                        dec_reg.variable(),
+                                        name_reg.variable(),
+                                        (DECORATOR_KIND_ACCESSOR | static_flag).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                                self.emit_get_property_by_name(
+                                    &getter_reg,
+                                    Some(&acc_obj),
+                                    &acc_obj,
+                                    Sym::GET,
+                                );
+                                self.emit_get_property_by_name(
+                                    &setter_reg,
+                                    Some(&acc_obj),
+                                    &acc_obj,
+                                    Sym::SET,
+                                );
+                                self.register_allocator.dealloc(acc_obj);
+                                self.register_allocator.dealloc(name_reg);
+                            }
+                            if is_static {
+                                self.bytecode.emit_define_class_static_getter_by_name(
+                                    getter_reg.variable(),
+                                    object_register.variable(),
+                                    idx.into(),
+                                );
+                                self.bytecode.emit_define_class_static_setter_by_name(
+                                    setter_reg.variable(),
+                                    object_register.variable(),
+                                    idx.into(),
+                                );
+                            } else {
+                                self.bytecode.emit_define_class_getter_by_name(
+                                    getter_reg.variable(),
+                                    object_register.variable(),
+                                    idx.into(),
+                                );
+                                self.bytecode.emit_define_class_setter_by_name(
+                                    setter_reg.variable(),
+                                    object_register.variable(),
+                                    idx.into(),
+                                );
+                            }
+                        }
+                        PropertyName::Computed(expr) => {
+                            let key = self.register_allocator.alloc();
+                            self.compile_expr(expr, &key);
+                            self.bytecode
+                                .emit_to_property_key(key.variable(), key.variable());
+                            if !elem_dec_regs.is_empty() {
+                                let acc_obj = self.register_allocator.alloc();
+                                self.bytecode.emit_store_empty_object(acc_obj.variable());
+                                let get_idx = self.get_or_insert_name(Sym::GET);
+                                let set_idx = self.get_or_insert_name(Sym::SET);
+                                self.emit_define_own_property_by_name_ic(
+                                    acc_obj.variable(),
+                                    getter_reg.variable(),
+                                    get_idx,
+                                );
+                                self.emit_define_own_property_by_name_ic(
+                                    acc_obj.variable(),
+                                    setter_reg.variable(),
+                                    set_idx,
+                                );
+                                let state = decorator_state
+                                    .as_ref()
+                                    .expect("decorator state must exist");
+                                for dec_reg in elem_dec_regs.into_iter().rev() {
+                                    self.push_from_register(state);
+                                    self.bytecode.emit_apply_element_decorator(
+                                        acc_obj.variable(),
+                                        dec_reg.variable(),
+                                        key.variable(),
+                                        (DECORATOR_KIND_ACCESSOR | static_flag).into(),
+                                    );
+                                    self.register_allocator.dealloc(dec_reg);
+                                }
+                                self.emit_get_property_by_name(
+                                    &getter_reg,
+                                    Some(&acc_obj),
+                                    &acc_obj,
+                                    Sym::GET,
+                                );
+                                self.emit_get_property_by_name(
+                                    &setter_reg,
+                                    Some(&acc_obj),
+                                    &acc_obj,
+                                    Sym::SET,
+                                );
+                                self.register_allocator.dealloc(acc_obj);
+                            }
+                            if is_static {
+                                self.bytecode.emit_define_class_static_getter_by_value(
+                                    getter_reg.variable(),
+                                    key.variable(),
+                                    object_register.variable(),
+                                );
+                                self.bytecode.emit_define_class_static_setter_by_value(
+                                    setter_reg.variable(),
+                                    key.variable(),
+                                    object_register.variable(),
+                                );
+                            } else {
+                                self.bytecode.emit_define_class_getter_by_value(
+                                    getter_reg.variable(),
+                                    key.variable(),
+                                    object_register.variable(),
+                                );
+                                self.bytecode.emit_define_class_setter_by_value(
+                                    setter_reg.variable(),
+                                    key.variable(),
+                                    object_register.variable(),
+                                );
+                            }
+                            self.register_allocator.dealloc(key);
+                        }
+                    }
+                    self.register_allocator.dealloc(setter_reg);
+                    self.register_allocator.dealloc(getter_reg);
+
+                    if is_static {
+                        let mut field_compiler = ByteCompiler::new(
+                            class_name.clone(),
+                            true,
+                            self.json_parse,
+                            self.variable_scope.clone(),
+                            self.lexical_scope.clone(),
+                            false,
+                            false,
+                            self.interner,
+                            self.in_with,
+                            self.spanned_source_text.clone_only_source(),
+                            self.source_path.clone(),
+                        );
+                        field_compiler
+                            .lazy_functions
+                            .clone_from(&self.lazy_functions);
+                        field_compiler.lazy_optimizations = lazy_optimizations;
+                        field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                        let _ = field_compiler.push_scope(field.scope());
+                        let value = field_compiler.register_allocator.alloc();
+                        if let Some(node) = field.initializer() {
+                            field_compiler.compile_expr(node, &value);
+                        } else {
+                            field_compiler
+                                .bytecode
+                                .emit_store_undefined(value.variable());
+                        }
+                        field_compiler
+                            .bytecode
+                            .emit_set_accumulator(value.variable());
+                        field_compiler.register_allocator.dealloc(value);
+                        field_compiler.code_block_flags |=
+                            CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
+                        let code = Gc::new(field_compiler.finish());
+                        static_elements.push(StaticElement::StaticField {
+                            code,
+                            name_index: StaticFieldName::PrivateName(backing_index),
+                            is_anonymous_function: false,
+                        });
+                    } else if let Some(value) =
+                        self.compile_literal_field_initializer(field.initializer())
+                    {
+                        self.bytecode.emit_push_class_field_private(
+                            class_register.variable(),
+                            value.variable(),
+                            backing_index.into(),
+                        );
+                        self.register_allocator.dealloc(value);
+                    } else {
+                        let mut field_compiler = ByteCompiler::new(
+                            class_name.clone(),
+                            true,
+                            self.json_parse,
+                            self.variable_scope.clone(),
+                            self.lexical_scope.clone(),
+                            false,
+                            false,
+                            self.interner,
+                            self.in_with,
+                            self.spanned_source_text.clone_only_source(),
+                            self.source_path.clone(),
+                        );
+                        field_compiler
+                            .lazy_functions
+                            .clone_from(&self.lazy_functions);
+                        field_compiler.lazy_optimizations = lazy_optimizations;
+                        field_compiler.enter_field_scope(field.scope());
+                        let value = field_compiler.register_allocator.alloc();
+                        if let Some(node) = field.initializer() {
+                            field_compiler.compile_expr(node, &value);
+                        } else {
+                            field_compiler
+                                .bytecode
+                                .emit_store_undefined(value.variable());
+                        }
+                        field_compiler
+                            .bytecode
+                            .emit_set_accumulator(value.variable());
+                        field_compiler.register_allocator.dealloc(value);
+                        field_compiler.code_block_flags |=
+                            CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
+                        let code = Gc::new(field_compiler.finish());
+                        let index = self.push_function_to_constants(code);
+                        let dst = self.register_allocator.alloc();
+                        self.emit_get_function(&dst, index);
+                        self.bytecode.emit_push_class_field_private(
+                            class_register.variable(),
+                            dst.variable(),
+                            backing_index.into(),
+                        );
+                        self.register_allocator.dealloc(dst);
+                    }
+                }
+                ClassElement::PrivateAutoAccessorDefinition(field)
+                | ClassElement::PrivateStaticAutoAccessorDefinition(field) => {
+                    let is_static = matches!(
+                        element,
+                        ClassElement::PrivateStaticAutoAccessorDefinition(_)
+                    );
+                    let mut elem_dec_regs = Vec::with_capacity(field.decorators().len());
+                    for dec in field.decorators() {
+                        let reg = self.register_allocator.alloc();
+                        self.compile_expr(dec, &reg);
+                        elem_dec_regs.push(reg);
+                    }
+                    let name_index = self.get_or_insert_private_name(*field.name());
+                    let backing_name = js_string!(format!("\0accessor#{element_index}"));
+                    let backing_index = self.get_or_insert_string(backing_name.clone());
+                    let (getter_reg, setter_reg) =
+                        self.compile_auto_accessor_pair(&backing_name, lazy_optimizations);
+
+                    if !elem_dec_regs.is_empty() {
+                        let static_flag = if is_static { DECORATOR_FLAG_STATIC } else { 0 };
+                        let name_reg = self.register_allocator.alloc();
+                        let priv_str = js_string!(format!(
+                            "#{}",
+                            self.interner().resolve_expect(field.name().description())
+                        ));
+                        let str_idx = self.get_or_insert_string(priv_str);
+                        self.bytecode
+                            .emit_store_literal(name_reg.variable(), str_idx.into());
+                        let acc_obj = self.register_allocator.alloc();
+                        self.bytecode.emit_store_empty_object(acc_obj.variable());
+                        let get_idx = self.get_or_insert_name(Sym::GET);
+                        let set_idx = self.get_or_insert_name(Sym::SET);
+                        self.emit_define_own_property_by_name_ic(
+                            acc_obj.variable(),
+                            getter_reg.variable(),
+                            get_idx,
+                        );
+                        self.emit_define_own_property_by_name_ic(
+                            acc_obj.variable(),
+                            setter_reg.variable(),
+                            set_idx,
+                        );
+                        let state = decorator_state
+                            .as_ref()
+                            .expect("decorator state must exist");
+                        for dec_reg in elem_dec_regs.into_iter().rev() {
+                            self.push_from_register(state);
+                            self.bytecode.emit_apply_element_decorator(
+                                acc_obj.variable(),
+                                dec_reg.variable(),
+                                name_reg.variable(),
+                                (DECORATOR_KIND_ACCESSOR | static_flag | DECORATOR_FLAG_PRIVATE)
+                                    .into(),
+                            );
+                            self.register_allocator.dealloc(dec_reg);
+                        }
+                        self.emit_get_property_by_name(
+                            &getter_reg,
+                            Some(&acc_obj),
+                            &acc_obj,
+                            Sym::GET,
+                        );
+                        self.emit_get_property_by_name(
+                            &setter_reg,
+                            Some(&acc_obj),
+                            &acc_obj,
+                            Sym::SET,
+                        );
+                        self.register_allocator.dealloc(acc_obj);
+                        self.register_allocator.dealloc(name_reg);
+                    }
+
+                    if is_static {
+                        self.bytecode.emit_set_private_getter(
+                            class_register.variable(),
+                            getter_reg.variable(),
+                            name_index.into(),
+                        );
+                        self.bytecode.emit_set_private_setter(
+                            class_register.variable(),
+                            setter_reg.variable(),
+                            name_index.into(),
+                        );
+                    } else {
+                        self.bytecode.emit_push_class_private_getter(
+                            class_register.variable(),
+                            getter_reg.variable(),
+                            name_index.into(),
+                        );
+                        self.bytecode.emit_push_class_private_setter(
+                            class_register.variable(),
+                            setter_reg.variable(),
+                            name_index.into(),
+                        );
+                    }
+                    self.register_allocator.dealloc(setter_reg);
+                    self.register_allocator.dealloc(getter_reg);
+
+                    if is_static {
+                        let mut field_compiler = ByteCompiler::new(
+                            class_name.clone(),
+                            true,
+                            self.json_parse,
+                            self.variable_scope.clone(),
+                            self.lexical_scope.clone(),
+                            false,
+                            false,
+                            self.interner,
+                            self.in_with,
+                            self.spanned_source_text.clone_only_source(),
+                            self.source_path.clone(),
+                        );
+                        field_compiler
+                            .lazy_functions
+                            .clone_from(&self.lazy_functions);
+                        field_compiler.lazy_optimizations = lazy_optimizations;
+                        field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                        let _ = field_compiler.push_scope(field.scope());
+                        let value = field_compiler.register_allocator.alloc();
+                        if let Some(node) = field.initializer() {
+                            field_compiler.compile_expr(node, &value);
+                        } else {
+                            field_compiler
+                                .bytecode
+                                .emit_store_undefined(value.variable());
+                        }
+                        field_compiler
+                            .bytecode
+                            .emit_set_accumulator(value.variable());
+                        field_compiler.register_allocator.dealloc(value);
+                        field_compiler.code_block_flags |=
+                            CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
+                        let code = Gc::new(field_compiler.finish());
+                        static_elements.push(StaticElement::StaticField {
+                            code,
+                            name_index: StaticFieldName::PrivateName(backing_index),
+                            is_anonymous_function: false,
+                        });
+                    } else if let Some(value) =
+                        self.compile_literal_field_initializer(field.initializer())
+                    {
+                        self.bytecode.emit_push_class_field_private(
+                            class_register.variable(),
+                            value.variable(),
+                            backing_index.into(),
+                        );
+                        self.register_allocator.dealloc(value);
+                    } else {
+                        let mut field_compiler = ByteCompiler::new(
+                            class_name.clone(),
+                            true,
+                            self.json_parse,
+                            self.variable_scope.clone(),
+                            self.lexical_scope.clone(),
+                            false,
+                            false,
+                            self.interner,
+                            self.in_with,
+                            self.spanned_source_text.clone_only_source(),
+                            self.source_path.clone(),
+                        );
+                        field_compiler
+                            .lazy_functions
+                            .clone_from(&self.lazy_functions);
+                        field_compiler.lazy_optimizations = lazy_optimizations;
+                        field_compiler.enter_field_scope(field.scope());
+                        let value = field_compiler.register_allocator.alloc();
+                        if let Some(node) = field.initializer() {
+                            field_compiler.compile_expr(node, &value);
+                        } else {
+                            field_compiler
+                                .bytecode
+                                .emit_store_undefined(value.variable());
+                        }
+                        field_compiler
+                            .bytecode
+                            .emit_set_accumulator(value.variable());
+                        field_compiler.register_allocator.dealloc(value);
+                        field_compiler.code_block_flags |=
+                            CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER;
+                        let code = Gc::new(field_compiler.finish());
+                        let index = self.push_function_to_constants(code);
+                        let dst = self.register_allocator.alloc();
+                        self.emit_get_function(&dst, index);
+                        self.bytecode.emit_push_class_field_private(
+                            class_register.variable(),
+                            dst.variable(),
+                            backing_index.into(),
+                        );
+                        self.register_allocator.dealloc(dst);
+                    }
+                }
                 ClassElement::StaticBlock(block) => {
                     let mut compiler = ByteCompiler::new(
                         Sym::EMPTY_STRING.to_js_string(self.interner()),
@@ -885,6 +1718,31 @@ impl ByteCompiler<'_> {
                     static_elements.push(StaticElement::StaticBlock(code));
                 }
             }
+        }
+
+        if !class_decorator_regs.is_empty() {
+            let cname_reg = self.register_allocator.alloc();
+            if let Some(ident) = class.name {
+                self.emit_store_interned_string(ident.sym(), &cname_reg);
+            } else {
+                self.bytecode.emit_store_undefined(cname_reg.variable());
+            }
+            let state = decorator_state
+                .as_ref()
+                .expect("decorator state must exist");
+            for dec_reg in class_decorator_regs.into_iter().rev() {
+                self.bytecode.emit_apply_class_decorator(
+                    class_register.variable(),
+                    dec_reg.variable(),
+                    cname_reg.variable(),
+                    state.variable(),
+                );
+                self.register_allocator.dealloc(dec_reg);
+            }
+            self.register_allocator.dealloc(cname_reg);
+        }
+        if let Some(state) = decorator_state {
+            self.register_allocator.dealloc(state);
         }
 
         if let Some(scope) = class.name_scope {

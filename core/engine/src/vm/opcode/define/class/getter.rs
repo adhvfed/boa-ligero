@@ -35,10 +35,9 @@ impl DefineClassStaticGetterByName {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, Some(js_str!("get")), context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class.clone());
+            }
         }
         let set = class
             .__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?
@@ -92,10 +91,9 @@ impl DefineClassGetterByName {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, Some(js_str!("get")), context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class_proto.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class_proto.clone());
+            }
         }
         let set = class_proto
             .__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?
@@ -145,10 +143,9 @@ impl DefineClassStaticGetterByValue {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, Some(js_str!("get")), context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class.clone());
+            }
         }
 
         let set = class
@@ -199,10 +196,9 @@ impl DefineClassGetterByValue {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, Some(js_str!("get")), context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class_proto.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class_proto.clone());
+            }
         }
         let set = class_proto
             .__get_own_property__(&key, &mut InternalMethodPropertyContext::new(context))?

@@ -33,10 +33,9 @@ impl DefineClassStaticMethodByName {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, None, context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class.clone());
+            }
         }
 
         class.define_method_property(
@@ -81,10 +80,9 @@ impl DefineClassMethodByName {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, None, context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class_proto.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class_proto.clone());
+            }
         }
 
         class_proto.define_method_property(
@@ -125,10 +123,9 @@ impl DefineClassStaticMethodByValue {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, None, context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class.clone());
+            }
         }
 
         class.define_property_or_throw(
@@ -174,10 +171,9 @@ impl DefineClassMethodByValue {
                 .as_object()
                 .js_expect("method must be function object")?;
             set_function_name(&function_object, &key, None, context)?;
-            function_object
-                .downcast_mut::<OrdinaryFunction>()
-                .js_expect("method must be function object")?
-                .set_home_object(class_proto.clone());
+            if let Some(mut func) = function_object.downcast_mut::<OrdinaryFunction>() {
+                func.set_home_object(class_proto.clone());
+            }
         }
 
         class_proto.define_method_property(

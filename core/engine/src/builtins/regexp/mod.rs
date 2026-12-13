@@ -4422,6 +4422,17 @@ impl RegExp {
                 //    In such cases, the corresponding substitution is ignored.
 
                 // ii. Set accumulatedResult to the string-concatenation of accumulatedResult, the substring of S from nextSourcePosition to position, and replacement.
+                let gap = position - next_source_position;
+                if accumulated_result
+                    .len()
+                    .checked_add(gap)
+                    .and_then(|n| n.checked_add(replacement.len()))
+                    .is_none_or(|n| n > string::String::MAX_STRING_LENGTH)
+                {
+                    return Err(JsNativeError::range()
+                        .with_message("Invalid string length")
+                        .into());
+                }
                 accumulated_result.extend(s.get_expect(next_source_position..position).iter());
                 accumulated_result.extend(replacement.iter());
 
@@ -4436,6 +4447,16 @@ impl RegExp {
         }
 
         // 17. Return the string-concatenation of accumulatedResult and the substring of S from nextSourcePosition.
+        let tail_len = length_s - next_source_position;
+        if accumulated_result
+            .len()
+            .checked_add(tail_len)
+            .is_none_or(|n| n > string::String::MAX_STRING_LENGTH)
+        {
+            return Err(JsNativeError::range()
+                .with_message("Invalid string length")
+                .into());
+        }
         Ok(js_string!(
             &JsString::from(&accumulated_result[..]),
             &s.get_expect(next_source_position..)

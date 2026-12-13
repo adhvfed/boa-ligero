@@ -10,6 +10,7 @@
 #[cfg(test)]
 mod tests;
 
+pub(in crate::parser) use self::arguments::Arguments;
 mod arguments;
 mod call;
 mod member;
@@ -24,7 +25,6 @@ use crate::{
         expression::{
             AssignmentExpression, FormalParameterListOrExpression,
             left_hand_side::{
-                arguments::Arguments,
                 call::{CallExpression, CallExpressionTail},
                 member::MemberExpression,
                 optional::OptionalExpression,

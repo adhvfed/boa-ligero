@@ -42,7 +42,10 @@ use boa_ast::{
 };
 use boa_interner::{Interner, Sym};
 
-pub(super) use self::{assignment::AssignmentExpression, primary::Initializer};
+pub(super) use self::{
+    assignment::AssignmentExpression, identifiers::IdentifierReference, left_hand_side::Arguments,
+    primary::Initializer,
+};
 pub(in crate::parser) use {
     fpl_or_exp::FormalParameterListOrExpression,
     identifiers::{BindingIdentifier, LabelIdentifier},

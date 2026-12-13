@@ -647,9 +647,9 @@ fn strict_mode_reserved_name() {
 #[test]
 fn issue5357() {
     run_test_actions([TestAction::assert_native_error(
-        "foo(); @",
+        "foo(); §",
         JsNativeErrorKind::Syntax,
-        "unexpected '@' at line 1, col 8",
+        "unexpected '§' at line 1, col 8",
     )]);
 }
 

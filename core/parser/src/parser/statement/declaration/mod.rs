@@ -17,7 +17,8 @@ mod tests;
 pub(in crate::parser) use self::{
     export::ExportDeclaration,
     hoistable::{
-        ClassDeclaration, FunctionDeclaration, HoistableDeclaration, class_decl::ClassTail,
+        ClassDeclaration, DecoratorList, FunctionDeclaration, HoistableDeclaration,
+        class_decl::ClassTail,
     },
     import::ImportDeclaration,
     lexical::{LexicalDeclaration, allowed_token_after_let, allowed_token_after_using},
@@ -70,7 +71,8 @@ where
         let tok_span = tok.span();
 
         match tok_kind {
-            TokenKind::Keyword((Keyword::Function | Keyword::Async | Keyword::Class, _)) => {
+            TokenKind::Keyword((Keyword::Function | Keyword::Async | Keyword::Class, _))
+            | TokenKind::Punctuator(Punctuator::At) => {
                 HoistableDeclaration::new(self.allow_yield, self.allow_await, false)
                     .parse(cursor, interner)
             }

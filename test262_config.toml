@@ -4,14 +4,6 @@ commit = "5c8206929d81b2d3d727ca6aac56c18358c8d790"
 # Not implemented yet:
 flags = []
 
-features = [
-    ### Pending proposals
+features = []
 
-    # https://github.com/tc39/proposal-decorators
-    "decorators",
-]
-
-tests = [
-    # Should throw an OOM error instead of filling the whole RAM.
-    "test/staging/sm/String/replace-math.js",
-]
+tests = []

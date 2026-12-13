@@ -25,6 +25,7 @@ use std::hash::Hash;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClassDeclaration {
     name: Identifier,
+    pub(crate) decorators: Box<[Expression]>,
     pub(crate) super_ref: Option<Expression>,
     pub(crate) constructor: Option<FunctionExpression>,
     pub(crate) elements: Box<[ClassElement]>,
@@ -47,12 +48,28 @@ impl ClassDeclaration {
     ) -> Self {
         Self {
             name,
+            decorators: Box::default(),
             super_ref,
             constructor,
             elements,
             name_scope: Scope::default(),
             linear_span: linear_span.into(),
         }
+    }
+
+    /// Attaches decorators to this class declaration.
+    #[inline]
+    #[must_use]
+    pub fn with_decorators(mut self, decorators: Box<[Expression]>) -> Self {
+        self.decorators = decorators;
+        self
+    }
+
+    /// Returns the decorators applied to this class declaration.
+    #[inline]
+    #[must_use]
+    pub const fn decorators(&self) -> &[Expression] {
+        &self.decorators
     }
 
     /// Returns the name of the class declaration.
@@ -149,6 +166,9 @@ impl VisitWith for ClassDeclaration {
         V: Visitor<'a>,
     {
         visitor.visit_identifier(&self.name)?;
+        for dec in &*self.decorators {
+            visitor.visit_expression(dec)?;
+        }
         if let Some(expr) = &self.super_ref {
             visitor.visit_expression(expr)?;
         }
@@ -166,6 +186,9 @@ impl VisitWith for ClassDeclaration {
         V: VisitorMut<'a>,
     {
         visitor.visit_identifier_mut(&mut self.name)?;
+        for dec in &mut *self.decorators {
+            visitor.visit_expression_mut(dec)?;
+        }
         if let Some(expr) = &mut self.super_ref {
             visitor.visit_expression_mut(expr)?;
         }
@@ -198,6 +221,7 @@ impl From<ClassDeclaration> for Declaration {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClassExpression {
     pub(crate) name: Option<Identifier>,
+    pub(crate) decorators: Box<[Expression]>,
     pub(crate) super_ref: Option<Expression>,
     pub(crate) constructor: Option<FunctionExpression>,
     pub(crate) elements: Box<[ClassElement]>,
@@ -229,6 +253,7 @@ impl ClassExpression {
         };
         Self {
             name,
+            decorators: Box::default(),
             super_ref,
             constructor,
             elements,
@@ -236,6 +261,21 @@ impl ClassExpression {
             linear_span: linear_span.into(),
             name_scope,
         }
+    }
+
+    /// Attaches decorators to this class expression.
+    #[inline]
+    #[must_use]
+    pub fn with_decorators(mut self, decorators: Box<[Expression]>) -> Self {
+        self.decorators = decorators;
+        self
+    }
+
+    /// Returns the decorators applied to this class expression.
+    #[inline]
+    #[must_use]
+    pub const fn decorators(&self) -> &[Expression] {
+        &self.decorators
     }
 
     /// Returns the name of the class expression.
@@ -352,6 +392,9 @@ impl VisitWith for ClassExpression {
         if let Some(ident) = &self.name {
             visitor.visit_identifier(ident)?;
         }
+        for dec in &*self.decorators {
+            visitor.visit_expression(dec)?;
+        }
         if let Some(expr) = &self.super_ref {
             visitor.visit_expression(expr)?;
         }
@@ -370,6 +413,9 @@ impl VisitWith for ClassExpression {
     {
         if let Some(ident) = &mut self.name {
             visitor.visit_identifier_mut(ident)?;
+        }
+        for dec in &mut *self.decorators {
+            visitor.visit_expression_mut(dec)?;
         }
         if let Some(expr) = &mut self.super_ref {
             visitor.visit_expression_mut(expr)?;
@@ -454,6 +500,18 @@ pub enum ClassElement {
     /// class declaration.
     PrivateStaticFieldDefinition(PrivateFieldDefinition),
 
+    /// An auto-accessor definition (`accessor x = 1;`).
+    AutoAccessorDefinition(ClassFieldDefinition),
+
+    /// A static auto-accessor definition (`static accessor x = 1;`).
+    StaticAutoAccessorDefinition(ClassFieldDefinition),
+
+    /// A private auto-accessor definition (`accessor #x = 1;`).
+    PrivateAutoAccessorDefinition(PrivateFieldDefinition),
+
+    /// A static private auto-accessor definition (`static accessor #x = 1;`).
+    PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition),
+
     /// A static block, where a class can have initialization logic for its static fields.
     StaticBlock(StaticBlockBody),
 }
@@ -470,6 +528,7 @@ pub enum ClassElement {
 pub struct ClassFieldDefinition {
     pub(crate) name: PropertyName,
     pub(crate) initializer: Option<Expression>,
+    pub(crate) decorators: Box<[Expression]>,
     /// Whether the initializer contains a direct `eval`.
     pub(crate) contains_direct_eval: bool,
 
@@ -488,9 +547,25 @@ impl ClassFieldDefinition {
         Self {
             name,
             initializer,
+            decorators: Box::default(),
             contains_direct_eval,
             scope: Scope::default(),
         }
+    }
+
+    /// Attaches decorators to this field or auto-accessor definition.
+    #[inline]
+    #[must_use]
+    pub fn with_decorators(mut self, decorators: Box<[Expression]>) -> Self {
+        self.decorators = decorators;
+        self
+    }
+
+    /// Returns the decorators applied to this field or auto-accessor definition.
+    #[inline]
+    #[must_use]
+    pub const fn decorators(&self) -> &[Expression] {
+        &self.decorators
     }
 
     /// Returns the name of the class field definition.
@@ -527,6 +602,7 @@ impl ClassFieldDefinition {
 pub struct PrivateFieldDefinition {
     pub(crate) name: PrivateName,
     pub(crate) initializer: Option<Expression>,
+    pub(crate) decorators: Box<[Expression]>,
     /// Whether the initializer contains a direct `eval`.
     pub(crate) contains_direct_eval: bool,
 
@@ -545,9 +621,25 @@ impl PrivateFieldDefinition {
         Self {
             name,
             initializer,
+            decorators: Box::default(),
             contains_direct_eval,
             scope: Scope::default(),
         }
+    }
+
+    /// Attaches decorators to this private field or auto-accessor definition.
+    #[inline]
+    #[must_use]
+    pub fn with_decorators(mut self, decorators: Box<[Expression]>) -> Self {
+        self.decorators = decorators;
+        self
+    }
+
+    /// Returns the decorators applied to this private field or auto-accessor definition.
+    #[inline]
+    #[must_use]
+    pub const fn decorators(&self) -> &[Expression] {
+        &self.decorators
     }
 
     /// Returns the name of the private field definition.
@@ -643,6 +735,58 @@ impl ToIndentedString for ClassElement {
                     )
                 }
             },
+            Self::AutoAccessorDefinition(field) => match &field.initializer {
+                Some(expr) => format!(
+                    "{indentation}accessor {} = {};\n",
+                    field.name.to_interned_string(interner),
+                    expr.to_no_indent_string(interner, indent_n + 1)
+                ),
+                None => format!(
+                    "{indentation}accessor {};\n",
+                    field.name.to_interned_string(interner),
+                ),
+            },
+            Self::StaticAutoAccessorDefinition(field) => match &field.initializer {
+                Some(expr) => format!(
+                    "{indentation}static accessor {} = {};\n",
+                    field.name.to_interned_string(interner),
+                    expr.to_no_indent_string(interner, indent_n + 1)
+                ),
+                None => format!(
+                    "{indentation}static accessor {};\n",
+                    field.name.to_interned_string(interner),
+                ),
+            },
+            Self::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                name,
+                initializer,
+                ..
+            }) => match initializer {
+                Some(expr) => format!(
+                    "{indentation}accessor #{} = {};\n",
+                    interner.resolve_expect(name.description()),
+                    expr.to_no_indent_string(interner, indent_n + 1)
+                ),
+                None => format!(
+                    "{indentation}accessor #{};\n",
+                    interner.resolve_expect(name.description()),
+                ),
+            },
+            Self::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                name,
+                initializer,
+                ..
+            }) => match initializer {
+                Some(expr) => format!(
+                    "{indentation}static accessor #{} = {};\n",
+                    interner.resolve_expect(name.description()),
+                    expr.to_no_indent_string(interner, indent_n + 1)
+                ),
+                None => format!(
+                    "{indentation}static accessor #{};\n",
+                    interner.resolve_expect(name.description()),
+                ),
+            },
             Self::StaticBlock(block) => {
                 format!(
                     "{indentation}static {}\n",
@@ -660,6 +804,9 @@ impl VisitWith for ClassElement {
     {
         match self {
             Self::MethodDefinition(m) => {
+                for dec in &*m.decorators {
+                    visitor.visit_expression(dec)?;
+                }
                 match &m.name {
                     ClassElementName::PropertyName(pn) => {
                         visitor.visit_property_name(pn)?;
@@ -671,7 +818,13 @@ impl VisitWith for ClassElement {
                 visitor.visit_formal_parameter_list(&m.parameters)?;
                 visitor.visit_function_body(&m.body)
             }
-            Self::FieldDefinition(field) | Self::StaticFieldDefinition(field) => {
+            Self::FieldDefinition(field)
+            | Self::StaticFieldDefinition(field)
+            | Self::AutoAccessorDefinition(field)
+            | Self::StaticAutoAccessorDefinition(field) => {
+                for dec in &*field.decorators {
+                    visitor.visit_expression(dec)?;
+                }
                 visitor.visit_property_name(&field.name)?;
                 if let Some(expr) = &field.initializer {
                     visitor.visit_expression(expr)
@@ -680,13 +833,32 @@ impl VisitWith for ClassElement {
                 }
             }
             Self::PrivateFieldDefinition(PrivateFieldDefinition {
-                name, initializer, ..
+                name,
+                initializer,
+                decorators,
+                ..
             })
             | Self::PrivateStaticFieldDefinition(PrivateFieldDefinition {
                 name,
                 initializer,
+                decorators,
+                ..
+            })
+            | Self::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                name,
+                initializer,
+                decorators,
+                ..
+            })
+            | Self::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                name,
+                initializer,
+                decorators,
                 ..
             }) => {
+                for dec in &**decorators {
+                    visitor.visit_expression(dec)?;
+                }
                 visitor.visit_private_name(name)?;
                 if let Some(expr) = initializer {
                     visitor.visit_expression(expr)
@@ -704,6 +876,9 @@ impl VisitWith for ClassElement {
     {
         match self {
             Self::MethodDefinition(m) => {
+                for dec in &mut *m.decorators {
+                    visitor.visit_expression_mut(dec)?;
+                }
                 match m.name {
                     ClassElementName::PropertyName(ref mut pn) => {
                         visitor.visit_property_name_mut(pn)?;
@@ -715,7 +890,13 @@ impl VisitWith for ClassElement {
                 visitor.visit_formal_parameter_list_mut(&mut m.parameters)?;
                 visitor.visit_function_body_mut(&mut m.body)
             }
-            Self::FieldDefinition(field) | Self::StaticFieldDefinition(field) => {
+            Self::FieldDefinition(field)
+            | Self::StaticFieldDefinition(field)
+            | Self::AutoAccessorDefinition(field)
+            | Self::StaticAutoAccessorDefinition(field) => {
+                for dec in &mut *field.decorators {
+                    visitor.visit_expression_mut(dec)?;
+                }
                 visitor.visit_property_name_mut(&mut field.name)?;
                 if let Some(expr) = &mut field.initializer {
                     visitor.visit_expression_mut(expr)
@@ -724,13 +905,32 @@ impl VisitWith for ClassElement {
                 }
             }
             Self::PrivateFieldDefinition(PrivateFieldDefinition {
-                name, initializer, ..
+                name,
+                initializer,
+                decorators,
+                ..
             })
             | Self::PrivateStaticFieldDefinition(PrivateFieldDefinition {
                 name,
                 initializer,
+                decorators,
+                ..
+            })
+            | Self::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                name,
+                initializer,
+                decorators,
+                ..
+            })
+            | Self::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                name,
+                initializer,
+                decorators,
                 ..
             }) => {
+                for dec in &mut **decorators {
+                    visitor.visit_expression_mut(dec)?;
+                }
                 visitor.visit_private_name_mut(name)?;
                 if let Some(expr) = initializer {
                     visitor.visit_expression_mut(expr)
@@ -759,6 +959,7 @@ pub struct ClassMethodDefinition {
     name: ClassElementName,
     pub(crate) parameters: FormalParameterList,
     pub(crate) body: FunctionBody,
+    pub(crate) decorators: Box<[Expression]>,
     pub(crate) contains_direct_eval: bool,
     kind: MethodDefinitionKind,
     is_static: bool,
@@ -789,12 +990,28 @@ impl ClassMethodDefinition {
             name,
             parameters,
             body,
+            decorators: Box::default(),
             contains_direct_eval,
             kind,
             is_static,
             scopes: FunctionScopes::default(),
             linear_span: linear_span.into(),
         }
+    }
+
+    /// Attaches decorators to this class method definition.
+    #[inline]
+    #[must_use]
+    pub fn with_decorators(mut self, decorators: Box<[Expression]>) -> Self {
+        self.decorators = decorators;
+        self
+    }
+
+    /// Returns the decorators applied to this class method definition.
+    #[inline]
+    #[must_use]
+    pub const fn decorators(&self) -> &[Expression] {
+        &self.decorators
     }
 
     /// Returns the name of the class method definition.

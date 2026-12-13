@@ -485,6 +485,7 @@ const fn single_char_punctuator(ch: u32) -> Option<Punctuator> {
         0x7D /* } */ => Punctuator::CloseBlock,
         0x5B /* [ */ => Punctuator::OpenBracket,
         0x5D /* ] */ => Punctuator::CloseBracket,
+        0x40 /* @ */ => Punctuator::At,
         _ => return None,
     })
 }

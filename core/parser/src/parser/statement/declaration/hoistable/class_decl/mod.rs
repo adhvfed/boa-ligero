@@ -7,8 +7,9 @@ use crate::{
     parser::{
         AllowAwait, AllowDefault, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
         expression::{
-            AssignmentExpression, AsyncGeneratorMethod, AsyncMethod, BindingIdentifier,
-            GeneratorMethod, LeftHandSideExpression, PropertyName,
+            Arguments, AssignmentExpression, AsyncGeneratorMethod, AsyncMethod, BindingIdentifier,
+            Expression as ExprParser, GeneratorMethod, IdentifierReference, LeftHandSideExpression,
+            PropertyName,
         },
         function::{FUNCTION_BREAK_TOKENS, FunctionBody, UniqueFormalParameters},
         statement::StatementList,
@@ -26,7 +27,10 @@ use ast::{
 use boa_ast::{
     self as ast, Expression, Keyword, LinearPosition, LinearSpan, Position, Punctuator, Span,
     Spanned,
-    expression::Identifier,
+    expression::{
+        Call, Identifier,
+        access::{PrivatePropertyAccess, SimplePropertyAccess},
+    },
     function::{
         self, ClassDeclaration as ClassDeclarationNode, ClassElementName, ClassFieldDefinition,
         ClassMethodDefinition, FormalParameterList, FunctionExpression, PrivateFieldDefinition,
@@ -37,6 +41,120 @@ use boa_ast::{
 use boa_interner::{Interner, Sym};
 use boa_macros::utf16;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Parses a list of one or more decorators (`@expr ...`).
+///
+/// [spec]: https://tc39.es/proposal-decorators/#prod-DecoratorList
+#[derive(Debug, Clone, Copy)]
+pub(in crate::parser) struct DecoratorList {
+    allow_yield: AllowYield,
+    allow_await: AllowAwait,
+}
+
+impl DecoratorList {
+    /// Creates a new `DecoratorList` parser.
+    pub(in crate::parser) fn new<Y, A>(allow_yield: Y, allow_await: A) -> Self
+    where
+        Y: Into<AllowYield>,
+        A: Into<AllowAwait>,
+    {
+        Self {
+            allow_yield: allow_yield.into(),
+            allow_await: allow_await.into(),
+        }
+    }
+}
+
+impl<R> TokenParser<R> for DecoratorList
+where
+    R: ReadChar,
+{
+    type Output = Box<[Expression]>;
+
+    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let mut decorators = Vec::new();
+        while cursor
+            .peek(0, interner)?
+            .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::At))
+        {
+            cursor.advance(interner);
+            let tok = cursor.peek(0, interner).or_abrupt()?;
+            let expr = if tok.kind() == &TokenKind::Punctuator(Punctuator::OpenParen) {
+                cursor.advance(interner);
+                let inner = ExprParser::new(true, self.allow_yield, self.allow_await)
+                    .parse(cursor, interner)?;
+                cursor.expect(Punctuator::CloseParen, "decorator expression", interner)?;
+                inner
+            } else {
+                let ident = IdentifierReference::new(self.allow_yield, self.allow_await)
+                    .parse(cursor, interner)?;
+                let mut lhs: Expression = ident.into();
+                while cursor
+                    .peek(0, interner)?
+                    .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::Dot))
+                {
+                    cursor.advance(interner);
+                    let token = cursor.next(interner).or_abrupt()?;
+                    let access: ast::expression::access::PropertyAccess = match token.kind() {
+                        TokenKind::IdentifierName((name, _)) => {
+                            SimplePropertyAccess::new(lhs, Identifier::new(*name, token.span()))
+                                .into()
+                        }
+                        TokenKind::Keyword((kw, _)) => SimplePropertyAccess::new(
+                            lhs,
+                            Identifier::new(kw.to_sym(), token.span()),
+                        )
+                        .into(),
+                        TokenKind::BooleanLiteral((true, _)) => {
+                            SimplePropertyAccess::new(lhs, Identifier::new(Sym::TRUE, token.span()))
+                                .into()
+                        }
+                        TokenKind::BooleanLiteral((false, _)) => SimplePropertyAccess::new(
+                            lhs,
+                            Identifier::new(Sym::FALSE, token.span()),
+                        )
+                        .into(),
+                        TokenKind::NullLiteral(_) => {
+                            SimplePropertyAccess::new(lhs, Identifier::new(Sym::NULL, token.span()))
+                                .into()
+                        }
+                        TokenKind::PrivateIdentifier(name) => {
+                            let span = Span::new(lhs.span().start(), token.span().end());
+                            PrivatePropertyAccess::new(
+                                lhs,
+                                PrivateName::new(*name, token.span()),
+                                span,
+                            )
+                            .into()
+                        }
+                        _ => {
+                            return Err(Error::expected(
+                                ["identifier".to_owned()],
+                                token.to_string(interner),
+                                token.span(),
+                                "decorator member expression",
+                            ));
+                        }
+                    };
+                    lhs = access.into();
+                }
+                if cursor
+                    .peek(0, interner)?
+                    .is_some_and(|t| t.kind() == &TokenKind::Punctuator(Punctuator::OpenParen))
+                {
+                    let (args, args_span, trailing_comma) =
+                        Arguments::new(self.allow_yield, self.allow_await)
+                            .parse(cursor, interner)?;
+                    lhs =
+                        Call::new_with_trailing_comma(lhs, args, trailing_comma, args_span).into();
+                }
+                lhs
+            };
+            decorators.push(expr);
+        }
+        Ok(decorators.into_boxed_slice())
+    }
+}
 
 /// Class declaration parsing.
 ///
@@ -67,15 +185,14 @@ impl ClassDeclaration {
             is_default: is_default.into(),
         }
     }
-}
 
-impl<R> TokenParser<R> for ClassDeclaration
-where
-    R: ReadChar,
-{
-    type Output = ClassDeclarationNode;
-
-    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+    /// Parses a class declaration that already has leading decorators parsed.
+    pub(in crate::parser) fn parse_with_decorators<R: ReadChar>(
+        self,
+        decorators: Box<[Expression]>,
+        cursor: &mut Cursor<R>,
+        interner: &mut Interner,
+    ) -> ParseResult<ClassDeclarationNode> {
         let class_token = cursor.expect((Keyword::Class, false), "class declaration", interner)?;
         let span = class_token.span();
         let start_linear_pos = class_token.linear_span().start();
@@ -113,7 +230,21 @@ where
             constructor,
             elements.into_boxed_slice(),
             LinearSpan::new(start_linear_pos, linear_end),
-        ))
+        )
+        .with_decorators(decorators))
+    }
+}
+
+impl<R> TokenParser<R> for ClassDeclaration
+where
+    R: ReadChar,
+{
+    type Output = ClassDeclarationNode;
+
+    fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let decorators =
+            DecoratorList::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+        self.parse_with_decorators(decorators, cursor, interner)
     }
 }
 
@@ -447,7 +578,8 @@ where
                         }
                     }
                 }
-                function::ClassElement::PrivateFieldDefinition(field) => {
+                function::ClassElement::PrivateFieldDefinition(field)
+                | function::ClassElement::PrivateAutoAccessorDefinition(field) => {
                     if let Some(node) = field.initializer()
                         && contains(node, ContainsSymbol::SuperCall)
                     {
@@ -466,7 +598,8 @@ where
                         ));
                     }
                 }
-                function::ClassElement::PrivateStaticFieldDefinition(field) => {
+                function::ClassElement::PrivateStaticFieldDefinition(field)
+                | function::ClassElement::PrivateStaticAutoAccessorDefinition(field) => {
                     if let Some(node) = field.initializer()
                         && contains(node, ContainsSymbol::SuperCall)
                     {
@@ -486,7 +619,9 @@ where
                     }
                 }
                 function::ClassElement::FieldDefinition(field)
-                | function::ClassElement::StaticFieldDefinition(field) => {
+                | function::ClassElement::StaticFieldDefinition(field)
+                | function::ClassElement::AutoAccessorDefinition(field)
+                | function::ClassElement::StaticAutoAccessorDefinition(field) => {
                     if let Some(field) = field.initializer()
                         && contains(field, ContainsSymbol::SuperCall)
                     {
@@ -555,8 +690,32 @@ where
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let token = cursor.peek(0, interner).or_abrupt()?;
+        if token.kind() == &TokenKind::Punctuator(Punctuator::Semicolon) {
+            cursor.advance(interner);
+            return Ok((None, None));
+        }
+
+        let decorators = if token.kind() == &TokenKind::Punctuator(Punctuator::At) {
+            let strict = cursor.strict();
+            cursor.set_strict(true);
+            let decs =
+                DecoratorList::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+            cursor.set_strict(strict);
+            decs
+        } else {
+            Box::default()
+        };
+
+        let token = cursor.peek(0, interner).or_abrupt()?;
         let r#static = match token.kind() {
             TokenKind::Punctuator(Punctuator::Semicolon) => {
+                if !decorators.is_empty() {
+                    return Err(Error::unexpected(
+                        token.to_string(interner),
+                        token.span(),
+                        "decorators cannot be applied to empty class elements",
+                    ));
+                }
                 cursor.advance(interner);
                 return Ok((None, None));
             }
@@ -585,10 +744,15 @@ where
             _ => false,
         };
 
-        // Only async methods disallow a line terminator after the modifier.
-        // A newline can still precede the parameters of a method named async.
+        // Async methods and auto-accessors disallow a line terminator after the modifier.
+        // A newline can still precede the parameters of a method named async/accessor.
         let following = match cursor.peek(0, interner).or_abrupt()?.kind() {
             TokenKind::Keyword((Keyword::Async, false)) => {
+                cursor.peek_following_no_skip_line_term(interner)?
+            }
+            TokenKind::IdentifierName((sym, ContainsEscapeSequence(false)))
+                if interner.resolve_expect(*sym).utf8() == Some("accessor") =>
+            {
                 cursor.peek_following_no_skip_line_term(interner)?
             }
             TokenKind::IdentifierName((Sym::GET | Sym::SET, ContainsEscapeSequence(false))) => {
@@ -619,6 +783,12 @@ where
             | TokenKind::StringLiteral((Sym::CONSTRUCTOR, _))
                 if !r#static =>
             {
+                if !decorators.is_empty() {
+                    return Err(Error::general(
+                        "decorators cannot be applied to class constructors",
+                        position,
+                    ));
+                }
                 cursor.advance(interner);
                 let strict = cursor.strict();
                 cursor.set_strict(true);
@@ -645,6 +815,12 @@ where
                 ));
             }
             TokenKind::Punctuator(Punctuator::OpenBlock) if r#static => {
+                if !decorators.is_empty() {
+                    return Err(Error::general(
+                        "decorators cannot be applied to class static blocks",
+                        position,
+                    ));
+                }
                 cursor.advance(interner);
                 let (statement_list, end) = if let Some(token) =
                     cursor.next_if(TokenKind::Punctuator(Punctuator::CloseBlock), interner)?
@@ -895,6 +1071,109 @@ where
                             r#static,
                             start_linear_pos,
                         ))
+                    }
+                }
+            }
+            TokenKind::IdentifierName((sym, ContainsEscapeSequence(false)))
+                if is_keyword && interner.resolve_expect(*sym).utf8() == Some("accessor") =>
+            {
+                cursor.advance(interner);
+                let token = cursor.peek(0, interner).or_abrupt()?;
+                let name_start = token.span().start();
+                match token.kind() {
+                    TokenKind::PrivateIdentifier(Sym::CONSTRUCTOR) => {
+                        return Err(Error::general(
+                            "class constructor may not be a private field",
+                            name_start,
+                        ));
+                    }
+                    TokenKind::PrivateIdentifier(name) => {
+                        let name = *name;
+                        let name_span = token.span();
+                        cursor.advance(interner);
+                        let initializer = if cursor.next_if(Punctuator::Assign, interner)?.is_some()
+                        {
+                            let strict = cursor.strict();
+                            cursor.set_strict(true);
+                            let mut rhs = AssignmentExpression::new(true, false, false)
+                                .parse(cursor, interner)?;
+                            cursor.set_strict(strict);
+                            let function_name = interner.get_or_intern(
+                                [utf16!("#"), interner.resolve_expect(name).utf16()]
+                                    .concat()
+                                    .as_slice(),
+                            );
+                            rhs.set_anonymous_function_definition_name(&Identifier::new(
+                                function_name,
+                                Span::new((1234, 1234), (1234, 1234)),
+                            ));
+                            Some(rhs)
+                        } else {
+                            None
+                        };
+                        cursor.expect_semicolon("expected semicolon", interner)?;
+                        let field = PrivateFieldDefinition::new(
+                            PrivateName::new(name, name_span),
+                            initializer,
+                        );
+                        if r#static {
+                            function::ClassElement::PrivateStaticAutoAccessorDefinition(field)
+                        } else {
+                            function::ClassElement::PrivateAutoAccessorDefinition(field)
+                        }
+                    }
+                    TokenKind::IdentifierName(_)
+                    | TokenKind::StringLiteral(_)
+                    | TokenKind::NumericLiteral(_)
+                    | TokenKind::Keyword(_)
+                    | TokenKind::NullLiteral(_)
+                    | TokenKind::BooleanLiteral(_)
+                    | TokenKind::Punctuator(Punctuator::OpenBracket) => {
+                        let name = PropertyName::new(self.allow_yield, self.allow_await)
+                            .parse(cursor, interner)?;
+                        if let Some(lit) = name.literal() {
+                            if r#static {
+                                if [Sym::CONSTRUCTOR, Sym::PROTOTYPE].contains(&lit.sym()) {
+                                    return Err(Error::general(
+                                        "class may not have static auto-accessor definitions named 'constructor' or 'prototype'",
+                                        name_start,
+                                    ));
+                                }
+                            } else if lit == Sym::CONSTRUCTOR {
+                                return Err(Error::general(
+                                    "class may not have auto-accessor definitions named 'constructor'",
+                                    name_start,
+                                ));
+                            }
+                        }
+                        let initializer = if cursor.next_if(Punctuator::Assign, interner)?.is_some()
+                        {
+                            let strict = cursor.strict();
+                            cursor.set_strict(true);
+                            let mut rhs = AssignmentExpression::new(true, false, false)
+                                .parse(cursor, interner)?;
+                            cursor.set_strict(strict);
+                            if let Some(lit) = name.literal() {
+                                rhs.set_anonymous_function_definition_name(&lit);
+                            }
+                            Some(rhs)
+                        } else {
+                            None
+                        };
+                        cursor.expect_semicolon("expected semicolon", interner)?;
+                        let field = ClassFieldDefinition::new(name, initializer);
+                        if r#static {
+                            function::ClassElement::StaticAutoAccessorDefinition(field)
+                        } else {
+                            function::ClassElement::AutoAccessorDefinition(field)
+                        }
+                    }
+                    _ => {
+                        return Err(Error::unexpected(
+                            token.to_string(interner),
+                            token.span(),
+                            "expected property name after `accessor`",
+                        ));
                     }
                 }
             }
@@ -1300,11 +1579,58 @@ where
             }
         };
 
+        let element = if decorators.is_empty() {
+            element
+        } else {
+            match element {
+                function::ClassElement::MethodDefinition(m) => {
+                    function::ClassElement::MethodDefinition(m.with_decorators(decorators))
+                }
+                function::ClassElement::FieldDefinition(f) => {
+                    function::ClassElement::FieldDefinition(f.with_decorators(decorators))
+                }
+                function::ClassElement::StaticFieldDefinition(f) => {
+                    function::ClassElement::StaticFieldDefinition(f.with_decorators(decorators))
+                }
+                function::ClassElement::PrivateFieldDefinition(f) => {
+                    function::ClassElement::PrivateFieldDefinition(f.with_decorators(decorators))
+                }
+                function::ClassElement::PrivateStaticFieldDefinition(f) => {
+                    function::ClassElement::PrivateStaticFieldDefinition(
+                        f.with_decorators(decorators),
+                    )
+                }
+                function::ClassElement::AutoAccessorDefinition(f) => {
+                    function::ClassElement::AutoAccessorDefinition(f.with_decorators(decorators))
+                }
+                function::ClassElement::StaticAutoAccessorDefinition(f) => {
+                    function::ClassElement::StaticAutoAccessorDefinition(
+                        f.with_decorators(decorators),
+                    )
+                }
+                function::ClassElement::PrivateAutoAccessorDefinition(f) => {
+                    function::ClassElement::PrivateAutoAccessorDefinition(
+                        f.with_decorators(decorators),
+                    )
+                }
+                function::ClassElement::PrivateStaticAutoAccessorDefinition(f) => {
+                    function::ClassElement::PrivateStaticAutoAccessorDefinition(
+                        f.with_decorators(decorators),
+                    )
+                }
+                function::ClassElement::StaticBlock(_) => {
+                    unreachable!("static blocks cannot have decorators")
+                }
+            }
+        };
+
         match &element {
             // FieldDefinition : ClassElementName Initializer [opt]
             // It is a Syntax Error if Initializer is present and ContainsArguments of Initializer is true.
             function::ClassElement::FieldDefinition(field)
-            | function::ClassElement::StaticFieldDefinition(field) => {
+            | function::ClassElement::StaticFieldDefinition(field)
+            | function::ClassElement::AutoAccessorDefinition(field)
+            | function::ClassElement::StaticAutoAccessorDefinition(field) => {
                 if let Some(field) = field.initializer()
                     && contains_arguments(field)
                 {
@@ -1315,7 +1641,9 @@ where
                 }
             }
             function::ClassElement::PrivateFieldDefinition(field)
-            | function::ClassElement::PrivateStaticFieldDefinition(field) => {
+            | function::ClassElement::PrivateStaticFieldDefinition(field)
+            | function::ClassElement::PrivateAutoAccessorDefinition(field)
+            | function::ClassElement::PrivateStaticAutoAccessorDefinition(field) => {
                 if let Some(node) = field.initializer()
                     && contains_arguments(node)
                 {

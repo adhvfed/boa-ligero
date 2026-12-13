@@ -382,6 +382,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut ClassDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        for dec in &mut *node.decorators {
+            self.visit_expression_mut(dec)?;
+        }
         let mut name_scope = self.new_scope(false, IndexRule::IfEscaping);
         let name = node.name().to_js_string(self.interner);
         name_scope.create_immutable_binding(name, true);
@@ -409,6 +412,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut ClassExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        for dec in &mut *node.decorators {
+            self.visit_expression_mut(dec)?;
+        }
         let mut name_scope = None;
         if let Some(name) = node.name
             && node.name_scope.is_some()
@@ -447,6 +453,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     ) -> ControlFlow<Self::BreakTy> {
         match node {
             ClassElement::MethodDefinition(node) => {
+                for dec in &mut *node.decorators {
+                    self.visit_expression_mut(dec)?;
+                }
                 if let ClassElementName::PropertyName(name) = node.name_mut() {
                     self.visit_property_name_mut(name)?;
                 }
@@ -463,7 +472,10 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                     node.contains_direct_eval,
                 )
             }
-            ClassElement::FieldDefinition(field) => {
+            ClassElement::FieldDefinition(field) | ClassElement::AutoAccessorDefinition(field) => {
+                for dec in &mut *field.decorators {
+                    self.visit_expression_mut(dec)?;
+                }
                 self.visit_property_name_mut(&mut field.name)?;
                 field.scope = self.visit_field_initializer(
                     field.initializer.as_mut(),
@@ -472,7 +484,11 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 )?;
                 ControlFlow::Continue(())
             }
-            ClassElement::StaticFieldDefinition(field) => {
+            ClassElement::StaticFieldDefinition(field)
+            | ClassElement::StaticAutoAccessorDefinition(field) => {
+                for dec in &mut *field.decorators {
+                    self.visit_expression_mut(dec)?;
+                }
                 self.visit_property_name_mut(&mut field.name)?;
                 field.scope = self.visit_field_initializer(
                     field.initializer.as_mut(),
@@ -481,7 +497,11 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 )?;
                 ControlFlow::Continue(())
             }
-            ClassElement::PrivateFieldDefinition(field) => {
+            ClassElement::PrivateFieldDefinition(field)
+            | ClassElement::PrivateAutoAccessorDefinition(field) => {
+                for dec in &mut *field.decorators {
+                    self.visit_expression_mut(dec)?;
+                }
                 field.scope = self.visit_field_initializer(
                     field.initializer.as_mut(),
                     field.contains_direct_eval,
@@ -489,7 +509,11 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                 )?;
                 ControlFlow::Continue(())
             }
-            ClassElement::PrivateStaticFieldDefinition(field) => {
+            ClassElement::PrivateStaticFieldDefinition(field)
+            | ClassElement::PrivateStaticAutoAccessorDefinition(field) => {
+                for dec in &mut *field.decorators {
+                    self.visit_expression_mut(dec)?;
+                }
                 field.scope = self.visit_field_initializer(
                     field.initializer.as_mut(),
                     field.contains_direct_eval,

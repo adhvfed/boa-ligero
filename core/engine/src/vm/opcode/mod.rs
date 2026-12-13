@@ -3006,10 +3006,31 @@ generate_opcodes! {
     ///   - scope_index: `IndexOperand`
     /// - Stack: this, func, arguments_array **=>** result
     CallTailEvalSpread { scope_index: IndexOperand },
-    /// Reserved [`Opcode`].
-    Reserved50 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved51 => Reserved,
+    /// Apply a class decorator to a class constructor.
+    ///
+    /// - Registers:
+    ///   - Input/Output: class
+    ///   - Input: decorator, name, state
+    ApplyClassDecorator {
+        class: RegisterOperand,
+        decorator: RegisterOperand,
+        name: RegisterOperand,
+        state: RegisterOperand,
+    },
+    /// Apply a class element decorator to a class element target.
+    ///
+    /// - Registers:
+    ///   - Input/Output: target
+    ///   - Input: decorator, name
+    /// - Operands:
+    ///   - flags: `IndexOperand`
+    /// - Stack: state **=>**
+    ApplyElementDecorator {
+        target: RegisterOperand,
+        decorator: RegisterOperand,
+        name: RegisterOperand,
+        flags: IndexOperand,
+    },
     /// Reserved [`Opcode`].
     Reserved52 => Reserved,
     /// Reserved [`Opcode`].

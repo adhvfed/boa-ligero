@@ -305,6 +305,8 @@ impl CodeBlock {
                 | Instruction::SetClassPrototype { .. }
                 | Instruction::SetHomeObject { .. }
                 | Instruction::PushClassFieldInitializer { .. }
+                | Instruction::ApplyClassDecorator { .. }
+                | Instruction::ApplyElementDecorator { .. }
                 | Instruction::GetHomeObject { .. }
                 | Instruction::TypeOf { .. }
                 | Instruction::LogicalNot { .. }
@@ -430,8 +432,6 @@ impl CodeBlock {
                 | Instruction::Reserved43
                 | Instruction::Reserved44
                 | Instruction::Reserved45
-                | Instruction::Reserved50
-                | Instruction::Reserved51
                 | Instruction::Reserved52
                 | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
             }

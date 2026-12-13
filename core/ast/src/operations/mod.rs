@@ -305,6 +305,9 @@ where
             match node {
                 ClassElement::MethodDefinition(m) => {
                     self.visit_contains_eval(m.contains_direct_eval)?;
+                    for dec in m.decorators() {
+                        dec.visit_with(self)?;
+                    }
 
                     if let ClassElementName::PropertyName(name) = m.name() {
                         name.visit_with(self)
@@ -313,12 +316,22 @@ where
                     }
                 }
                 ClassElement::FieldDefinition(field)
-                | ClassElement::StaticFieldDefinition(field) => {
+                | ClassElement::StaticFieldDefinition(field)
+                | ClassElement::AutoAccessorDefinition(field)
+                | ClassElement::StaticAutoAccessorDefinition(field) => {
                     self.visit_contains_eval(field.contains_direct_eval)?;
+                    for dec in field.decorators() {
+                        dec.visit_with(self)?;
+                    }
                     field.name.visit_with(self)
                 }
                 ClassElement::PrivateFieldDefinition(field)
-                | ClassElement::PrivateStaticFieldDefinition(field) => {
+                | ClassElement::PrivateStaticFieldDefinition(field)
+                | ClassElement::PrivateAutoAccessorDefinition(field)
+                | ClassElement::PrivateStaticAutoAccessorDefinition(field) => {
+                    for dec in field.decorators() {
+                        dec.visit_with(self)?;
+                    }
                     self.visit_contains_eval(field.contains_direct_eval)
                 }
                 ClassElement::StaticBlock(block) => {
@@ -1275,6 +1288,9 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
         &mut self,
         node: &'ast ClassExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        for dec in node.decorators() {
+            self.visit(dec)?;
+        }
         if let Some(node) = node.super_ref() {
             self.visit(node)?;
         }
@@ -1290,6 +1306,14 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
                 ClassElement::PrivateFieldDefinition(PrivateFieldDefinition { name, .. })
                 | ClassElement::PrivateStaticFieldDefinition(PrivateFieldDefinition {
                     name, ..
+                })
+                | ClassElement::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                    name,
+                    ..
+                })
+                | ClassElement::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                    name,
+                    ..
                 }) => {
                     names.push(name.description());
                 }
@@ -1306,6 +1330,9 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
         for element in node.elements() {
             match element {
                 ClassElement::MethodDefinition(m) => {
+                    for dec in m.decorators() {
+                        visitor.visit(dec)?;
+                    }
                     if let ClassElementName::PropertyName(name) = m.name() {
                         visitor.visit(name)?;
                     }
@@ -1313,7 +1340,12 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
                     visitor.visit(m.body())?;
                 }
                 ClassElement::FieldDefinition(field)
-                | ClassElement::StaticFieldDefinition(field) => {
+                | ClassElement::StaticFieldDefinition(field)
+                | ClassElement::AutoAccessorDefinition(field)
+                | ClassElement::StaticAutoAccessorDefinition(field) => {
+                    for dec in field.decorators() {
+                        visitor.visit(dec)?;
+                    }
                     visitor.visit(&field.name)?;
                     if let Some(expression) = &field.initializer {
                         visitor.visit(expression)?;
@@ -1321,12 +1353,27 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
                 }
                 ClassElement::PrivateFieldDefinition(PrivateFieldDefinition {
                     initializer,
+                    decorators,
                     ..
                 })
                 | ClassElement::PrivateStaticFieldDefinition(PrivateFieldDefinition {
                     initializer,
+                    decorators,
+                    ..
+                })
+                | ClassElement::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                    initializer,
+                    decorators,
+                    ..
+                })
+                | ClassElement::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                    initializer,
+                    decorators,
                     ..
                 }) => {
+                    for dec in &**decorators {
+                        visitor.visit(dec)?;
+                    }
                     if let Some(expression) = initializer {
                         visitor.visit(expression)?;
                     }
@@ -1344,6 +1391,9 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
         &mut self,
         node: &'ast ClassDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        for dec in node.decorators() {
+            self.visit(dec)?;
+        }
         if let Some(node) = node.super_ref() {
             self.visit(node)?;
         }
@@ -1359,6 +1409,14 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
                 ClassElement::PrivateFieldDefinition(PrivateFieldDefinition { name, .. })
                 | ClassElement::PrivateStaticFieldDefinition(PrivateFieldDefinition {
                     name, ..
+                })
+                | ClassElement::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                    name,
+                    ..
+                })
+                | ClassElement::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                    name,
+                    ..
                 }) => {
                     names.push(name.description());
                 }
@@ -1375,6 +1433,9 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
         for element in node.elements() {
             match element {
                 ClassElement::MethodDefinition(m) => {
+                    for dec in m.decorators() {
+                        visitor.visit(dec)?;
+                    }
                     if let ClassElementName::PropertyName(name) = m.name() {
                         visitor.visit(name)?;
                     }
@@ -1382,7 +1443,12 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
                     visitor.visit(m.body())?;
                 }
                 ClassElement::FieldDefinition(field)
-                | ClassElement::StaticFieldDefinition(field) => {
+                | ClassElement::StaticFieldDefinition(field)
+                | ClassElement::AutoAccessorDefinition(field)
+                | ClassElement::StaticAutoAccessorDefinition(field) => {
+                    for dec in field.decorators() {
+                        visitor.visit(dec)?;
+                    }
                     visitor.visit(&field.name)?;
                     if let Some(expression) = &field.initializer {
                         visitor.visit(expression)?;
@@ -1390,12 +1456,27 @@ impl<'ast> Visitor<'ast> for AllPrivateIdentifiersValidVisitor {
                 }
                 ClassElement::PrivateFieldDefinition(PrivateFieldDefinition {
                     initializer,
+                    decorators,
                     ..
                 })
                 | ClassElement::PrivateStaticFieldDefinition(PrivateFieldDefinition {
                     initializer,
+                    decorators,
+                    ..
+                })
+                | ClassElement::PrivateAutoAccessorDefinition(PrivateFieldDefinition {
+                    initializer,
+                    decorators,
+                    ..
+                })
+                | ClassElement::PrivateStaticAutoAccessorDefinition(PrivateFieldDefinition {
+                    initializer,
+                    decorators,
                     ..
                 }) => {
+                    for dec in &**decorators {
+                        visitor.visit(dec)?;
+                    }
                     if let Some(expression) = initializer {
                         visitor.visit(expression)?;
                     }

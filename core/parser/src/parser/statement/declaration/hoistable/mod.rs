@@ -36,8 +36,10 @@ use boa_ast::{
 use boa_interner::{Interner, Sym};
 
 pub(in crate::parser) use self::{
-    async_function_decl::AsyncFunctionDeclaration, async_generator_decl::AsyncGeneratorDeclaration,
-    class_decl::ClassDeclaration, function_decl::FunctionDeclaration,
+    async_function_decl::AsyncFunctionDeclaration,
+    async_generator_decl::AsyncGeneratorDeclaration,
+    class_decl::{ClassDeclaration, DecoratorList},
+    function_decl::FunctionDeclaration,
     generator_decl::GeneratorDeclaration,
 };
 
@@ -114,7 +116,7 @@ where
                         .map(Declaration::from)
                 }
             }
-            TokenKind::Keyword((Keyword::Class, false)) => {
+            TokenKind::Keyword((Keyword::Class, false)) | TokenKind::Punctuator(Punctuator::At) => {
                 ClassDeclaration::new(self.allow_yield, self.allow_await, false)
                     .parse(cursor, interner)
                     .map(Declaration::from)

@@ -2,7 +2,8 @@ use crate::{
     lexer::TokenKind,
     parser::{
         AllowAwait, AllowYield, Cursor, OrAbrupt, ParseResult, TokenParser,
-        expression::BindingIdentifier, statement::ClassTail,
+        expression::BindingIdentifier,
+        statement::{ClassTail, DecoratorList},
     },
     source::ReadChar,
 };
@@ -44,13 +45,28 @@ where
     type Output = ClassExpressionNode;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let first_tok = cursor.peek(0, interner).or_abrupt()?;
+        let first_span_start = first_tok.span().start();
+        let first_linear_start = first_tok.linear_span().start();
+
+        let decorators =
+            DecoratorList::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
+
         let class_token = cursor.expect(
             TokenKind::Keyword((Keyword::Class, false)),
             "class expression",
             interner,
         )?;
-        let class_span_start = class_token.span().start();
-        let start_linear_pos = class_token.linear_span().start();
+        let class_span_start = if decorators.is_empty() {
+            class_token.span().start()
+        } else {
+            first_span_start
+        };
+        let start_linear_pos = if decorators.is_empty() {
+            class_token.linear_span().start()
+        } else {
+            first_linear_start
+        };
 
         let strict = cursor.strict();
         cursor.set_strict(true);
@@ -78,6 +94,7 @@ where
             name.is_some(),
             Span::new(class_span_start, end),
             LinearSpan::new(start_linear_pos, linear_end),
-        ))
+        )
+        .with_decorators(decorators))
     }
 }

@@ -1642,6 +1642,22 @@ impl CodeBlock {
             Instruction::PushClassFieldInitializer { object, value } => {
                 format!("object:{object}, value:{value}")
             }
+            Instruction::ApplyClassDecorator {
+                class,
+                decorator,
+                name,
+                state,
+            } => {
+                format!("class:{class}, decorator:{decorator}, name:{name}, state:{state}")
+            }
+            Instruction::ApplyElementDecorator {
+                target,
+                decorator,
+                name,
+                flags,
+            } => {
+                format!("target:{target}, decorator:{decorator}, name:{name}, flags:{flags}")
+            }
             Instruction::GetHomeObject { function } => {
                 format!("function:{function}")
             }
@@ -1838,8 +1854,6 @@ impl CodeBlock {
             | Instruction::Reserved43
             | Instruction::Reserved44
             | Instruction::Reserved45
-            | Instruction::Reserved50
-            | Instruction::Reserved51
             | Instruction::Reserved52
             | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
         }
@@ -2018,7 +2032,11 @@ pub(crate) fn compiled_function(code: Gc<CodeBlock>, context: &mut Context) -> G
     let compiled = lazy.compile(context);
     debug_assert_eq!(
         code.flags.get().difference(CodeBlockFlags::LAZY).bits(),
-        compiled.flags.get().bits(),
+        compiled
+            .flags
+            .get()
+            .difference(CodeBlockFlags::HAS_STRICT_RANGES)
+            .bits(),
         "a lazy function reports the flags of its compiled code"
     );
     debug_assert_eq!(code.this_mode, compiled.this_mode);

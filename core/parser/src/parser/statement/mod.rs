@@ -61,7 +61,7 @@ use boa_ast::{
 use boa_interner::Interner;
 use boa_macros::utf16;
 
-pub(in crate::parser) use declaration::ClassTail;
+pub(in crate::parser) use declaration::{ClassTail, DecoratorList};
 
 /// Statement parsing.
 ///
@@ -494,7 +494,8 @@ where
             };
 
         match tok_kind {
-            TokenKind::Keyword((Keyword::Function | Keyword::Class | Keyword::Const, _)) => {
+            TokenKind::Keyword((Keyword::Function | Keyword::Class | Keyword::Const, _))
+            | TokenKind::Punctuator(Punctuator::At) => {
                 Declaration::new(self.allow_yield, self.allow_await)
                     .parse(cursor, interner)
                     .map(ast::StatementListItem::from)
@@ -1096,6 +1097,38 @@ where
         let tok = cursor.peek(0, interner).or_abrupt()?;
 
         match tok.kind() {
+            TokenKind::Punctuator(Punctuator::At) => {
+                let decorators = DecoratorList::new(false, true).parse(cursor, interner)?;
+                let next = cursor.peek(0, interner).or_abrupt()?;
+                if let TokenKind::Keyword((Keyword::Export, false)) = next.kind() {
+                    cursor.advance(interner);
+                    let after = cursor.peek(0, interner).or_abrupt()?;
+                    if after.kind() == &TokenKind::Keyword((Keyword::Default, false)) {
+                        cursor.advance(interner);
+                        let class = declaration::ClassDeclaration::new(false, true, true)
+                            .parse_with_decorators(decorators, cursor, interner)?;
+                        Ok(Self::Output::ExportDeclaration(Box::new(
+                            ast::declaration::ExportDeclaration::DefaultClassDeclaration(Box::new(
+                                class,
+                            )),
+                        )))
+                    } else {
+                        let class = declaration::ClassDeclaration::new(false, true, false)
+                            .parse_with_decorators(decorators, cursor, interner)?;
+                        Ok(Self::Output::ExportDeclaration(Box::new(
+                            ast::declaration::ExportDeclaration::Declaration(
+                                ast::Declaration::from(class),
+                            ),
+                        )))
+                    }
+                } else {
+                    let class = declaration::ClassDeclaration::new(false, true, false)
+                        .parse_with_decorators(decorators, cursor, interner)?;
+                    Ok(Self::Output::StatementListItem(
+                        ast::StatementListItem::from(ast::Declaration::from(class)),
+                    ))
+                }
+            }
             TokenKind::Keyword((Keyword::Export, false)) => ExportDeclaration
                 .parse(cursor, interner)
                 .map(Box::new)
