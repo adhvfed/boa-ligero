@@ -6156,7 +6156,7 @@ fn loop_preguards_handle_polymorphic_method_const_global_and_eval_poison_mutatio
 fn captured_slots_cache_does_not_retain_ephemeral_closures_or_this() {
     let mut context = Context::default();
     context.enable_jit();
-    context.set_jit_thresholds(crate::jit::JitThresholds {
+    context.set_jit_thresholds(JitThresholds {
         function_entries: 1,
         loop_backedges: 1,
     });

@@ -144,6 +144,26 @@ impl ForwardTransition {
         transitions.map.get(key).cloned()
     }
 
+    /// Collects all currently live forward property transition targets.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(super) fn live_property_targets(&self, out: &mut Vec<Gc<SharedShapeInner>>) {
+        let Ok(this) = self.inner.try_borrow() else {
+            return;
+        };
+        let Some(transitions) = this.properties.as_ref() else {
+            return;
+        };
+        for weak in transitions.map.values() {
+            if let Some(target) = weak.upgrade() {
+                out.push(target);
+            }
+        }
+    }
+
     /// A dynamic insertion may see a different key on every object.
     /// Once a map is full, periodically retry pruning even if no new
     /// transition can be inserted. Live transitions remain reusable.

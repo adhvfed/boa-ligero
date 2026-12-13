@@ -42,7 +42,6 @@ use regress::{Flags, Range, Regex, STEP_CHECK_INTERVAL, StepCheck};
 use std::cell::{RefCell, UnsafeCell};
 use std::rc::Rc;
 use std::str::FromStr;
-use thin_vec::ThinVec;
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
@@ -3118,7 +3117,8 @@ impl RegExp {
             let captures = match_value.captures.into_iter().map(|capture| {
                 capture.map_or_else(JsValue::undefined, |range| input.get_expect(range).into())
             });
-            let elements: ThinVec<_> = std::iter::once(whole_match).chain(captures).collect();
+            let elements: crate::object::DenseElementVec =
+                std::iter::once(whole_match).chain(captures).collect();
             let result = context
                 .intrinsics()
                 .templates()
@@ -3339,7 +3339,7 @@ impl RegExp {
                     return (None, None);
                 };
                 let mut last = first.clone();
-                let mut elems = ThinVec::new();
+                let mut elems = crate::object::DenseElementVec::new();
                 elems.push(input.get_expect(first).into());
                 for range in ranges {
                     last = range.clone();
@@ -3356,7 +3356,7 @@ impl RegExp {
             let mut ranges = input_units.find_ranges_from(&regexp.matcher, 0, None);
             if let Some(first) = ranges.next() {
                 let mut last = first.clone();
-                let mut elems = ThinVec::new();
+                let mut elems = crate::object::DenseElementVec::new();
                 elems.push(input.get_expect(first).into());
                 for range in ranges {
                     last = range.clone();
@@ -4566,7 +4566,7 @@ impl RegExp {
         input: &JsString,
         limit: u32,
         check: Option<StepCheck<'_>>,
-    ) -> (ThinVec<JsValue>, Option<Range>) {
+    ) -> (crate::object::DenseElementVec, Option<Range>) {
         let full_unicode = splitter
             .flags
             .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
@@ -4583,7 +4583,7 @@ impl RegExp {
         }
 
         let limit = limit as usize;
-        let mut pieces = ThinVec::new();
+        let mut pieces = crate::object::DenseElementVec::new();
         let mut previous_end = 0;
         let mut last_range = None;
         if splitter.matcher.captures_count() == 0 {

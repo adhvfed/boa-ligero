@@ -393,3 +393,53 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
     drop(unsafe { JsObject::from_raw(raw) });
     boa_gc::force_collect();
 }
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn constructor_slack_tracking_reserves_observed_inline_capacity() {
+    use crate::{
+        Context, JsString,
+        builtins::OrdinaryObject,
+        object::shape::{Shape, shared_shape::TransitionKey, slot::SlotAttributes},
+        property::PropertyKey,
+    };
+    let context = &mut Context::default();
+    let proto = context
+        .intrinsics()
+        .templates()
+        .ordinary_object()
+        .create(OrdinaryObject, Vec::default());
+    let mut base_shape = context
+        .root_shape()
+        .shape()
+        .change_prototype_transition(Some(proto));
+    for name in ["key", "value"] {
+        base_shape = base_shape.insert_property_transition(TransitionKey {
+            property_key: PropertyKey::from(JsString::from(name)),
+            attributes: SlotAttributes::WRITABLE
+                | SlotAttributes::ENUMERABLE
+                | SlotAttributes::CONFIGURABLE,
+        });
+    }
+    let mut grown = base_shape.clone();
+    for name in ["left", "right"] {
+        grown = grown.insert_property_transition(TransitionKey {
+            property_key: PropertyKey::from(JsString::from(name)),
+            attributes: SlotAttributes::WRITABLE
+                | SlotAttributes::ENUMERABLE
+                | SlotAttributes::CONFIGURABLE,
+        });
+    }
+    let _keep_live = grown;
+    assert_eq!(base_shape.max_observed_inline_slots(8), 4);
+    let shape = Shape::from(base_shape);
+    let exact = JsObject::jit_inline_ordinary_template(&shape, 2).expect("exact template");
+    let slack =
+        JsObject::jit_inline_ordinary_template_for_constructor(&shape, 2).expect("slack template");
+    assert!(slack.layout.class > exact.layout.class);
+    assert_eq!(slack.layout.payload_offset, exact.layout.payload_offset);
+}

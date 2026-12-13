@@ -5261,6 +5261,8 @@ struct DirectInitConstructFastCache {
     _expected_proto: JsObject,
     final_shape: Shape,
     #[unsafe_ignore_trace]
+    inline_alloc: Option<crate::object::JitInlineOrdinaryTemplate>,
+    #[unsafe_ignore_trace]
     chain_cell: Rc<ChainCell>,
 }
 
@@ -5383,6 +5385,8 @@ struct ApplyForwardInitFastCache {
     #[unsafe_ignore_trace]
     chain_cell: Rc<ChainCell>,
     final_shape: Shape,
+    #[unsafe_ignore_trace]
+    inline_alloc: Option<crate::object::JitInlineOrdinaryTemplate>,
     #[unsafe_ignore_trace]
     target_slot_index: usize,
     #[unsafe_ignore_trace]
@@ -11658,9 +11662,17 @@ extern "C" fn construct_initialized_direct(
                     .is_some_and(|slot| slot.jit_bits() == cache.expected_proto_bits)
         });
         if hit {
+            let activation_ref = unsafe { &*activation };
+            if let Some(ref tpl) = cache.inline_alloc
+                && let Some(ptr) = unsafe {
+                    try_alloc_initialized_ordinary_fast(activation_ref, tpl, values, count)
+                }
+            {
+                return ptr;
+            }
             let this_obj =
                 unsafe { alloc_initialized_ordinary(cache.final_shape.clone(), values, count) };
-            return unsafe { (&*activation).push_object(this_obj) };
+            return activation_ref.push_object(this_obj);
         }
     }
 
@@ -11701,6 +11713,8 @@ extern "C" fn construct_initialized_direct(
                 if base_shape.prototype().as_ref() != Some(&proto_obj) {
                     return None;
                 }
+                let inline_alloc =
+                    JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, count);
                 Some(DirectInitConstructFastCache {
                     ctor_bits: callee_val.jit_bits(),
                     ctor_shape_addr: ctor_shape.to_addr_usize(),
@@ -11709,6 +11723,7 @@ extern "C" fn construct_initialized_direct(
                     expected_proto_bits,
                     _expected_proto: proto_obj,
                     final_shape,
+                    inline_alloc,
                     chain_cell,
                 })
             })();
@@ -11798,9 +11813,17 @@ extern "C" fn construct_initialized_apply_forward(
         })()
         .is_some();
         if hit {
+            let activation_ref = unsafe { &*activation };
+            if let Some(ref tpl) = cache.inline_alloc
+                && let Some(ptr) = unsafe {
+                    try_alloc_initialized_ordinary_fast(activation_ref, tpl, values, count)
+                }
+            {
+                return ptr;
+            }
             let this_obj =
                 unsafe { alloc_initialized_ordinary(cache.final_shape.clone(), values, count) };
-            return unsafe { (&*activation).push_object(this_obj) };
+            return activation_ref.push_object(this_obj);
         }
     }
 
@@ -11926,6 +11949,8 @@ extern "C" fn construct_initialized_apply_forward(
                 if !chain_cell.is_valid() || !fn_proto_chain.is_valid() {
                     return None;
                 }
+                let inline_alloc =
+                    JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, count);
                 Some(ApplyForwardInitFastCache {
                     wrapper_shape_addr: wrapper_shape.to_addr_usize(),
                     _wrapper_shape: wrapper_shape,
@@ -11934,6 +11959,7 @@ extern "C" fn construct_initialized_apply_forward(
                     expected_proto,
                     chain_cell,
                     final_shape,
+                    inline_alloc,
                     target_slot_index,
                     expected_target_bits: target_val.jit_bits(),
                     expected_target_obj: target_obj.clone(),
@@ -12129,7 +12155,8 @@ impl VirtualConstructMeta {
         let base_shape_addr =
             base_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
         let ctor_obj_ptr = (ctor_bits & JsValue::JIT_POINTER_MASK) as usize;
-        let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
+        let inline_alloc =
+            JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
@@ -12280,7 +12307,8 @@ impl VirtualConstructMeta {
         let target_obj_ptr = (expected_target_bits & JsValue::JIT_POINTER_MASK) as usize;
         let fn_proto_obj_ptr = (JsValue::from(expected_fn_proto.clone()).jit_bits()
             & JsValue::JIT_POINTER_MASK) as usize;
-        let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
+        let inline_alloc =
+            JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
@@ -12526,6 +12554,90 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
     }
 }
 
+/// Fast-path allocation for a 1..=8-field staged constructor/virtual object using `fast_gc`
+/// and a pre-baked `JitInlineOrdinaryTemplate`.
+#[inline]
+unsafe fn try_alloc_initialized_ordinary_fast(
+    activation: &Activation,
+    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    values: *const Value,
+    count: usize,
+) -> Option<*const JsValue> {
+    // SAFETY: Caller guarantees `values` holds `count` valid staged `Value` slots.
+    unsafe {
+        match count {
+            1 => try_alloc_ordinary_fast(activation, tpl, [(*values).bits]),
+            2 => try_alloc_ordinary_fast(activation, tpl, [(*values).bits, (*values.add(1)).bits]),
+            3 => try_alloc_ordinary_fast(
+                activation,
+                tpl,
+                [(*values).bits, (*values.add(1)).bits, (*values.add(2)).bits],
+            ),
+            4 => try_alloc_ordinary_fast(
+                activation,
+                tpl,
+                [
+                    (*values).bits,
+                    (*values.add(1)).bits,
+                    (*values.add(2)).bits,
+                    (*values.add(3)).bits,
+                ],
+            ),
+            5 => try_alloc_ordinary_fast(
+                activation,
+                tpl,
+                [
+                    (*values).bits,
+                    (*values.add(1)).bits,
+                    (*values.add(2)).bits,
+                    (*values.add(3)).bits,
+                    (*values.add(4)).bits,
+                ],
+            ),
+            6 => try_alloc_ordinary_fast(
+                activation,
+                tpl,
+                [
+                    (*values).bits,
+                    (*values.add(1)).bits,
+                    (*values.add(2)).bits,
+                    (*values.add(3)).bits,
+                    (*values.add(4)).bits,
+                    (*values.add(5)).bits,
+                ],
+            ),
+            7 => try_alloc_ordinary_fast(
+                activation,
+                tpl,
+                [
+                    (*values).bits,
+                    (*values.add(1)).bits,
+                    (*values.add(2)).bits,
+                    (*values.add(3)).bits,
+                    (*values.add(4)).bits,
+                    (*values.add(5)).bits,
+                    (*values.add(6)).bits,
+                ],
+            ),
+            8 => try_alloc_ordinary_fast(
+                activation,
+                tpl,
+                [
+                    (*values).bits,
+                    (*values.add(1)).bits,
+                    (*values.add(2)).bits,
+                    (*values.add(3)).bits,
+                    (*values.add(4)).bits,
+                    (*values.add(5)).bits,
+                    (*values.add(6)).bits,
+                    (*values.add(7)).bits,
+                ],
+            ),
+            _ => None,
+        }
+    }
+}
+
 /// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
 /// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
 /// `JsValue` into `activation.roots` and returning null if the root table is
@@ -12544,38 +12656,11 @@ pub(super) extern "C" fn materialize_live_virtual_object(
         return ptr::null();
     }
     let template = unsafe { &*template };
-    if let Some(ref tpl) = template.inline_alloc {
-        // SAFETY: `values` holds `count` initialized `Value` pairs.
-        let fast = unsafe {
-            match count {
-                1 => try_alloc_ordinary_fast(activation_ref, tpl, [(*values).bits]),
-                4 => try_alloc_ordinary_fast(
-                    activation_ref,
-                    tpl,
-                    [
-                        (*values).bits,
-                        (*values.add(1)).bits,
-                        (*values.add(2)).bits,
-                        (*values.add(3)).bits,
-                    ],
-                ),
-                5 => try_alloc_ordinary_fast(
-                    activation_ref,
-                    tpl,
-                    [
-                        (*values).bits,
-                        (*values.add(1)).bits,
-                        (*values.add(2)).bits,
-                        (*values.add(3)).bits,
-                        (*values.add(4)).bits,
-                    ],
-                ),
-                _ => None,
-            }
-        };
-        if let Some(ptr) = fast {
-            return ptr;
-        }
+    if let Some(ref tpl) = template.inline_alloc
+        && let Some(ptr) =
+            unsafe { try_alloc_initialized_ordinary_fast(activation_ref, tpl, values, count) }
+    {
+        return ptr;
     }
     let obj = unsafe { alloc_initialized_ordinary(template.final_shape.clone(), values, count) };
     activation_ref.push_object(obj)

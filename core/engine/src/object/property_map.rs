@@ -1,5 +1,5 @@
 use super::{
-    JsPrototype, ObjectStorage, PropertyDescriptor, PropertyKey,
+    DenseElementVec, JsPrototype, ObjectStorage, PropertyDescriptor, PropertyKey,
     shape::{
         ChangeTransitionAction, RootShape, Shape, UniqueShape,
         property_table::PropertyTableInner,
@@ -56,12 +56,12 @@ pub enum IndexedProperties {
     DenseF64(ThinVec<f64>) = 1,
 
     /// Dense [`JsValue`] storage.
-    DenseElement(ThinVec<JsValue>) = 2,
+    DenseElement(DenseElementVec) = 2,
 
     /// Dense [`JsValue`] storage for readonly, enumerable, configurable data
     /// properties. Web IDL snapshot collections commonly expose contiguous
     /// indexed properties with exactly these attributes.
-    DenseReadOnlyElement(ThinVec<JsValue>) = 3,
+    DenseReadOnlyElement(DenseElementVec) = 3,
 
     /// Contiguous storage with absent indices.
     HoleyElement(Box<HoleyElements>) = 4,
@@ -235,7 +235,7 @@ impl IndexedProperties {
     #[cfg(not(feature = "trace"))]
     #[inline(never)]
     unsafe fn finalize_and_drop_dense_elements(
-        vec: &mut ThinVec<JsValue>,
+        vec: &mut DenseElementVec,
         cascade: &boa_gc::CascadeSink,
     ) {
         #[cold]
@@ -455,8 +455,8 @@ impl IndexedProperties {
     )]
     pub(crate) const JIT_DENSE_F64_TAG: i64 = 1;
     pub(crate) const JIT_DENSE_ELEMENT_TAG: i64 = 2;
-    /// Byte offset of the `ThinVec` header pointer inside `#[repr(C, u8)] IndexedProperties`.
-    pub(crate) const JIT_THIN_VEC_OFFSET: usize = align_of::<ThinVec<JsValue>>();
+    /// Byte offset of the dense vector header pointer inside `#[repr(C, u8)] IndexedProperties`.
+    pub(crate) const JIT_THIN_VEC_OFFSET: usize = align_of::<DenseElementVec>();
     /// Byte offset of `_len: usize` inside `thin_vec::Header`.
     pub(crate) const JIT_THIN_VEC_LEN_OFFSET: usize = 0;
     /// Byte offset of the first element inside `thin_vec::Header` (`{ _len: usize, _cap: usize }`).
@@ -464,7 +464,7 @@ impl IndexedProperties {
 }
 
 impl IndexedProperties {
-    pub(crate) fn from_dense_js_value(elements: ThinVec<JsValue>) -> Self {
+    pub(crate) fn from_dense_js_value(elements: DenseElementVec) -> Self {
         if elements.is_empty() {
             return Self::default();
         }
@@ -588,7 +588,7 @@ impl IndexedProperties {
     }
 
     fn convert_readonly_dense_to_sparse(
-        vec: &mut ThinVec<JsValue>,
+        vec: &mut DenseElementVec,
     ) -> FxHashMap<u32, PropertyDescriptor> {
         std::mem::take(vec)
             .into_iter()
@@ -629,7 +629,7 @@ impl IndexedProperties {
         if let Some(value) = Self::property_readonly_value(&property) {
             return match self {
                 Self::DenseI32(vec) if vec.is_empty() && key == 0 => {
-                    *self = Self::DenseReadOnlyElement(ThinVec::from_iter([value.clone()]));
+                    *self = Self::DenseReadOnlyElement(DenseElementVec::from_iter([value.clone()]));
                     false
                 }
                 Self::DenseReadOnlyElement(vec) if key <= vec.len() as u32 => {
@@ -892,7 +892,7 @@ impl IndexedProperties {
     }
 
     /// Copy the elements of writable dense storage.
-    fn to_dense_values(&self) -> Option<ThinVec<JsValue>> {
+    fn to_dense_values(&self) -> Option<DenseElementVec> {
         match self {
             Self::DenseI32(vec) => Some(vec.iter().copied().map(JsValue::from).collect()),
             Self::DenseF64(vec) => Some(vec.iter().copied().map(JsValue::from).collect()),
@@ -1018,7 +1018,7 @@ impl IndexedProperties {
             unreachable!("expected DenseI32");
         };
         let len = vec.len();
-        let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
+        let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
         let replaced = if len == 0 {
             new_vec.push(value.clone());
             false
@@ -1032,7 +1032,7 @@ impl IndexedProperties {
                 true
             }
         };
-        // SAFETY: `ThinVec<i32>::drop` cannot unwind; dropping `vec` directly and writing the
+        // SAFETY: `DenseI32Vec::drop` cannot unwind; dropping `vec` directly and writing the
         // new variant avoids running the full 7-variant `IndexedProperties::drop` match.
         unsafe {
             std::ptr::drop_in_place(vec);
@@ -1048,7 +1048,7 @@ impl IndexedProperties {
             unreachable!("expected DenseF64");
         };
         let len = vec.len();
-        let mut new_vec = ThinVec::with_capacity((len + 1).max(4));
+        let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
         let replaced = if len == 0 {
             new_vec.push(value.clone());
             false
@@ -1592,7 +1592,7 @@ impl PropertyMap {
     }
 
     /// Overrides all the indexed properties, setting it to dense storage.
-    pub(crate) fn override_indexed_properties(&mut self, properties: ThinVec<JsValue>) {
+    pub(crate) fn override_indexed_properties(&mut self, properties: DenseElementVec) {
         self.indexed_properties = IndexedProperties::DenseElement(properties);
     }
 
@@ -1782,12 +1782,12 @@ impl PropertyMap {
     }
 
     /// Returns the vec of dense indexed properties if they exist.
-    pub(crate) fn to_dense_indexed_properties(&self) -> Option<ThinVec<JsValue>> {
+    pub(crate) fn to_dense_indexed_properties(&self) -> Option<DenseElementVec> {
         self.indexed_properties.to_dense_values()
     }
 
     /// Returns the vec of dense indexed properties if they exist.
-    pub(crate) fn dense_indexed_properties_mut(&mut self) -> Option<&mut ThinVec<JsValue>> {
+    pub(crate) fn dense_indexed_properties_mut(&mut self) -> Option<&mut DenseElementVec> {
         if let IndexedProperties::DenseElement(properties) = &mut self.indexed_properties {
             Some(properties)
         } else {
@@ -2077,6 +2077,11 @@ impl ExactSizeIterator for IndexPropertyValues<'_> {
 mod tests {
     use super::{IndexedProperties, PropertyDescriptorBuilder, PropertyMap};
     use crate::JsValue;
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     use thin_vec::thin_vec;
 
     fn readonly(value: i32) -> crate::property::PropertyDescriptor {
@@ -2260,7 +2265,8 @@ mod tests {
         let needle = JsValue::from(JsObject::with_null_proto());
         let other = JsValue::from(JsObject::with_null_proto());
         for first in 0..=13 {
-            let mut values = thin_vec![other.clone(); 14];
+            let mut values =
+                super::DenseElementVec::from_iter(std::iter::repeat_n(other.clone(), 14));
             values[first] = needle.clone();
             values[13] = needle.clone();
             let properties = PropertyMap {
@@ -2366,7 +2372,7 @@ mod tests {
         }
 
         // Empty & non-empty DenseElement
-        let empty_el = IndexedProperties::DenseElement(super::ThinVec::new());
+        let empty_el = IndexedProperties::DenseElement(super::DenseElementVec::new());
         unsafe {
             assert_eq!(
                 read_tag(&empty_el),
@@ -2374,8 +2380,10 @@ mod tests {
             );
             assert_eq!(read_len(read_hdr(&empty_el)), 0);
         }
-        let dense_el =
-            IndexedProperties::DenseElement(thin_vec![JsValue::new(7), JsValue::from(true)]);
+        let dense_el = IndexedProperties::DenseElement(super::DenseElementVec::from_slice(&[
+            JsValue::new(7),
+            JsValue::from(true),
+        ]));
         unsafe {
             assert_eq!(
                 read_tag(&dense_el),

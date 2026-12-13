@@ -33,6 +33,7 @@ mod legacy_platform_object;
 
 pub mod builtins;
 mod datatypes;
+mod dense_element;
 mod dense_i32;
 mod jsobject;
 mod operations;
@@ -45,6 +46,7 @@ pub mod shape;
 pub(crate) use builtins::*;
 
 pub use datatypes::JsData;
+pub use dense_element::DenseElementVec;
 pub use dense_i32::DenseI32Vec;
 pub use jsobject::*;
 pub use legacy_platform_object::{

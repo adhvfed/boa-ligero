@@ -567,17 +567,44 @@ impl JsObject {
         + crate::realm::Realm::JIT_INNER_OFFSET;
 
     /// Builds a compile-time byte template for JIT-inlined allocation of an ordinary object
-    /// with `inline_slots` inline properties in `shape`.
+    /// with exact `inline_slots` inline properties in `shape`.
     pub(crate) fn jit_inline_ordinary_template(
         shape: &Shape,
         inline_slots: usize,
+    ) -> Option<JitInlineOrdinaryTemplate> {
+        Self::jit_inline_ordinary_template_with_capacity(shape, inline_slots, inline_slots)
+    }
+
+    /// Builds a compile-time byte template for JIT-inlined constructor allocation, reserving
+    /// inline slack capacity up to `ObjectStorage::MAX_INLINE_VALUES` when `shape` has observed
+    /// live post-constructor property-addition transitions.
+    pub(crate) fn jit_inline_ordinary_template_for_constructor(
+        shape: &Shape,
+        initial_slots: usize,
+    ) -> Option<JitInlineOrdinaryTemplate> {
+        let inline_capacity = shape
+            .as_shared()
+            .map_or(initial_slots, |shared| {
+                shared.max_observed_inline_slots(ObjectStorage::MAX_INLINE_VALUES)
+            })
+            .clamp(initial_slots, ObjectStorage::MAX_INLINE_VALUES);
+        Self::jit_inline_ordinary_template_with_capacity(shape, initial_slots, inline_capacity)
+    }
+
+    /// Builds a compile-time byte template for JIT-inlined allocation of an ordinary object
+    /// with `initial_slots` populated inline properties and `inline_capacity` total inline slots.
+    pub(crate) fn jit_inline_ordinary_template_with_capacity(
+        shape: &Shape,
+        initial_slots: usize,
+        inline_capacity: usize,
     ) -> Option<JitInlineOrdinaryTemplate> {
         #[repr(C, align(16))]
         struct PrototypeBuf([u64; 32]);
         const _: () = assert!(boa_gc::jit::BOX_ALIGNMENT <= align_of::<PrototypeBuf>());
 
-        if inline_slots == 0
-            || inline_slots > ObjectStorage::MAX_INLINE_VALUES
+        if initial_slots == 0
+            || inline_capacity < initial_slots
+            || inline_capacity > ObjectStorage::MAX_INLINE_VALUES
             || !VTableObject::<OrdinaryObject>::is_plain_zst()
         {
             return None;
@@ -586,7 +613,7 @@ impl JsObject {
         if shape_tag != Shape::JIT_SHARED_TAG || shape_gc_ptr == 0 {
             return None;
         }
-        let trailing_bytes = inline_slots * size_of::<JsValue>();
+        let trailing_bytes = inline_capacity * size_of::<JsValue>();
         let layout =
             boa_gc::jit::extended_box_layout::<VTableObject<OrdinaryObject>>(trailing_bytes)?;
         let storage_data_offset = Self::JIT_PROPERTIES_OFFSET
@@ -616,7 +643,7 @@ impl JsObject {
                 dst,
                 &ORDINARY_INTERNAL_METHODS,
                 shape_copy,
-                ObjectStorage::jit_inline_prototype(inline_slots),
+                ObjectStorage::jit_inline_prototype_with_capacity(initial_slots, inline_capacity),
                 IndexedProperties::default(),
                 true,
                 OrdinaryObject,

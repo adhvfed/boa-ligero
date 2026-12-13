@@ -201,6 +201,51 @@ impl SharedShape {
     fn forward_transitions(&self) -> &ForwardTransition {
         &self.inner.forward_transitions
     }
+
+    /// Walks live forward property-insertion transitions (bounded) to determine
+    /// the maximum observed slot count up to `max_slots` (constructor slack tracking).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn max_observed_inline_slots(&self, max_slots: usize) -> usize {
+        let base_len = self.property_count() as usize;
+        if base_len >= max_slots {
+            return max_slots;
+        }
+        let mut best = base_len;
+        let mut stack = vec![self.clone()];
+        let mut visited = 0usize;
+        let mut children = Vec::new();
+        while let Some(current) = stack.pop() {
+            if visited >= 16 || best >= max_slots {
+                break;
+            }
+            visited += 1;
+            let current_len = current.property_count() as usize;
+            children.clear();
+            current
+                .forward_transitions()
+                .live_property_targets(&mut children);
+            for child_inner in children.drain(..) {
+                let child = Self { inner: child_inner };
+                let len = child.property_count() as usize;
+                if len > current_len {
+                    if len > best {
+                        best = len.min(max_slots);
+                        if best >= max_slots {
+                            break;
+                        }
+                    }
+                    if len < max_slots {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        best
+    }
     /// Check if the shape has the given prototype.
     #[must_use]
     pub fn has_prototype(&self, prototype: &JsObject) -> bool {

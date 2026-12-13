@@ -10,7 +10,6 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array
 
 use boa_gc::{Finalize, Trace};
-use thin_vec::ThinVec;
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString,
@@ -422,7 +421,7 @@ impl Array {
     /// Create an array whose indexed storage is already populated.
     #[inline]
     pub(crate) fn create_array_from_dense_elements(
-        elements: ThinVec<JsValue>,
+        elements: crate::object::DenseElementVec,
         context: &Context,
     ) -> JsObject {
         let length = elements.len();
@@ -1509,7 +1508,7 @@ impl Array {
         // and become its elements at the end, so that the array never has holes to fill in. The
         // first missing element of `O` ends that, and the values collected so far move to `A`.
         let pristine = u32::try_from(len).is_ok() && Self::has_pristine_species(&o, context);
-        let mut collected = ThinVec::new();
+        let mut collected = crate::object::DenseElementVec::new();
         let mut a = if pristine {
             None
         } else {
@@ -2849,7 +2848,7 @@ impl Array {
         } else {
             Some(Self::array_species_create(&o, 0, context)?)
         };
-        let mut collected = ThinVec::new();
+        let mut collected = crate::object::DenseElementVec::new();
 
         // 5. Let k be 0.
         // 6. Let to be 0.
