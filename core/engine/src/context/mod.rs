@@ -1655,24 +1655,17 @@ impl Context {
             realm.set_has_late_global_lex();
 
             let global = realm.global_object();
-            let shadows_global_property = codeblock.global_lexs.iter().any(|global_lex| {
+            let mut shadows_global_property = false;
+            for global_lex in &codeblock.global_lexs {
+                // Ask the objects themselves: an exotic object on the global's
+                // prototype chain, such as a browser's named properties object,
+                // is no reason to poison the realm for a name it lacks.
                 let name = codeblock.constant_string(*global_lex as usize);
-                let key = PropertyKey::from(name);
-                let mut current = Some(global.clone());
-                while let Some(obj) = current {
-                    if !obj.uses_ordinary_property_reads() {
-                        return true;
-                    }
-                    let borrowed = obj.borrow();
-                    if borrowed.properties().contains_key(&key) {
-                        return true;
-                    }
-                    let next = borrowed.prototype().clone();
-                    drop(borrowed);
-                    current = next;
+                if global.has_property(PropertyKey::from(name), self)? {
+                    shadows_global_property = true;
+                    break;
                 }
-                false
-            });
+            }
             if shadows_global_property {
                 realm.environment().poison();
                 for frame in &self.vm.frames {
