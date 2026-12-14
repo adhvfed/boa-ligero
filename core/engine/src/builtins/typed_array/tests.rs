@@ -1,4 +1,5 @@
 use crate::{JsNativeErrorKind, TestAction, error::RuntimeLimitError, run_test_actions};
+use boa_macros::js_str;
 
 mod element_access;
 
@@ -362,5 +363,56 @@ fn shared_byte_encodings_preserve_view_boundaries() {
         TestAction::assert("view.setFromBase64('REVG').written === 3"),
         TestAction::assert("view.toHex() === '444546'"),
         TestAction::assert("bytes.toHex() === 'ff444546ff'"),
+    ]);
+}
+
+#[test]
+fn constructor_from_typed_array_converts_modularly() {
+    run_test_actions([
+        TestAction::run("const bytes = new Uint8Array([127, 128, 255]);"),
+        TestAction::assert_eq("String(new Int8Array(bytes))", js_str!("127,-128,-1")),
+        TestAction::assert_eq(
+            "String(new Uint8Array(new Int16Array([-1, 256, 257, -32768])))",
+            js_str!("255,0,1,0"),
+        ),
+        TestAction::assert_eq(
+            "String(new Int16Array(new Float64Array([NaN, -Infinity, 65535.9, -32769.5, 2 ** 64])))",
+            js_str!("0,0,-1,32767,0"),
+        ),
+        TestAction::assert_eq(
+            "String(new Uint32Array(new Float32Array([-1.5, 4294967296, -0])))",
+            js_str!("4294967295,0,0"),
+        ),
+        TestAction::assert_eq(
+            "String(new Int32Array(new Uint32Array([4294967295, 2147483648])))",
+            js_str!("-1,-2147483648"),
+        ),
+        TestAction::assert_eq(
+            "String(new Uint8ClampedArray(new Float64Array([-1, 0.5, 1.5, 2.5, 254.5, 300, NaN])))",
+            js_str!("0,0,2,2,254,255,0"),
+        ),
+        TestAction::assert_eq(
+            "String(new BigUint64Array(new BigInt64Array([-1n])))",
+            js_str!("18446744073709551615"),
+        ),
+        TestAction::assert_eq(
+            "String(new BigInt64Array(new BigUint64Array([2n ** 63n])))",
+            js_str!("-9223372036854775808"),
+        ),
+    ]);
+}
+
+#[test]
+fn element_writes_reduce_large_numbers_modularly() {
+    run_test_actions([
+        TestAction::run("const big = [1e20, -1e20, 2 ** 70 + 2 ** 20];"),
+        TestAction::assert_eq("String(new Int8Array(big))", js_str!("0,0,0")),
+        TestAction::assert_eq("String(new Uint8Array(big))", js_str!("0,0,0")),
+        TestAction::assert_eq("String(new Int16Array(big))", js_str!("0,0,0")),
+        TestAction::assert_eq("String(new Uint16Array(big))", js_str!("0,0,0")),
+        TestAction::assert_eq(
+            "String(new Int32Array(big))",
+            js_str!("1661992960,-1661992960,1048576"),
+        ),
     ]);
 }
