@@ -236,6 +236,7 @@ struct ObjectRoots {
 }
 
 impl ObjectRoots {
+    #[inline]
     fn is_full(&self) -> bool {
         self.len.get() >= MAX_ROOTS
     }
@@ -424,6 +425,7 @@ struct RootSlots {
 }
 
 impl RootSlots {
+    #[inline]
     fn is_full(&self) -> bool {
         self.len.get() >= MAX_ROOTS
     }

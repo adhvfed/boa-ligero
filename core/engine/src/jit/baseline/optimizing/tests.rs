@@ -6438,3 +6438,51 @@ fn materialized_pairs_preserve_aliases_and_owned_values_across_collection() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn mixed_constructor_fields_survive_collection_and_storage_growth() {
+    let stats = differential_with_setup(
+        r#"
+        function Record8(name, id, token, child) {
+            this.name = name;
+            this.id = id;
+            this.token = token;
+            this.child = child;
+            this.alias = child;
+            this.copy = name;
+            this.flag = false;
+            this.zero = -0;
+        }
+        function make(name, id, token, child) {
+            return new Record8(name, id, token, child);
+        }
+        const rows = [];
+        for (let i = 0; i < 256; i++) {
+            rows.push(make("row-".repeat(12) + i, 9007199254740993n + BigInt(i),
+                           Symbol(String(i)), { index: i }));
+        }
+        collect();
+        for (const row of rows) row.extra = row.child;
+        collect();
+        String(rows.every((row, i) =>
+            row.name === "row-".repeat(12) + i && row.copy === row.name &&
+            row.token.description === String(i) && row.id === 9007199254740993n + BigInt(i) &&
+            row.child.index === i && row.child === row.alias && row.extra === row.child &&
+            row.flag === false && Object.is(row.zero, -0)));
+        "#,
+        "true",
+        |context| {
+            context
+                .register_global_builtin_callable(
+                    js_string!("collect"),
+                    0,
+                    NativeFunction::from_fn_ptr(|_, _, _| {
+                        boa_gc::force_collect();
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .expect("install collector");
+        },
+    );
+    assert!(stats.constructor_calls > 128, "{stats:?}");
+}
