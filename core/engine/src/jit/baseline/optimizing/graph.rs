@@ -26,7 +26,7 @@ use crate::{
     js_string,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        ErasedObject, IndexedProperties, ObjectStorage, PROTOTYPE,
+        ErasedObject, IndexedProperties, JitInlineTemplate, ObjectStorage, PROTOTYPE,
         internal_methods::{
             ordinary_get_prototype_of,
             prototype::{has_fixed_builtin, ordinary_chain_contains},
@@ -5263,7 +5263,7 @@ struct DirectInitConstructFastCache {
     _expected_proto: JsObject,
     final_shape: Shape,
     #[unsafe_ignore_trace]
-    inline_alloc: Option<crate::object::JitInlineOrdinaryTemplate>,
+    inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
     #[unsafe_ignore_trace]
     chain_cell: Rc<ChainCell>,
 }
@@ -5388,7 +5388,7 @@ struct ApplyForwardInitFastCache {
     chain_cell: Rc<ChainCell>,
     final_shape: Shape,
     #[unsafe_ignore_trace]
-    inline_alloc: Option<crate::object::JitInlineOrdinaryTemplate>,
+    inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
     #[unsafe_ignore_trace]
     target_slot_index: usize,
     #[unsafe_ignore_trace]
@@ -8436,7 +8436,7 @@ extern "C" fn new_empty_object(
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
-    cached: OnceCell<(Shape, Option<crate::object::JitInlineOrdinaryTemplate>)>,
+    cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
     array_values: *const i32,
     array_len: usize,
     array_slot: u8,
@@ -8444,7 +8444,7 @@ pub(super) struct ObjectLiteralMeta {
 
 impl Finalize for ObjectLiteralMeta {}
 
-// SAFETY: `keys`, `array_values`, and `JitInlineOrdinaryTemplate` contain no owned GC handles
+// SAFETY: `keys`, `array_values`, and `JitInlineTemplate` contain no owned GC handles
 // beyond `cached.0` (`Shape`), which is traced when initialized.
 unsafe impl Trace for ObjectLiteralMeta {
     boa_gc::custom_trace!(this, mark, {
@@ -8484,7 +8484,7 @@ impl ObjectLiteralMeta {
     fn get_or_init(
         &self,
         func: &Function,
-    ) -> Option<&(Shape, Option<crate::object::JitInlineOrdinaryTemplate>)> {
+    ) -> Option<&(Shape, Option<JitInlineTemplate<OrdinaryObject>>)> {
         if let Some(entry) = self.cached.get() {
             return Some(entry);
         }
@@ -8508,36 +8508,14 @@ impl ObjectLiteralMeta {
 #[inline]
 unsafe fn try_alloc_ordinary_fast_undefined(
     activation: &Activation,
-    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    tpl: &JitInlineTemplate<OrdinaryObject>,
     count: usize,
 ) -> Option<*const JsValue> {
-    let gc = activation.fast_gc;
-    if gc.is_null() {
-        return None;
-    }
-    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
-    // SAFETY: `tpl.shape_gc_ptr` points to the live `SharedShape`'s `GcBox` pinned by `meta`.
-    let shape_rc = unsafe { *shape_rc_ptr };
-    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
-        return None;
-    }
-    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
-    let slot =
-        unsafe { boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size) }?;
-    // SAFETY: `slot` holds `payload_offset + count * 8` bytes aligned to `BOX_ALIGNMENT`, and
-    // `!activation.objects_is_full()` was checked by the caller.
+    // SAFETY: The metadata pins the shape. The activation supplies this thread's
+    // collector and we initialize the payload immediately, without a GC point.
+    let (slot, payload) = unsafe { tpl.try_allocate(activation.fast_gc) }?;
+    // SAFETY: The template reserves space for the caller's inline values.
     unsafe {
-        *shape_rc_ptr = shape_rc + 1;
-        ptr::copy_nonoverlapping(
-            tpl.words.as_ptr().cast::<u8>(),
-            slot.as_ptr(),
-            tpl.layout.payload_offset,
-        );
-        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
-        slot.as_ptr()
-            .add(tpl.storage_data_offset)
-            .cast::<*mut u8>()
-            .write(payload);
         let undef = JsValue::undefined().jit_bits();
         let dst_slots = payload.cast::<u64>();
         for idx in 0..count {
@@ -8554,43 +8532,19 @@ unsafe fn try_alloc_ordinary_fast_undefined(
 #[inline]
 unsafe fn try_alloc_ordinary_fast_move2(
     activation: &Activation,
-    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    tpl: &JitInlineTemplate<OrdinaryObject>,
     v0: JsValue,
     v1: JsValue,
 ) -> Result<*const JsValue, (JsValue, JsValue)> {
-    let gc = activation.fast_gc;
-    if gc.is_null() {
-        return Err((v0, v1));
-    }
-    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
-    // SAFETY: `tpl.shape_gc_ptr` points to the live `SharedShape`'s `GcBox` pinned by `meta`.
-    let shape_rc = unsafe { *shape_rc_ptr };
-    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
-        return Err((v0, v1));
-    }
-    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
-    let Some(slot) = (unsafe {
-        boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size)
-    }) else {
+    // SAFETY: The metadata pins the shape. The activation supplies this thread's
+    // collector and we initialize the payload immediately, without a GC point.
+    let Some((slot, payload)) = (unsafe { tpl.try_allocate(activation.fast_gc) }) else {
         return Err((v0, v1));
     };
-    // SAFETY: `slot` holds `payload_offset + 2 * 8` bytes; ownership of `v0` and `v1` transfers
-    // directly into the object's inline `ObjectStorage`.
+    // SAFETY: The template reserves space for the caller's inline values.
     unsafe {
-        *shape_rc_ptr = shape_rc + 1;
-        ptr::copy_nonoverlapping(
-            tpl.words.as_ptr().cast::<u8>(),
-            slot.as_ptr(),
-            tpl.layout.payload_offset,
-        );
-        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
-        slot.as_ptr()
-            .add(tpl.storage_data_offset)
-            .cast::<*mut u8>()
-            .write(payload);
-        let dst_slots = payload.cast::<JsValue>();
-        dst_slots.write(v0);
-        dst_slots.add(1).write(v1);
+        payload.write(v0);
+        payload.add(1).write(v1);
         let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
         Ok(activation.push_object_bits_unrooted(obj_bits))
     }
@@ -8642,51 +8596,28 @@ extern "C" fn new_object_literal(
 #[inline(always)]
 unsafe fn try_alloc_array_fast_raw(
     activation: &Activation,
-    tpl: &crate::object::JitInlineArrayTemplate,
+    tpl: &JitInlineTemplate<Array>,
     len_u32: u32,
     dense: crate::object::DenseI32Vec,
     rooted: bool,
 ) -> Result<ptr::NonNull<u8>, crate::object::DenseI32Vec> {
-    let gc = activation.fast_gc;
-    if gc.is_null() {
-        return Err(dense);
-    }
-    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
-    // SAFETY: `tpl.shape_gc_ptr` points to the realm's live Array `SharedShape` `GcBox`.
-    let shape_rc = unsafe { *shape_rc_ptr };
-    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
-        return Err(dense);
-    }
-    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
-    let Some(slot) = (unsafe {
-        boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size)
-    }) else {
+    // SAFETY: The metadata pins the shape. The activation supplies this thread's
+    // collector and we initialize the payload immediately, without a GC point.
+    let Some((slot, payload)) = (unsafe { tpl.try_allocate(activation.fast_gc) }) else {
         return Err(dense);
     };
-    // SAFETY: `slot` holds `payload_offset + size_of::<JsValue>()` bytes aligned to `BOX_ALIGNMENT`.
-    // `tpl.words` encodes an unallocated `IndexedProperties::default()`, so overwriting
-    // `indexed_properties_offset` with `IndexedProperties::dense_i32(dense)` leaks nothing.
+    // SAFETY: The template reserves space for the caller's inline values.
     unsafe {
-        *shape_rc_ptr = shape_rc + 1;
-        ptr::copy_nonoverlapping(
-            tpl.words.as_ptr().cast::<u8>(),
-            slot.as_ptr(),
-            tpl.layout.payload_offset,
-        );
         if rooted {
             slot.as_ptr()
                 .add(JsObject::JIT_REF_COUNT_OFFSET)
                 .cast::<u32>()
                 .write(1);
         }
-        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
+        payload.write(JsValue::new(len_u32));
+        // The template's default indexed storage owns no allocation.
         slot.as_ptr()
-            .add(tpl.storage_data_offset)
-            .cast::<*mut u8>()
-            .write(payload);
-        payload.cast::<JsValue>().write(JsValue::new(len_u32));
-        slot.as_ptr()
-            .add(tpl.indexed_properties_offset)
+            .add(JsObject::JIT_INDEXED_PROPERTIES_OFFSET)
             .cast::<IndexedProperties>()
             .write(IndexedProperties::dense_i32(dense));
     }
@@ -11473,7 +11404,7 @@ fn build_final_shape(base_shape: &Shape, keys: &[PropertyKey]) -> Option<Shape> 
 }
 
 /// Allocates an ordinary object with `shape` and `count` staged property values,
-/// specializing small fixed arities (1..=4) to avoid generic iterator overhead.
+/// specializing small fixed arities (1..=8) to avoid generic iterator overhead.
 #[inline]
 unsafe fn alloc_initialized_ordinary(shape: Shape, values: *const Value, count: usize) -> JsObject {
     // SAFETY: caller guarantees `values` points to `count` valid staged `Value` slots.
@@ -12034,7 +11965,7 @@ pub(super) struct MaterializeTemplate {
     #[unsafe_ignore_trace]
     pub(super) keys: Rc<[PropertyKey]>,
     #[unsafe_ignore_trace]
-    pub(super) inline_alloc: Option<crate::object::JitInlineOrdinaryTemplate>,
+    pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
 }
 
 /// Guard metadata for validating an allocation-elided `FinalShapeInit`
@@ -12512,7 +12443,7 @@ pub(super) extern "C" fn materialize_virtual_object_state(
 }
 
 /// Fast-path allocation for a 1..=8-field ordinary object using the activation's
-/// thread-local `fast_gc` pointer and pre-baked `JitInlineOrdinaryTemplate` words.
+/// thread-local `fast_gc` pointer and pre-baked `JitInlineTemplate` words.
 ///
 /// Avoids TLS lookups, `HeapCell` borrow checks, `finalizer_safe()`, iterator/storage
 /// setup, and the `ref_count 1 -> 0` drop bounce in `ObjectRoots::push_object`, while
@@ -12521,13 +12452,9 @@ pub(super) extern "C" fn materialize_virtual_object_state(
 #[inline(always)]
 unsafe fn try_alloc_ordinary_fast<const N: usize>(
     activation: &Activation,
-    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    tpl: &JitInlineTemplate<OrdinaryObject>,
     bits: [u64; N],
 ) -> Option<*const JsValue> {
-    let gc = activation.fast_gc;
-    if gc.is_null() {
-        return None;
-    }
     let mut max_bits = bits[0].cast_signed();
     for &b in &bits[1..] {
         let sb = b.cast_signed();
@@ -12539,12 +12466,6 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
         return None;
     }
     let has_obj = max_bits >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed();
-    let shape_rc_ptr = (tpl.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
-    // SAFETY: `tpl.shape_gc_ptr` points to the live `SharedShape`'s `GcBox` pinned by `template`.
-    let shape_rc = unsafe { *shape_rc_ptr };
-    if (shape_rc & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
-        return None;
-    }
     if has_obj {
         let limit = JsObject::JIT_REF_COUNT_MASK - N as u32;
         for &b in &bits {
@@ -12558,13 +12479,12 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
             }
         }
     }
-    // SAFETY: `gc` came from `boa_gc::jit::fast_gc_ptr()` on this thread and is unborrowed.
-    let slot =
-        unsafe { boa_gc::jit::try_alloc_fast_slot(gc, tpl.layout.class, tpl.layout.element_size) }?;
-    // SAFETY: Preconditions above guarantee zero rollback; `slot` has `layout.payload_offset + N * 8`
-    // bytes aligned to `BOX_ALIGNMENT`, and `!activation.objects_is_full()` was checked by caller.
+    // SAFETY: The template shape is pinned and the activation supplies the
+    // current thread's collector. All fallible checks precede reservation.
+    let (slot, payload) = unsafe { tpl.try_allocate(activation.fast_gc) }?;
+    // SAFETY: The template reserves N slots. The checks above allow all N
+    // increments even if every field aliases the same object.
     unsafe {
-        *shape_rc_ptr = shape_rc + 1;
         if has_obj {
             for &b in &bits {
                 if b.cast_signed() >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed() {
@@ -12574,16 +12494,6 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
                 }
             }
         }
-        ptr::copy_nonoverlapping(
-            tpl.words.as_ptr().cast::<u8>(),
-            slot.as_ptr(),
-            tpl.layout.payload_offset,
-        );
-        let payload = slot.as_ptr().add(tpl.layout.payload_offset);
-        slot.as_ptr()
-            .add(tpl.storage_data_offset)
-            .cast::<*mut u8>()
-            .write(payload);
         let dst_slots = payload.cast::<u64>();
         for (idx, &b) in bits.iter().enumerate() {
             dst_slots.add(idx).write(b);
@@ -12594,11 +12504,11 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
 }
 
 /// Fast-path allocation for a 1..=8-field staged constructor/virtual object using `fast_gc`
-/// and a pre-baked `JitInlineOrdinaryTemplate`.
+/// and a pre-baked `JitInlineTemplate`.
 #[inline]
 unsafe fn try_alloc_initialized_ordinary_fast(
     activation: &Activation,
-    tpl: &crate::object::JitInlineOrdinaryTemplate,
+    tpl: &JitInlineTemplate<OrdinaryObject>,
     values: *const Value,
     count: usize,
 ) -> Option<*const JsValue> {
@@ -12677,6 +12587,21 @@ unsafe fn try_alloc_initialized_ordinary_fast(
     }
 }
 
+// Keep the owning clones and general allocator out of the register-argument
+// helpers' hot path. This also handles a full arena or a disabled fast GC.
+#[cold]
+unsafe fn materialize_live_slow(
+    activation: &Activation,
+    template: &MaterializeTemplate,
+    values: &[Value],
+) -> *const JsValue {
+    // SAFETY: The caller keeps every staged value and its owner live.
+    let obj = unsafe {
+        alloc_initialized_ordinary(template.final_shape.clone(), values.as_ptr(), values.len())
+    };
+    activation.push_object(obj)
+}
+
 /// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
 /// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
 /// `JsValue` into `activation.roots` and returning null if the root table is
@@ -12701,8 +12626,14 @@ pub(super) extern "C" fn materialize_live_virtual_object(
     {
         return ptr;
     }
-    let obj = unsafe { alloc_initialized_ordinary(template.final_shape.clone(), values, count) };
-    activation_ref.push_object(obj)
+    // SAFETY: The generated caller spills exactly `count` live fields.
+    unsafe {
+        materialize_live_slow(
+            activation_ref,
+            template,
+            std::slice::from_raw_parts(values, count),
+        )
+    }
 }
 
 /// Register-argument specialization of [`materialize_live_virtual_object`] for
@@ -12729,26 +12660,18 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     {
         return ptr;
     }
-    let v0 = unsafe {
+    let fields = [
         Value {
             bits: v0_bits,
             owner: v0_owner,
-        }
-        .clone_value()
-    };
-    let v1 = unsafe {
+        },
         Value {
             bits: v1_bits,
             owner: v1_owner,
-        }
-        .clone_value()
-    };
-    let obj = JsObject::from_shape_and_values(
-        template.final_shape.clone(),
-        [v0, v1].into_iter(),
-        OrdinaryObject,
-    );
-    activation_ref.push_object(obj)
+        },
+    ];
+    // SAFETY: All field owners remain live for the duration of the call.
+    unsafe { materialize_live_slow(activation_ref, template, &fields) }
 }
 
 /// Register-argument specialization of [`materialize_live_virtual_object`] for
@@ -12778,33 +12701,22 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
     {
         return ptr;
     }
-    let v0 = unsafe {
+    let fields = [
         Value {
             bits: v0_bits,
             owner: v0_owner,
-        }
-        .clone_value()
-    };
-    let v1 = unsafe {
+        },
         Value {
             bits: v1_bits,
             owner: v1_owner,
-        }
-        .clone_value()
-    };
-    let v2 = unsafe {
+        },
         Value {
             bits: v2_bits,
             owner: v2_owner,
-        }
-        .clone_value()
-    };
-    let obj = JsObject::from_shape_and_values(
-        template.final_shape.clone(),
-        [v0, v1, v2].into_iter(),
-        OrdinaryObject,
-    );
-    activation_ref.push_object(obj)
+        },
+    ];
+    // SAFETY: All field owners remain live for the duration of the call.
+    unsafe { materialize_live_slow(activation_ref, template, &fields) }
 }
 
 /// Materializes a multi-state (growing) virtual object on a live execution

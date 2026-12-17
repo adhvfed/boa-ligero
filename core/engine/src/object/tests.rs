@@ -310,7 +310,7 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
         .borrow()
         .shape()
         .clone();
-    for i in 0..3 {
+    for i in 0..super::storage::ObjectStorage::MAX_INLINE_VALUES {
         shape.insert_property_transition(TransitionKey {
             property_key: PropertyKey::from(JsString::from(format!("f{i}"))),
             attributes: SlotAttributes::WRITABLE
@@ -335,7 +335,7 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
                 // `GcBox.vtable`: promoted `&'static VTable` may live in different CGUs with identical contents.
                 assert_ne!(tpl_word, 0);
                 assert_ne!(live_word, 0);
-            } else if off == tpl.storage_data_offset {
+            } else if off == JsObject::JIT_STORAGE_DATA_OFFSET {
                 assert_eq!(live_word as usize, base.addr() + tpl.layout.payload_offset);
             } else {
                 assert_eq!(
@@ -381,7 +381,7 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
         } else if off == size_of::<u64>() {
             assert_ne!(tpl_word, 0);
             assert_ne!(live_word, 0);
-        } else if off == tpl.storage_data_offset {
+        } else if off == JsObject::JIT_STORAGE_DATA_OFFSET {
             assert_eq!(live_word as usize, base.addr() + tpl.layout.payload_offset);
         } else {
             assert_eq!(

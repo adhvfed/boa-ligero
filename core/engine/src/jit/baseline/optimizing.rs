@@ -300,6 +300,7 @@ impl Activation {
         unsafe { &*self.const_watch }
     }
 
+    #[inline]
     fn objects_is_full(&self) -> bool {
         // SAFETY: `objects` remains valid for the duration of the activation.
         unsafe { (*self.objects).is_full() }
@@ -667,7 +668,7 @@ struct Function {
     realm: Realm,
     realm_raw: usize,
     #[unsafe_ignore_trace]
-    array_alloc: Option<crate::object::JitInlineArrayTemplate>,
+    array_alloc: Option<crate::object::JitInlineTemplate<crate::builtins::Array>>,
     runnable: Option<ActiveRunnable>,
     plan: graph::Plan,
     /// The string constants that the plan loads. Optimized code names them

@@ -60,16 +60,6 @@ impl ObjectStorage {
     ))]
     pub(crate) const JIT_NON_EXTENSIBLE_TAG: u32 = Self::NON_EXTENSIBLE_TAG;
 
-    /// Constructs a prototype inline `ObjectStorage` header for JIT inline allocation templates.
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    pub(crate) const fn jit_inline_prototype(inline_slots: usize) -> Self {
-        Self::jit_inline_prototype_with_capacity(inline_slots, inline_slots)
-    }
-
     /// Constructs a prototype inline `ObjectStorage` header for JIT inline allocation templates
     /// with `initial_len` populated slots and `inline_capacity` total inline slots.
     /// The `data` field is filled in dynamically with `slot + payload_offset` by generated code.

@@ -571,7 +571,7 @@ impl JsObject {
     pub(crate) fn jit_inline_ordinary_template(
         shape: &Shape,
         inline_slots: usize,
-    ) -> Option<JitInlineOrdinaryTemplate> {
+    ) -> Option<JitInlineTemplate<OrdinaryObject>> {
         Self::jit_inline_ordinary_template_with_capacity(shape, inline_slots, inline_slots)
     }
 
@@ -581,7 +581,7 @@ impl JsObject {
     pub(crate) fn jit_inline_ordinary_template_for_constructor(
         shape: &Shape,
         initial_slots: usize,
-    ) -> Option<JitInlineOrdinaryTemplate> {
+    ) -> Option<JitInlineTemplate<OrdinaryObject>> {
         let inline_capacity = shape
             .as_shared()
             .map_or(initial_slots, |shared| {
@@ -597,15 +597,84 @@ impl JsObject {
         shape: &Shape,
         initial_slots: usize,
         inline_capacity: usize,
-    ) -> Option<JitInlineOrdinaryTemplate> {
-        #[repr(C, align(16))]
-        struct PrototypeBuf([u64; 32]);
-        const _: () = assert!(boa_gc::jit::BOX_ALIGNMENT <= align_of::<PrototypeBuf>());
+    ) -> Option<JitInlineTemplate<OrdinaryObject>> {
+        JitInlineTemplate::new(
+            shape,
+            initial_slots,
+            inline_capacity,
+            &ORDINARY_INTERNAL_METHODS,
+            OrdinaryObject,
+        )
+    }
 
+    pub(crate) fn jit_inline_array_template(
+        shape: &SharedShape,
+    ) -> Option<JitInlineTemplate<crate::builtins::Array>> {
+        JitInlineTemplate::new(
+            &Shape::from(shape.clone()),
+            1,
+            1,
+            &ARRAY_EXOTIC_INTERNAL_METHODS,
+            crate::builtins::Array,
+        )
+    }
+
+    // Only the trailing capacity varies between plain objects. Keep these offsets
+    // constant so the hot allocation path can inline the entire header copy.
+    const JIT_PAYLOAD_OFFSET: usize = boa_gc::jit::extended_box_layout::<ErasedVTableObject>(0)
+        .expect("the erased object header fits an arena slot")
+        .payload_offset;
+    pub(super) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
+        + std::mem::offset_of!(PropertyMap, storage)
+        + ObjectStorage::DATA_OFFSET;
+    pub(crate) const JIT_INDEXED_PROPERTIES_OFFSET: usize =
+        Self::JIT_PROPERTIES_OFFSET + std::mem::offset_of!(PropertyMap, indexed_properties);
+}
+
+/// A template borrows the shared shape pinned by its enclosing JIT metadata.
+/// Keep the object kind in the type so array and ordinary templates cannot mix.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) struct JitInlineTemplate<T> {
+    pub(super) layout: boa_gc::jit::ExtendedBoxLayout,
+    shape_gc_ptr: usize,
+    pub(super) words: Box<[u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()]>,
+    kind: std::marker::PhantomData<T>,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl<T: NativeObject> JitInlineTemplate<T> {
+    fn new(
+        shape: &Shape,
+        initial_slots: usize,
+        inline_capacity: usize,
+        vtable: &'static InternalObjectMethods,
+        data: T,
+    ) -> Option<Self> {
+        const {
+            assert!(boa_gc::jit::BOX_ALIGNMENT <= align_of::<u64>());
+            assert!(JsObject::JIT_PAYLOAD_OFFSET.is_multiple_of(size_of::<u64>()));
+            assert!(JsObject::JIT_STORAGE_DATA_OFFSET.is_multiple_of(align_of::<*mut u8>()));
+            assert!(
+                JsObject::JIT_STORAGE_DATA_OFFSET + size_of::<*mut u8>()
+                    <= JsObject::JIT_PAYLOAD_OFFSET
+            );
+            assert!(
+                JsObject::JIT_INDEXED_PROPERTIES_OFFSET + size_of::<IndexedProperties>()
+                    <= JsObject::JIT_PAYLOAD_OFFSET
+            );
+        }
         if initial_slots == 0
             || inline_capacity < initial_slots
             || inline_capacity > ObjectStorage::MAX_INLINE_VALUES
-            || !VTableObject::<OrdinaryObject>::is_plain_zst()
+            || !VTableObject::<T>::is_plain_zst()
         {
             return None;
         }
@@ -613,146 +682,79 @@ impl JsObject {
         if shape_tag != Shape::JIT_SHARED_TAG || shape_gc_ptr == 0 {
             return None;
         }
-        let trailing_bytes = inline_capacity * size_of::<JsValue>();
-        let layout =
-            boa_gc::jit::extended_box_layout::<VTableObject<OrdinaryObject>>(trailing_bytes)?;
-        let storage_data_offset = Self::JIT_PROPERTIES_OFFSET
-            + std::mem::offset_of!(PropertyMap, storage)
-            + ObjectStorage::DATA_OFFSET;
-        if layout.payload_offset > size_of::<PrototypeBuf>()
-            || !layout.payload_offset.is_multiple_of(size_of::<u64>())
-            || !storage_data_offset.is_multiple_of(size_of::<u64>())
-            || storage_data_offset >= layout.payload_offset
-        {
+        let layout = boa_gc::jit::extended_box_layout::<VTableObject<T>>(
+            inline_capacity * size_of::<JsValue>(),
+        )?;
+        if layout.payload_offset != JsObject::JIT_PAYLOAD_OFFSET {
             return None;
         }
-        let mut buf = PrototypeBuf([0u64; 32]);
-        let base = NonNull::from(&mut buf).cast::<u8>();
-        // SAFETY: `buf` is 16-byte aligned and holds at least `layout.payload_offset` bytes.
-        // `VTableObject<OrdinaryObject>` is a plain ZST with identical layout and GC semantics
-        // to `ErasedVTableObject`. `shape_copy` is bitwise-copied into the raw byte template and
-        // never dropped, leaving `shape`'s reference count unchanged; `IndexedProperties::default()`
-        // is an empty static `DenseI32Vec` with no heap allocation.
+        let mut words = Box::new([0u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()]);
+        let base = NonNull::from(&mut *words).cast::<u8>();
+        // SAFETY: The aligned buffer holds exactly the extended header. Plain
+        // ZSTs share the erased layout and GC semantics. The raw shape copy is
+        // never dropped and the default indexed storage owns no allocation.
         unsafe {
             let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
-                VTableObject<OrdinaryObject>,
+                VTableObject<T>,
                 ErasedVTableObject,
             >(base);
-            let shape_copy = std::ptr::read(shape);
             VTableObject::write_parts_in_place(
                 dst,
-                &ORDINARY_INTERNAL_METHODS,
-                shape_copy,
+                vtable,
+                std::ptr::read(shape),
                 ObjectStorage::jit_inline_prototype_with_capacity(initial_slots, inline_capacity),
                 IndexedProperties::default(),
                 true,
-                OrdinaryObject,
+                data,
             );
         }
-        let word_count = layout.payload_offset / size_of::<u64>();
-        let words = buf.0[..word_count].to_vec().into_boxed_slice();
-        Some(JitInlineOrdinaryTemplate {
+        Some(Self {
             layout,
-            storage_data_offset,
             shape_gc_ptr,
             words,
+            kind: std::marker::PhantomData,
         })
     }
 
-    /// Pre-computes a raw header template for allocating an inline 1-property (`length`) `Array`
-    /// object in `shape` directly from the GC arena fast path.
-    pub(crate) fn jit_inline_array_template(shape: &SharedShape) -> Option<JitInlineArrayTemplate> {
-        #[repr(C, align(16))]
-        struct PrototypeBuf([u64; 32]);
-        const _: () = assert!(boa_gc::jit::BOX_ALIGNMENT <= align_of::<PrototypeBuf>());
-
-        if !VTableObject::<crate::builtins::Array>::is_plain_zst() {
+    /// Reserves an unrooted object and returns its base and uninitialized property slots.
+    /// Failure leaves the collector and shape reference count untouched.
+    ///
+    /// # Safety
+    ///
+    /// The template's shape must be live. A non-null `gc` must be this thread's
+    /// unborrowed fast GC pointer. Initialize all live slots and root the object
+    /// before any operation that could collect or unwind.
+    #[inline]
+    #[allow(clippy::cast_ptr_alignment)]
+    pub(crate) unsafe fn try_allocate(&self, gc: *mut u8) -> Option<(NonNull<u8>, *mut JsValue)> {
+        if gc.is_null() {
             return None;
         }
-        let shape = Shape::from(shape.clone());
-        let (shape_tag, shape_gc_ptr) = shape.jit_identity();
-        if shape_tag != Shape::JIT_SHARED_TAG || shape_gc_ptr == 0 {
+        let rc = (self.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+        // SAFETY: The enclosing metadata keeps the shared shape alive.
+        let count = unsafe { *rc };
+        if (count & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
             return None;
         }
-        let layout =
-            boa_gc::jit::extended_box_layout::<VTableObject<crate::builtins::Array>>(size_of::<
-                JsValue,
-            >(
-            ))?;
-        let storage_data_offset = Self::JIT_PROPERTIES_OFFSET
-            + std::mem::offset_of!(PropertyMap, storage)
-            + ObjectStorage::DATA_OFFSET;
-        let indexed_properties_offset =
-            Self::JIT_PROPERTIES_OFFSET + std::mem::offset_of!(PropertyMap, indexed_properties);
-        if layout.payload_offset > size_of::<PrototypeBuf>()
-            || !layout.payload_offset.is_multiple_of(size_of::<u64>())
-            || !storage_data_offset.is_multiple_of(size_of::<u64>())
-            || storage_data_offset >= layout.payload_offset
-            || indexed_properties_offset + size_of::<IndexedProperties>() > layout.payload_offset
-        {
-            return None;
-        }
-        let mut buf = PrototypeBuf([0u64; 32]);
-        let base = NonNull::from(&mut buf).cast::<u8>();
-        // SAFETY: `buf` is 16-byte aligned and holds at least `layout.payload_offset` bytes.
-        // `VTableObject<Array>` is a plain ZST with identical layout and GC semantics to
-        // `ErasedVTableObject`. `shape_copy` is bitwise-copied into the template buffer and never
-        // dropped; `IndexedProperties::default()` is an empty unallocated `DenseI32Vec`.
+        // SAFETY: The caller supplies the thread's unborrowed collector. The
+        // reservation cannot trigger GC, and the layout includes the payload.
         unsafe {
-            let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
-                VTableObject<crate::builtins::Array>,
-                ErasedVTableObject,
-            >(base);
-            let shape_copy = std::ptr::read(&raw const shape);
-            VTableObject::write_parts_in_place(
-                dst,
-                &ARRAY_EXOTIC_INTERNAL_METHODS,
-                shape_copy,
-                ObjectStorage::jit_inline_prototype(1),
-                IndexedProperties::default(),
-                true,
-                crate::builtins::Array,
+            let slot =
+                boa_gc::jit::try_alloc_fast_slot(gc, self.layout.class, self.layout.element_size)?;
+            *rc = count + 1;
+            let base = slot.as_ptr();
+            std::ptr::copy_nonoverlapping(
+                self.words.as_ptr().cast::<u8>(),
+                base,
+                JsObject::JIT_PAYLOAD_OFFSET,
             );
+            let payload = base.add(JsObject::JIT_PAYLOAD_OFFSET).cast::<JsValue>();
+            base.add(JsObject::JIT_STORAGE_DATA_OFFSET)
+                .cast::<*mut JsValue>()
+                .write(payload);
+            Some((slot, payload))
         }
-        let word_count = layout.payload_offset / size_of::<u64>();
-        let words = buf.0[..word_count].to_vec().into_boxed_slice();
-        Some(JitInlineArrayTemplate {
-            layout,
-            storage_data_offset,
-            indexed_properties_offset,
-            shape_gc_ptr,
-            words,
-        })
     }
-}
-
-/// Pre-baked header words and GC arena metadata for JIT-inlined allocation of an ordinary
-/// `VTableObject<OrdinaryObject>` with inline trailing property slots.
-#[cfg(all(
-    feature = "jit",
-    target_pointer_width = "64",
-    not(feature = "jsvalue-enum")
-))]
-pub(crate) struct JitInlineOrdinaryTemplate {
-    pub(crate) layout: boa_gc::jit::ExtendedBoxLayout,
-    pub(crate) storage_data_offset: usize,
-    pub(crate) shape_gc_ptr: usize,
-    pub(crate) words: Box<[u64]>,
-}
-
-/// Pre-baked header words and GC arena metadata for JIT-inlined allocation of an `Array`
-/// (`VTableObject<Array>`) with 1 inline property slot (`length`) and `DenseI32` indexed storage.
-#[cfg(all(
-    feature = "jit",
-    target_pointer_width = "64",
-    not(feature = "jsvalue-enum")
-))]
-pub(crate) struct JitInlineArrayTemplate {
-    pub(crate) layout: boa_gc::jit::ExtendedBoxLayout,
-    pub(crate) storage_data_offset: usize,
-    pub(crate) indexed_properties_offset: usize,
-    pub(crate) shape_gc_ptr: usize,
-    pub(crate) words: Box<[u64]>,
 }
 
 impl JsObject {

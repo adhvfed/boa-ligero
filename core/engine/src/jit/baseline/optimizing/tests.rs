@@ -6410,3 +6410,31 @@ fn compiled_string_index_past_the_end_reads_the_prototype() {
     let stats = differential(SOURCE, "undefined,undefined,p,p");
     assert!(stats.compiled >= 1, "{stats:?}");
 }
+
+#[test]
+fn materialized_pairs_preserve_aliases_and_owned_values_across_collection() {
+    let stats = differential(
+        r#"
+        function Pair(a, b) { this.a = a; this.b = b; }
+        function make(x) { return new Pair(x, x); }
+        const pairs = [];
+        for (let i = 0; i < 96; ++i) {
+            const leaf = { index: i };
+            pairs.push(make(leaf));
+        }
+        const owned = [make("a".repeat(40)), make(Symbol("s")), make(12345678901234567890n)];
+        for (let i = 0; i < 96; ++i) make(i);
+        pairs[0].a.index = 123;
+        const last = pairs[95];
+        last.extra = [last.a, pairs[0].b];
+        [pairs.every(p => p.a === p.b), last.extra[0].index, last.extra[1].index,
+         owned[0].b.length, owned[1].a === owned[1].b, String(owned[2].a),
+         Object.keys(last).join()].join("|");
+        "#,
+        "true|95|123|40|true|12345678901234567890|a,b,extra",
+    );
+    assert!(
+        stats.entries > 100 && stats.constructor_calls > 100,
+        "{stats:?}"
+    );
+}
