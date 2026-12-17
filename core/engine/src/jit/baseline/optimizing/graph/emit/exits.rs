@@ -84,24 +84,6 @@ impl Emitter<'_, '_> {
         self.capture_exit_for_frame(frame, op.pc, &snapshot);
     }
 
-    pub(super) fn saved_frame_slot(&mut self) -> StackSlot {
-        if let Some(slot) = self.saved_frame_slot {
-            return slot;
-        }
-        let slot = self.stack(size_of::<SavedFrame>());
-        self.saved_frame_slot = Some(slot);
-        slot
-    }
-
-    pub(super) fn exit_inputs_slot(&mut self) -> StackSlot {
-        if let Some(slot) = self.exit_inputs_slot {
-            return slot;
-        }
-        let slot = self.stack((runtime::MAX_ARGUMENTS + 2) * size_of::<NativeValue>());
-        self.exit_inputs_slot = Some(slot);
-        slot
-    }
-
     pub(super) fn runtime_call(
         &mut self,
         frame: &Frame<'_>,
@@ -137,7 +119,7 @@ impl Emitter<'_, '_> {
         let first = op.depth - argc - 2;
         let callee = frame.operands[first + 1].get(self.builder);
         let argc = self.word(argc);
-        let result = self.values(1);
+        let result = self.call_result.values(self.builder, 1);
         let saved_remaining = self.subtract_remaining_stack(frame.function.frame_stack());
         let status = self.helper(
             self.signatures.runtime_call,
@@ -473,7 +455,7 @@ impl Emitter<'_, '_> {
 
                     self.builder.switch_to_block(mat_block);
                     let child_count = def.fields.len();
-                    let child_values_ptr = self.exit_virtual_values_ptr(child_count);
+                    let child_values_ptr = self.exit_fields.values(self.builder, child_count);
                     for (idx, slot) in def.fields.iter().enumerate() {
                         let fv = slot.get(self.builder);
                         fv.store(self.builder, child_values_ptr, idx);
@@ -506,7 +488,7 @@ impl Emitter<'_, '_> {
                     (def.field_idx, Pair::block_params(self.builder, merge_block))
                 });
                 let count = v.fields.len();
-                let values_ptr = self.exit_virtual_values_ptr(count);
+                let values_ptr = self.exit_fields.values(self.builder, count);
                 for (index, slot) in v.fields.iter().enumerate() {
                     let field_val = if let Some((def_idx, pair)) = deferred_override
                         && index == def_idx
@@ -578,23 +560,15 @@ impl Emitter<'_, '_> {
         let inputs = match &snapshot.inputs {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => {
-                let pairs: Vec<Pair> = values
-                    .iter()
-                    .map(|value| self.materialize_snapshot_value(value, materialized, None))
-                    .collect();
-                if pairs.len() <= runtime::MAX_ARGUMENTS + 2 {
-                    let slot = self.exit_inputs_slot();
-                    let ptr = self.builder.ins().stack_addr(WORD, slot, 0);
-                    for (index, value) in pairs.iter().copied().enumerate() {
-                        value.store(self.builder, ptr, index);
-                    }
-                    ptr
-                } else {
-                    self.spill_values(&pairs)
+                let ptr = self.exit_inputs.values(self.builder, values.len());
+                for (index, input) in values.iter().enumerate() {
+                    let value = self.materialize_snapshot_value(input, materialized, None);
+                    value.store(self.builder, ptr, index);
                 }
+                ptr
             }
         };
-        let state = self.builder.ins().stack_addr(WORD, snapshot.spill, 0);
+        let state = self.frame_state.values(self.builder, snapshot.state.len());
         let first = if include_registers {
             0
         } else {
@@ -609,8 +583,9 @@ impl Emitter<'_, '_> {
                 pair.store(self.builder, state, index);
             }
         }
-        let slot = self.saved_frame_slot();
-        let record = self.builder.ins().stack_addr(WORD, slot, 0);
+        let record = self
+            .saved_frame
+            .address(self.builder, size_of::<SavedFrame>());
         let function = self.word(snapshot.function as usize);
         let pc = self.word(snapshot.pc as usize);
         let next_pc = self.word(0);

@@ -276,7 +276,6 @@ pub(super) struct FrameVirtualPlan {
     pub(super) virtual_deferred_constructs: FxHashMap<u32, (u32, usize, usize)>,
     pub(super) virtual_op_states: FxHashMap<(usize, u32), u32>,
     pub(super) virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
-    pub(super) max_compact_owners: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -308,7 +307,6 @@ pub(super) struct Frame<'a> {
     pub(super) blocks: FxHashMap<u32, Block>,
     pub(super) misses: FxHashMap<u32, Block>,
     pub(super) methods: FxHashMap<u32, MethodDispatch<'a>>,
-    pub(super) spill: StackSlot,
     pub(super) loop_regs: Option<StackSlot>,
     pub(super) loop_iters_slot: Option<StackSlot>,
     pub(super) classes: ValueClasses,

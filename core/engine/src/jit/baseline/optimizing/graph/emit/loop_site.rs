@@ -259,7 +259,6 @@ impl Emitter<'_, '_> {
                     .map(|count| self.builder.use_var(count)),
                 live_registers: u64::MAX,
                 state,
-                spill: frame.spill,
                 is_construct: frame.is_construct,
             };
             let mut materialized = FxHashMap::default();

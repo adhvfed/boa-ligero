@@ -350,7 +350,11 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(done);
             return;
         }
-        let buf = self.builder.ins().stack_addr(WORD, frame.spill, 0);
+        // Compaction finishes before execution continues or captures an exit.
+        // Size from the actual owner list, including virtual inputs and lazy environments.
+        let buf = self
+            .frame_state
+            .address(self.builder, total_owners * size_of::<*const JsValue>());
         for (index, slot) in slots.iter().enumerate() {
             let owner = self.builder.use_var(slot.1);
             self.builder.ins().store(

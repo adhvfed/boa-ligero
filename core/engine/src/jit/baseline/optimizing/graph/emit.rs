@@ -122,6 +122,7 @@ use analysis::*;
 use caches::*;
 use folding::*;
 use frames::*;
+use operands::ScratchSlot;
 use registers::*;
 use transient_loads::*;
 use virtual_objects::*;
@@ -526,9 +527,11 @@ pub(in super::super) fn compile(
         nonzero: Vec::new(),
         next_virtual_id: 0,
         next_alias: 1,
-        saved_frame_slot: None,
-        exit_inputs_slot: None,
-        exit_virtual_slots: FxHashMap::default(),
+        saved_frame: ScratchSlot::default(),
+        frame_state: ScratchSlot::default(),
+        exit_inputs: ScratchSlot::default(),
+        exit_fields: ScratchSlot::default(),
+        call_result: ScratchSlot::default(),
         slot_cache: FxHashMap::default(),
         return_slot_cache: ReturnMerge::Disabled,
         collect_next_return_slot_cache: false,
@@ -961,13 +964,15 @@ struct Emitter<'a, 'b> {
     next_virtual_id: u32,
     /// Monotonic canonical alias ID counter shared across inlined frames for `slot_cache`.
     next_alias: u32,
-    /// Single reusable stack slot for `SavedFrame` records during exit capture.
-    saved_frame_slot: Option<StackSlot>,
-    /// Single reusable stack slot for spilling inlined frame inputs on exit.
-    exit_inputs_slot: Option<StackSlot>,
-    /// Reusable scratch stack slots for materializing virtual objects on cold deopt exits,
-    /// keyed by field count.
-    exit_virtual_slots: FxHashMap<usize, StackSlot>,
+    // Exit capture copies one inlined frame before spilling the next. Its
+    // record, inputs and state coexist. Materializing a field can also need
+    // scratch space while the inputs and state are under construction.
+    saved_frame: ScratchSlot,
+    frame_state: ScratchSlot,
+    exit_inputs: ScratchSlot,
+    exit_fields: ScratchSlot,
+    // Each call reads its return pair into SSA before the next call.
+    call_result: ScratchSlot,
     /// Straight-line / single-predecessor property value cache for the current
     /// frame, keyed by `(receiver_alias, property_name)`.
     slot_cache: FxHashMap<(u32, JsString), CachedSlot>,

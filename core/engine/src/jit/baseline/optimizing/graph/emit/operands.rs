@@ -2,6 +2,29 @@
 
 use super::*;
 
+fn stack_slot(builder: &mut FunctionBuilder<'_>, size: u32) -> StackSlot {
+    builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3))
+}
+
+/// A single machine-frame buffer for mutually exclusive uses. Cranelift
+/// assigns stack offsets after emission, so each use can grow the same slot.
+#[derive(Default)]
+pub(super) struct ScratchSlot(Option<StackSlot>);
+
+impl ScratchSlot {
+    pub(super) fn address(&mut self, builder: &mut FunctionBuilder<'_>, bytes: usize) -> Value {
+        let size = u32::try_from(bytes).expect("bounded JIT stack buffer");
+        let slot = *self.0.get_or_insert_with(|| stack_slot(builder, size));
+        let data = &mut builder.func.sized_stack_slots[slot];
+        data.size = data.size.max(size);
+        builder.ins().stack_addr(WORD, slot, 0)
+    }
+
+    pub(super) fn values(&mut self, builder: &mut FunctionBuilder<'_>, count: usize) -> Value {
+        self.address(builder, count * size_of::<NativeValue>())
+    }
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn word(&mut self, value: usize) -> Value {
         self.builder.ins().iconst(WORD, value as i64)
@@ -50,26 +73,14 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn stack(&mut self, size: usize) -> StackSlot {
-        self.builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            size as u32,
-            3,
-        ))
+        stack_slot(
+            self.builder,
+            u32::try_from(size).expect("bounded JIT stack slot"),
+        )
     }
 
     pub(super) fn values(&mut self, count: usize) -> Value {
         let slot = self.stack(count * size_of::<NativeValue>());
-        self.builder.ins().stack_addr(WORD, slot, 0)
-    }
-
-    pub(super) fn exit_virtual_values_ptr(&mut self, count: usize) -> Value {
-        let slot = if let Some(&slot) = self.exit_virtual_slots.get(&count) {
-            slot
-        } else {
-            let slot = self.stack(count * size_of::<NativeValue>());
-            self.exit_virtual_slots.insert(count, slot);
-            slot
-        };
         self.builder.ins().stack_addr(WORD, slot, 0)
     }
 
@@ -104,5 +115,37 @@ impl Emitter<'_, '_> {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_space_tracks_peak_size_and_keeps_live_buffers_separate() {
+        let mut function = cranelift_codegen::ir::Function::new();
+        let mut context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut context);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let mut state = ScratchSlot::default();
+        let mut inputs = ScratchSlot::default();
+        state.values(&mut builder, 2);
+        inputs.values(&mut builder, 5);
+        state.address(&mut builder, 27 * size_of::<*const JsValue>());
+        state.values(&mut builder, 3);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize();
+        assert_eq!(function.sized_stack_slots.len(), 2);
+        assert_eq!(
+            function.sized_stack_slots[state.0.expect("state slot")].size as usize,
+            27 * size_of::<*const JsValue>()
+        );
+        assert_eq!(
+            function.sized_stack_slots[inputs.0.expect("input slot")].size as usize,
+            5 * size_of::<NativeValue>()
+        );
     }
 }

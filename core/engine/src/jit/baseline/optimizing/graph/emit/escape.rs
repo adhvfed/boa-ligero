@@ -599,10 +599,9 @@ impl Emitter<'_, '_> {
             }
         }
 
-        // Collect virtual edge transitions and max loop root compaction slot count.
+        // Collect virtual edge transitions.
         let mut virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>> =
             FxHashMap::default();
-        let mut max_compact_owners = 0usize;
 
         if !virtuals.is_empty() {
             for (pred_idx, pred_op) in ops.iter().enumerate() {
@@ -645,37 +644,6 @@ impl Emitter<'_, '_> {
                         virtual_edges.insert((pred_idx, succ_pc), actions);
                     }
                 }
-
-                if matches!(pred_op.step, Step::Jump)
-                    && let Some(target) = pred_op.target
-                    && target < pred_op.pc
-                    && let Some(target_idx) = index_of(target)
-                {
-                    let target_live = function.plan.live_registers(target);
-                    let target_state = classes.state(target_idx);
-                    let mut total_slots = 0usize;
-                    let mut seen_ids: FxHashSet<u32> = FxHashSet::default();
-                    let mut count_loc = |loc: usize| {
-                        if let Some(vobj) = virtuals.get(&target_state[loc]) {
-                            if seen_ids.insert(vobj.id) {
-                                total_slots += vobj.fields.borrow().len()
-                                    + vobj.deferred.as_ref().map_or(0, |d| d.fields.len());
-                            }
-                        } else {
-                            total_slots += 1;
-                        }
-                    };
-                    for r in 0..register_count {
-                        if target_live & (1_u64 << r) != 0 {
-                            count_loc(r);
-                        }
-                    }
-                    for slot in 0..pred_op.depth {
-                        count_loc(MAX_REGISTERS + slot);
-                    }
-                    count_loc(ACCUMULATOR_LOCATION);
-                    max_compact_owners = max_compact_owners.max(total_slots);
-                }
             }
         }
 
@@ -685,7 +653,6 @@ impl Emitter<'_, '_> {
             virtual_deferred_constructs,
             virtual_op_states,
             virtual_edges,
-            max_compact_owners,
         }
     }
 

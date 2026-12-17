@@ -212,7 +212,7 @@ impl Emitter<'_, '_> {
         let undefined = self.word(JsValue::undefined().jit_bits() as usize);
         let first = inputs.get(2).map_or(undefined, |value| value.bits);
         let second = inputs.get(3).map_or(undefined, |value| value.bits);
-        let result = self.values(1);
+        let result = self.call_result.values(self.builder, 1);
         self.event(1);
         let args = [
             self.activation,

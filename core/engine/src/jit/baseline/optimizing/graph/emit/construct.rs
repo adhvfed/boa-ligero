@@ -866,7 +866,7 @@ impl Emitter<'_, '_> {
                 let undefined = self.word(JsValue::undefined().jit_bits() as usize);
                 let first_arg = inputs.get(2).map_or(undefined, |value| value.bits);
                 let second_arg = inputs.get(3).map_or(undefined, |value| value.bits);
-                let result = self.values(1);
+                let result = self.call_result.values(self.builder, 1);
                 let caller_stack = callers
                     .iter()
                     .map(|s| unsafe { (*s.function).frame_stack() })

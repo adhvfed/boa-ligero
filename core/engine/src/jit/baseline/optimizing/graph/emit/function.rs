@@ -264,7 +264,6 @@ impl Emitter<'_, '_> {
             virtual_deferred_constructs,
             virtual_op_states,
             virtual_edges,
-            max_compact_owners,
         } = if staged_init.is_some() {
             FrameVirtualPlan::default()
         } else {
@@ -469,18 +468,6 @@ impl Emitter<'_, '_> {
             .into_iter()
             .map(|kind| RegSlot::new(self.builder, kind, undefined))
             .collect();
-        let lazy_own_slots = if function.plan.lazy_vm_env {
-            function.plan.own_scope_bindings as usize
-        } else {
-            0
-        };
-        let spill_bytes = ((code.register_count as usize + function.plan.stack + 1)
-            * size_of::<NativeValue>())
-        .max(
-            (max_compact_owners + lazy_own_slots + ancestor_lazy_own_slots)
-                * size_of::<*const JsValue>(),
-        );
-        let spill = self.stack(spill_bytes);
         let loop_regs = (!loop_sites.is_empty())
             .then(|| self.stack(code.register_count as usize * size_of::<NativeValue>()));
         let loop_iters_slot = (!loop_sites.is_empty() && loop_iterations.is_some())
@@ -1028,7 +1015,6 @@ impl Emitter<'_, '_> {
             blocks,
             misses,
             methods,
-            spill,
             loop_regs,
             loop_iters_slot,
             classes,

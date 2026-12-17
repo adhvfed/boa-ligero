@@ -493,7 +493,7 @@ impl Emitter<'_, '_> {
                 let (prev, prev_env) = self.push_active_frames(callers, saved, caller_depth, false);
                 let object_base = self.root_count::<true>();
                 let owned_base = self.root_count::<false>();
-                let result = self.values(1);
+                let result = self.call_result.values(self.builder, 1);
                 let argc_word = self.word(inputs.len().saturating_sub(2));
                 self.event(1);
                 let pre_call_gen = (self.const_mask_cache_addr != 0

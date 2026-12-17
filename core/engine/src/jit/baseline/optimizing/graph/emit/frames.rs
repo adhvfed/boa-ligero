@@ -282,7 +282,6 @@ impl Frame<'_> {
             loop_iterations: self.loop_iterations.map(|count| builder.use_var(count)),
             live_registers: live,
             state,
-            spill: self.spill,
             is_construct: self.is_construct,
         }
     }
@@ -393,7 +392,6 @@ pub(super) struct Snapshot {
     pub(super) loop_iterations: Option<Value>,
     pub(super) live_registers: u64,
     pub(super) state: Vec<Option<SnapshotValue>>,
-    pub(super) spill: StackSlot,
     pub(super) is_construct: bool,
 }
 
