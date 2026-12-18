@@ -19,6 +19,7 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         string_char_code_at as *const () as usize,
         string_char_at as *const () as usize,
         concat_strings as *const () as usize,
+        concat_string_range as *const () as usize,
         concat_strings_3 as *const () as usize,
         concat_strings_3_into_slot as *const () as usize,
         to_string_primitive::<false> as *const () as usize,

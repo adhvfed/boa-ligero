@@ -6120,6 +6120,50 @@ fn templates_convert_primitives_natively_and_keep_earlier_values_alive() {
 }
 
 #[test]
+fn template_ranges_keep_all_operands_live_across_native_joins() {
+    for count in [4, 8, 9, 32, 55] {
+        let substitutions = "${x}".repeat(count);
+        let source = format!(
+            r#"
+            function render(x) {{
+                let result;
+                for (let i = 0; i < 3; ++i) result = `{substitutions}`;
+                return result;
+            }}
+            let text;
+            for (let j = 0; j < 20; ++j) text = render("β!");
+            text;
+            "#
+        );
+        let stats = differential(&source, &"β!".repeat(count));
+        assert!(stats.entries > 0, "{count} parts: {stats:?}");
+        assert_eq!(stats.exits, 0, "{count} parts: {stats:?}");
+    }
+}
+
+#[test]
+fn template_range_reentry_keeps_earlier_conversions() {
+    let stats = differential(
+        r#"
+        let log = "";
+        function render(o, last) {
+            let result;
+            for (let i = 0; i < 2; ++i) {
+                result = `first:${o.name} next:${o.name = "new"} last:${last}!`;
+            }
+            return result;
+        }
+        for (let i = 0; i < 30; ++i) render({name: "warm"}, 5);
+        const o = {name: "original"};
+        const last = { toString() { log += o.name; o.name = "changed"; return "done"; } };
+        render(o, last) + ":" + log;
+        "#,
+        "first:changed next:new last:done!:newnew",
+    );
+    assert!(stats.entries > 10 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn template_and_string_call_agree_on_primitives_but_distinguish_symbols() {
     let stats = differential(
         r#"

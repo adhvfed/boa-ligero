@@ -906,6 +906,7 @@ pub(super) fn compute_frame_transient_shared_loads(
                 Step::EmptyObject(_)
                 | Step::NewArray(_)
                 | Step::NewI32Array(..)
+                | Step::ConcatRange(..)
                 | Step::CoerceToString(..)
                 | Step::Concat3(..) => {
                     if !can_cross_gc {
@@ -1381,7 +1382,7 @@ pub(super) fn compute_frame_transient_shared_loads(
                 }
                 lreg |= dst_m;
             }
-            Step::CoerceToString(..) | Step::Concat3(..) => {
+            Step::ConcatRange(..) | Step::CoerceToString(..) | Step::Concat3(..) => {
                 ureg &= !op.writes;
                 mreg &= !op.writes;
                 lreg |= op.writes;

@@ -259,7 +259,7 @@ impl Emitter<'_, '_> {
                 )
             }
             _ => {
-                let values = self.spill_fields(fields, load);
+                let values = self.spill_borrowed_values(fields, load);
                 let count = self.word(fields.len());
                 self.helper(
                     self.signatures.read,
@@ -278,7 +278,7 @@ impl Emitter<'_, '_> {
         self.ensure_deferred_materialized(vobj, miss);
         let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
         let owner = if let Some(ref layout) = vobj.states {
-            let values_ptr = self.spill_fields(&vfields, FieldSlot::get_pair);
+            let values_ptr = self.spill_borrowed_values(&vfields, FieldSlot::get_pair);
             let table_word = self.word(layout.table_ptr);
             let state_val = self.builder.use_var(layout.state_var);
             let state_word = self.builder.ins().uextend(WORD, state_val);

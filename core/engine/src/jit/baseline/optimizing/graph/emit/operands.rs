@@ -95,15 +95,15 @@ impl Emitter<'_, '_> {
         )
     }
 
-    /// Staged fields are consumed synchronously by the allocation helper.
-    pub(super) fn spill_fields<T: Copy>(
+    /// Spill borrowed inputs for a synchronous helper. The next call can reuse the slot.
+    pub(super) fn spill_borrowed_values<T: Copy>(
         &mut self,
-        fields: &[T],
+        inputs: &[T],
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Value {
-        let address = self.call_inputs.borrowed_values(self.builder, fields.len());
-        for (index, &field) in fields.iter().enumerate() {
-            load(field, self.builder).store_bits(self.builder, address, index);
+        let address = self.call_inputs.borrowed_values(self.builder, inputs.len());
+        for (index, &input) in inputs.iter().enumerate() {
+            load(input, self.builder).store_bits(self.builder, address, index);
         }
         address
     }

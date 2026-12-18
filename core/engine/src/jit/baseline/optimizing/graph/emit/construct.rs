@@ -509,7 +509,7 @@ impl Emitter<'_, '_> {
                         &[this.activation, meta_ptr, callee.owner, a, b],
                     )
                 } else {
-                    let values = this.spill_fields(&staged_slots, Slot::get);
+                    let values = this.spill_borrowed_values(&staged_slots, Slot::get);
                     this.helper(
                         this.signatures.read,
                         construct_initialized_direct as *const () as usize,
@@ -567,7 +567,7 @@ impl Emitter<'_, '_> {
                         wrapper_code,
                         forward,
                     } => {
-                        let values_ptr = self.spill_fields(&staged_slots, Slot::get);
+                        let values_ptr = self.spill_borrowed_values(&staged_slots, Slot::get);
                         let meta = Box::new(ApplyForwardInitConstructMeta::new(
                             wrapper.clone(),
                             wrapper_code.clone(),

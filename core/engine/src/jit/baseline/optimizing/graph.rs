@@ -369,6 +369,7 @@ enum Step {
     DefineOwnProperty(RegisterOperand, RegisterOperand, usize),
     NewArray(RegisterOperand),
     NewI32Array(RegisterOperand, usize, (RegisterOperand, i32)),
+    ConcatRange(RegisterOperand, RegisterOperand, RegisterOperand),
     Concat3(
         RegisterOperand,
         RegisterOperand,
@@ -620,16 +621,18 @@ impl Step {
             }
             I::CoerceToString { dst, src } => Self::CoerceToString(dst, src),
             // The template compiler has already converted every register in this range.
-            I::ConcatStrings { dst, first, last } if u32::from(last) == u32::from(first) + 1 => {
-                Self::Primitive(Primitive::Binary(dst, first, last, Binary::Add))
-            }
-            I::ConcatStrings { dst, first, last } if u32::from(last) == u32::from(first) + 2 => {
-                Self::Concat3(
-                    dst,
-                    first,
-                    (u32::from(first) + 1).into(),
-                    ConcatThird::Register(last),
-                )
+            I::ConcatStrings { dst, first, last } => {
+                match u32::from(last).checked_sub(u32::from(first))? {
+                    0 => return None,
+                    1 => Self::Primitive(Primitive::Binary(dst, first, last, Binary::Add)),
+                    2 => Self::Concat3(
+                        dst,
+                        first,
+                        (u32::from(first) + 1).into(),
+                        ConcatThird::Register(last),
+                    ),
+                    _ => Self::ConcatRange(dst, first, last),
+                }
             }
             I::TypeOf { value } => Self::TypeOf(value),
             I::InstanceOf { dst, lhs, rhs } => Self::InstanceOf(dst, lhs, rhs),
@@ -689,6 +692,10 @@ impl Step {
             | Self::Literal(dst, _)
             | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
             Self::NewI32Array(dst, _, (tmp, _)) => (0, bit(dst) | bit(tmp)),
+            Self::ConcatRange(dst, first, last) => {
+                // Subtraction covers first..last, even when last is register 63.
+                ((bit(last) - bit(first)) | bit(last), bit(dst))
+            }
             Self::Concat3(dst, a, b, third) => match third {
                 ConcatThird::Register(c) => (bit(a) | bit(b) | bit(c), bit(dst)),
                 ConcatThird::Literal(c, _) => (bit(a) | bit(b), bit(dst) | bit(c)),
@@ -3435,7 +3442,9 @@ impl ValueTypes {
                 let _ = last_val;
                 KnownType::Any
             }
-            Step::Concat3(..) | Step::CoerceToString(..) => KnownType::String,
+            Step::Concat3(..) | Step::ConcatRange(..) | Step::CoerceToString(..) => {
+                KnownType::String
+            }
             _ => KnownType::Any,
         }
     }
@@ -3745,7 +3754,9 @@ impl Plan {
                         KnownType::String
                     };
                 }
-                Step::CoerceToString(dst, _) => state[reg(dst)] = KnownType::String,
+                Step::ConcatRange(dst, ..) | Step::CoerceToString(dst, _) => {
+                    state[reg(dst)] = KnownType::String;
+                }
                 Step::TypeOf(val) => state[reg(val)] = KnownType::TypeName,
                 Step::InstanceOf(dst, _, _) | Step::Equal(dst, _, _, _, _) => {
                     state[reg(dst)] = KnownType::Bool;
@@ -7915,6 +7926,7 @@ fn choose(
             Step::EmptyObject(..)
             | Step::NewArray(..)
             | Step::NewI32Array(..)
+            | Step::ConcatRange(..)
             | Step::CoerceToString(..)
             | Step::Concat3(..)
             | Step::GetFunction(..)
@@ -9018,6 +9030,21 @@ extern "C" fn push_array(array: *const JsValue, bits: u64, owner: *const JsValue
         return 1;
     }
     0
+}
+
+extern "C" fn concat_string_range(
+    activation: *mut Activation,
+    values: *const JsValue,
+    count: usize,
+) -> *const JsValue {
+    // SAFETY: The emitter spills one borrowed word for each register in
+    // the range. Their owners remain live until this synchronous call ends.
+    let values = unsafe { std::slice::from_raw_parts(values, count) };
+    let Some(result) = crate::vm::opcode::ConcatStrings::join_many(values.iter()) else {
+        return ptr::null();
+    };
+    // SAFETY: The activation is live and push returns null when full.
+    unsafe { (*activation).roots.push(result.into()) }
 }
 
 extern "C" fn concat_strings(

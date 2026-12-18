@@ -770,7 +770,28 @@ impl Emitter<'_, '_> {
             }
             S::CoerceToString(dst, src) => {
                 let input = reg(src).get_pair(self.builder);
-                let value = self.primitive_string::<true>(input, miss);
+                // Forward stable owners like arguments and literals. A borrowed
+                // property can be overwritten by a later substitution.
+                let value = if Self::is_statically_rooted(frame, op_index, src, callers.is_empty())
+                {
+                    self.primitive_string::<false>(input, miss)
+                } else {
+                    self.primitive_string::<true>(input, miss)
+                };
+                reg(dst).set_pair(self.builder, value);
+            }
+            S::ConcatRange(dst, first, last) => {
+                let inputs = &frame.registers[usize::from(first)..=usize::from(last)];
+                let values = self.spill_borrowed_values(inputs, RegSlot::get_pair);
+                let count = self.word(inputs.len());
+                let owner = self.helper(
+                    self.signatures.type_of,
+                    concat_string_range as *const () as usize,
+                    &[self.activation, values, count],
+                );
+                self.require_nonzero(owner, miss);
+                self.invalidate_slot_cache_gc();
+                let value = self.root_value(owner);
                 reg(dst).set_pair(self.builder, value);
             }
             S::Concat3(dst, a, b, third) => {
