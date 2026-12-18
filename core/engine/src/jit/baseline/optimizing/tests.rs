@@ -1180,6 +1180,40 @@ fn loose_integer_equality_distinguishes_nullish_values_and_coercions() {
 }
 
 #[test]
+fn strict_integer_equality_handles_floats_and_non_numbers() {
+    let stats = differential(
+        r#"
+        function compareConst(x) {
+            return (x === 0 ? 1 : 0) + (3 === x ? 2 : 0) + (x !== -1 ? 4 : 0);
+        }
+        function compareDyn(n, x) {
+            const k = n | 0;
+            return (k === x ? 1 : 0) + (x === k ? 2 : 0) + (x !== k ? 4 : 0);
+        }
+        function driveConst(x) { try { return compareConst(x); } finally {} }
+        function driveDyn(n, x) { try { return compareDyn(n, x); } finally {} }
+        for (let i = 0; i < 80; ++i) {
+            driveConst(i % 4 - 1);
+            driveDyn(i % 4 - 1, i % 4 - 1);
+        }
+        const noCoerce = { valueOf() { throw Error("coercion"); } };
+        const threeFloat = 1.5 + 1.5;
+        const negOneFloat = -0.5 - 0.5;
+        const inputs = [
+            null, undefined, -1, negOneFloat, 0, -0, 3, threeFloat, 1.5,
+            NaN, Infinity, -Infinity, false, true, '0', '3', 0n, Symbol(), noCoerce
+        ];
+        const constRes = inputs.map(driveConst);
+        const dynZero = inputs.map((x) => driveDyn(0, x));
+        const dynThree = inputs.map((x) => driveDyn(3, x));
+        [constRes.join(','), dynZero.join(','), dynThree.join(',')].join('|');
+        "#,
+        "4,4,0,0,5,5,6,6,4,4,4,4,4,4,4,4,4,4,4|4,4,4,4,3,3,4,4,4,4,4,4,4,4,4,4,4,4,4|4,4,4,4,4,4,3,3,4,4,4,4,4,4,4,4,4,4,4",
+    );
+    assert!(stats.entries > 120, "{stats:?}");
+}
+
+#[test]
 fn loose_word_equality_leaves_coercions_to_the_interpreter() {
     let stats = differential(
         r#"
