@@ -769,6 +769,7 @@ impl Number {
     ///
     /// <https://tc39.es/ecma262/#sec-numeric-types-number-equal>
     #[allow(clippy::float_cmp)]
+    #[inline]
     pub(crate) fn equal(x: f64, y: f64) -> bool {
         x == y
     }

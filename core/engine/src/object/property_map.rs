@@ -2253,26 +2253,32 @@ impl PropertyMap {
         }
     }
 
-    /// Compare four independent object identities per branch. Only dense own
-    /// data is inspected, so looking past a match cannot invoke user code.
-    fn find_object(values: &[JsValue], search: &JsValue) -> Option<usize> {
-        let (chunks, tail) = values.as_chunks::<4>();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let [a, b, c, d] = chunk;
-            if search.same_object(a)
-                | search.same_object(b)
-                | search.same_object(c)
-                | search.same_object(d)
-            {
-                return chunk
-                    .iter()
-                    .position(|v| search.same_object(v))
-                    .map(|j| i * 4 + j);
+    /// Compare a chunk of dense data per branch. The predicate must be
+    /// side-effect free, since a chunk can extend past the first match.
+    /// Inspect the matching chunk in search order to recover the exact index.
+    fn find_dense<const N: usize, T>(
+        values: &[T],
+        reverse: bool,
+        matches: impl Fn(&T) -> bool,
+    ) -> Option<usize> {
+        let (chunks, tail) = values.as_chunks::<N>();
+        let hit = |chunk: &[T; N]| {
+            chunk
+                .iter()
+                .fold(false, |found, value| found | matches(value))
+        };
+        let base = chunks.len() * N;
+        if reverse {
+            if let Some(i) = tail.iter().rposition(&matches) {
+                return Some(base + i);
             }
+            let i = chunks.iter().rposition(hit)?;
+            chunks[i].iter().rposition(matches).map(|j| i * N + j)
+        } else if let Some(i) = chunks.iter().position(hit) {
+            chunks[i].iter().position(matches).map(|j| i * N + j)
+        } else {
+            tail.iter().position(matches).map(|j| base + j)
         }
-        tail.iter()
-            .position(|v| search.same_object(v))
-            .map(|j| chunks.len() * 4 + j)
     }
 
     /// Search a contiguous range of own indexed data properties without going
@@ -2322,25 +2328,22 @@ impl PropertyMap {
                     if !Number::equal(f64::from(needle), number) {
                         return None;
                     }
-                    let mut values = values[start as usize..limit as usize].iter();
-                    if reverse {
-                        values.rposition(|&n| n == needle)
-                    } else {
-                        values.position(|&n| n == needle)
-                    }
+                    Self::find_dense::<8, _>(
+                        &values[start as usize..limit as usize],
+                        reverse,
+                        |&n| n == needle,
+                    )
                 });
                 (limit, offset)
             }
             IndexedPropertiesRef::DenseF64(values) => {
                 let limit = dense(values.len())?;
                 let offset = search.as_number().and_then(|number| {
-                    let mut values = values[start as usize..limit as usize].iter();
-                    if reverse {
-                        values.rposition(|&n| Number::equal(n, number))
-                    } else if kind == ArraySearch::Includes && number.is_nan() {
-                        values.position(|n| n.is_nan())
+                    let values = &values[start as usize..limit as usize];
+                    if kind == ArraySearch::Includes && number.is_nan() {
+                        Self::find_dense::<4, _>(values, false, |n| n.is_nan())
                     } else {
-                        values.position(|&n| Number::equal(n, number))
+                        Self::find_dense::<4, _>(values, reverse, |&n| Number::equal(n, number))
                     }
                 });
                 (limit, offset)
@@ -2351,12 +2354,7 @@ impl PropertyMap {
                 let mut values = values[start as usize..limit as usize].iter();
                 // Strict equality and SameValueZero both use identity for objects.
                 let offset = if search.is_object() {
-                    let matches = |v: &JsValue| search.same_object(v);
-                    if reverse {
-                        values.rposition(matches)
-                    } else {
-                        Self::find_object(values.as_slice(), search)
-                    }
+                    Self::find_dense::<4, _>(values.as_slice(), reverse, |v| search.same_object(v))
                 } else if reverse {
                     values.rposition(|v| kind.matches(search, v))
                 } else {
@@ -2956,33 +2954,77 @@ mod tests {
     }
 
     #[test]
-    fn dense_identity_search_preserves_the_first_match_and_scan_count() {
-        use crate::{JsObject, builtins::array::ArraySearch};
+    fn dense_search_preserves_match_order_and_scan_count() {
+        use crate::{JsObject, builtins::array::ArraySearch, object::DenseI32Vec};
 
-        let needle = JsValue::from(JsObject::with_null_proto());
-        let other = JsValue::from(JsObject::with_null_proto());
-        for first in 0..=13 {
-            let mut values =
-                super::DenseElementVec::from_iter(std::iter::repeat_n(other.clone(), 14));
-            values[first] = needle.clone();
-            values[13] = needle.clone();
+        const LEN: usize = 19;
+
+        fn check(storage: IndexedProperties, needle: &JsValue) {
             let properties = PropertyMap {
-                indexed_properties: IndexedProperties::dense_element(values),
+                indexed_properties: storage,
                 ..PropertyMap::default()
             };
-            for start in 0..=14_u32 {
-                for end in start..=14 {
-                    let found = (start..end).find(|&i| i as usize == first || i == 13);
-                    let scanned = found.map_or(end - start, |i| i - start + 1);
-                    for kind in [ArraySearch::IndexOf, ArraySearch::Includes] {
+            for start in 0..=LEN as u32 {
+                for end in start..=LEN as u32 {
+                    for kind in [
+                        ArraySearch::IndexOf,
+                        ArraySearch::LastIndexOf,
+                        ArraySearch::Includes,
+                    ] {
+                        let mut scanned = 0;
+                        let matches = |&i: &u32| {
+                            scanned += 1;
+                            let value = properties
+                                .get_indexed_data_property(i)
+                                .expect("dense element");
+                            kind.matches(needle, &value)
+                        };
+                        let found = if kind == ArraySearch::LastIndexOf {
+                            (start..end).rfind(matches)
+                        } else {
+                            (start..end).find(matches)
+                        };
                         assert_eq!(
-                            properties.find_contiguous_own_data(start, end, &needle, kind),
-                            Ok((found, u64::from(scanned))),
-                            "range {start}..{end}, first match at {first}"
+                            properties.find_contiguous_own_data(start, end, needle, kind),
+                            Ok((found, scanned)),
+                            "range {start}..{end}, needle {needle:?}"
                         );
                     }
                 }
             }
+        }
+
+        // Exercise every alignment, partial chunks, misses and duplicate matches.
+        let needle = JsValue::from(JsObject::with_null_proto());
+        let other = JsValue::from(JsObject::with_null_proto());
+        for first in 0..LEN {
+            let mut values =
+                super::DenseElementVec::from_iter(std::iter::repeat_n(other.clone(), LEN));
+            let mut integers = [i32::MIN; LEN];
+            let mut floats = [0.5; LEN];
+            for i in [first, LEN - 1] {
+                values[i] = needle.clone();
+                integers[i] = 0;
+                floats[i] = -0.0;
+            }
+            check(
+                IndexedProperties::dense_readonly_element(values.clone()),
+                &needle,
+            );
+            check(IndexedProperties::dense_element(values), &needle);
+            check(
+                IndexedProperties::dense_i32(DenseI32Vec::from_slice(&integers)),
+                &JsValue::new(-0.0),
+            );
+            check(
+                IndexedProperties::dense_f64(floats.into_iter().collect()),
+                &JsValue::new(0),
+            );
+            floats[first] = f64::NAN;
+            check(
+                IndexedProperties::dense_f64(floats.into_iter().collect()),
+                &JsValue::new(f64::NAN),
+            );
         }
     }
 
