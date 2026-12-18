@@ -631,6 +631,7 @@ impl Bytecode {
             .run_at(pc)
     }
 
+    #[inline]
     pub(crate) fn interpreter_bytes(&self) -> &[u8] {
         // SAFETY: the canonical allocation is stable after compilation and an
         // installed execution image is retained for the lifetime of the bytecode.
@@ -694,12 +695,14 @@ impl RegisterOperand {
 }
 
 impl From<RegisterOperand> for u32 {
+    #[inline]
     fn from(value: RegisterOperand) -> Self {
         value.0
     }
 }
 
 impl From<RegisterOperand> for usize {
+    #[inline]
     fn from(value: RegisterOperand) -> Self {
         value.0 as usize
     }
@@ -731,7 +734,7 @@ impl std::fmt::Display for RegisterOperand {
 }
 
 #[derive(Debug, Clone, Copy)]
-/// A index operand is e.g. an index into the constant pool
+/// An index into a bytecode table such as the constant pool.
 pub(crate) struct IndexOperand(u32);
 
 impl IndexOperand {
@@ -742,12 +745,14 @@ impl IndexOperand {
 }
 
 impl From<IndexOperand> for u32 {
+    #[inline]
     fn from(value: IndexOperand) -> Self {
         value.0
     }
 }
 
 impl From<IndexOperand> for usize {
+    #[inline]
     fn from(value: IndexOperand) -> Self {
         value.0 as usize
     }

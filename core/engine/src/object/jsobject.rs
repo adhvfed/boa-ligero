@@ -2101,6 +2101,7 @@ impl<T: NativeObject> JsObject<T> {
         )
     }
 
+    #[inline]
     pub(crate) fn vtable(&self) -> &'static InternalObjectMethods {
         self.inner.vtable.get()
     }

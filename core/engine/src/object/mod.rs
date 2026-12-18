@@ -745,6 +745,7 @@ impl<T: ?Sized> Object<T> {
     }
 
     /// Returns the shape of the object.
+    #[inline]
     #[must_use]
     pub const fn shape(&self) -> &Shape {
         &self.properties.shape
