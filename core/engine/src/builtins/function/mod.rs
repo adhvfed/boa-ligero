@@ -1465,29 +1465,7 @@ pub(crate) fn prepare_function_call<const BOXED: bool>(
             .patch_last_native(depth, native_source_info);
     }
 
-    #[cfg(feature = "jit")]
-    let boxed_entry = BOXED
-        && !context.active_jit_observes_interpreted_sites
-        && matches!(
-            frame
-                .code_block()
-                .jit_ready_entry(context.active_jit_backend_id),
-            Some(crate::jit::CompiledEntry::Boxed(_))
-        )
-        && context.runtime_limits().loop_iteration_limit() == u64::MAX;
-    #[cfg(not(feature = "jit"))]
-    let boxed_entry = false;
-
-    if frame.code_block().argument_prologue_end != 0
-        && !cfg!(feature = "trace")
-        && (!context.collects_jit_feedback() || boxed_entry)
-        && (!context.requires_execution_checkpoints()
-            || (boxed_entry && !context.requires_exact_instruction_budget()))
-    {
-        #[cfg(all(test, feature = "jit", not(feature = "trace")))]
-        if boxed_entry {
-            context.vm.boxed_reused_argument_frames += 1;
-        }
+    if context.can_reuse_call_arguments::<BOXED>(frame.code_block()) {
         context.vm.push_frame_reusing_arguments(frame);
     } else {
         context.vm.push_frame(frame);

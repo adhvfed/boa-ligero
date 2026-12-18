@@ -248,6 +248,51 @@ fn boxed_calls_reach_short_forwarders() {
     not(any(feature = "trace", feature = "jsvalue-enum"))
 ))]
 #[test]
+fn boxed_calls_borrow_captured_frames_across_reentry_and_unwinding() {
+    let mut native = unmetered_boxed_context();
+    native
+        .register_global_callable(
+            js_string!("reenter"),
+            0,
+            NativeFunction::from_copy_closure(|_, _, context| {
+                let flags = context.vm.frame().flags;
+                if !flags.contains(crate::vm::CallFrameFlags::BORROWED_ALL) {
+                    return Ok(js_string!("unexpected owned frame").into());
+                }
+                boa_gc::force_collect();
+                context.eval(Source::from_bytes("6 * 7"))
+            }),
+        )
+        .expect("register reentrant callback");
+    let result = native
+        .eval(Source::from_bytes(
+            r#"
+            function make(base) {
+                return (x, y) => {
+                    if (x < 0) throw base;
+                    if (x === 0) return reenter() + base;
+                    return x + y + base;
+                };
+            }
+            function run(fn, x) {
+                try { return fn(x, 3, { extra: true }); }
+                catch (error) { return 'caught ' + error; }
+            }
+            const a = make(10), b = make(20);
+            for (let i = 1; i <= 24; ++i) run(i & 1 ? a : b, i);
+            [run(a, 0), run(b, -1), run(b, 0), run(a, 1)].join();
+        "#,
+        ))
+        .expect("execute boxed calls");
+    assert_eq!(result, JsValue::from(js_string!("52,caught 20,62,14")));
+    assert!(native.vm.direct_calls_reusing_arguments > 10);
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
+#[test]
 fn boxed_calls_enter_after_reusing_argument_slots() {
     const SOURCE: &str = r#"
         function callee(x, y) {

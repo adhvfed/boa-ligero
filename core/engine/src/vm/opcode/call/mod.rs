@@ -787,15 +787,20 @@ impl Call {
                 }
             }
 
-            // Code that has a plan to run without a frame can still enter a frame
-            // directly when the plan does not apply.
+            // A failed short method can still use a direct frame. A boxed caller
+            // goes through the same entry accounting as a general call, so it can
+            // borrow the frame handles even when the callee needs argument slots.
             #[cfg(not(feature = "trace"))]
             if SHORT_METHODS
-                && !context.collects_jit_feedback()
+                && (BOXED || !context.collects_jit_feedback())
                 && context.allows_direct_entry()
                 && function.code.enters_directly_after_short_method()
             {
-                let reuse_arguments = context.try_charge_argument_prologue(&function.code);
+                let reuse_arguments = if BOXED {
+                    context.can_reuse_call_arguments::<true>(&function.code)
+                } else {
+                    context.try_charge_argument_prologue(&function.code)
+                };
                 context.vm.push_direct_frame(
                     &function,
                     argument_count,

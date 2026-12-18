@@ -2026,6 +2026,32 @@ impl Context {
         true
     }
 
+    /// Whether a regular or boxed call can start with its arguments in parameter registers.
+    /// Specialized entries and calls still collecting feedback need the original stack layout.
+    #[inline]
+    pub(crate) fn can_reuse_call_arguments<const BOXED: bool>(&mut self, code: &CodeBlock) -> bool {
+        if cfg!(feature = "trace") || code.argument_prologue_end == 0 {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        if BOXED
+            && !self.active_jit_observes_interpreted_sites
+            && !self.requires_exact_instruction_budget()
+            && self.runtime_limits().loop_iteration_limit() == u64::MAX
+            && matches!(
+                code.jit_ready_entry(self.active_jit_backend_id),
+                Some(crate::jit::CompiledEntry::Boxed(_))
+            )
+        {
+            #[cfg(all(test, not(feature = "trace")))]
+            {
+                self.vm.boxed_reused_argument_frames += 1;
+            }
+            return true;
+        }
+        !self.collects_jit_feedback() && !self.requires_execution_checkpoints()
+    }
+
     /// Whether a call can start after the instructions that move the incoming
     /// arguments into parameter registers, which the call skips.
     ///
