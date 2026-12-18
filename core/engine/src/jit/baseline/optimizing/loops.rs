@@ -179,11 +179,13 @@ impl Loops {
             .filter_map(|(header, last)| {
                 if let Some(site) = Site::new(operations, &live, header, last, fast_threshold, true)
                 {
-                    let has_bindings = site
-                        .operations
-                        .iter()
-                        .any(|op| matches!(op.step, Step::Hoisted(_, Source::Binding(_))));
-                    if !has_bindings && site.validate_plan_site(code, operations) {
+                    // A call kernel can load global lexical slots via its fast
+                    // prologue. Keep stack bindings on the boxed frame path.
+                    let needs_frame = site.operations.iter().any(|op| {
+                        matches!(op.step, Step::Hoisted(_, source @ Source::Binding(_))
+                            if !site.has_calls || !source.is_global_lexical(code))
+                    });
+                    if !needs_frame && site.validate_plan_site(code, operations) {
                         if site.has_calls {
                             site.countdown.set(call_threshold);
                         }
@@ -1568,6 +1570,11 @@ enum Source {
 }
 
 impl Source {
+    fn is_global_lexical(self, code: &CodeBlock) -> bool {
+        matches!(self, Self::Binding(index)
+            if code.bindings[index as usize].scope() == BindingLocatorScope::GlobalDeclarative)
+    }
+
     /// Read the value without any effect that JavaScript can observe.
     fn read(self, context: &Context, inputs: &[JsValue]) -> Option<JsValue> {
         match self {
@@ -2232,7 +2239,7 @@ impl Site {
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Producer {
-            Binding,
+            FrameBinding,
             Global,
             Named(u32),
             CallResult,
@@ -2417,8 +2424,10 @@ impl Site {
             let op = &self.operations[index];
             match op.step {
                 Step::ColdDeopt => continue,
-                Step::Hoisted(dst, Source::Binding(_)) => {
-                    regs[usize::from(dst)] = Producer::Binding;
+                Step::Hoisted(dst, source @ Source::Binding(_))
+                    if !source.is_global_lexical(code) =>
+                {
+                    regs[usize::from(dst)] = Producer::FrameBinding;
                 }
                 Step::Hoisted(dst, Source::Global { .. }) => {
                     regs[usize::from(dst)] = Producer::Global;
@@ -2490,7 +2499,7 @@ impl Site {
                     let callee = stack[base + 1];
                     if matches!(
                         callee,
-                        Producer::Binding | Producer::LoadResult | Producer::MutableProp
+                        Producer::FrameBinding | Producer::LoadResult | Producer::MutableProp
                     ) || matches!(
                         recv,
                         Producer::CallResult | Producer::LoadResult | Producer::MutableProp
@@ -2963,6 +2972,12 @@ impl Site {
                 // SAFETY: initialized in-place below before any early return after construction.
                 unsafe { self.0.assume_init_drop() };
             }
+        }
+
+        // The prologue sees the callee's captured environments, not additional
+        // dynamic scopes on the current interpreter frame.
+        if !context.binding_locator_stable() {
+            return None;
         }
 
         // Reserve enough interpreter frame/stack headroom so callee deopt

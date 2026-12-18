@@ -539,6 +539,69 @@ fn bare_parameter_calls_guard_closures_with_the_same_code() {
 }
 
 #[test]
+fn lexical_call_kernels_recheck_mutable_bindings() {
+    let stats = differential_with(
+        r#"
+        let limit = 128;
+        let step = function(x) { return x + 1; };
+        function sum() {
+            let total = 0;
+            for (let i = 0; i < limit; ++i) total += step(i);
+            return total;
+        }
+        const first = sum();
+        limit = 64;
+        step = function(x) { return x + 2; };
+        const second = sum();
+        step = function(x) {
+            if (x === 3) step = function(y) { return y + 4; };
+            return x + 3;
+        };
+        const changed = sum();
+        step = null;
+        let threw = false;
+        try { sum(); } catch (err) { threw = err instanceof TypeError; }
+        [first, second, changed, threw].join();
+        "#,
+        "8256,2144,2268,true",
+        |context| {
+            // Exercise the same boxed loop entry across reassignments.
+            if context.jit_enabled() {
+                context.set_jit_thresholds(JitThresholds {
+                    function_entries: u32::MAX,
+                    loop_backedges: 1,
+                });
+            }
+        },
+    );
+    assert!(stats.loop_iterations >= 180, "{stats:?}");
+}
+
+#[test]
+fn lexical_call_kernels_leave_dynamic_scopes_to_the_vm() {
+    let stats = differential(
+        r#"
+        const step = function(x) { return x + 1; };
+        function run() {
+            function sum() {
+                let total = 0;
+                for (let i = 0; i < 128; ++i) total += step(i);
+                return total;
+            }
+            const first = sum();
+            eval("var step = function(x) { return x + 2; };");
+            return [first, sum()].join();
+        }
+        run();
+        "#,
+        "8256,8384",
+    );
+    // Direct eval forces the loop variables into a mutable environment.
+    // Such reads cannot be hoisted as global lexical constants.
+    assert_eq!(stats.loop_entries, 0, "{stats:?}");
+}
+
+#[test]
 fn int32_truncation_after_inlined_calls() {
     let stats = differential(
         r#"
