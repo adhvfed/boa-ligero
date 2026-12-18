@@ -44,6 +44,31 @@ unsafe impl Trace for Block {
 }
 
 #[test]
+fn rejected_allocations_leave_the_raw_cache_unchanged() {
+    run_test(|| {
+        super::without_stress();
+        let before = stats().raw_bytes;
+        for bytes in [0, raw::MAX_BYTES + 1, usize::MAX] {
+            assert!(std::panic::catch_unwind(|| raw::allocate(bytes)).is_err());
+            assert_eq!(stats().raw_bytes, before);
+        }
+        // A cache miss cannot borrow the arena while the collector holds it.
+        crate::BOA_GC.with(|gc| {
+            let _guard = gc.borrow_mut();
+            assert!(std::panic::catch_unwind(|| raw::allocate(raw::MAX_BYTES)).is_err());
+        });
+        assert_eq!(stats().raw_bytes, before);
+        for bytes in [1, raw::MAX_BYTES] {
+            let block = Block::new(bytes, 0xAE);
+            assert_eq!(stats().raw_bytes, before + raw::slot_size(bytes));
+            assert!(block.holds(0xAE));
+            drop(block);
+            assert_eq!(stats().raw_bytes, before);
+        }
+    });
+}
+
+#[test]
 fn raw_slots_keep_their_bytes_and_are_reused() {
     run_test(|| {
         super::without_stress();

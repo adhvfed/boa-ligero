@@ -145,7 +145,8 @@ fn with_cache<R>(f: impl FnOnce(&Cache) -> R) -> R {
     }
     #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64", not(miri))))]
     {
-        CACHE.with(f)
+        // Keep the TLS lookup inline even for larger allocation callbacks.
+        CACHE.try_with(f).expect("raw cache has no destructor")
     }
 }
 
@@ -161,20 +162,19 @@ pub const fn slot_size(bytes: usize) -> usize {
 ///
 /// # Panics
 ///
-/// If `bytes` is 0 or larger than [`MAX_BYTES`], or after the collector of this thread was
-/// dropped at the end of the thread.
+/// If `bytes` is 0 or larger than [`MAX_BYTES`], or if a cache miss requires
+/// the arena while the collector is running or after it has been dropped.
 #[must_use]
 #[inline]
 pub fn allocate(bytes: usize) -> NonNull<u8> {
-    debug_assert!(
+    assert!(
         bytes > 0 && bytes <= MAX_BYTES,
         "a raw slot holds 1 to {MAX_BYTES} bytes"
     );
     let class = Arena::raw_class(bytes);
-    let slot_bytes = class * arena::BOX_ALIGNMENT;
-    with_cache(|cache| {
-        cache.in_use.set(cache.in_use.get() + slot_bytes);
-        if let Some(slot) = cache.lists[class].get() {
+    with_cache(move |cache| {
+        let slot_bytes = class * arena::BOX_ALIGNMENT;
+        let slot = if let Some(slot) = cache.lists[class].get() {
             // SAFETY: A slot in the cache is free and holds its link.
             let next = unsafe { arena::next_free(slot) };
             #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -196,12 +196,14 @@ pub fn allocate(bytes: usize) -> NonNull<u8> {
                 cache
                     .cached_bytes
                     .set(cache.cached_bytes.get() - slot_bytes);
-                // SAFETY: `ptr` is non-null and aligned to `slot_bytes`.
+                // SAFETY: `ptr` is non-null and aligned to `BOX_ALIGNMENT`.
                 unsafe { NonNull::new_unchecked(ptr) }
             } else {
                 refill(cache, class)
             }
-        }
+        };
+        cache.in_use.set(cache.in_use.get() + slot_bytes);
+        slot
     })
 }
 
@@ -257,12 +259,13 @@ fn refill(cache: &Cache, class: usize) -> Slot {
 ///
 /// # Safety
 ///
-/// `slot` must come from [`allocate`] on this thread with the same `bytes`, and nothing may use
-/// it afterwards. Each slot is given back once.
+/// `slot` must come from [`allocate`] on this thread. Pass the original request
+/// or its rounded [`slot_size`] as `bytes`. Each slot is given back once, and
+/// nothing may use it afterwards.
 #[inline]
 pub unsafe fn deallocate(slot: NonNull<u8>, bytes: usize) {
     let class = Arena::raw_class(bytes);
-    with_cache(|cache| {
+    with_cache(move |cache| {
         cache
             .in_use
             .set(cache.in_use.get() - class * arena::BOX_ALIGNMENT);

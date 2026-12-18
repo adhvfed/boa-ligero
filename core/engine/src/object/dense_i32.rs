@@ -69,7 +69,7 @@ impl DenseI32Vec {
             let slot_bytes = boa_gc::raw::slot_size(req_bytes);
             let actual_cap = (slot_bytes - HEADER_SIZE) / size_of::<i32>();
             debug_assert!(actual_cap >= min_cap && actual_cap <= ARENA_MAX_CAP);
-            let ptr = boa_gc::raw::allocate(slot_bytes).cast::<Header>();
+            let ptr = boa_gc::raw::allocate(req_bytes).cast::<Header>();
             return (ptr, actual_cap);
         }
         Self::allocate_heap(min_cap)
