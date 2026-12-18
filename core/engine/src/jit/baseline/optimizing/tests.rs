@@ -7045,3 +7045,49 @@ fn mixed_constructor_fields_survive_collection_and_storage_growth() {
     );
     assert!(stats.constructor_calls > 128, "{stats:?}");
 }
+
+#[test]
+fn materialized_fields_preserve_order_and_identity_after_a_guard_exit() {
+    let stats = differential_with_setup(
+        r#"
+        function Row(label, key, id) {
+            this.label = label;
+            this.key = key;
+            this.id = id;
+        }
+        function make(label, key, id, child, reverse, input) {
+            const row = new Row(label, key, id);
+            if (reverse) {
+                row.b = child;
+                row.a = key;
+            } else {
+                row.a = key;
+                row.b = child;
+            }
+            row.extra = input.value;
+            return row;
+        }
+        const input = { value: 42 };
+        const rows = [];
+        for (let i = 0; i < 96; ++i) {
+            rows.push(make("row-".repeat(12) + i, Symbol(String(i)),
+                9007199254740993n + BigInt(i), { i }, i % 2 === 1, input));
+        }
+        let reads = 0;
+        Object.defineProperty(input, "value", {
+            get() { ++reads; collect(); return -0; }
+        });
+        rows.push(make("row-".repeat(12) + 96, Symbol("96"),
+            9007199254741089n, { i: 96 }, false, input));
+        collect();
+        [reads, rows.every((r, i) =>
+            Object.keys(r).join() === "label,key,id," + (i % 2 ? "b,a" : "a,b") + ",extra" &&
+            r.label === "row-".repeat(12) + i && r.key.description === String(i) &&
+            r.key === r.a && r.b.i === i && r.id === 9007199254740993n + BigInt(i) &&
+            Object.is(r.extra, i === 96 ? -0 : 42))].join();
+        "#,
+        "1,true",
+        install_collector,
+    );
+    assert!(stats.constructor_calls > 64 && stats.exits > 0, "{stats:?}");
+}

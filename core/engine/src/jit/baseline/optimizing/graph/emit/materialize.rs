@@ -13,15 +13,7 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(mat_block);
         self.builder.ins().brif(active, mat_block, &[], done, &[]);
         self.builder.switch_to_block(mat_block);
-        let count = def.fields.len();
-        let values_ptr = self.spill_fields(&def.fields, Slot::get);
-        let template_word = self.word(def.template_ptr);
-        let count_word = self.word(count);
-        let owner = self.helper(
-            self.signatures.read,
-            materialize_live_virtual_object as *const () as usize,
-            &[self.activation, template_word, values_ptr, count_word],
-        );
+        let owner = self.materialize_fields(def.template_ptr, &def.fields, Slot::get);
         self.require_nonzero(owner, miss);
         let child_pair = self.root_value(owner);
         let FieldSlot::Boxed(parent_slot) = vobj.fields.borrow()[def.field_idx] else {
@@ -238,6 +230,46 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, done)
     }
 
+    /// Materialize a fixed shape, passing small field lists in registers.
+    pub(super) fn materialize_fields<T: Copy>(
+        &mut self,
+        template: usize,
+        fields: &[T],
+        load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
+    ) -> Value {
+        let template = self.word(template);
+        match *fields {
+            [a, b] => {
+                let a = load(a, self.builder).bits;
+                let b = load(b, self.builder).bits;
+                self.helper(
+                    self.signatures.read,
+                    materialize_live_virtual_object_2 as *const () as usize,
+                    &[self.activation, template, a, b],
+                )
+            }
+            [a, b, c] => {
+                let a = load(a, self.builder).bits;
+                let b = load(b, self.builder).bits;
+                let c = load(c, self.builder).bits;
+                self.helper(
+                    self.signatures.global,
+                    materialize_live_virtual_object_3 as *const () as usize,
+                    &[self.activation, template, a, b, c],
+                )
+            }
+            _ => {
+                let values = self.spill_fields(fields, load);
+                let count = self.word(fields.len());
+                self.helper(
+                    self.signatures.read,
+                    materialize_live_virtual_object as *const () as usize,
+                    &[self.activation, template, values, count],
+                )
+            }
+        }
+    }
+
     pub(super) fn emit_materialize_live_virtual(
         &mut self,
         vobj: &VirtualObject,
@@ -245,7 +277,6 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         self.ensure_deferred_materialized(vobj, miss);
         let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
-        let count = vfields.len();
         let owner = if let Some(ref layout) = vobj.states {
             let values_ptr = self.spill_fields(&vfields, FieldSlot::get_pair);
             let table_word = self.word(layout.table_ptr);
@@ -256,50 +287,8 @@ impl Emitter<'_, '_> {
                 materialize_live_virtual_object_state as *const () as usize,
                 &[self.activation, table_word, state_word, values_ptr],
             )
-        } else if count == 2 {
-            let template_word = self.word(vobj.template_ptr);
-            let v0 = vfields[0].get_pair(self.builder);
-            let v1 = vfields[1].get_pair(self.builder);
-            self.helper(
-                self.signatures.materialize_live_2,
-                materialize_live_virtual_object_2 as *const () as usize,
-                &[
-                    self.activation,
-                    template_word,
-                    v0.bits,
-                    v0.owner,
-                    v1.bits,
-                    v1.owner,
-                ],
-            )
-        } else if count == 3 {
-            let template_word = self.word(vobj.template_ptr);
-            let v0 = vfields[0].get_pair(self.builder);
-            let v1 = vfields[1].get_pair(self.builder);
-            let v2 = vfields[2].get_pair(self.builder);
-            self.helper(
-                self.signatures.materialize_live_3,
-                materialize_live_virtual_object_3 as *const () as usize,
-                &[
-                    self.activation,
-                    template_word,
-                    v0.bits,
-                    v0.owner,
-                    v1.bits,
-                    v1.owner,
-                    v2.bits,
-                    v2.owner,
-                ],
-            )
         } else {
-            let values_ptr = self.spill_fields(&vfields, FieldSlot::get_pair);
-            let template_word = self.word(vobj.template_ptr);
-            let count_word = self.word(count);
-            self.helper(
-                self.signatures.read,
-                materialize_live_virtual_object as *const () as usize,
-                &[self.activation, template_word, values_ptr, count_word],
-            )
+            self.materialize_fields(vobj.template_ptr, &vfields, FieldSlot::get_pair)
         };
         self.require_nonzero(owner, miss);
         self.event(12);

@@ -511,9 +511,10 @@ impl NanBoxedValue {
     pub(crate) const JIT_POINTER_MASK: u64 = bits::MASK_POINTER_VALUE;
 
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    #[inline]
     pub(crate) fn jit_bits(&self) -> u64 {
         // Native code may round-trip a live tagged pointer through an integer
-        // register and spill it back into a borrowed JsValue on deoptimization.
+        // register and spill it back into a borrowed JsValue for a helper.
         self.ptr.expose_provenance() as u64
     }
 

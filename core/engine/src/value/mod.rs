@@ -142,6 +142,7 @@ impl JsValue {
     pub(crate) const JIT_STRING_TAG: u64 = inner::InnerValue::JIT_STRING_TAG;
     pub(crate) const JIT_POINTER_MASK: u64 = inner::InnerValue::JIT_POINTER_MASK;
 
+    #[inline]
     pub(crate) fn jit_bits(&self) -> u64 {
         self.0.jit_bits()
     }

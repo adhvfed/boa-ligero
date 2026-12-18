@@ -11382,31 +11382,19 @@ extern "C" fn construct_initialized_direct_2(
     meta: *const DirectInitConstructMeta,
     callee: *const JsValue,
     v0_bits: u64,
-    v0_owner: *const JsValue,
     v1_bits: u64,
-    v1_owner: *const JsValue,
 ) -> *const JsValue {
-    // The emitter selects this ABI only for exactly two staged fields. Use
-    // the same constructor guards and template allocation as every other arity.
+    // The emitter selects this ABI only for exactly two staged fields.
     debug_assert_eq!(unsafe { &*meta }.keys.len(), 2);
-    let staged = [
-        Value {
-            bits: v0_bits,
-            owner: v0_owner,
-        },
-        Value {
-            bits: v1_bits,
-            owner: v1_owner,
-        },
-    ];
-    construct_initialized_direct(activation, meta, callee, staged.as_ptr())
+    let staged = [v0_bits, v1_bits];
+    construct_initialized_direct(activation, meta, callee, staged.as_ptr().cast())
 }
 
 extern "C" fn construct_initialized_direct(
     activation: *mut Activation,
     meta: *const DirectInitConstructMeta,
     callee: *const JsValue,
-    values: *const Value,
+    values: *const JsValue,
 ) -> *const JsValue {
     // SAFETY: activation, boxed metadata, callee owner, and staged value slots
     // stay live for the duration of the helper call.
@@ -11420,7 +11408,8 @@ extern "C" fn construct_initialized_direct(
         return ptr::null();
     };
     let meta = unsafe { &*meta };
-    let count = meta.keys.len();
+    // SAFETY: The emitter staged one borrowed NaN-boxed word per key.
+    let values = unsafe { std::slice::from_raw_parts(values, meta.keys.len()) };
 
     if let Some(cache) = meta.fast_cache.get()
         && cache.chain_cell.is_valid()
@@ -11455,7 +11444,7 @@ extern "C" fn construct_initialized_direct(
                     activation_ref,
                     &cache.final_shape,
                     cache.inline_alloc.as_ref(),
-                    std::slice::from_raw_parts(values, count),
+                    values,
                 )
             };
         }
@@ -11470,9 +11459,7 @@ extern "C" fn construct_initialized_direct(
             None => None,
         };
         let final_shape = build_final_shape(&base_shape, &meta.keys)?;
-        let storage = ObjectStorage::from_values(
-            (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
-        );
+        let storage = ObjectStorage::from_values(values.iter().cloned());
         {
             let mut this_ref = this_obj.try_borrow_mut().ok()?;
             let properties = this_ref.properties_mut();
@@ -11498,8 +11485,10 @@ extern "C" fn construct_initialized_direct(
                 if base_shape.prototype().as_ref() != Some(&proto_obj) {
                     return None;
                 }
-                let inline_alloc =
-                    JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, count);
+                let inline_alloc = JsObject::jit_inline_ordinary_template_for_constructor(
+                    &final_shape,
+                    values.len(),
+                );
                 Some(DirectInitConstructFastCache {
                     ctor_bits: callee_val.jit_bits(),
                     ctor_shape_addr: ctor_shape.to_addr_usize(),
@@ -11527,7 +11516,7 @@ extern "C" fn construct_initialized_direct(
 extern "C" fn construct_initialized_apply_forward(
     activation: *mut Activation,
     meta: *const ApplyForwardInitConstructMeta,
-    values: *const Value,
+    values: *const JsValue,
 ) -> *const JsValue {
     // SAFETY: activation, boxed metadata, and staged value slots stay live for
     // the duration of the helper call.
@@ -11535,7 +11524,8 @@ extern "C" fn construct_initialized_apply_forward(
         return ptr::null();
     }
     let meta = unsafe { &*meta };
-    let count = meta.keys.len();
+    // SAFETY: The emitter staged one borrowed NaN-boxed word per key.
+    let values = unsafe { std::slice::from_raw_parts(values, meta.keys.len()) };
 
     if let Some(cache) = meta.fast_cache.get()
         && cache.chain_cell.is_valid()
@@ -11606,7 +11596,7 @@ extern "C" fn construct_initialized_apply_forward(
                     activation_ref,
                     &cache.final_shape,
                     cache.inline_alloc.as_ref(),
-                    std::slice::from_raw_parts(values, count),
+                    values,
                 )
             };
         }
@@ -11640,9 +11630,7 @@ extern "C" fn construct_initialized_apply_forward(
             None => None,
         };
         let final_shape = build_final_shape(&base_shape, &meta.keys)?;
-        let storage = ObjectStorage::from_values(
-            (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
-        );
+        let storage = ObjectStorage::from_values(values.iter().cloned());
         {
             let mut this_ref = this_obj.try_borrow_mut().ok()?;
             let properties = this_ref.properties_mut();
@@ -11734,8 +11722,10 @@ extern "C" fn construct_initialized_apply_forward(
                 if !chain_cell.is_valid() || !fn_proto_chain.is_valid() {
                     return None;
                 }
-                let inline_alloc =
-                    JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, count);
+                let inline_alloc = JsObject::jit_inline_ordinary_template_for_constructor(
+                    &final_shape,
+                    values.len(),
+                );
                 Some(ApplyForwardInitFastCache {
                     wrapper_shape_addr: wrapper_shape.to_addr_usize(),
                     _wrapper_shape: wrapper_shape,
@@ -12212,7 +12202,7 @@ impl VirtualConstructMeta {
 pub(super) extern "C" fn materialize_virtual_object(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
-    values: *const Value,
+    values: *const JsValue,
     count: usize,
 ) -> *const JsValue {
     // SAFETY: called only on cold deopt exit; activation, template, and
@@ -12220,7 +12210,9 @@ pub(super) extern "C" fn materialize_virtual_object(
     let template = unsafe { &*template };
     let obj = JsObject::from_shape_and_values(
         template.final_shape.clone(),
-        (0..count).map(|index| unsafe { values.add(index).read().clone_value() }),
+        unsafe { std::slice::from_raw_parts(values, count) }
+            .iter()
+            .cloned(),
         OrdinaryObject,
     );
     let boxed = Box::new(JsValue::from(obj));
@@ -12236,19 +12228,12 @@ pub(super) extern "C" fn materialize_virtual_object_state(
     activation: *mut Activation,
     table: *const VirtualStateTable,
     state_id: usize,
-    values: *const Value,
+    values: *const JsValue,
 ) -> *const JsValue {
     // SAFETY: called only on cold deopt exit; activation, table, and spilled
     // union field values stay live for the duration of the call.
     let entry = unsafe { &(&*table).entries[state_id] };
-    let obj = JsObject::from_shape_and_values(
-        entry.final_shape.clone(),
-        entry
-            .slot_order
-            .iter()
-            .map(|&idx| unsafe { values.add(idx).read().clone_value() }),
-        OrdinaryObject,
-    );
+    let obj = unsafe { entry.materialize(values) };
     let boxed = Box::new(JsValue::from(obj));
     let ptr = ptr::from_ref(&*boxed);
     unsafe {
@@ -12266,11 +12251,11 @@ unsafe fn alloc_fixed_ordinary<const N: usize>(
     activation: &Activation,
     shape: &Shape,
     template: Option<&JitInlineTemplate<OrdinaryObject>>,
-    values: &[Value; N],
+    values: &[JsValue; N],
 ) -> *const JsValue {
-    let mut max_bits = values[0].bits.cast_signed();
+    let mut max_bits = values[0].jit_bits().cast_signed();
     for value in &values[1..] {
-        max_bits = max_bits.max(value.bits.cast_signed());
+        max_bits = max_bits.max(value.jit_bits().cast_signed());
     }
     let needs_clone = max_bits >= JsValue::JIT_STRING_TAG.cast_signed();
     if let Some(tpl) = template
@@ -12299,12 +12284,13 @@ unsafe fn alloc_fixed_ordinary<const N: usize>(
 unsafe fn try_alloc_ordinary_fast<const N: usize>(
     activation: &Activation,
     tpl: &JitInlineTemplate<OrdinaryObject>,
-    values: &[Value; N],
+    values: &[JsValue; N],
     has_obj: bool,
 ) -> Option<*const JsValue> {
     if has_obj {
         let limit = JsObject::JIT_REF_COUNT_MASK - N as u32;
-        for &Value { bits: b, .. } in values {
+        for value in values {
+            let b = value.jit_bits();
             if b.cast_signed() >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed() {
                 let p = ((b & JsValue::JIT_POINTER_MASK) as usize + JsObject::JIT_REF_COUNT_OFFSET)
                     as *const u32;
@@ -12322,7 +12308,8 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
     // increments even if every field aliases the same object.
     unsafe {
         if has_obj {
-            for &Value { bits: b, .. } in values {
+            for value in values {
+                let b = value.jit_bits();
                 if b.cast_signed() >= JsValue::JIT_FIRST_POINTER_TAG.cast_signed() {
                     let p = ((b & JsValue::JIT_POINTER_MASK) as usize
                         + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
@@ -12330,10 +12317,7 @@ unsafe fn try_alloc_ordinary_fast<const N: usize>(
                 }
             }
         }
-        let dst_slots = payload.cast::<u64>();
-        for (idx, value) in values.iter().enumerate() {
-            dst_slots.add(idx).write(value.bits);
-        }
+        ptr::copy_nonoverlapping(values.as_ptr(), payload.cast::<JsValue>(), N);
         let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
         Some(activation.push_object_bits_unrooted(obj_bits))
     }
@@ -12348,10 +12332,9 @@ unsafe fn alloc_cloned_ordinary<const N: usize>(
     activation: &Activation,
     shape: &Shape,
     template: Option<&JitInlineTemplate<OrdinaryObject>>,
-    values: &[Value; N],
+    values: &[JsValue; N],
 ) -> *const JsValue {
-    // SAFETY: The caller keeps every staged value and its owner live.
-    let mut fields = std::array::from_fn::<_, N, _>(|i| unsafe { values[i].clone_value() });
+    let mut fields = values.clone();
     if let Some(tpl) = template {
         // SAFETY: The template describes these N fields and root capacity
         // was checked before entering the allocation helper.
@@ -12374,7 +12357,7 @@ unsafe fn alloc_initialized_ordinary(
     activation: &Activation,
     shape: &Shape,
     template: Option<&JitInlineTemplate<OrdinaryObject>>,
-    values: &[Value],
+    values: &[JsValue],
 ) -> *const JsValue {
     macro_rules! fixed {
         ($n:literal) => {
@@ -12400,7 +12383,7 @@ unsafe fn alloc_initialized_ordinary(
             8 => fixed!(8),
             _ => activation.push_object(JsObject::from_shape_and_values(
                 shape.clone(),
-                values.iter().map(|value| value.clone_value()),
+                values.iter().cloned(),
                 OrdinaryObject,
             )),
         }
@@ -12409,12 +12392,12 @@ unsafe fn alloc_initialized_ordinary(
 
 /// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
 /// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
-/// `JsValue` into `activation.roots` and returning null if the root table is
+/// `JsValue` into its activation's object roots and returning null if the root table is
 /// full so the caller can deopt without side effects.
 pub(super) extern "C" fn materialize_live_virtual_object(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
-    values: *const Value,
+    values: *const JsValue,
     count: usize,
 ) -> *const JsValue {
     // SAFETY: activation, template, and spilled field values stay live for the
@@ -12436,89 +12419,49 @@ pub(super) extern "C" fn materialize_live_virtual_object(
     }
 }
 
-/// Register-argument specialization of [`materialize_live_virtual_object`] for
-/// 2-field objects (e.g. `sc_Pair(car, cdr)`), avoiding stack-spilling `Value`
-/// pairs in hot recursive constructors.
-pub(super) extern "C" fn materialize_live_virtual_object_2(
+// Keep the two common arities in registers. All field owners remain live
+// in the caller, including for strings, symbols and bigints on a slow path.
+#[inline]
+unsafe fn materialize_fixed<const N: usize>(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
-    v0_bits: u64,
-    v0_owner: *const JsValue,
-    v1_bits: u64,
-    v1_owner: *const JsValue,
+    words: [u64; N],
 ) -> *const JsValue {
-    // SAFETY: activation, template, and field owners stay live for the
-    // duration of the call. Check root capacity before allocating.
-    let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
+    // SAFETY: The caller supplies a live activation and matching template.
+    let activation = unsafe { &*activation };
+    if activation.objects_is_full() {
         return ptr::null();
     }
     let template = unsafe { &*template };
-    let fields = [
-        Value {
-            bits: v0_bits,
-            owner: v0_owner,
-        },
-        Value {
-            bits: v1_bits,
-            owner: v1_owner,
-        },
-    ];
-    // SAFETY: All field owners remain live for the duration of the call.
+    // SAFETY: Each word is the exact representation of a live JsValue.
+    // Borrow the array only until allocation has retained or cloned its fields.
     unsafe {
         alloc_fixed_ordinary(
-            activation_ref,
+            activation,
             &template.final_shape,
             template.inline_alloc.as_ref(),
-            &fields,
+            &*ptr::from_ref(&words).cast::<[JsValue; N]>(),
         )
     }
 }
 
-/// Register-argument specialization of [`materialize_live_virtual_object`] for
-/// 3-field objects (e.g. `Vector(x, y, z)`, `Color(r, g, b)`), fitting in
-/// ARM64 `x0..x7` without stack-spilling `Value` pairs.
-#[allow(clippy::too_many_arguments)]
+pub(super) extern "C" fn materialize_live_virtual_object_2(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> *const JsValue {
+    unsafe { materialize_fixed(activation, template, [a, b]) }
+}
+
 pub(super) extern "C" fn materialize_live_virtual_object_3(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
-    v0_bits: u64,
-    v0_owner: *const JsValue,
-    v1_bits: u64,
-    v1_owner: *const JsValue,
-    v2_bits: u64,
-    v2_owner: *const JsValue,
+    a: u64,
+    b: u64,
+    c: u64,
 ) -> *const JsValue {
-    // SAFETY: activation, template, and field owners stay live for the
-    // duration of the call. Check root capacity before allocating.
-    let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return ptr::null();
-    }
-    let template = unsafe { &*template };
-    let fields = [
-        Value {
-            bits: v0_bits,
-            owner: v0_owner,
-        },
-        Value {
-            bits: v1_bits,
-            owner: v1_owner,
-        },
-        Value {
-            bits: v2_bits,
-            owner: v2_owner,
-        },
-    ];
-    // SAFETY: All field owners remain live for the duration of the call.
-    unsafe {
-        alloc_fixed_ordinary(
-            activation_ref,
-            &template.final_shape,
-            template.inline_alloc.as_ref(),
-            &fields,
-        )
-    }
+    unsafe { materialize_fixed(activation, template, [a, b, c]) }
 }
 
 /// Materializes a multi-state (growing) virtual object on a live execution
@@ -12527,7 +12470,7 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
     activation: *mut Activation,
     table: *const VirtualStateTable,
     state_id: usize,
-    values: *const Value,
+    values: *const JsValue,
 ) -> *const JsValue {
     // SAFETY: activation, table, and spilled union field values stay live for
     // the duration of the call. Check root capacity before allocating.
@@ -12536,110 +12479,24 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
         return ptr::null();
     }
     let entry = unsafe { &(&*table).entries[state_id] };
-    let order = &*entry.slot_order;
-    let shape = entry.final_shape.clone();
-    // SAFETY: `order` indices are validated against `values` union slots.
-    let obj = unsafe {
-        match order {
-            [i0] => JsObject::from_shape_and_values(
-                shape,
-                [values.add(*i0).read().clone_value()].into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1, i2] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                    values.add(*i2).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1, i2, i3] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                    values.add(*i2).read().clone_value(),
-                    values.add(*i3).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1, i2, i3, i4] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                    values.add(*i2).read().clone_value(),
-                    values.add(*i3).read().clone_value(),
-                    values.add(*i4).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1, i2, i3, i4, i5] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                    values.add(*i2).read().clone_value(),
-                    values.add(*i3).read().clone_value(),
-                    values.add(*i4).read().clone_value(),
-                    values.add(*i5).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1, i2, i3, i4, i5, i6] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                    values.add(*i2).read().clone_value(),
-                    values.add(*i3).read().clone_value(),
-                    values.add(*i4).read().clone_value(),
-                    values.add(*i5).read().clone_value(),
-                    values.add(*i6).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            [i0, i1, i2, i3, i4, i5, i6, i7] => JsObject::from_shape_and_values(
-                shape,
-                [
-                    values.add(*i0).read().clone_value(),
-                    values.add(*i1).read().clone_value(),
-                    values.add(*i2).read().clone_value(),
-                    values.add(*i3).read().clone_value(),
-                    values.add(*i4).read().clone_value(),
-                    values.add(*i5).read().clone_value(),
-                    values.add(*i6).read().clone_value(),
-                    values.add(*i7).read().clone_value(),
-                ]
-                .into_iter(),
-                OrdinaryObject,
-            ),
-            _ => JsObject::from_shape_and_values(
-                shape,
-                order
-                    .iter()
-                    .map(|&idx| values.add(idx).read().clone_value()),
-                OrdinaryObject,
-            ),
-        }
-    };
+    let obj = unsafe { entry.materialize(values) };
     activation_ref.push_object(obj)
+}
+
+// Both exit and live materialization use the state's insertion order, which
+// can differ from the order of the union slots in the native frame.
+impl VirtualStateEntry {
+    /// The caller must keep every referenced union slot initialized and live.
+    unsafe fn materialize(&self, values: *const JsValue) -> JsObject {
+        JsObject::from_shape_and_values(
+            self.final_shape.clone(),
+            self.slot_order.iter().map(|&i| {
+                // SAFETY: The state layout maps each key to a valid union slot.
+                unsafe { (&*values.add(i)).clone() }
+            }),
+            OrdinaryObject,
+        )
+    }
 }
 
 /// Materializes a non-escaping virtual `arguments` object on a cold deopt

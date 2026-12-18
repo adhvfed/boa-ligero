@@ -491,6 +491,29 @@ impl Emitter<'_, '_> {
             self.slot_cache = saved_cache;
             self.known_valid_masks = self.last_return_known_masks.take().unwrap_or_default();
             self.builder.switch_to_block(ctor_returned);
+            let emit_direct = |this: &mut Self| {
+                let meta = Box::new(DirectInitConstructMeta::new(
+                    init.keys.clone().into_boxed_slice(),
+                ));
+                let meta_ptr = this.word(std::ptr::from_ref(&*meta) as usize);
+                this.dependencies.direct_init_construct_caches.push(meta);
+                if let &[a, b] = staged_slots.as_slice() {
+                    let a = a.get(this.builder).bits;
+                    let b = b.get(this.builder).bits;
+                    this.helper(
+                        this.signatures.global,
+                        construct_initialized_direct_2 as *const () as usize,
+                        &[this.activation, meta_ptr, callee.owner, a, b],
+                    )
+                } else {
+                    let values = this.spill_fields(&staged_slots, Slot::get);
+                    this.helper(
+                        this.signatures.read,
+                        construct_initialized_direct as *const () as usize,
+                        &[this.activation, meta_ptr, callee.owner, values],
+                    )
+                }
+            };
             let this_owner = if let Some(vmeta) = VirtualConstructMeta::prepare(ordinary_site) {
                 let meta_idx = self.dependencies.virtual_construct_metas.len();
                 let boxed = Box::new(vmeta);
@@ -503,42 +526,7 @@ impl Emitter<'_, '_> {
                 self.dependencies.virtual_construct_metas.push(boxed);
                 let emit_fast_materialize = |this: &mut Self| {
                     this.emit_virtual_construct_guard(meta_idx, miss);
-                    let tpl = this.word(template_ptr);
-                    if staged_slots.len() == 2 {
-                        let v0 = staged_slots[0].get(this.builder);
-                        let v1 = staged_slots[1].get(this.builder);
-                        this.helper(
-                            this.signatures.materialize_live_2,
-                            materialize_live_virtual_object_2 as *const () as usize,
-                            &[this.activation, tpl, v0.bits, v0.owner, v1.bits, v1.owner],
-                        )
-                    } else if staged_slots.len() == 3 {
-                        let v0 = staged_slots[0].get(this.builder);
-                        let v1 = staged_slots[1].get(this.builder);
-                        let v2 = staged_slots[2].get(this.builder);
-                        this.helper(
-                            this.signatures.materialize_live_3,
-                            materialize_live_virtual_object_3 as *const () as usize,
-                            &[
-                                this.activation,
-                                tpl,
-                                v0.bits,
-                                v0.owner,
-                                v1.bits,
-                                v1.owner,
-                                v2.bits,
-                                v2.owner,
-                            ],
-                        )
-                    } else {
-                        let values_ptr = this.spill_fields(&staged_slots, Slot::get);
-                        let count = this.word(staged_slots.len());
-                        this.helper(
-                            this.signatures.read,
-                            materialize_live_virtual_object as *const () as usize,
-                            &[this.activation, tpl, values_ptr, count],
-                        )
-                    }
+                    this.materialize_fields(template_ptr, &staged_slots, Slot::get)
                 };
                 if let Some(ctor_bits) = expected_ctor_bits {
                     let same_ctor = self.builder.create_block();
@@ -559,35 +547,7 @@ impl Emitter<'_, '_> {
                     self.builder.ins().jump(done, &[fast_owner.into()]);
 
                     self.builder.switch_to_block(other_ctor);
-                    let meta = Box::new(DirectInitConstructMeta::new(
-                        init.keys.clone().into_boxed_slice(),
-                    ));
-                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
-                    self.dependencies.direct_init_construct_caches.push(meta);
-                    let slow_owner = if staged_slots.len() == 2 {
-                        let v0 = staged_slots[0].get(self.builder);
-                        let v1 = staged_slots[1].get(self.builder);
-                        self.helper(
-                            self.signatures.construct_init_2,
-                            construct_initialized_direct_2 as *const () as usize,
-                            &[
-                                self.activation,
-                                meta_ptr,
-                                callee.owner,
-                                v0.bits,
-                                v0.owner,
-                                v1.bits,
-                                v1.owner,
-                            ],
-                        )
-                    } else {
-                        let values_ptr = self.spill_fields(&staged_slots, Slot::get);
-                        self.helper(
-                            self.signatures.read,
-                            construct_initialized_direct as *const () as usize,
-                            &[self.activation, meta_ptr, callee.owner, values_ptr],
-                        )
-                    };
+                    let slow_owner = emit_direct(self);
                     self.builder.ins().jump(done, &[slow_owner.into()]);
 
                     self.builder.switch_to_block(done);
@@ -597,37 +557,7 @@ impl Emitter<'_, '_> {
                 }
             } else {
                 match kind {
-                    ConstructKind::Direct => {
-                        let meta = Box::new(DirectInitConstructMeta::new(
-                            init.keys.clone().into_boxed_slice(),
-                        ));
-                        let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
-                        self.dependencies.direct_init_construct_caches.push(meta);
-                        if staged_slots.len() == 2 {
-                            let v0 = staged_slots[0].get(self.builder);
-                            let v1 = staged_slots[1].get(self.builder);
-                            self.helper(
-                                self.signatures.construct_init_2,
-                                construct_initialized_direct_2 as *const () as usize,
-                                &[
-                                    self.activation,
-                                    meta_ptr,
-                                    callee.owner,
-                                    v0.bits,
-                                    v0.owner,
-                                    v1.bits,
-                                    v1.owner,
-                                ],
-                            )
-                        } else {
-                            let values_ptr = self.spill_fields(&staged_slots, Slot::get);
-                            self.helper(
-                                self.signatures.read,
-                                construct_initialized_direct as *const () as usize,
-                                &[self.activation, meta_ptr, callee.owner, values_ptr],
-                            )
-                        }
-                    }
+                    ConstructKind::Direct => emit_direct(self),
                     #[cfg(not(feature = "trace"))]
                     ConstructKind::ApplyForward {
                         wrapper,

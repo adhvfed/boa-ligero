@@ -32,10 +32,9 @@ pub(super) struct Signatures {
     pub(super) equal: SigRef,
     pub(super) call: SigRef,
     pub(super) call_native_vm_frame: SigRef,
-    pub(super) construct_init_2: SigRef,
+    pub(super) concat_strings_3: SigRef,
     pub(super) new_object_literal_leaf: SigRef,
-    pub(super) materialize_live_2: SigRef,
-    pub(super) materialize_live_3: SigRef,
+    pub(super) read_unique: SigRef,
     pub(super) runtime_call: SigRef,
     pub(super) event: SigRef,
     pub(super) boundary: SigRef,
@@ -91,10 +90,9 @@ impl Signatures {
             equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
             call: signature(&[WORD; 7], Some(types::I8)),
             call_native_vm_frame: signature(&[WORD; 6], Some(types::I8)),
-            construct_init_2: signature(&[WORD; 7], Some(WORD)),
+            concat_strings_3: signature(&[WORD; 7], Some(WORD)),
             new_object_literal_leaf: signature(&[WORD; 9], Some(WORD)),
-            materialize_live_2: signature(&[WORD; 6], Some(WORD)),
-            materialize_live_3: signature(&[WORD; 8], Some(WORD)),
+            read_unique: signature(&[WORD; 6], Some(WORD)),
             runtime_call: signature(&[WORD; 5], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
@@ -135,7 +133,7 @@ impl Pair {
         Self { bits, owner }
     }
 
-    /// Spill one borrowed NaN-boxed value for synchronous exit capture.
+    /// Spill one borrowed NaN-boxed value for a synchronous helper call.
     pub(super) fn store_bits(
         self,
         builder: &mut FunctionBuilder<'_>,

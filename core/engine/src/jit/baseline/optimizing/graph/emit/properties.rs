@@ -648,7 +648,7 @@ impl Emitter<'_, '_> {
             let owner = if let Some((cache_ptr, _, _)) = unique_cache {
                 let unique_cache_word = self.word(cache_ptr);
                 self.helper(
-                    self.signatures.materialize_live_2,
+                    self.signatures.read_unique,
                     read_unique as *const () as usize,
                     &[
                         self.activation,

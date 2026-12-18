@@ -385,9 +385,7 @@ impl Emitter<'_, '_> {
         // Pack live registers, operands and the accumulator in order. Loop
         // kernels supply every register because their resume PC is dynamic.
         let words = snapshot.state.iter().flatten().count();
-        let state = self
-            .frame_state
-            .address(self.builder, words * size_of::<JsValue>());
+        let state = self.frame_state.borrowed_values(self.builder, words);
         for (index, value) in snapshot.state.iter().flatten().enumerate() {
             let pair = self.materialize_snapshot_value(value, materialized, varg_ctx);
             pair.store_bits(self.builder, state, index);
@@ -490,10 +488,11 @@ impl Emitter<'_, '_> {
 
                     self.builder.switch_to_block(mat_block);
                     let child_count = def.fields.len();
-                    let child_values_ptr = self.exit_fields.values(self.builder, child_count);
+                    let child_values_ptr =
+                        self.exit_fields.borrowed_values(self.builder, child_count);
                     for (idx, slot) in def.fields.iter().enumerate() {
                         let fv = slot.get(self.builder);
-                        fv.store(self.builder, child_values_ptr, idx);
+                        fv.store_bits(self.builder, child_values_ptr, idx);
                     }
                     let child_template_word = self.word(def.template_ptr);
                     let child_count_word = self.word(child_count);
@@ -523,7 +522,7 @@ impl Emitter<'_, '_> {
                     (def.field_idx, Pair::block_params(self.builder, merge_block))
                 });
                 let count = v.fields.len();
-                let values_ptr = self.exit_fields.values(self.builder, count);
+                let values_ptr = self.exit_fields.borrowed_values(self.builder, count);
                 for (index, slot) in v.fields.iter().enumerate() {
                     let field_val = if let Some((def_idx, pair)) = deferred_override
                         && index == def_idx
@@ -532,7 +531,7 @@ impl Emitter<'_, '_> {
                     } else {
                         slot.get_pair(self.builder)
                     };
-                    field_val.store(self.builder, values_ptr, index);
+                    field_val.store_bits(self.builder, values_ptr, index);
                 }
                 let owner = if let Some((state_var, table_ptr)) = v.states {
                     let table_word = self.word(table_ptr);
@@ -594,8 +593,7 @@ impl Emitter<'_, '_> {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => {
                 let ptr = if packed {
-                    self.exit_inputs
-                        .address(self.builder, values.len() * size_of::<JsValue>())
+                    self.exit_inputs.borrowed_values(self.builder, values.len())
                 } else {
                     self.exit_inputs.values(self.builder, values.len())
                 };

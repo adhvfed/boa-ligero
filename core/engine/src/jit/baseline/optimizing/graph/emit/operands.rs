@@ -20,6 +20,16 @@ impl ScratchSlot {
         builder.ins().stack_addr(WORD, slot, 0)
     }
 
+    /// Only for synchronous consumers. The activation or caller retains
+    /// ownership while the helper borrows the raw NaN-boxed words.
+    pub(super) fn borrowed_values(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        count: usize,
+    ) -> Value {
+        self.address(builder, count * size_of::<JsValue>())
+    }
+
     pub(super) fn values(&mut self, builder: &mut FunctionBuilder<'_>, count: usize) -> Value {
         self.address(builder, count * size_of::<NativeValue>())
     }
@@ -91,9 +101,9 @@ impl Emitter<'_, '_> {
         fields: &[T],
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Value {
-        let address = self.call_inputs.values(self.builder, fields.len());
+        let address = self.call_inputs.borrowed_values(self.builder, fields.len());
         for (index, &field) in fields.iter().enumerate() {
-            load(field, self.builder).store(self.builder, address, index);
+            load(field, self.builder).store_bits(self.builder, address, index);
         }
         address
     }

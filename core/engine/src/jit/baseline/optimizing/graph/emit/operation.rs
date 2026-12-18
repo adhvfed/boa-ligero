@@ -792,7 +792,7 @@ impl Emitter<'_, '_> {
                     }
                 };
                 let owner = self.helper(
-                    self.signatures.construct_init_2,
+                    self.signatures.concat_strings_3,
                     concat_strings_3 as *const () as usize,
                     &[
                         self.activation,
