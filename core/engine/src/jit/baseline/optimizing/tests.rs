@@ -513,6 +513,45 @@ fn dense_indices_preserve_negative_names_and_boundary_effects() {
     assert!(stats.entries > 100 && stats.exits > 0, "{stats:?}");
 }
 
+fn install_collector(context: &mut Context) {
+    context
+        .register_global_builtin_callable(
+            js_string!("collect"),
+            0,
+            NativeFunction::from_fn_ptr(|_, _, _| {
+                boa_gc::force_collect();
+                Ok(JsValue::undefined())
+            }),
+        )
+        .expect("install collector");
+}
+
+#[test]
+fn typed_slot_overwrites_preserve_the_last_array_owner() {
+    let stats = differential_with_setup(
+        r#"
+        function transfer(row, saved, i) {
+            saved.push(row.child);
+            row.child = i | 0;
+            row.other = null;
+            row.child = i | 0;
+        }
+        const rows = [], saved = [];
+        for (let i = 0; i < 128; ++i) {
+            const child = { index: i };
+            rows.push({ child, other: child });
+        }
+        for (let i = 0; i < rows.length; ++i) transfer(rows[i], saved, i);
+        collect();
+        String(saved.length === 128 && saved.every((child, i) =>
+            child.index === i && rows[i].child === i && rows[i].other === null));
+        "#,
+        "true",
+        install_collector,
+    );
+    assert!(stats.own_writes > 128, "{stats:?}");
+}
+
 #[test]
 fn boxed_writes_preserve_ownership_across_value_kinds() {
     let stats = differential(
@@ -6703,18 +6742,7 @@ fn mixed_constructor_fields_survive_collection_and_storage_growth() {
             row.flag === false && Object.is(row.zero, -0)));
         "#,
         "true",
-        |context| {
-            context
-                .register_global_builtin_callable(
-                    js_string!("collect"),
-                    0,
-                    NativeFunction::from_fn_ptr(|_, _, _| {
-                        boa_gc::force_collect();
-                        Ok(JsValue::undefined())
-                    }),
-                )
-                .expect("install collector");
-        },
+        install_collector,
     );
     assert!(stats.constructor_calls > 128, "{stats:?}");
 }

@@ -373,58 +373,19 @@ impl Emitter<'_, '_> {
             .brif(is_el, dense_el, &[], check_i32, &[]);
 
         self.builder.switch_to_block(dense_el);
-        let arg_known_prim = matches!(
-            arg_ty,
-            KnownType::Int32
-                | KnownType::Float
-                | KnownType::Number
-                | KnownType::Bool
-                | KnownType::Nullish
-        ) || matches!(
-            arg_ty,
-            KnownType::Const(c) if (c & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
-        );
-        if !arg_known_prim {
-            let store_el = self.builder.create_block();
-            if arg_ty != KnownType::Object {
+        if !arg_ty.is_non_owning() {
+            let store_el = self.create_block();
+            if !arg_ty.is_object() {
                 let owns = is_owning(self.builder, argument.bits);
-                let retain_obj = self.builder.create_block();
+                let retain_obj = self.create_block();
                 self.builder
                     .ins()
                     .brif(owns, retain_obj, &[], store_el, &[]);
-
                 self.builder.switch_to_block(retain_obj);
-                let arg_kind = self.kind(argument.bits);
-                let arg_not_obj = self.builder.ins().icmp_imm(
-                    IntCC::NotEqual,
-                    arg_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
-                );
-                self.check(arg_not_obj, dense_grow);
+                let object = self.primitive_or_object(argument.bits);
+                self.require_nonzero(object, dense_grow);
             }
-            let arg_ptr = self
-                .builder
-                .ins()
-                .band_imm(argument.bits, JsValue::JIT_POINTER_MASK as i64);
-            let rc = self.builder.ins().load(
-                types::I32,
-                MemFlags::trusted(),
-                arg_ptr,
-                JsObject::JIT_REF_COUNT_OFFSET as i32,
-            );
-            let new_rc = self.builder.ins().iadd_imm(rc, 1);
-            let masked_rc = self
-                .builder
-                .ins()
-                .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
-            let rc_overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
-            self.check(rc_overflow, dense_grow);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                new_rc,
-                arg_ptr,
-                JsObject::JIT_REF_COUNT_OFFSET as i32,
-            );
+            self.retain_object(argument.bits, dense_grow);
             self.builder.ins().jump(store_el, &[]);
             self.builder.switch_to_block(store_el);
         }

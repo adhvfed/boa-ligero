@@ -1084,6 +1084,46 @@ impl Emitter<'_, '_> {
             .icmp_imm(IntCC::SignedLessThan, bits, JsValue::JIT_STRING_TAG as i64)
     }
 
+    /// Retain a known object before publishing a new owning slot. The
+    /// fallback must see unchanged counts and the original slot on overflow.
+    pub(super) fn retain_object(&mut self, bits: Value, overflow: Block) {
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        let offset = JsObject::JIT_REF_COUNT_OFFSET as i32;
+        let rc = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), ptr, offset);
+        let next = self.builder.ins().iadd_imm(rc, 1);
+        let count = self
+            .builder
+            .ins()
+            .band_imm(next, i64::from(JsObject::JIT_REF_COUNT_MASK));
+        let wrapped = self.builder.ins().icmp_imm(IntCC::Equal, count, 0);
+        self.check(wrapped, overflow);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), next, ptr, offset);
+    }
+
+    fn release_object(&mut self, bits: Value) {
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        let offset = JsObject::JIT_REF_COUNT_OFFSET as i32;
+        let rc = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), ptr, offset);
+        let next = self.builder.ins().iadd_imm(rc, -1);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), next, ptr, offset);
+    }
+
     pub(super) fn emit_write_slot(
         &mut self,
         slot: Value,
@@ -1092,374 +1132,100 @@ impl Emitter<'_, '_> {
         prev_non_owning: bool,
         done: Block,
     ) {
-        if prev_non_owning {
-            match src_kind {
-                WriteSrcKind::NonOwning | WriteSrcKind::Nullish => {
-                    self.builder
-                        .ins()
-                        .store(MemFlags::trusted(), src.bits, slot, 0);
-                    self.builder.ins().jump(done, &[]);
-                    return;
-                }
-                WriteSrcKind::Object => {
-                    let slow_owned = self.builder.create_block();
-                    self.builder.set_cold_block(slow_owned);
-                    let src_ptr = self
-                        .builder
-                        .ins()
-                        .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
-                    let rc = self.builder.ins().load(
-                        types::I32,
-                        MemFlags::trusted(),
-                        src_ptr,
-                        JsObject::JIT_REF_COUNT_OFFSET as i32,
-                    );
-                    let new_rc = self.builder.ins().iadd_imm(rc, 1);
-                    let masked_rc = self
-                        .builder
-                        .ins()
-                        .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
-                    let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
-                    let store_rc = self.builder.create_block();
-                    self.builder
-                        .ins()
-                        .brif(overflow, slow_owned, &[], store_rc, &[]);
-
-                    self.builder.switch_to_block(store_rc);
-                    self.builder.ins().store(
-                        MemFlags::trusted(),
-                        new_rc,
-                        src_ptr,
-                        JsObject::JIT_REF_COUNT_OFFSET as i32,
-                    );
-                    self.builder
-                        .ins()
-                        .store(MemFlags::trusted(), src.bits, slot, 0);
-                    self.builder.ins().jump(done, &[]);
-
-                    self.builder.switch_to_block(slow_owned);
-                    self.invoke(
-                        self.signatures.write_slot,
-                        write_slot as *const () as usize,
-                        &[slot, src.bits, src.owner],
-                    );
-                    self.builder.ins().jump(done, &[]);
-                    return;
-                }
-                WriteSrcKind::Any => {
-                    let src_owns = is_owning(self.builder, src.bits);
-                    let primitive = self.builder.create_block();
-                    let owned = self.builder.create_block();
-                    self.builder
-                        .ins()
-                        .brif(src_owns, owned, &[], primitive, &[]);
-
-                    self.builder.switch_to_block(primitive);
-                    self.builder
-                        .ins()
-                        .store(MemFlags::trusted(), src.bits, slot, 0);
-                    self.builder.ins().jump(done, &[]);
-
-                    self.builder.switch_to_block(owned);
-                    let src_is_obj = self.primitive_or_object(src.bits);
-                    let inc_src = self.builder.create_block();
-                    let slow_owned = self.builder.create_block();
-                    self.builder.set_cold_block(slow_owned);
-                    self.builder
-                        .ins()
-                        .brif(src_is_obj, inc_src, &[], slow_owned, &[]);
-
-                    self.builder.switch_to_block(inc_src);
-                    let src_ptr = self
-                        .builder
-                        .ins()
-                        .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
-                    let rc = self.builder.ins().load(
-                        types::I32,
-                        MemFlags::trusted(),
-                        src_ptr,
-                        JsObject::JIT_REF_COUNT_OFFSET as i32,
-                    );
-                    let new_rc = self.builder.ins().iadd_imm(rc, 1);
-                    let masked_rc = self
-                        .builder
-                        .ins()
-                        .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
-                    let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
-                    let store_rc = self.builder.create_block();
-                    self.builder
-                        .ins()
-                        .brif(overflow, slow_owned, &[], store_rc, &[]);
-
-                    self.builder.switch_to_block(store_rc);
-                    self.builder.ins().store(
-                        MemFlags::trusted(),
-                        new_rc,
-                        src_ptr,
-                        JsObject::JIT_REF_COUNT_OFFSET as i32,
-                    );
-                    self.builder
-                        .ins()
-                        .store(MemFlags::trusted(), src.bits, slot, 0);
-                    self.builder.ins().jump(done, &[]);
-
-                    self.builder.switch_to_block(slow_owned);
-                    self.invoke(
-                        self.signatures.write_slot,
-                        write_slot as *const () as usize,
-                        &[slot, src.bits, src.owner],
-                    );
-                    self.builder.ins().jump(done, &[]);
-                    return;
-                }
-            }
+        let previous =
+            (!prev_non_owning).then(|| self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0));
+        if let Some(old) = previous
+            && src_kind != WriteSrcKind::NonOwning
+        {
+            // Avoid ownership traffic on self-assignment and repeated clears.
+            // A primitive overwrite already needs just the old ownership test.
+            let unchanged = self.builder.ins().icmp(IntCC::Equal, src.bits, old);
+            self.check(unchanged, done);
         }
-        let previous = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-        let changed = self.builder.ins().icmp(IntCC::NotEqual, src.bits, previous);
-        let replace = self.builder.create_block();
-        self.builder.ins().brif(changed, replace, &[], done, &[]);
-        self.builder.switch_to_block(replace);
 
-        match src_kind {
-            WriteSrcKind::Object => {
-                let prev_fast = self.primitive_or_object(previous);
-                let fast_object = self.builder.create_block();
-                let slow_owned = self.builder.create_block();
-                self.builder.set_cold_block(slow_owned);
-                self.builder
-                    .ins()
-                    .brif(prev_fast, fast_object, &[], slow_owned, &[]);
-
-                self.builder.switch_to_block(fast_object);
-                let src_ptr = self
-                    .builder
-                    .ins()
-                    .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
-                let rc = self.builder.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    src_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                let new_rc = self.builder.ins().iadd_imm(rc, 1);
-                let masked_rc = self
-                    .builder
-                    .ins()
-                    .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
-                let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
-                let store_rc = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(overflow, slow_owned, &[], store_rc, &[]);
-
-                self.builder.switch_to_block(store_rc);
-                self.builder.ins().store(
-                    MemFlags::trusted(),
-                    new_rc,
-                    src_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
+        // Signed ordering places primitives below objects and other owning
+        // values above them. Inspect only the words whose types are unknown.
+        let largest = match (src_kind, previous) {
+            (WriteSrcKind::Any, Some(old)) => Some(self.builder.ins().smax(src.bits, old)),
+            (WriteSrcKind::Any, None) => Some(src.bits),
+            (WriteSrcKind::NonOwning | WriteSrcKind::Nullish, None) => {
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), src.bits, slot, 0);
-                let prev_is_obj = is_owning(self.builder, previous);
-                let dec_prev = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(prev_is_obj, dec_prev, &[], done, &[]);
-
-                self.builder.switch_to_block(dec_prev);
-                let prev_ptr = self
-                    .builder
-                    .ins()
-                    .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
-                let prev_rc = self.builder.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    prev_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
-                self.builder.ins().store(
-                    MemFlags::trusted(),
-                    dec_rc,
-                    prev_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
                 self.builder.ins().jump(done, &[]);
-
-                self.builder.switch_to_block(slow_owned);
-                self.invoke(
-                    self.signatures.write_slot,
-                    write_slot as *const () as usize,
-                    &[slot, src.bits, src.owner],
-                );
-                self.builder.ins().jump(done, &[]);
+                return;
             }
-            WriteSrcKind::NonOwning | WriteSrcKind::Nullish => {
-                let may_own = is_owning(self.builder, previous);
-                let owned = self.builder.create_block();
+            (_, old) => old,
+        };
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        if let Some(word) = largest {
+            if src_kind != WriteSrcKind::Object {
+                let owns = is_owning(self.builder, word);
+                let owned = self.create_block();
                 if src_kind == WriteSrcKind::NonOwning {
                     self.builder.set_cold_block(owned);
                 }
-                let primitive = self.builder.create_block();
-                self.builder.ins().brif(may_own, owned, &[], primitive, &[]);
-                self.builder.switch_to_block(primitive);
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
-                self.builder.ins().jump(done, &[]);
-
-                self.builder.switch_to_block(owned);
-                let prev_is_obj = self.primitive_or_object(previous);
-                let fast_object = self.builder.create_block();
-                if src_kind == WriteSrcKind::NonOwning {
-                    self.builder.set_cold_block(fast_object);
-                }
-                let slow_owned = self.builder.create_block();
-                self.builder.set_cold_block(slow_owned);
-                self.builder
-                    .ins()
-                    .brif(prev_is_obj, fast_object, &[], slow_owned, &[]);
-
-                self.builder.switch_to_block(fast_object);
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
-                let prev_ptr = self
-                    .builder
-                    .ins()
-                    .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
-                let prev_rc = self.builder.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    prev_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
-                self.builder.ins().store(
-                    MemFlags::trusted(),
-                    dec_rc,
-                    prev_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                self.builder.ins().jump(done, &[]);
-
-                self.builder.switch_to_block(slow_owned);
-                self.invoke(
-                    self.signatures.write_slot,
-                    write_slot as *const () as usize,
-                    &[slot, src.bits, src.owner],
-                );
-                self.builder.ins().jump(done, &[]);
-            }
-            WriteSrcKind::Any => {
-                // Signed order puts all non-owning values below the first
-                // pointer tag, including negative doubles. Compare whole
-                // words here and defer subtype checks to the owning path.
-                let largest = self.builder.ins().smax(src.bits, previous);
-                let owns = is_owning(self.builder, largest);
-                let primitive = self.builder.create_block();
-                let owned = self.builder.create_block();
+                let primitive = self.create_block();
                 self.builder.ins().brif(owns, owned, &[], primitive, &[]);
-
                 self.builder.switch_to_block(primitive);
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), src.bits, slot, 0);
                 self.builder.ins().jump(done, &[]);
-
                 self.builder.switch_to_block(owned);
-                let fast_ok = self.primitive_or_object(largest);
-                let fast_object = self.builder.create_block();
-                let slow_owned = self.builder.create_block();
-                self.builder.set_cold_block(slow_owned);
-                self.builder
-                    .ins()
-                    .brif(fast_ok, fast_object, &[], slow_owned, &[]);
-
-                self.builder.switch_to_block(fast_object);
-                // At least one object and no other pointer subtypes.
-                let src_is_obj = is_owning(self.builder, src.bits);
-                let inc_src = self.builder.create_block();
-                let store_prim_over_obj = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(src_is_obj, inc_src, &[], store_prim_over_obj, &[]);
-
-                let dec_prev = self.builder.create_block();
-                self.builder.switch_to_block(store_prim_over_obj);
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
-                self.builder.ins().jump(dec_prev, &[]);
-
-                self.builder.switch_to_block(inc_src);
-                let src_ptr = self
-                    .builder
-                    .ins()
-                    .band_imm(src.bits, JsValue::JIT_POINTER_MASK as i64);
-                let rc = self.builder.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    src_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                let new_rc = self.builder.ins().iadd_imm(rc, 1);
-                let masked_rc = self
-                    .builder
-                    .ins()
-                    .band_imm(new_rc, i64::from(JsObject::JIT_REF_COUNT_MASK));
-                let overflow = self.builder.ins().icmp_imm(IntCC::Equal, masked_rc, 0);
-                let store_rc = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(overflow, slow_owned, &[], store_rc, &[]);
-
-                self.builder.switch_to_block(store_rc);
-                self.builder.ins().store(
-                    MemFlags::trusted(),
-                    new_rc,
-                    src_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
-                let prev_is_obj = is_owning(self.builder, previous);
-                self.builder
-                    .ins()
-                    .brif(prev_is_obj, dec_prev, &[], done, &[]);
-
-                self.builder.switch_to_block(dec_prev);
-                let prev_ptr = self
-                    .builder
-                    .ins()
-                    .band_imm(previous, JsValue::JIT_POINTER_MASK as i64);
-                let prev_rc = self.builder.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    prev_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                let dec_rc = self.builder.ins().iadd_imm(prev_rc, -1);
-                self.builder.ins().store(
-                    MemFlags::trusted(),
-                    dec_rc,
-                    prev_ptr,
-                    JsObject::JIT_REF_COUNT_OFFSET as i32,
-                );
-                self.builder.ins().jump(done, &[]);
-
-                self.builder.switch_to_block(slow_owned);
-                self.invoke(
-                    self.signatures.write_slot,
-                    write_slot as *const () as usize,
-                    &[slot, src.bits, src.owner],
-                );
-                self.builder.ins().jump(done, &[]);
             }
+            let fast = self.primitive_or_object(word);
+            let objects = self.create_block();
+            if src_kind == WriteSrcKind::NonOwning {
+                self.builder.set_cold_block(objects);
+            }
+            self.builder.ins().brif(fast, objects, &[], fallback, &[]);
+            self.builder.switch_to_block(objects);
         }
+
+        // At least one word is an object, and neither needs the general
+        // clone/drop path. With a primitive source the old word must be an
+        // object, so go directly to its release without testing it again.
+        let may_retain = matches!(src_kind, WriteSrcKind::Any | WriteSrcKind::Object);
+        let release = previous.filter(|_| may_retain).map(|_| self.create_block());
+        if src_kind == WriteSrcKind::Any
+            && let Some(release) = release
+        {
+            let owns = is_owning(self.builder, src.bits);
+            let retain = self.create_block();
+            let overwrite = self.create_block();
+            self.builder.ins().brif(owns, retain, &[], overwrite, &[]);
+            self.builder.switch_to_block(overwrite);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), src.bits, slot, 0);
+            self.builder.ins().jump(release, &[]);
+            self.builder.switch_to_block(retain);
+        }
+        if may_retain {
+            self.retain_object(src.bits, fallback);
+        }
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, slot, 0);
+        if let Some(old) = previous {
+            if let Some(release) = release {
+                let owns = is_owning(self.builder, old);
+                self.builder.ins().brif(owns, release, &[], done, &[]);
+                self.builder.switch_to_block(release);
+            }
+            self.release_object(old);
+        }
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(fallback);
+        self.invoke(
+            self.signatures.write_slot,
+            write_slot as *const () as usize,
+            &[slot, src.bits, src.owner],
+        );
+        self.builder.ins().jump(done, &[]);
     }
 
     #[allow(clippy::too_many_arguments)]
