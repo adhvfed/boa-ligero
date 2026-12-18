@@ -462,6 +462,43 @@ fn double_indices_and_remainders_match_the_interpreter() {
 }
 
 #[test]
+fn bare_global_calls_respect_later_lexical_shadowing() {
+    let stats = differential_with(
+        r#"
+        const step = function(x) { return x + 2; };
+        globalThis.step = previousStep;
+        [sum(), sum(), sum()].join();
+        "#,
+        "8384,8384,8384",
+        |context| {
+            let before = context
+                .eval(Source::from_bytes(
+                    r#"
+                "use strict";
+                globalThis.step = function(x) { return x + 1; };
+                function sum() {
+                    let total = 0;
+                    for (let i = 0; i < 128; ++i) total += step(i);
+                    return total;
+                }
+                const previousStep = step;
+                const warm = sum();
+                delete globalThis.step;
+                warm;
+            "#,
+                ))
+                .expect("warm the loop before deleting its callee");
+            assert_eq!(before, crate::JsValue::from(8256));
+            context
+                .eval(Source::from_bytes("const unrelated = 1;"))
+                .expect("add a different lexical name");
+            assert!(!context.realm().environment().poisoned());
+        },
+    );
+    assert!(stats.loop_iterations >= 120, "{stats:?}");
+}
+
+#[test]
 fn int32_truncation_after_inlined_calls() {
     let stats = differential(
         r#"

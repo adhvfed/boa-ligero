@@ -1933,6 +1933,80 @@ fn instance_of_edge_cases_deopt_and_preserve_spec_ordering() {
 }
 
 #[test]
+fn later_lexical_bindings_redirect_optimized_global_reads_and_writes() {
+    let stats = differential_with_setup(
+        r#"
+        let counter = 20;
+        globalThis.counter = 7;
+        const first = read();
+        write(40);
+        increment();
+        [first, read(), globalThis.counter].join();
+        "#,
+        "20,41,7",
+        |context| {
+            context
+                .eval(Source::from_bytes(
+                    r#"
+                globalThis.counter = 7;
+                function read() { return counter; }
+                function write(x) { counter = x; }
+                function increment() { counter += 1; }
+                for (let i = 0; i < 48; ++i) {
+                    write(i);
+                    increment();
+                    read();
+                }
+                delete globalThis.counter;
+            "#,
+                ))
+                .expect("warm global property accesses and delete the property");
+        },
+    );
+    assert!(
+        stats.global_loads >= 40 && stats.entries >= 100,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn global_locator_shadowed_before_native_compilation() {
+    let mut context = Context::builder().jit(false).build().expect("context");
+    context
+        .eval(Source::from_bytes(
+            r#"
+        globalThis.value = 1;
+        function read() { return value; }
+        read();
+        delete globalThis.value;
+    "#,
+        ))
+        .expect("compile a global object lookup in the interpreter");
+    context
+        .eval(Source::from_bytes("let value = 42; globalThis.value = 1;"))
+        .expect("shadow the deleted property");
+    assert!(!context.realm().environment().poisoned());
+    context.enable_jit();
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(2, true))
+        .expect("backend");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+        let sum = 0;
+        for (let i = 0; i < 128; ++i) sum += read();
+        sum;
+    "#,
+        ))
+        .expect("read the lexical binding after tiering up");
+    assert_eq!(result, JsValue::from(128 * 42));
+}
+
+#[test]
 fn global_lexical_reads_follow_growth_and_keep_old_values_alive() {
     let mut script = String::new();
     for index in 0..512 {

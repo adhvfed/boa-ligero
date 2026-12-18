@@ -1366,6 +1366,9 @@ extern "C" fn fast_binding_env_poison_flag(
 ) -> *const u8 {
     // SAFETY: `realm` is owned by `KernelDeps` and `callee` stays live across the call.
     let realm = unsafe { &*realm };
+    if realm.environment().poisoned() {
+        return &raw const ALWAYS_POISONED;
+    }
     let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
         return &raw const ALWAYS_POISONED;
     };
@@ -1425,14 +1428,14 @@ fn read_global_in_code(
     ic: u32,
     is_callee_code: bool,
 ) -> Option<JsValue> {
-    if !code.bindings[index as usize].is_global() {
+    let locator = &code.bindings[index as usize];
+    if !locator.is_global()
+        || realm.environment().poisoned()
+        || realm.is_global_lex_shadowed(locator.name())
+    {
         return None;
     }
-    if is_callee_code {
-        if realm.environment().poisoned() {
-            return None;
-        }
-    } else if !super::graph::binding_env_unpoisoned_ref(callee, realm.environment()) {
+    if !is_callee_code && !super::graph::binding_env_unpoisoned_ref(callee, realm.environment()) {
         return None;
     }
     let global = realm.global_object();

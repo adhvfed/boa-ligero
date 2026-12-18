@@ -15678,6 +15678,12 @@ fn compile_fast(
     {
         return None;
     }
+    // Baseline loop entry can compile a kernel without creating graph plans
+    // for the caller or its inlined callees.
+    function.realm.watch_jit_globals(function.code())?;
+    for code in &layout.callee_codes {
+        function.realm.watch_jit_globals(code)?;
+    }
     let mut context = tier.module.make_context();
     let mut frontend = FunctionBuilderContext::new();
     context

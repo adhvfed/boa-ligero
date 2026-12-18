@@ -701,6 +701,7 @@ impl Function {
         let ordinary = object.downcast_ref::<OrdinaryFunction>()?;
         let code = ordinary.compiled_code_gc()?;
         let plan = graph::Plan::new(&code)?;
+        ordinary.realm().watch_jit_globals(&code)?;
         let literals = plan
             .literal_indices()
             .map(|index| {

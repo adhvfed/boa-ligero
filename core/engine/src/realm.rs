@@ -129,6 +129,12 @@ struct Inner {
     #[unsafe_ignore_trace]
     has_late_global_lex: std::cell::Cell<bool>,
 
+    /// Global object names embedded in native code, including properties that
+    /// may have been deleted since compilation. Only names need to survive.
+    #[cfg(feature = "jit")]
+    #[unsafe_ignore_trace] // JsString has no GC-managed fields.
+    jit_global_names: std::cell::RefCell<rustc_hash::FxHashSet<JsString>>,
+
     /// Per-realm JIT backend state, traced by the GC so executable code pages
     /// and JIT-owned GC handles are reclaimed whenever this realm is collected.
     #[cfg(feature = "jit")]
@@ -168,6 +174,8 @@ impl Realm {
                 has_late_global_lex: std::cell::Cell::new(false),
                 #[cfg(feature = "jit")]
                 jit_backend: GcRefCell::default(),
+                #[cfg(feature = "jit")]
+                jit_global_names: std::cell::RefCell::default(),
             }),
         };
 
@@ -208,6 +216,8 @@ impl Realm {
                 has_late_global_lex: std::cell::Cell::new(false),
                 #[cfg(feature = "jit")]
                 jit_backend: GcRefCell::default(),
+                #[cfg(feature = "jit")]
+                jit_global_names: std::cell::RefCell::default(),
             }),
         };
 
@@ -335,6 +345,30 @@ impl Realm {
         self.inner.has_late_global_lex.get() && self.inner.scope.get_binding(name).is_some()
     }
 
+    /// Register the global object names a native plan may resolve. Reject
+    /// locators already redirected to later lexical declarations. Future
+    /// conflicts invalidate the environment guard emitted by the JIT.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn watch_jit_globals(&self, code: &crate::vm::CodeBlock) -> Option<()> {
+        let mut names = self.inner.jit_global_names.borrow_mut();
+        for binding in code.bindings.iter().filter(|binding| binding.is_global()) {
+            if self.is_global_lex_shadowed(binding.name()) {
+                return None;
+            }
+            names.insert(binding.name().clone());
+        }
+        Some(())
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_depends_on_global(&self, name: &JsString) -> bool {
+        self.inner.jit_global_names.borrow().contains(name)
+    }
+
     /// Returns the scope of this realm.
     #[must_use]
     pub fn scope(&self) -> &Scope {
@@ -440,6 +474,10 @@ impl Realm {
             &mut *self.inner.jit_backend.borrow_mut(),
             RealmJitState::Uninitialized,
         );
+        // A checked-out backend may still return from a host call into native code.
+        if matches!(old, RealmJitState::Active(_)) {
+            self.inner.jit_global_names.borrow_mut().clear();
+        }
         drop(old);
     }
 

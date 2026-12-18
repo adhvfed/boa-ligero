@@ -1654,24 +1654,32 @@ impl Context {
             let realm = self.realm().clone();
             realm.set_has_late_global_lex();
 
+            let invalidate = |context: &Self| {
+                realm.environment().poison();
+                for frame in &context.vm.frames {
+                    if *frame.realm == realm {
+                        frame.environments.poison_all();
+                    }
+                }
+            };
+            // Invalidate before HasProperty can re-enter JS. A deleted property
+            // can be restored with the same shape and value after shadowing.
+            #[cfg(feature = "jit")]
+            if codeblock.global_lexs.iter().any(|index| {
+                realm.jit_depends_on_global(&codeblock.constant_string(*index as usize))
+            }) {
+                invalidate(self);
+            }
+
             let global = realm.global_object();
-            let mut shadows_global_property = false;
             for global_lex in &codeblock.global_lexs {
                 // Ask the objects themselves: an exotic object on the global's
                 // prototype chain, such as a browser's named properties object,
                 // is no reason to poison the realm for a name it lacks.
                 let name = codeblock.constant_string(*global_lex as usize);
                 if global.has_property(PropertyKey::from(name), self)? {
-                    shadows_global_property = true;
+                    invalidate(self);
                     break;
-                }
-            }
-            if shadows_global_property {
-                realm.environment().poison();
-                for frame in &self.vm.frames {
-                    if *frame.realm == realm {
-                        frame.environments.poison_all();
-                    }
                 }
             }
         }
