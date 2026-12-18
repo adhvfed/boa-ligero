@@ -1257,6 +1257,49 @@ fn get_relative_end() {
 }
 
 #[test]
+fn array_length_truncation_stops_at_the_highest_fixed_index() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const a = [0, 1, 2, 3, 4, 5];
+            Object.defineProperty(a, 1, { configurable: false });
+            Object.defineProperty(a, 3, { configurable: false });
+            Object.defineProperty(a, 6, {
+                configurable: true, get() { throw Error("unexpected read"); }
+            });
+            a[4294967294] = 7;
+            a[4294967295] = 8;
+            const changed = Reflect.defineProperty(a, "length", { value: 0, writable: false });
+        "#,
+        ),
+        TestAction::assert("!changed && a.length === 4 && a[2] === 2 && a[3] === 3"),
+        TestAction::assert("!(4 in a) && !(5 in a) && !(6 in a) && !(4294967294 in a)"),
+        TestAction::assert("a[4294967295] === 8 && !Reflect.set(a, 'length', 5)"),
+    ]);
+}
+
+#[test]
+fn array_length_truncation_preserves_holes_and_named_properties() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const item = {};
+            const a = [item, , "tail", item];
+            a.label = 42;
+            a.length = 2;
+            a.length = 4;
+            const b = [0.5, 1.25, 2.75];
+            Object.defineProperty(b, "length", { value: 1, writable: false });
+        "#,
+        ),
+        TestAction::assert("a.length === 4 && a.label === 42 && a[0] === item"),
+        TestAction::assert("!(1 in a) && !(2 in a) && !(3 in a)"),
+        TestAction::assert("b.length === 1 && b[0] === 0.5 && !(1 in b)"),
+        TestAction::assert("!Reflect.set(b, 'length', 2)"),
+    ]);
+}
+
+#[test]
 fn array_length_is_not_enumerable() {
     run_test_actions([TestAction::assert(
         "!Object.getOwnPropertyDescriptor([], 'length').enumerable",

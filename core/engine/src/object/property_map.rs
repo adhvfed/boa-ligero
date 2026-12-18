@@ -137,6 +137,18 @@ pub(crate) enum IndexedPropertiesMut<'a> {
     SparseProperty(&'a mut FxHashMap<u32, PropertyDescriptor>),
 }
 
+impl IndexedPropertiesMut<'_> {
+    fn truncate_dense(self, len: usize) {
+        match self {
+            Self::DenseI32(vec) => vec.truncate(len),
+            Self::DenseF64(mut vec) => vec.truncate(len),
+            Self::DenseElement(mut vec) => vec.truncate(len),
+            Self::DenseReadOnlyElement(mut vec) => vec.truncate(len),
+            _ => unreachable!("dense storage"),
+        }
+    }
+}
+
 /// Compact 8-byte pointer-tagged representation of all indexed properties of an object.
 ///
 /// Low 3 bits store the variant tag (`0..=6`); all backing allocations are at least 8-byte aligned:
@@ -1256,12 +1268,50 @@ impl IndexedProperties {
         }
     }
 
-    fn truncate_dense(&mut self, len: usize) {
+    /// Delete indices at or above `len` in descending order. Only sparse
+    /// descriptors can stop deletion. On failure, keep the highest blocking
+    /// index and everything below it, and return that index.
+    pub(crate) fn truncate(&mut self, len: u32) -> Result<(), u32> {
         match self.as_mut() {
-            IndexedPropertiesMut::DenseI32(vec) => vec.truncate(len),
-            IndexedPropertiesMut::DenseF64(mut vec) => vec.truncate(len),
-            IndexedPropertiesMut::DenseElement(mut vec) => vec.truncate(len),
-            _ => unreachable!("writable dense storage"),
+            IndexedPropertiesMut::HoleyElement(elements) => {
+                elements.truncate(len as usize);
+            }
+            IndexedPropertiesMut::SparseElement(map) => {
+                map.retain(|&index, _| index < len);
+                return Ok(());
+            }
+            IndexedPropertiesMut::SparseProperty(map) => {
+                let blocked = map
+                    .iter()
+                    .filter_map(|(&index, desc)| {
+                        (index >= len && !desc.expect_configurable()).then_some(index)
+                    })
+                    .max();
+                if let Some(index) = blocked {
+                    map.retain(|&key, _| key <= index);
+                    return Err(index);
+                }
+                map.retain(|&index, _| index < len);
+                return Ok(());
+            }
+            dense => {
+                dense.truncate_dense(len as usize);
+                return Ok(());
+            }
+        }
+        self.normalize_holey();
+        Ok(())
+    }
+
+    /// Keep the most compact representation after removing holey elements.
+    fn normalize_holey(&mut self) {
+        let IndexedPropertiesMut::HoleyElement(elements) = self.as_mut() else {
+            unreachable!("holey storage");
+        };
+        if elements.is_full() {
+            *self = elements.take_dense();
+        } else if !elements.is_dense_enough() {
+            *self = Self::sparse_element(self.take_values());
         }
     }
 
@@ -1353,7 +1403,7 @@ impl IndexedProperties {
     /// Removes a property descriptor with the specified key.
     fn remove(&mut self, key: u32) -> bool {
         let mut create_hole = false;
-        let mut holey_to_sparse = None;
+        let mut holey_removed = None;
         let mut replacement = None;
         match self.as_mut() {
             // Fast Paths: contiguous storage.
@@ -1385,14 +1435,7 @@ impl IndexedProperties {
                 return false;
             }
             IndexedPropertiesMut::HoleyElement(elements) => {
-                let removed = elements.remove(key);
-                if elements.is_full() {
-                    replacement = Some((elements.take_dense(), removed));
-                } else if !elements.is_dense_enough() {
-                    holey_to_sparse = Some(removed);
-                } else {
-                    return removed;
-                }
+                holey_removed = Some(elements.remove(key));
             }
             // Slow Paths: non-contiguous storage.
             IndexedPropertiesMut::SparseElement(map) => return map.remove(&key).is_some(),
@@ -1415,9 +1458,8 @@ impl IndexedProperties {
         } else if let Some((next, removed)) = replacement {
             *self = next;
             removed
-        } else if let Some(removed) = holey_to_sparse {
-            let values = self.take_values();
-            *self = Self::sparse_element(values);
+        } else if let Some(removed) = holey_removed {
+            self.normalize_holey();
             removed
         } else {
             unreachable!()
@@ -2663,6 +2705,54 @@ mod tests {
         assert_eq!(keys.len(), properties.values().len());
         assert!(keys.iter().all(|key| properties.contains_key(*key)));
         keys
+    }
+
+    #[test]
+    fn truncate_holey_elements_preserves_the_prefix_across_bitmap_words() {
+        let indices = (0..260).filter(|i| !matches!(i, 3 | 60..=127 | 130 | 195..=198));
+        for len in [
+            0, 1, 3, 4, 60, 63, 64, 65, 127, 128, 129, 130, 192, 259, 260, 300,
+        ] {
+            let mut properties = IndexedProperties::default();
+            for index in indices.clone() {
+                properties.insert(index, writable(index));
+            }
+            properties.truncate(len).unwrap();
+            let expected: Vec<_> = indices.clone().take_while(|&i| i < len).collect();
+            assert_eq!(keys(&properties), expected, "truncate to {len}");
+            if len <= 4 {
+                assert!(matches!(
+                    properties.as_ref(),
+                    IndexedPropertiesRef::DenseI32(_)
+                ));
+            }
+            for index in 0..260 {
+                let replaced = properties.insert(index, writable(index));
+                assert_eq!(replaced, expected.contains(&index));
+            }
+            assert!(matches!(
+                properties.as_ref(),
+                IndexedPropertiesRef::DenseI32(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn truncate_preserves_readonly_and_sparse_values() {
+        let mut properties = IndexedProperties::default();
+        for index in 0..8 {
+            properties.insert(index, readonly(index as i32));
+        }
+        properties.truncate(2).unwrap();
+        assert_eq!(keys(&properties), [0, 1]);
+        assert_eq!(properties.get(1).unwrap().writable(), Some(false));
+
+        let mut sparse = IndexedProperties::default();
+        for index in [1, 100_000, u32::MAX - 1] {
+            sparse.insert(index, writable(index));
+        }
+        sparse.truncate(100_000).unwrap();
+        assert_eq!(keys(&sparse), [1]);
     }
 
     #[test]

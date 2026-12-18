@@ -120,7 +120,28 @@ impl HoleyElements {
         self.present[index / WORD_BITS] &= !(1 << (index % WORD_BITS));
         self.elements.replace_dense(key, &JsValue::new(0));
         self.holes += 1;
+        self.trim_trailing_holes();
+        true
+    }
 
+    /// Clear the removed bits in bulk, counting only the discarded words.
+    pub(super) fn truncate(&mut self, len: usize) {
+        if len >= self.len() {
+            return;
+        }
+        for word in self.present.drain(len.div_ceil(WORD_BITS)..) {
+            self.holes += word.count_ones() as usize;
+        }
+        let kept = len % WORD_BITS;
+        if kept != 0 {
+            let last = self.present.last_mut().expect("partial word");
+            self.holes += (*last >> kept).count_ones() as usize;
+            *last &= (1 << kept) - 1;
+        }
+        self.trim_trailing_holes();
+    }
+
+    fn trim_trailing_holes(&mut self) {
         let len = self
             .present
             .iter()
@@ -129,9 +150,8 @@ impl HoleyElements {
                 (word + 1) * WORD_BITS - self.present[word].leading_zeros() as usize
             });
         self.holes -= self.len() - len;
-        self.elements.truncate_dense(len);
+        self.elements.as_mut().truncate_dense(len);
         self.present.truncate(len.div_ceil(WORD_BITS));
-        true
     }
 
     pub(super) fn entries(&self) -> HoleyIter<'_> {

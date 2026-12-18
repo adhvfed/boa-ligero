@@ -3962,41 +3962,33 @@ fn array_set_length(
 
     // 17. For each own property key P of A that is an array index, whose numeric value is
     // greater than or equal to newLen, in descending numeric index order, do
-    let ordered_keys = {
-        let mut keys: Vec<_> = obj
-            .borrow()
-            .properties
-            .index_property_keys()
-            .filter(|idx| new_len <= *idx && *idx < u32::MAX)
-            .collect();
-        keys.sort_unstable_by(|x, y| y.cmp(x));
-        keys
-    };
+    // Arrays use ordinary deletion. No JS can run between removals, so
+    // storage can discard the suffix up to the first non-configurable index.
+    let deleted = obj
+        .borrow_mut()
+        .properties
+        .indexed_properties
+        .truncate(new_len);
+    if let Err(index) = deleted {
+        // i. Set newLenDesc.[[Value]] to ! ToUint32(P) + 1𝔽.
+        new_len_desc = new_len_desc.value(index + 1);
 
-    for index in ordered_keys {
-        // a. Let deleteSucceeded be ! A.[[Delete]](P).
-        // b. If deleteSucceeded is false, then
-        if !obj.__delete__(&index.into(), context)? {
-            // i. Set newLenDesc.[[Value]] to ! ToUint32(P) + 1𝔽.
-            new_len_desc = new_len_desc.value(index + 1);
-
-            // ii. If newWritable is false, set newLenDesc.[[Writable]] to false.
-            if !new_writable {
-                new_len_desc = new_len_desc.writable(false);
-            }
-
-            // iii. Perform ! OrdinaryDefineOwnProperty(A, "length", newLenDesc).
-            ordinary_define_own_property(
-                obj,
-                &StaticJsStrings::LENGTH.into(),
-                new_len_desc.build(),
-                context,
-            )
-            .js_expect("this OrdinaryDefineOwnProperty call must not fail")?;
-
-            // iv. Return false.
-            return Ok(false);
+        // ii. If newWritable is false, set newLenDesc.[[Writable]] to false.
+        if !new_writable {
+            new_len_desc = new_len_desc.writable(false);
         }
+
+        // iii. Perform ! OrdinaryDefineOwnProperty(A, "length", newLenDesc).
+        ordinary_define_own_property(
+            obj,
+            &StaticJsStrings::LENGTH.into(),
+            new_len_desc.build(),
+            context,
+        )
+        .js_expect("this OrdinaryDefineOwnProperty call must not fail")?;
+
+        // iv. Return false.
+        return Ok(false);
     }
 
     // 18. If newWritable is false, then
