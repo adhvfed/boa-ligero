@@ -3801,8 +3801,18 @@ impl JitBackend {
     ) -> Option<u64> {
         let charge_execution_checkpoints = context.requires_exact_instruction_budget();
         let charge_loop_iterations = context.runtime_limits().loop_iteration_limit() != u64::MAX;
-        let boxed =
-            osr || code.jit_admission(self.id) == crate::vm::JitAdmissionState::AllowedBoxed;
+        // Only the boxed baseline checks for an inlinable kernel at loop
+        // headers. Use that same entry for a call loop that gets hot at PC
+        // zero, so it need not dispatch every call until the next invocation.
+        let admission = code.jit_admission(self.id);
+        let boxed = osr || admission == crate::vm::JitAdmissionState::AllowedBoxed;
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let boxed = boxed
+            || (admission == crate::vm::JitAdmissionState::AllowedCallLoop
+                && self.optimizing.is_some()
+                && !charge_execution_checkpoints
+                && !charge_loop_iterations
+                && !self.observes_interpreted_sites());
         let mut cached = self.get_or_compile_entry(
             code,
             charge_execution_checkpoints,

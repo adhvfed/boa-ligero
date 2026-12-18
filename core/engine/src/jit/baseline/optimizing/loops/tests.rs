@@ -539,6 +539,32 @@ fn bare_parameter_calls_guard_closures_with_the_same_code() {
 }
 
 #[test]
+fn first_function_entry_can_inline_a_parameter_call_loop() {
+    let stats = differential_with(
+        r#"
+        function step(i) { return 3 * i + 7; }
+        function sum(add) {
+            let total = 0;
+            for (let i = 0; i < 256; ++i) total = (total + add(i)) | 0;
+            return total;
+        }
+        String(sum(step));
+        "#,
+        "99712",
+        |context| {
+            if context.jit_enabled() {
+                context.set_jit_thresholds(JitThresholds {
+                    function_entries: 1,
+                    loop_backedges: 1,
+                });
+            }
+        },
+    );
+    assert_eq!(stats.loop_entries, 1, "{stats:?}");
+    assert!(stats.loop_iterations >= 250, "{stats:?}");
+}
+
+#[test]
 fn lexical_call_kernels_recheck_mutable_bindings() {
     let stats = differential_with(
         r#"
