@@ -40,6 +40,55 @@ mod miri {
     }
 
     #[test]
+    fn prefetched_edges_survive_partial_batches_wraparound_and_duplicates() {
+        struct Children(Vec<Gc<u32>>);
+
+        impl crate::Finalize for Children {}
+
+        // SAFETY: Trace every child once for each edge, using the same
+        // non-root and finalizer traversal as the underlying vector.
+        unsafe impl crate::Trace for Children {
+            unsafe fn trace(&self, tracer: &mut crate::Tracer) {
+                tracer.reserve(self.0.len());
+                let mut cursor = tracer.unchecked_cursor();
+                for child in &self.0 {
+                    // SAFETY: Reserved one entry for every child above.
+                    unsafe { cursor.enqueue_prefetched_unchecked(child) };
+                }
+                cursor.finish();
+            }
+
+            unsafe fn trace_non_roots(&self) {
+                // SAFETY: Forwarding the collector's traversal to all fields.
+                unsafe { crate::Trace::trace_non_roots(&self.0) };
+            }
+
+            fn run_finalizer(&self) {
+                crate::Trace::run_finalizer(&self.0);
+            }
+        }
+
+        run_test(|| {
+            for count in [1, 15, 16, 17, 65] {
+                let children: Vec<_> = (0..count).map(Gc::new).collect();
+                let weak: Vec<_> = children.iter().map(WeakGc::new).collect();
+                let parent = Gc::new(Children(children));
+                force_collect();
+                assert!(weak.iter().all(WeakGc::is_upgradable));
+
+                let shared = Gc::new(Children(vec![parent.0[0].clone(); 65]));
+                drop(parent);
+                force_collect();
+                assert!(weak[0].is_upgradable());
+                assert!(weak[1..].iter().all(|child| !child.is_upgradable()));
+                drop(shared);
+                force_collect();
+                assert!(!weak[0].is_upgradable());
+            }
+        });
+    }
+
+    #[test]
     fn minor_collection_keeps_young_values_referenced_by_old_objects() {
         use crate::{BOA_GC, Collector};
 

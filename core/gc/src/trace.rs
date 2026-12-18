@@ -18,6 +18,8 @@ use std::{
 
 use crate::GcErasedPointer;
 
+const PREFETCH_DISTANCE: usize = 16;
+
 /// A stack used to trace [`crate::Gc<T>`] non-recursively.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
@@ -28,6 +30,12 @@ pub struct Tracer {
     mark_bit: u32,
     base: *mut GcErasedPointer,
     marked_count: usize,
+    // Delay cold header checks until other edges have been visited. Entries
+    // fill from index zero, then overwrite the oldest in circular order.
+    // Each displaced pointer goes through the ordinary mark-once check.
+    pending: [Option<GcErasedPointer>; PREFETCH_DISTANCE],
+    next_pending: usize,
+    prefetch: bool,
 }
 
 /// Register-resident write cursor into [`Tracer`]'s mark stack.
@@ -44,6 +52,28 @@ pub struct MarkCursor<'a> {
 }
 
 impl MarkCursor<'_> {
+    /// Schedules a strong edge for marking, prefetching the target before checking its header.
+    ///
+    /// # Safety
+    ///
+    /// The cursor must have capacity for one entry.
+    #[inline]
+    pub unsafe fn enqueue_prefetched_unchecked<T: Trace + ?Sized>(&mut self, gc: &crate::Gc<T>) {
+        let node = gc.as_erased_pointer();
+        if !self.tracer.prefetch {
+            // SAFETY: Forwarded to the caller.
+            unsafe { self.enqueue_erased_ptr_unchecked(node) };
+            return;
+        }
+        crate::prefetch_write(node.as_ptr());
+        let slot = self.tracer.next_pending;
+        self.tracer.next_pending = (slot + 1) % self.tracer.pending.len();
+        if let Some(ready) = self.tracer.pending[slot].replace(node) {
+            // SAFETY: Each replacement pushes at most one entry.
+            unsafe { self.enqueue_erased_ptr_unchecked(ready) };
+        }
+    }
+
     /// Marks `gc`'s box if unmarked and pushes it onto the mark stack without a capacity check.
     ///
     /// # Safety
@@ -107,10 +137,10 @@ impl Drop for Tracer {
 impl Tracer {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::from_vec(Vec::new(), crate::internals::MARK_A)
+        Self::from_vec(Vec::new(), crate::internals::MARK_A, true)
     }
 
-    pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>, mark_bit: u32) -> Self {
+    pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>, mark_bit: u32, prefetch: bool) -> Self {
         stack.clear();
         let mut stack = std::mem::ManuallyDrop::new(stack);
         let base = stack.as_mut_ptr();
@@ -123,6 +153,9 @@ impl Tracer {
             mark_bit,
             base,
             marked_count: 0,
+            pending: [None; PREFETCH_DISTANCE],
+            next_pending: 0,
+            prefetch,
         }
     }
 
@@ -166,7 +199,7 @@ impl Tracer {
     }
 
     pub(crate) fn take_stack(&mut self) -> Vec<GcErasedPointer> {
-        debug_assert_eq!(self.cur, self.base);
+        debug_assert!(self.is_empty());
         self.take_raw_vec()
     }
 
@@ -300,6 +333,29 @@ impl Tracer {
     ///
     /// All pointers inside the stack must point to valid memory.
     pub(crate) unsafe fn trace_until_empty(&mut self) {
+        loop {
+            // SAFETY: Every marked entry was enqueued from a live strong edge.
+            unsafe { self.trace_stack() };
+            if self.pending[0].is_none() {
+                return;
+            }
+            // Partial batches always occupy a contiguous prefix. Once full,
+            // the ring stays full until this drain. No trace callbacks run
+            // while draining, and enqueue checks capacity for every entry.
+            self.next_pending = 0;
+            for slot in 0..self.pending.len() {
+                let Some(node) = self.pending[slot].take() else {
+                    break;
+                };
+                self.enqueue(node);
+            }
+        }
+    }
+
+    /// Traces already marked nodes. Callers must finish processing pending
+    /// edges before using the marked count or handing off the stack.
+    #[inline]
+    unsafe fn trace_stack(&mut self) {
         let mut count = 0usize;
         let mut cur = self.cur;
         let mut base = self.base;
@@ -335,7 +391,7 @@ impl Tracer {
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.cur == self.base
+        self.cur == self.base && self.pending[0].is_none()
     }
 }
 

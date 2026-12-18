@@ -973,7 +973,7 @@ impl JsObject {
         JsObject { inner }.upcast()
     }
 
-    /// Marks this object's GC box without checking mark-stack capacity.
+    /// Schedules this object's GC box for tracing without checking mark-stack capacity.
     ///
     /// # Safety
     ///
@@ -982,7 +982,7 @@ impl JsObject {
     #[inline(always)]
     pub(crate) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
         // SAFETY: Forwarded to caller's contract.
-        unsafe { cursor.enqueue_gc_unchecked(&self.inner) };
+        unsafe { cursor.enqueue_prefetched_unchecked(&self.inner) };
     }
 
     /// Creates a new object with the provided prototype and object data.

@@ -1656,7 +1656,9 @@ impl Collector {
         }
 
         let mark_bit = gc.mark_bit;
-        let mut tracer = Tracer::from_vec(mem::take(&mut gc.mark_stack), mark_bit);
+        // Minor collections skip old boxes and mostly visit recently
+        // allocated objects. Delay header loads only on full traversals.
+        let mut tracer = Tracer::from_vec(mem::take(&mut gc.mark_stack), mark_bit, !young_only);
         let mut unmarked_old = mem::take(&mut gc.dead_scratch);
         let mut resurrecting_dead = mem::take(&mut gc.resurrecting_dead);
         let mut pending_ephemerons = mem::take(&mut gc.pending_ephemerons);
