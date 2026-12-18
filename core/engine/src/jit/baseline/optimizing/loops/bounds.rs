@@ -85,15 +85,32 @@ pub(super) struct CopyLoop {
     pub(super) stride: i64,
 }
 
-/// A contiguous reduction whose accumulator is explicitly truncated on
-/// each iteration. The normal scalar body still executes the last iteration.
-pub(super) struct WrappingSum {
+/// A contiguous integer reduction. An explicit int32 conversion allows
+/// modular arithmetic. Ordinary addition must preserve every Number sum.
+pub(super) struct IntegerSum {
     pub(super) array: usize,
     pub(super) index: u8,
     pub(super) accumulator: u8,
+    pub(super) mode: SumMode,
 }
 
-impl WrappingSum {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SumMode {
+    Wrapping,
+    ExactInt,
+    ExactDouble,
+}
+
+impl SumMode {
+    pub(super) fn accumulator_kind(self) -> Kind {
+        match self {
+            Self::Wrapping | Self::ExactInt => Kind::Int,
+            Self::ExactDouble => Kind::Double,
+        }
+    }
+}
+
+impl IntegerSum {
     /// Check the data flow in execution order, including a rotated latch.
     /// Bounds analysis has already proved a single path with one exit.
     fn detect(
@@ -111,6 +128,13 @@ impl WrappingSum {
             return None;
         }
         let mut load = ops.next()?;
+        // A compound assignment snapshots its left operand before the load.
+        let snapshot = if let Step::Move(dst, src) = load.step {
+            load = ops.next()?;
+            Some((dst, src))
+        } else {
+            None
+        };
         let mut temps = 0;
         let hoisted = if let Step::Hoisted(dst, _) = load.step {
             temps |= super::bit(dst);
@@ -134,50 +158,50 @@ impl WrappingSum {
         let Step::Binary(sum, lhs, rhs, Binary::Add) = add.step else {
             return None;
         };
-        let accumulator = if rhs == element {
+        let operand = if rhs == element {
             lhs
         } else if lhs == element {
             rhs
         } else {
             return None;
         };
-        if add.written != Some((sum, Kind::Int)) {
-            return None;
-        }
-        temps |= super::bit(sum);
-        let truncated = Self::truncation(&mut ops, sum, &mut temps)?;
-        if truncated != accumulator {
-            temps |= super::bit(truncated);
-            if !matches!(ops.next()?.step, Step::Move(dst, src) if dst == accumulator && src == truncated)
-            {
+        let accumulator = if let Some((saved, src)) = snapshot {
+            if operand != saved || temps & super::bit(saved) != 0 {
                 return None;
             }
-        }
+            temps |= super::bit(saved);
+            src
+        } else {
+            operand
+        };
+        temps |= super::bit(sum);
+        let mode = if Self::assignment(&mut ops, sum, accumulator, &mut temps)? {
+            SumMode::Wrapping
+        } else {
+            match add.written?.1 {
+                Kind::Int => SumMode::ExactInt,
+                Kind::Double => SumMode::ExactDouble,
+                _ => return None,
+            }
+        };
         if !matches!(ops.next()?.step, Step::Update(dst, src, 1) if dst == index && src == index)
             || ops.next().is_some()
         {
             return None;
         }
         // No scratch write may change a loop input. The only carried values
-        // are the index and the signed accumulator, both present on entry.
+        // are the index and the numeric accumulator, both present on entry.
         let mut inputs = super::bit(index) | super::bit(limit) | super::bit(accumulator);
         if hoisted.is_none() {
             inputs |= super::bit(object);
         }
+        let held = header.state[usize::from(accumulator)]?;
         if temps & inputs != 0
             || index == accumulator
             || accumulator == limit
             || index == limit
-            || [index, accumulator].iter().any(|&reg| {
-                !matches!(
-                    header.state[usize::from(reg)],
-                    Some(Held {
-                        kind: Kind::Int,
-                        partial: false,
-                        ..
-                    })
-                )
-            })
+            || held.partial
+            || held.kind != mode.accumulator_kind()
         {
             return None;
         }
@@ -185,15 +209,19 @@ impl WrappingSum {
             array,
             index,
             accumulator,
+            mode,
         })
     }
 
-    fn truncation(
+    /// Return whether the assigned sum was truncated on each trip.
+    fn assignment(
         ops: &mut impl Iterator<Item = Operation>,
         sum: u8,
+        accumulator: u8,
         temps: &mut u64,
-    ) -> Option<u8> {
-        Some(match ops.next()?.step {
+    ) -> Option<bool> {
+        let truncated = match ops.next()?.step {
+            Step::Move(dst, src) if dst == accumulator && src == sum => return Some(false),
             Step::Int32(dst, src) if src == sum => dst,
             Step::Constant(zero, Kind::Int, 0) if zero != sum => {
                 *temps |= super::bit(zero);
@@ -206,7 +234,15 @@ impl WrappingSum {
                 dst
             }
             _ => return None,
-        })
+        };
+        if truncated != accumulator {
+            *temps |= super::bit(truncated);
+            if !matches!(ops.next()?.step, Step::Move(dst, src) if dst == accumulator && src == truncated)
+            {
+                return None;
+            }
+        }
+        Some(true)
     }
 }
 
@@ -250,7 +286,7 @@ pub(super) struct Bounds {
     pub(super) proven: Vec<bool>,
     pub(super) fill: Option<Fill>,
     pub(super) copy: Option<CopyLoop>,
-    pub(super) wrapping_sum: Option<WrappingSum>,
+    pub(super) integer_sum: Option<IntegerSum>,
     pub(super) wide_mac: Option<WideMac>,
     pub(super) iv: Option<GuardedIv>,
     /// Encoded exit target index reached when the loop exits.
@@ -1323,10 +1359,10 @@ impl Bounds {
                 ivs,
             })
         });
-        let wrapping_sum = (code == 0 && access_count == 1 && iv.is_some())
-            .then(|| WrappingSum::detect(layout, operations))
+        let integer_sum = (code == 0 && access_count == 1 && iv.is_some())
+            .then(|| IntegerSum::detect(layout, operations))
             .flatten();
-        (access_count >= 2 || fill.is_some() || copy.is_some() || wrapping_sum.is_some()).then_some(
+        (access_count >= 2 || fill.is_some() || copy.is_some() || integer_sum.is_some()).then_some(
             Self {
                 upper,
                 lower,
@@ -1335,7 +1371,7 @@ impl Bounds {
                 proven,
                 fill,
                 copy,
-                wrapping_sum,
+                integer_sum,
                 wide_mac,
                 iv,
                 exit_target,

@@ -4912,16 +4912,53 @@ impl View {
     }
 }
 
+type SumRange = unsafe extern "C" fn(*const i32, usize, i32) -> i64;
+
+/// Select the vector width when compiling a kernel, outside the hot path.
+fn sum_range_helper<const WRAPPING: bool>() -> SumRange {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe extern "C" fn avx2<const WRAPPING: bool>(
+            start: *const i32,
+            count: usize,
+            initial: i32,
+        ) -> i64 {
+            // SAFETY: Same range contract as the portable entry point.
+            unsafe { sum_i32_range::<WRAPPING>(start, count, initial) }
+        }
+        return avx2::<WRAPPING>;
+    }
+    sum_i32_range::<WRAPPING>
+}
+
 /// # Safety
 /// The entry guards prove that the view is contiguous, aligned, and backed
 /// by dense i32 or unshared `Int32Array` storage. The bounds guard covers
 /// the entire span. The caller keeps the owner live and cannot reenter JS.
-unsafe extern "C" fn sum_i32_range(start: *const i32, count: usize, initial: i32) -> i32 {
+#[allow(
+    clippy::inline_always,
+    reason = "vectorize the reduction using the selected CPU features"
+)]
+#[inline(always)]
+unsafe extern "C" fn sum_i32_range<const WRAPPING: bool>(
+    start: *const i32,
+    count: usize,
+    initial: i32,
+) -> i64 {
     #[cfg(all(test, not(feature = "trace")))]
     tests::SUMMED_LANES.set(tests::SUMMED_LANES.get() + count);
     // SAFETY: The caller proves the nonempty prefix is inside the live view.
     let values = unsafe { std::slice::from_raw_parts(start, count) };
-    crate::object::wrapping_sum_i32(values, initial)
+    if WRAPPING {
+        i64::from(crate::object::wrapping_sum_i32(values, initial))
+    } else {
+        let mut total = i64::from(initial);
+        for &value in values {
+            total += i64::from(value);
+        }
+        total
+    }
 }
 
 /// Returns the element kind the prologue must compare before using the view, or -1 on a miss.

@@ -41,7 +41,7 @@ use super::{
     Step, Target, Tier, TypedArrayKind, View,
     analysis::{CalleeCall, Held, InlinedCall, Layout, OperandState, State, write as write_state},
     append_fast_dense, bit,
-    bounds::{Affine, Base, Bounds, CopyLoop, Fill, GuardedIv, WideMac},
+    bounds::{Affine, Base, Bounds, CopyLoop, Fill, GuardedIv, IntegerSum, SumMode, WideMac},
     copy_fast_dense, fast_binding_env_poison_flag, fill_fast_dense, fill_fast_dense_view,
     finish_fast_deopt_callee, finish_fast_deopt_outer, finish_fast_failure, read_fast_array_length,
     read_fast_binding, read_fast_global_fallback, read_fast_holey_i32, read_fast_string,
@@ -14408,21 +14408,35 @@ impl<'a> Emitter<'a, '_> {
 
     /// Reduce a guarded prefix. Leave at least one scalar iteration to
     /// materialize all bytecode temporaries and take the ordinary exit.
-    fn emit_wrapping_sum(
-        &mut self,
-        sum: &super::bounds::WrappingSum,
-        trips: Value,
-        checked: Block,
-    ) {
+    fn emit_integer_sum(&mut self, sum: &IntegerSum, trips: Value, checked: Block) {
         let short = self
             .builder
             .ins()
             .icmp_imm(IntCC::UnsignedLessThan, trips, 16);
         self.guard_fast(short, checked);
+        if sum.mode != SumMode::Wrapping {
+            // One signed seed plus trips - 1 signed lanes. Every partial
+            // sum has magnitude <= 2^53, so JS never rounds an addition.
+            let too_many = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThan, trips, 1 << 22);
+            self.guard_fast(too_many, checked);
+        }
         let count = self.builder.ins().iadd_imm(trips, -1);
-        let initial = self
-            .get(usize::from(sum.accumulator), Kind::Int)
-            .expect("integer accumulator");
+        let kind = sum.mode.accumulator_kind();
+        let mut initial = self
+            .get(usize::from(sum.accumulator), kind)
+            .expect("numeric accumulator");
+        if kind == Kind::Double {
+            // A widened loop may start with a fractional or large seed.
+            // Require the same bound used in the integer proof above.
+            let seed = self.builder.ins().fcvt_to_sint_sat(types::I32, initial);
+            let exact = self.builder.ins().fcvt_from_sint(types::F64, seed);
+            let inexact = self.builder.ins().fcmp(FloatCC::NotEqual, initial, exact);
+            self.guard_fast(inexact, checked);
+            initial = seed;
+        }
         let index = self
             .get(usize::from(sum.index), Kind::Int)
             .expect("integer induction variable");
@@ -14433,18 +14447,36 @@ impl<'a> Emitter<'a, '_> {
         let mut sig = cranelift_codegen::ir::Signature::new(self.builder.func.signature.call_conv);
         sig.params
             .extend([types::I64, types::I64, types::I32].map(AbiParam::new));
-        sig.returns.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I64));
         let sig = self.builder.import_signature(sig);
-        let helper = self.builder.ins().iconst(
-            types::I64,
-            super::sum_i32_range as *const () as usize as i64,
-        );
+        let helper = if sum.mode == SumMode::Wrapping {
+            super::sum_range_helper::<true>()
+        } else {
+            super::sum_range_helper::<false>()
+        };
+        let helper = self
+            .builder
+            .ins()
+            .iconst(types::I64, helper as *const () as usize as i64);
         let call = self
             .builder
             .ins()
             .call_indirect(sig, helper, &[start, count, initial]);
-        let result = self.builder.inst_results(call)[0];
-        self.set(usize::from(sum.accumulator), Kind::Int, Some(result));
+        let total = self.builder.inst_results(call)[0];
+        let result = match sum.mode {
+            SumMode::ExactDouble => self.builder.ins().fcvt_from_sint(types::F64, total),
+            SumMode::Wrapping => self.builder.ins().ireduce(types::I32, total),
+            SumMode::ExactInt => {
+                let result = self.builder.ins().ireduce(types::I32, total);
+                // The scalar tail expects a signed accumulator. Restart with
+                // the untouched inputs if the prefix needs a wider value.
+                let extended = self.builder.ins().sextend(types::I64, result);
+                let overflow = self.builder.ins().icmp(IntCC::NotEqual, total, extended);
+                self.guard_fast(overflow, checked);
+                result
+            }
+        };
+        self.set(usize::from(sum.accumulator), kind, Some(result));
         let processed = self.builder.ins().ireduce(types::I32, count);
         let next = self.builder.ins().iadd(index, processed);
         self.set(usize::from(sum.index), Kind::Int, Some(next));
@@ -14612,8 +14644,8 @@ impl<'a> Emitter<'a, '_> {
             }
             let checked = self.builder.create_block();
             let trips = self.guard_loop_bounds(&bounds, Some(checked), checked, None, false);
-            if let Some(sum) = &bounds.wrapping_sum {
-                self.emit_wrapping_sum(sum, trips, checked);
+            if let Some(sum) = &bounds.integer_sum {
+                self.emit_integer_sum(sum, trips, checked);
                 self.blocks[entry] = Some(checked);
                 self.body(header..count);
                 return;

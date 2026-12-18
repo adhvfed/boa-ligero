@@ -31,9 +31,17 @@ pub use holey::{HoleyElements, HoleyIter};
 
 /// Sum native integer lanes with JavaScript's per-addition int32 truncation.
 #[cfg(any(feature = "jit", test))]
-#[inline]
+#[allow(
+    clippy::inline_always,
+    reason = "vectorize the reduction using the selected CPU features"
+)]
+#[inline(always)]
 pub(crate) fn wrapping_sum_i32(values: &[i32], initial: i32) -> i32 {
-    values.iter().copied().fold(initial, i32::wrapping_add)
+    let mut sum = initial;
+    for &value in values {
+        sum = sum.wrapping_add(value);
+    }
+    sum
 }
 
 /// This represents all the indexed properties.

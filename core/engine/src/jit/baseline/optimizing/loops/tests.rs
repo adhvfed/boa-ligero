@@ -2488,16 +2488,11 @@ fn wrapping_sum_rechecks_ranges_and_storage() {
 }
 
 #[test]
-fn wrapping_sum_requires_per_iteration_truncation_and_no_other_effects() {
+fn integer_sum_rejects_other_masks_and_mutations() {
     SUMMED_LANES.set(0);
     differential(
         r#"
         const values = new Int32Array(128).fill(2147483647);
-        function exact(a, n) {
-            let total = 0;
-            for (let i = 0; i < n; ++i) total += a[i];
-            return total;
-        }
         function masked(a, n) {
             let total = 0;
             for (let i = 0; i < n; ++i) total = (total + a[i]) | 1;
@@ -2511,9 +2506,9 @@ fn wrapping_sum_requires_per_iteration_truncation_and_no_other_effects() {
             }
             return total;
         }
-        [exact(values,128), masked(values,128), change(values,128), values[63]].join()
+        [masked(values,128), change(values,128), values[63]].join()
         "#,
-        "274877906816,-1,-128,-64",
+        "-1,-128,-64",
     );
     assert_eq!(SUMMED_LANES.get(), 0);
 }
@@ -2583,4 +2578,93 @@ fn wrapping_sum_charges_iterations_and_honors_preemption() {
     assert_eq!(SUMMED_LANES.get(), 0);
     interrupt.clear();
     assert_eq!(run(&mut context).expect("resume").as_number(), Some(768.0));
+}
+
+#[test]
+fn integer_sum_preserves_ordinary_addition_across_overflow_and_cancellation() {
+    for assignment in ["total += a[i]", "total = total + a[i]"] {
+        let source = format!(
+            r#"
+            function sum(a, n, seed) {{
+                let total = seed;
+                for (let i = 0; i < n; ++i) {assignment};
+                return total;
+            }}
+            const a = new Int32Array(136).subarray(3, 131).fill(7);
+            for (let k = 0; k < 16; ++k) {{
+                if (sum(a, 128, k) !== 896 + k) throw Error("warm");
+            }}
+            // Intermediate values can leave int32 and then cancel exactly.
+            a.fill(2147483647, 0, 64);
+            a.fill(-2147483648, 64);
+            const results = [sum(a, 128, 17), sum(a, 128, -2147483584)];
+            a.fill(2147483647);
+            results.push(sum(a, 128, 0));
+            a.fill(-2147483648);
+            results.push(sum(a, 128, 0));
+            a.fill(1);
+            results.push(sum(a, 128, 2147483520), sum(a, 128, 0.5),
+                         sum(a, 128, 2**53), sum(a, 129, 0));
+            results.join()
+            "#
+        );
+        for run in [differential, differential_opt] {
+            SUMMED_LANES.set(0);
+            let stats = run(
+                &source,
+                "-47,-2147483648,274877906816,-274877906944,2147483648,128.5,9007199254740992,NaN",
+            );
+            assert!(SUMMED_LANES.get() >= 14 * 127, "{assignment} {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn widened_integer_sum_guards_non_int32_seeds() {
+    let source = r#"
+        function sum(a, n, seed) {
+            let total = seed;
+            for (let i = 0; i < n; ++i) total += a[i];
+            return total;
+        }
+        const a = new Int32Array(128).fill(2147483647);
+        for (let i = 0; i < 16; ++i) {
+            if (sum(a, 128, 0) !== 274877906816) throw Error('wide total');
+        }
+        a.fill(1);
+        [0.5, -0, Infinity, -Infinity, NaN, 2**53, -(2**54), 2147483648]
+            .map(s => sum(a, 128, s)).join()
+    "#;
+    for run in [differential, differential_opt] {
+        SUMMED_LANES.set(0);
+        let stats = run(
+            source,
+            "128.5,128,Infinity,-Infinity,NaN,9007199254740992,-18014398509481984,2147483776",
+        );
+        assert!(
+            SUMMED_LANES.get() >= 12 * 127,
+            "{} {stats:?}",
+            SUMMED_LANES.get()
+        );
+    }
+}
+
+#[test]
+fn integer_sum_helpers_agree_on_unaligned_vector_tails() {
+    let data = [i32::MAX, -2, i32::MIN, -1, 3, i32::MAX, 17].repeat(20);
+    for len in 1..=128 {
+        let values = &data[1..=len];
+        let exact = values.iter().map(|&v| i64::from(v)).sum::<i64>() + 42;
+        let cases: [(super::SumRange, i64); 4] = [
+            (super::sum_i32_range::<false>, exact),
+            (super::sum_range_helper::<false>(), exact),
+            (super::sum_i32_range::<true>, i64::from(exact as i32)),
+            (super::sum_range_helper::<true>(), i64::from(exact as i32)),
+        ];
+        for (helper, expected) in cases {
+            // SAFETY: The live slice is aligned for i32 and covers len elements.
+            let result = unsafe { helper(values.as_ptr(), len, 42) };
+            assert_eq!(result, expected, "length {len}");
+        }
+    }
 }
