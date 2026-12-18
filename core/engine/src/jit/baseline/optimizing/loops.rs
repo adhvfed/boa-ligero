@@ -4912,6 +4912,18 @@ impl View {
     }
 }
 
+/// # Safety
+/// The entry guards prove that the view is contiguous, aligned, and backed
+/// by dense i32 or unshared `Int32Array` storage. The bounds guard covers
+/// the entire span. The caller keeps the owner live and cannot reenter JS.
+unsafe extern "C" fn sum_i32_range(start: *const i32, count: usize, initial: i32) -> i32 {
+    #[cfg(all(test, not(feature = "trace")))]
+    tests::SUMMED_LANES.set(tests::SUMMED_LANES.get() + count);
+    // SAFETY: The caller proves the nonempty prefix is inside the live view.
+    let values = unsafe { std::slice::from_raw_parts(start, count) };
+    crate::object::wrapping_sum_i32(values, initial)
+}
+
 /// Returns the element kind the prologue must compare before using the view, or -1 on a miss.
 extern "C" fn read_fast_typed_view(owner: *const JsValue, out: *mut View) -> i32 {
     // SAFETY: the input owner is live until the kernel returns.

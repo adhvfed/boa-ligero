@@ -14406,6 +14406,54 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
+    /// Reduce a guarded prefix. Leave at least one scalar iteration to
+    /// materialize all bytecode temporaries and take the ordinary exit.
+    fn emit_wrapping_sum(
+        &mut self,
+        sum: &super::bounds::WrappingSum,
+        trips: Value,
+        checked: Block,
+    ) {
+        let short = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, trips, 16);
+        self.guard_fast(short, checked);
+        let count = self.builder.ins().iadd_imm(trips, -1);
+        let initial = self
+            .get(usize::from(sum.accumulator), Kind::Int)
+            .expect("integer accumulator");
+        let index = self
+            .get(usize::from(sum.index), Kind::Int)
+            .expect("integer induction variable");
+        let (data, _) = self.view(sum.array);
+        let offset = self.builder.ins().uextend(types::I64, index);
+        let offset = self.builder.ins().ishl_imm(offset, 2);
+        let start = self.builder.ins().iadd(data, offset);
+        let mut sig = cranelift_codegen::ir::Signature::new(self.builder.func.signature.call_conv);
+        sig.params
+            .extend([types::I64, types::I64, types::I32].map(AbiParam::new));
+        sig.returns.push(AbiParam::new(types::I32));
+        let sig = self.builder.import_signature(sig);
+        let helper = self.builder.ins().iconst(
+            types::I64,
+            super::sum_i32_range as *const () as usize as i64,
+        );
+        let call = self
+            .builder
+            .ins()
+            .call_indirect(sig, helper, &[start, count, initial]);
+        let result = self.builder.inst_results(call)[0];
+        self.set(usize::from(sum.accumulator), Kind::Int, Some(result));
+        let processed = self.builder.ins().ireduce(types::I32, count);
+        let next = self.builder.ins().iadd(index, processed);
+        self.set(usize::from(sum.index), Kind::Int, Some(next));
+        let remaining = self.builder.use_var(self.remaining);
+        let remaining = self.builder.ins().isub(remaining, count);
+        self.builder.def_var(self.remaining, remaining);
+        self.builder.ins().jump(checked, &[]);
+    }
+
     fn enter_loop(&mut self, state: &State, miss: Option<Block>) {
         let count = self.layout.states.len();
         let version = (self.layout.phase_count == 1)
@@ -14564,6 +14612,12 @@ impl<'a> Emitter<'a, '_> {
             }
             let checked = self.builder.create_block();
             let trips = self.guard_loop_bounds(&bounds, Some(checked), checked, None, false);
+            if let Some(sum) = &bounds.wrapping_sum {
+                self.emit_wrapping_sum(sum, trips, checked);
+                self.blocks[entry] = Some(checked);
+                self.body(header..count);
+                return;
+            }
             let hoisted = (!self.site.has_calls)
                 .then_some(bounds.iv)
                 .flatten()

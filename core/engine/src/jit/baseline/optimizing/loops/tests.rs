@@ -2389,3 +2389,198 @@ fn mutable_object_property_call_loop_is_not_claimed_by_loop_kernels() {
     );
     assert_eq!(stats.loop_compiled, 0, "{stats:?}");
 }
+
+thread_local! {
+    pub(super) static SUMMED_LANES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn wrapping_sum_preserves_offsets_overflow_and_live_loop_state() {
+    for input in [
+        "new Array(260).fill(0)",
+        "new Int32Array(264).subarray(3, 263)",
+    ] {
+        let source = format!(
+            r#"
+            function sum(values, start, end, seed) {{
+                let total = seed;
+                let i = start;
+                for (; i < end; ++i) total = (total + values[i]) | 0;
+                return total + i;
+            }}
+            const values = {input};
+            for (let i = 0; i < values.length; ++i) values[i] = i % 2 ? 2147483647 : -218;
+            let calls = 0;
+            for (let pass = 0; pass < 12; ++pass) {{
+                for (const count of [0,1,15,16,17,33,256]) {{
+                    const seed = 2147483647 - pass;
+                    const start = pass % 5;
+                    const end = start + count;
+                    const check = values.slice(start, end).reduce((s,v) => (s + v) | 0, seed);
+                    if (sum(values, start, end, seed) !== check + end) throw Error('bad sum');
+                    ++calls;
+                }}
+                values[pass] = pass;
+            }}
+            if (Array.isArray(values)) {{
+                let reads = 0;
+                Object.defineProperty(values, '-1', {{ get() {{ ++reads; return 3; }} }});
+                const check = values.reduce((s,v) => (s + v) | 0, 3);
+                if (sum(values, -1, 260, 0) !== check + 260 || reads !== 1)
+                    throw Error('negative key skipped');
+            }}
+            String(calls)
+        "#
+        );
+        for run in [differential, differential_opt] {
+            SUMMED_LANES.set(0);
+            let stats = run(&source, "84");
+            assert!(SUMMED_LANES.get() > 2048, "{input} {stats:?}");
+            assert!(
+                stats.loop_iterations >= SUMMED_LANES.get() as u64,
+                "{stats:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wrapping_sum_rechecks_ranges_and_storage() {
+    SUMMED_LANES.set(0);
+    let stats = differential_with(
+        r#"
+        function sum(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total = (total + a[i]) | 0;
+            return total;
+        }
+        const a = new Array(128).fill(3);
+        const out = [sum(a,128), sum(a,129)];
+        let reads = 0;
+        delete a[42];
+        Object.setPrototypeOf(a, { get 42() { ++reads; a[43] = 5; return 7; } });
+        out.push(sum(a,128), reads);
+        const bytes = new ArrayBuffer(512, { maxByteLength: 1024 });
+        const view = new Int32Array(bytes).fill(5);
+        out.push(sum(view,128));
+        bytes.resize(256);
+        out.push(sum(view,128), sum(view,64));
+        const moved = bytes.transferToImmutable();
+        out.push(sum(view,64), sum(new Int32Array(moved),64));
+        out.join()
+        "#,
+        "384,0,390,1,640,0,320,0,320",
+        |context| {
+            if context.jit_enabled() {
+                // Keep exercising on-stack entry as the storage changes.
+                context.set_jit_thresholds(JitThresholds {
+                    function_entries: u32::MAX,
+                    loop_backedges: 1,
+                });
+            }
+        },
+    );
+    assert!(
+        SUMMED_LANES.get() >= 300 && stats.loop_exits > 0,
+        "{} {stats:?}",
+        SUMMED_LANES.get()
+    );
+}
+
+#[test]
+fn wrapping_sum_requires_per_iteration_truncation_and_no_other_effects() {
+    SUMMED_LANES.set(0);
+    differential(
+        r#"
+        const values = new Int32Array(128).fill(2147483647);
+        function exact(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total += a[i];
+            return total;
+        }
+        function masked(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total = (total + a[i]) | 1;
+            return total;
+        }
+        function change(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) {
+                total = (total + a[i]) | 0;
+                a[i] = total;
+            }
+            return total;
+        }
+        [exact(values,128), masked(values,128), change(values,128), values[63]].join()
+        "#,
+        "274877906816,-1,-128,-64",
+    );
+    assert_eq!(SUMMED_LANES.get(), 0);
+}
+
+#[test]
+fn wrapping_sum_nested_loop_reloads_lexical_inputs() {
+    SUMMED_LANES.set(0);
+    let stats = differential(
+        r#"
+        const size = 257;
+        const values = new Int32Array(size).fill(2147483647);
+        function grouped() {
+            let total = 0;
+            for (let r = 0; r < 10; r++) {
+                let sum = 0;
+                for (let i = 0; i < size; i++) sum = (sum + values[i]) | 0;
+                total = (total + sum) | 0;
+                values[r]--;
+            }
+            return total;
+        }
+        String(grouped())
+        "#,
+        "-2615",
+    );
+    assert!(SUMMED_LANES.get() >= 9 * 256, "{stats:?}");
+}
+
+#[test]
+fn wrapping_sum_charges_iterations_and_honors_preemption() {
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = super::Tier::new(4, true).expect("host optimizer");
+    tier.loops.threshold = 2;
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let interrupt = context.interrupt_handle();
+    context
+        .eval(Source::from_bytes(
+            r#"
+        function sum(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total = (total + a[i]) | 0;
+            return total;
+        }
+        const values = new Int32Array(256).fill(3);
+        for (let r = 0; r < 16; ++r) sum(values, 256);
+    "#,
+        ))
+        .expect("warm");
+    let run = |context: &mut Context| context.eval(Source::from_bytes("sum(values,256)"));
+    SUMMED_LANES.set(0);
+    let before = context.jit_stats().expect("stats").optimizing;
+    assert_eq!(run(&mut context).expect("sum").as_number(), Some(768.0));
+    let after = context.jit_stats().expect("stats").optimizing;
+    assert_eq!(SUMMED_LANES.get(), 255, "{before:?} -> {after:?}");
+    assert_eq!(after.loop_iterations - before.loop_iterations, 256);
+    SUMMED_LANES.set(0);
+    interrupt.interrupt();
+    context.preemption_countdown = 16;
+    let err = run(&mut context).expect_err("bulk sum must honor interrupts");
+    assert!(err.to_string().contains("Interrupt"), "{err}");
+    assert_eq!(SUMMED_LANES.get(), 0);
+    interrupt.clear();
+    assert_eq!(run(&mut context).expect("resume").as_number(), Some(768.0));
+}

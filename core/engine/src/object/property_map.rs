@@ -29,6 +29,13 @@ use thin_vec::ThinVec;
 mod holey;
 pub use holey::{HoleyElements, HoleyIter};
 
+/// Sum native integer lanes with JavaScript's per-addition int32 truncation.
+#[cfg(any(feature = "jit", test))]
+#[inline]
+pub(crate) fn wrapping_sum_i32(values: &[i32], initial: i32) -> i32 {
+    values.iter().copied().fold(initial, i32::wrapping_add)
+}
+
 /// This represents all the indexed properties.
 ///
 /// The index properties can be stored in three storage methods:
@@ -2391,11 +2398,7 @@ impl PropertyMap {
             return None;
         };
         let values = values.get(start as usize..end as usize)?;
-        Some(
-            values
-                .iter()
-                .fold(initial, |sum, value| sum.wrapping_add(*value)),
-        )
+        Some(wrapping_sum_i32(values, initial))
     }
 
     /// Replace the value of an existing indexed property in storage where
