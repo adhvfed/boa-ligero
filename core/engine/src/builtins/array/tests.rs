@@ -1390,6 +1390,29 @@ fn array_sort_with_a_comparison_that_throws_gives_the_error_and_keeps_the_array(
 }
 
 #[test]
+fn array_sort_checks_the_comparator_and_length_before_skipping_singletons() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            let reads = 0;
+            const singleton = {
+                get length() { ++reads; return 1; },
+                get 0() { throw Error("unexpected read"); }
+            };
+        "#,
+        ),
+        TestAction::assert_native_error(
+            "Array.prototype.sort.call(singleton, null)",
+            JsNativeErrorKind::Type,
+            "The comparison function must be either a function or undefined",
+        ),
+        TestAction::assert("reads === 0"),
+        TestAction::assert("Array.prototype.sort.call(singleton) === singleton && reads === 1"),
+        TestAction::assert("Object.freeze([1]).sort()[0] === 1"),
+    ]);
+}
+
+#[test]
 fn array_sort() {
     run_test_actions([
         TestAction::run_harness(),

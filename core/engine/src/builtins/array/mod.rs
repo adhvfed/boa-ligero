@@ -3048,21 +3048,26 @@ impl Array {
         // 3. Let len be ? LengthOfArrayLike(obj).
         let len = obj.length_of_array_like(context)?;
 
-        // 4. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
+        // 4. If len ≤ 1, return obj.
+        if len <= 1 {
+            return Ok(obj.into());
+        }
+
+        // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
         let sort_compare =
             |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
                 // a. Return ? CompareArrayElements(x, y, comparefn).
                 compare_array_elements(x, y, comparefn.as_ref(), context)
             };
 
-        // 5. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, skip-holes).
+        // 6. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, skip-holes).
         let sorted = Self::sort_indexed_properties(&obj, len, sort_compare, true, context)?;
 
         let sorted_len = sorted.len() as u64;
 
-        // 6. Let itemCount be the number of elements in sortedList.
-        // 7. Let j be 0.
-        // 8. Repeat, while j < itemCount,
+        // 7. Let itemCount be the number of elements in sortedList.
+        // 8. Let j be 0.
+        // 9. Repeat, while j < itemCount,
         for (j, item) in sorted.into_iter().enumerate() {
             // a. Perform ? Set(obj, ! ToString(𝔽(j)), sortedList[j], true).
             obj.set(j, item, true, context)?;
@@ -3070,9 +3075,9 @@ impl Array {
             // b. Set j to j + 1.
         }
 
-        // 9. NOTE: The call to SortIndexedProperties in step 5 uses skip-holes. The remaining indices
+        // 10. NOTE: The call to SortIndexedProperties in step 6 uses skip-holes. The remaining indices
         //    are deleted to preserve the number of holes that were detected and excluded from the sort.
-        // 10. Repeat, while j < len,
+        // 11. Repeat, while j < len,
         for j in sorted_len..len {
             // a. Perform ? DeletePropertyOrThrow(obj, ! ToString(𝔽(j))).
             obj.delete_property_or_throw(j, context)?;
@@ -3080,7 +3085,7 @@ impl Array {
             // b. Set j to j + 1.
         }
 
-        // 11. Return obj.
+        // 12. Return obj.
         Ok(obj.into())
     }
 
