@@ -95,6 +95,32 @@ fn aliased_arrays_keep_the_order_of_loads_and_stores() {
 }
 
 #[test]
+fn short_circuit_branches_preserve_both_edges_in_loops_and_inlined_calls() {
+    let stats = differential(
+        r#"
+        function classify(x) {
+            if (x === 0 || x === 5) return 10;
+            if (x !== 3 && x !== 7) return 20;
+            return 30;
+        }
+        function scan() {
+            let score = 0;
+            for (let i = 0; i < 1024; ++i) {
+                const x = i & 7;
+                if (x !== 0 && x !== 6) ++score;
+                if (x === 2 || x === 4) score += 2;
+                score += classify(x);
+            }
+            return score;
+        }
+        String(scan())
+        "#,
+        "21760",
+    );
+    assert!(stats.loop_iterations >= 1000, "{stats:?}");
+}
+
+#[test]
 fn branches_merge_integers_and_doubles() {
     let stats = differential(
         &program(

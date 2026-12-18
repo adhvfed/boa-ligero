@@ -137,6 +137,26 @@ enum Comparison {
     Branch,
 }
 
+/// Keep the original comparison available to both the branch and range
+/// analysis, including for `JumpIfFalse` and short-circuit operators.
+struct BranchCondition {
+    value: Value,
+    sense: bool,
+}
+
+impl BranchCondition {
+    /// Pair each successor with the truth of the original condition on that
+    /// edge. Cranelift takes the true successor first.
+    fn successors<T>(&self, branch: T, next: T) -> [(T, bool); 2] {
+        let (yes, no) = if self.sense {
+            (branch, next)
+        } else {
+            (next, branch)
+        };
+        [(yes, true), (no, false)]
+    }
+}
+
 struct FastSigs {
     append_dense: SigRef,
     fill_dense: SigRef,
@@ -3818,7 +3838,7 @@ impl<'a> Emitter<'a, '_> {
         state: &State,
         operands: &OperandState,
         written: Option<(u8, Kind)>,
-    ) -> Option<Value> {
+    ) -> Option<BranchCondition> {
         let result = written.map_or(Kind::Undefined, |(_, kind)| kind);
         let value = match step {
             Step::Constant(_, kind, bits) => match kind {
@@ -3901,23 +3921,17 @@ impl<'a> Emitter<'a, '_> {
             }
             Step::Compare(lhs, rhs, condition) => {
                 let (lhs, rhs) = (self.operand(state, lhs), self.operand(state, rhs));
-                return Some(self.compare(lhs, rhs, condition, Comparison::Branch));
+                return Some(BranchCondition {
+                    value: self.compare(lhs, rhs, condition, Comparison::Branch),
+                    sense: true,
+                });
             }
             Step::Test(value, sense) => {
                 let value = self.operand(state, value);
-                let truth = self.truth(value);
-                let res = if sense {
-                    truth
-                } else {
-                    let inv = self.builder.ins().bxor_imm(truth, 1);
-                    if value.0 == Kind::Bool
-                        && let Some(&(lhs, rhs, cc)) = self.ssa_compares.get(&truth)
-                    {
-                        self.ssa_compares.insert(inv, (lhs, rhs, cc.complement()));
-                    }
-                    inv
-                };
-                return Some(res);
+                return Some(BranchCondition {
+                    value: self.truth(value),
+                    sense,
+                });
             }
             Step::Load(_, object, key, _) => {
                 let (array, _) = self.layout.element_of(state, object);
@@ -5559,17 +5573,17 @@ impl<'a> Emitter<'a, '_> {
             let branch = cop.branch.expect("callee branch target");
             let next = cop.next.expect("callee fallthrough target");
             let hoisted = self.hoisted_remaining;
-            let cmp_info = self.ssa_compares.get(&condition).copied();
+            let cmp_info = self.ssa_compares.get(&condition.value).copied();
             let pending_at_branch = self.pending_dirty.take();
             let wm_full_mask = self
                 .wide_mac_dirty
                 .map(|wm| (1_i64 << (2 * i64::from(wm.shift))) - 1);
             let mut edges = ArrayVec::<_, 2>::new();
-            let [taken, fallthrough] = [(branch, true), (next, false)].map(|(target, is_taken)| {
+            let [if_true, if_false] = condition.successors(branch, next).map(|(target, truth)| {
                 let mut edge_ranges = self.block_ranges.clone();
                 let mut edge_clean_ranges = self.block_clean_ranges.clone();
                 if let Some((lhs, rhs, cc)) = cmp_info {
-                    let edge_cc = if is_taken { cc } else { cc.complement() };
+                    let edge_cc = if truth { cc } else { cc.complement() };
                     Self::refine_compare_ranges(
                         &mut edge_ranges,
                         |v| self.range_of(v),
@@ -5651,7 +5665,7 @@ impl<'a> Emitter<'a, '_> {
             });
             self.builder
                 .ins()
-                .brif(condition, taken, &[], fallthrough, &[]);
+                .brif(condition.value, if_true, &[], if_false, &[]);
             for (edge, target, leaving_hoisted, edge_pending, edge_ranges, edge_clean_ranges) in
                 edges
             {
@@ -5681,7 +5695,7 @@ impl<'a> Emitter<'a, '_> {
         op: &LoopOperation,
         state: &mut State,
         operands: &mut OperandState,
-    ) -> Option<Value> {
+    ) -> Option<BranchCondition> {
         match op.step {
             Step::Push(src) => {
                 let kind = state[usize::from(src)].expect("analyzed push").kind;
@@ -15660,19 +15674,19 @@ impl<'a> Emitter<'a, '_> {
             };
             let branch_target = resolve(op.branch.expect("branch target"), true);
             let hoisted = self.hoisted_remaining;
-            let cmp_info = self.ssa_compares.get(&condition).copied();
+            let cmp_info = self.ssa_compares.get(&condition.value).copied();
             let pending_at_branch = self.pending_dirty.take();
             let saved_last_store = self.last_store;
             let wm_full_mask = self
                 .wide_mac_dirty
                 .map(|wm| (1_i64 << (2 * i64::from(wm.shift))) - 1);
             let mut edges = ArrayVec::<_, 2>::new();
-            let [taken, fallthrough] =
-                [(branch_target, true), (next_target, false)].map(|(target, is_taken)| {
+            let [if_true, if_false] =
+                condition.successors(branch_target, next_target).map(|(target, truth)| {
                     let mut edge_ranges = self.block_ranges.clone();
                     let mut edge_clean_ranges = self.block_clean_ranges.clone();
                     if let Some((lhs, rhs, cc)) = cmp_info {
-                        let edge_cc = if is_taken { cc } else { cc.complement() };
+                        let edge_cc = if truth { cc } else { cc.complement() };
                         Self::refine_compare_ranges(
                             &mut edge_ranges,
                             |v| self.range_of(v),
@@ -15752,7 +15766,7 @@ impl<'a> Emitter<'a, '_> {
                 });
             self.builder
                 .ins()
-                .brif(condition, taken, &[], fallthrough, &[]);
+                .brif(condition.value, if_true, &[], if_false, &[]);
             for (edge, target, leaving_hoisted, edge_pending, edge_ranges, edge_clean_ranges) in
                 edges
             {
