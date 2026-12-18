@@ -1831,6 +1831,36 @@ fn global_writes_edge_cases_deopt_and_restore_binding_stack() {
 }
 
 #[test]
+fn call_root_reclamation_keeps_only_the_returned_slot() {
+    use std::{cell::UnsafeCell, mem::MaybeUninit, ptr};
+
+    for result in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let roots = super::RootSlots {
+            len: std::cell::Cell::new(0),
+            slots: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())),
+        };
+        let values = ["caller", "first", "middle", "last"]
+            .map(|label| JsValue::from(js_string!(label.repeat(20))));
+        let owners = values.each_ref().map(|value| roots.push(value.clone()));
+        let mut owner = result.map_or(ptr::null(), |i| owners[i]);
+        // SAFETY: All four roots are initialized. Root zero belongs to the
+        // caller and only the returned owner can survive in the suffix.
+        let kept = unsafe { super::retain_returned_root(&roots.slots[1..4], &mut owner) };
+        roots.truncate(1 + kept);
+        assert_eq!(kept, usize::from(result.is_some_and(|i| i > 0)));
+        if let Some(i) = result {
+            assert_eq!(owner, owners[i.min(1)]);
+            // SAFETY: The owner now points into the initialized prefix.
+            assert_eq!(unsafe { &*owner }, &values[i]);
+        } else {
+            assert!(owner.is_null());
+        }
+        // SAFETY: Callee cleanup cannot touch a caller slot.
+        assert_eq!(unsafe { &*owners[0] }, &values[0]);
+    }
+}
+
+#[test]
 fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
     const SOURCE: &str = r#"
         function fib(n) {
@@ -1858,9 +1888,8 @@ fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
         let fibSum = 0;
         for (let i = 0; i < 20; ++i) fibSum += fib(10);
 
-        // Depth 9 full binary tree has 1023 nodes (> 4x MAX_ROOTS) so every
-        // traversal must reclaim borrowed object roots across recursive calls.
-        const tree = makeTree(9, 1);
+        // A full tree of 4095 nodes exceeds the object root table.
+        const tree = makeTree(11, 1);
         let treeSum = 0;
         for (let i = 0; i < 12; ++i) treeSum += sumTree(tree);
 
@@ -1870,7 +1899,7 @@ fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
 
         [fibSum, treeSum, deepWarm, deepAfterDeopt].join('|');
     "#;
-    let stats = differential(SOURCE, "1100|159768|420|31");
+    let stats = differential(SOURCE, "1100|786456|420|31");
     assert!(stats.direct >= 10_000, "{stats:?}");
     // `makeTree` now compiles natively too and adds one cold call-site observation exit.
     assert!(stats.exits <= 5, "{stats:?}");
@@ -2917,7 +2946,7 @@ fn wide_register_functions_and_looping_call_chains_reclaim_roots_cleanly() {
         };
         let chainSum = 0;
         for (let t = 0; t < 24; ++t) {
-            // 120 inner calls * multiple borrowed objects > MAX_ROOTS (256).
+            // Each inner call repeatedly borrows nested objects.
             chainSum += outerLoop(box, 120);
         }
 

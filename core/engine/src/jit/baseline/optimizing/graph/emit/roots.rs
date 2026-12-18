@@ -173,22 +173,16 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn root_slot<const OBJECTS: bool>(&mut self, index: Value) -> Value {
+    pub(super) fn object_root_slot(&mut self, index: Value) -> Value {
         let offset = self
             .builder
             .ins()
             .imul_imm(index, size_of::<JsValue>() as i64);
-        let slots = if OBJECTS {
-            let objects = self.object_roots_ptr();
-            self.builder
-                .ins()
-                .iadd_imm(objects, offset_of!(ObjectRoots, slots) as i64)
-        } else {
-            self.builder.ins().iadd_imm(
-                self.activation,
-                (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64,
-            )
-        };
+        let objects = self.object_roots_ptr();
+        let slots = self
+            .builder
+            .ins()
+            .iadd_imm(objects, offset_of!(ObjectRoots, slots) as i64);
         self.builder.ins().iadd(slots, offset)
     }
 

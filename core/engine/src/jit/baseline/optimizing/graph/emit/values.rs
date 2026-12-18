@@ -12,7 +12,7 @@ impl Emitter<'_, '_> {
             runtime::MAX_ROOTS as i64,
         );
         self.check(full, miss);
-        let owner = self.root_slot::<true>(index);
+        let owner = self.object_root_slot(index);
         self.builder
             .ins()
             .store(MemFlags::trusted(), bits, owner, 0);

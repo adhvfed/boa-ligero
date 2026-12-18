@@ -565,42 +565,56 @@ extern "C" fn compact_loop_roots(
     }
 }
 
+/// If the result is rooted in the callee's suffix, move that root to the
+/// first slot and update the owner. The caller can discard the other slots.
+///
+/// # Safety
+/// All slots must be initialized, and only `owner` may refer to them after
+/// the call. No collection or other access can intervene during the move.
+unsafe fn retain_returned_root(
+    slots: &[UnsafeCell<MaybeUninit<JsValue>>],
+    owner: &mut *const JsValue,
+) -> usize {
+    // The owner may be null, an older root, or from a different allocation.
+    let offset = owner.addr().wrapping_sub(slots.as_ptr().addr());
+    if offset >= size_of_val(slots) {
+        return 0;
+    }
+    let first = slots[0].get();
+    if offset != 0 {
+        let index = offset / size_of::<JsValue>();
+        // SAFETY: Both slots are initialized. Swapping leaves the suffix
+        // valid for either an owning drop or a non-owning truncation.
+        unsafe { ptr::swap(first, slots[index].get()) };
+    }
+    *owner = first.cast::<JsValue>();
+    1
+}
+
 extern "C" fn release_call_roots(
     activation: *mut Activation,
-    base: usize,
-    owner: *const JsValue,
+    object_base: usize,
+    owned_base: usize,
+    mut owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: only `owner` may still refer to a slot in `base..previous`.
-    // Preserve it at `base` if present and drop all other callee roots.
-    let roots = unsafe { &(*activation).roots };
-    let previous = roots.len.get();
-    if previous <= base {
-        return owner;
+    // SAFETY: The activation and both root arrays remain live. Only the
+    // returned value can refer to a slot published by this callee.
+    let activation = unsafe { &*activation };
+    let objects = unsafe { &*activation.objects };
+    let count = objects.len.get();
+    if count > object_base {
+        let callee = &objects.slots[object_base..count];
+        let kept = unsafe { retain_returned_root(callee, &mut owner) };
+        objects.len.set(object_base + kept);
     }
-    let start = roots.slots[base].get().cast::<JsValue>() as usize;
-    let end = start + (previous - base) * size_of::<JsValue>();
-    let address = owner as usize;
-    if address >= start && address < end {
-        let keep = base + (address - start) / size_of::<JsValue>();
-        for (offset, slot) in roots.slots[base..previous].iter().enumerate() {
-            if base + offset != keep {
-                unsafe { (*slot.get()).assume_init_drop() };
-            }
-        }
-        let dst = roots.slots[base].get().cast::<JsValue>();
-        if keep != base {
-            let value = unsafe { (*roots.slots[keep].get()).assume_init_read() };
-            unsafe { dst.write(value) };
-        }
-        roots.len.set(base + 1);
-        dst
-    } else {
-        roots.len.set(base);
-        for slot in &roots.slots[base..previous] {
-            unsafe { (*slot.get()).assume_init_drop() };
-        }
-        owner
+    let roots = &activation.roots;
+    let count = roots.len.get();
+    if count > owned_base {
+        let callee = &roots.slots[owned_base..count];
+        let kept = unsafe { retain_returned_root(callee, &mut owner) };
+        roots.truncate(owned_base + kept);
     }
+    owner
 }
 
 extern "C" fn clone_root(activation: *mut Activation, value: *const JsValue) -> *const JsValue {

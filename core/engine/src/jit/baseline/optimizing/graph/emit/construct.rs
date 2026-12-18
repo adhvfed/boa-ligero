@@ -662,7 +662,7 @@ impl Emitter<'_, '_> {
                         let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                         self.dependencies.apply_forward_init_metas.push(meta);
                         self.helper(
-                            self.signatures.release_call_roots,
+                            self.signatures.construct_receiver,
                             construct_initialized_apply_forward as *const () as usize,
                             &[self.activation, meta_ptr, values_ptr],
                         )
@@ -732,7 +732,7 @@ impl Emitter<'_, '_> {
                 let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                 self.dependencies.direct_construct_caches.push(meta);
                 let this_owner = self.helper(
-                    self.signatures.release_call_roots,
+                    self.signatures.construct_receiver,
                     construct_ordinary_receiver as *const () as usize,
                     &[self.activation, meta_ptr, callee.owner],
                 );
@@ -757,7 +757,7 @@ impl Emitter<'_, '_> {
                 let target_slot = self.stack(size_of::<usize>());
                 let target_slot_addr = self.builder.ins().stack_addr(WORD, target_slot, 0);
                 let this_owner = self.helper(
-                    self.signatures.release_call_roots,
+                    self.signatures.construct_receiver,
                     construct_apply_forward_receiver as *const () as usize,
                     &[self.activation, meta_ptr, target_slot_addr],
                 );

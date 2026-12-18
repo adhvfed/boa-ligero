@@ -345,22 +345,28 @@ impl Emitter<'_, '_> {
         object_base: Value,
         owned_base: Value,
     ) -> Pair {
-        const OBJECT_THRESHOLD: i64 = 256;
-        const OWNED_THRESHOLD: i64 = 512;
-        const OWNED_MIN_BATCH: i64 = 16;
-        const OWNED_URGENT_THRESHOLD: i64 = 1536;
-        const _: () = assert!((OBJECT_THRESHOLD as usize).is_power_of_two());
-        const _: () = assert!(OWNED_THRESHOLD == OBJECT_THRESHOLD * 2);
-
+        // Reclaim in batches on the way out of a call tree. A small
+        // callee can leave its roots to an enclosing caller until either
+        // table is half full. Power-of-two limits let a single branch test
+        // both the largest growth and the largest absolute count.
+        const BATCH: usize = 32;
+        const HIGH: usize = runtime::MAX_ROOTS / 2;
+        const _: () = assert!(HIGH.is_power_of_two() && BATCH.is_power_of_two() && HIGH >= BATCH);
         let object_count = self.root_count::<true>();
         let owned_count = self.root_count::<false>();
-        // Fast check: `object_count >= 256 || owned_count >= 512`.
-        let owned_shifted = self.builder.ins().ushr_imm(owned_count, 1);
-        let max_count = self.builder.ins().bor(object_count, owned_shifted);
-        let any_high = self
+        let objects = self.builder.ins().isub(object_count, object_base);
+        let owned = self.builder.ins().isub(owned_count, owned_base);
+        let growth = self.builder.ins().bor(objects, owned);
+        let counts = self.builder.ins().bor(object_count, owned_count);
+        let scaled = self
             .builder
             .ins()
-            .band_imm(max_count, !(OBJECT_THRESHOLD - 1));
+            .ushr_imm(counts, i64::from((HIGH / BATCH).ilog2()));
+        let combined = self.builder.ins().bor(growth, scaled);
+        let any_high =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, combined, BATCH as i64);
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
         let check_reclaim = self.builder.create_block();
@@ -370,122 +376,10 @@ impl Emitter<'_, '_> {
             .brif(any_high, check_reclaim, &[], done, &[value.owner.into()]);
 
         self.builder.switch_to_block(check_reclaim);
-        let obj_high = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            object_count,
-            OBJECT_THRESHOLD,
-        );
-        let obj_grew =
-            self.builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, object_count, object_base);
-        let should_reclaim_objects = self.builder.ins().band(obj_high, obj_grew);
-        let after_objects = self.builder.create_block();
-        self.builder.set_cold_block(after_objects);
-        self.builder.append_block_param(after_objects, WORD);
-        let reclaim_objects = self.builder.create_block();
-        self.builder.set_cold_block(reclaim_objects);
-        self.builder.ins().brif(
-            should_reclaim_objects,
-            reclaim_objects,
-            &[],
-            after_objects,
-            &[value.owner.into()],
-        );
-
-        self.builder.switch_to_block(reclaim_objects);
-        let first = self.root_slot::<true>(object_base);
-        let end = self.root_slot::<true>(object_count);
-        let bytes = self.builder.ins().isub(end, first);
-        let offset = self.builder.ins().isub(value.owner, first);
-        let keep_object = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, offset, bytes);
-        let preserve_object = self.builder.create_block();
-        let drop_objects = self.builder.create_block();
-        self.builder.set_cold_block(preserve_object);
-        self.builder.set_cold_block(drop_objects);
-        self.builder
-            .ins()
-            .brif(keep_object, preserve_object, &[], drop_objects, &[]);
-
-        self.builder.switch_to_block(preserve_object);
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), value.bits, first, 0);
-        let kept_count = self.builder.ins().iadd_imm(object_base, 1);
-        self.set_object_count(kept_count);
-        self.builder.ins().jump(after_objects, &[first.into()]);
-
-        self.builder.switch_to_block(drop_objects);
-        self.set_object_count(object_base);
-        self.builder
-            .ins()
-            .jump(after_objects, &[value.owner.into()]);
-
-        self.builder.switch_to_block(after_objects);
-        let owner = self.builder.block_params(after_objects)[0];
-
-        // `owned_roots` holds only non-GC `JsString`/`BigInt`/`Symbol` values
-        // (never traced by GC). Batch C-ABI reclamation to avoid calling
-        // `release_call_roots` to drop 1-2 strings per recursive return.
-        let owned_high = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            owned_count,
-            OWNED_THRESHOLD,
-        );
-        let owned_grew =
-            self.builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
-        let owned_delta = self.builder.ins().isub(owned_count, owned_base);
-        let owned_batch = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            owned_delta,
-            OWNED_MIN_BATCH,
-        );
-        let owned_urgent = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            owned_count,
-            OWNED_URGENT_THRESHOLD,
-        );
-        let owned_want = self.builder.ins().bor(owned_batch, owned_urgent);
-        let owned_high_grew = self.builder.ins().band(owned_high, owned_grew);
-        let should_reclaim_owned = self.builder.ins().band(owned_high_grew, owned_want);
-        let reclaim_owned = self.builder.create_block();
-        self.builder.set_cold_block(reclaim_owned);
-        self.builder.ins().brif(
-            should_reclaim_owned,
-            reclaim_owned,
-            &[],
-            done,
-            &[owner.into()],
-        );
-
-        self.builder.switch_to_block(reclaim_owned);
-        // Fast-skip when the callee pushed exactly one owned root and returned
-        // it (`owned_count == owned_base + 1 && owner == &roots.slots[owned_base]`):
-        // `release_call_roots` would be a complete no-op.
-        let owned_plus_one = self.builder.ins().iadd_imm(owned_base, 1);
-        let single_root = self
-            .builder
-            .ins()
-            .icmp(IntCC::Equal, owned_count, owned_plus_one);
-        let first_owned = self.root_slot::<false>(owned_base);
-        let is_first_owner = self.builder.ins().icmp(IntCC::Equal, owner, first_owned);
-        let noop_reclaim = self.builder.ins().band(single_root, is_first_owner);
-        let call_reclaim = self.builder.create_block();
-        self.builder.set_cold_block(call_reclaim);
-        self.builder
-            .ins()
-            .brif(noop_reclaim, done, &[owner.into()], call_reclaim, &[]);
-
-        self.builder.switch_to_block(call_reclaim);
         let new_owner = self.helper(
             self.signatures.release_call_roots,
             runtime::release_call_roots as *const () as usize,
-            &[self.activation, owned_base, owner],
+            &[self.activation, object_base, owned_base, value.owner],
         );
         self.builder.ins().jump(done, &[new_owner.into()]);
 
