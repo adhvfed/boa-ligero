@@ -9055,44 +9055,6 @@ fn format_i32_latin1(value: i32, buf: &mut [u8; 16]) -> &[u8] {
 }
 
 #[inline]
-fn concat_3_js_strs(sa: JsStr<'_>, sb: JsStr<'_>, sc: JsStr<'_>) -> JsString {
-    if let (
-        boa_string::JsStrVariant::Latin1(a),
-        boa_string::JsStrVariant::Latin1(b),
-        boa_string::JsStrVariant::Latin1(c),
-    ) = (sa.variant(), sb.variant(), sc.variant())
-    {
-        if a.len() + b.len() <= 64 && c.len() <= 64 {
-            let mut ab = std::mem::MaybeUninit::<[u8; 64]>::uninit();
-            let dst = ab.as_mut_ptr().cast::<u8>();
-            // SAFETY: `a.len() + b.len() <= 64`, `dst` is 64-byte stack storage,
-            // and we only read the initialized prefix `..a.len() + b.len()`.
-            let prefix = unsafe {
-                ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
-                ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
-                std::slice::from_raw_parts(dst.cast_const(), a.len() + b.len())
-            };
-            JsString::concat(JsStr::latin1(prefix), JsStr::latin1(c))
-        } else if a.len() <= 64 && b.len() + c.len() <= 64 {
-            let mut bc = std::mem::MaybeUninit::<[u8; 64]>::uninit();
-            let dst = bc.as_mut_ptr().cast::<u8>();
-            // SAFETY: `b.len() + c.len() <= 64`, `dst` is 64-byte stack storage,
-            // and we only read the initialized prefix `..b.len() + c.len()`.
-            let suffix = unsafe {
-                ptr::copy_nonoverlapping(b.as_ptr(), dst, b.len());
-                ptr::copy_nonoverlapping(c.as_ptr(), dst.add(b.len()), c.len());
-                std::slice::from_raw_parts(dst.cast_const(), b.len() + c.len())
-            };
-            JsString::concat(JsStr::latin1(a), JsStr::latin1(suffix))
-        } else {
-            JsString::concat_array(&[sa, sb, sc])
-        }
-    } else {
-        JsString::concat_array(&[sa, sb, sc])
-    }
-}
-
-#[inline]
 unsafe fn build_concat_strings_3(
     a_bits: u64,
     a_owner: *const JsValue,
@@ -9108,7 +9070,11 @@ unsafe fn build_concat_strings_3(
         let b_str = b_owner.as_ref().and_then(JsValue::as_string_borrowed);
         let c_str = c_owner.as_ref().and_then(JsValue::as_string_borrowed);
         if let (Some(sa), Some(sb), Some(sc)) = (&a_str, &b_str, &c_str) {
-            return Some(concat_3_js_strs(sa.as_str(), sb.as_str(), sc.as_str()));
+            return Some(JsString::concat_array(&[
+                sa.as_str(),
+                sb.as_str(),
+                sc.as_str(),
+            ]));
         }
         let mut buf_a = [0u8; 16];
         let mut buf_b = [0u8; 16];
@@ -9146,7 +9112,7 @@ unsafe fn build_concat_strings_3(
         } else {
             return None;
         };
-        Some(concat_3_js_strs(sa, sb, sc))
+        Some(JsString::concat_array(&[sa, sb, sc]))
     }
 }
 

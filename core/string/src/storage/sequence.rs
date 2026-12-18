@@ -565,118 +565,100 @@ pub(crate) unsafe fn eq_short_bytes_le64(a: *const u8, b: *const u8, len: usize)
     }
 }
 
-#[cfg(not(miri))]
 impl SequenceString<crate::Latin1> {
-    /// Concatenates two short Latin1 slices (`a.len() <= 64`, `b.len() <= 64`,
-    /// `a.len() + b.len() > MAX_STATIC_LENGTH`), reusing recently concatenated results on the
-    /// fast thread-local cache hit path without allocating a stack frame or spilling registers.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(crate) fn concat_short_cached(a: &[u8], b: &[u8]) -> crate::JsString {
-        #[cold]
-        #[inline(never)]
-        fn concat_short_unclaimed(a: &[u8], b: &[u8]) -> crate::JsString {
-            let len = a.len() + b.len();
-            // SAFETY: Caller guarantees `a.len() <= 64`, `b.len() <= 64`, and `len > 0`.
+    /// # Safety
+    /// Each part must be at most 64 bytes. The destination must be disjoint
+    /// from all inputs and writable for their combined length.
+    #[inline]
+    pub(crate) unsafe fn copy_short_parts<const N: usize>(parts: &[&[u8]; N], mut dst: *mut u8) {
+        for part in parts {
+            // SAFETY: Each step advances by the exact length copied.
             unsafe {
-                let ptr = SequenceString::<crate::Latin1>::allocate(len);
-                let dst = SequenceString::<crate::Latin1>::data(ptr);
-                copy_short_bytes_le64(a.as_ptr(), dst, a.len());
-                copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
-                crate::JsString { ptr: ptr.cast() }
+                copy_short_bytes_le64(part.as_ptr(), dst, part.len());
+                dst = dst.add(part.len());
             }
         }
+    }
 
+    /// Join bounded Latin1 inputs directly, comparing each part in place on a cache hit.
+    #[cfg(not(miri))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn concat_short_cached<const N: usize>(parts: [&[u8]; N]) -> crate::JsString {
         #[cold]
         #[inline(never)]
-        fn concat_cached_miss(
-            cell_ptr: *const UnsafeCell<SequenceCache>,
-            a: &[u8],
-            b: &[u8],
-            entry: usize,
-            reuse: bool,
+        fn concat_cached_miss<const N: usize>(
+            parts: [&[u8]; N],
+            len: usize,
+            cell_ptr: Option<&UnsafeCell<SequenceCache>>,
         ) -> crate::JsString {
-            let len = a.len() + b.len();
-            let layout = SequenceString::<crate::Latin1>::layout(len);
-            let size = layout.size();
-            let reused_slot = SequenceCache::class_index(size).and_then(|class| {
-                // SAFETY: This thread owns the cell, and popping a slot does not reenter it.
-                let cache = unsafe { &mut *(*cell_ptr).get() };
-                cache.pop(class, size)
-            });
-            let ptr = match reused_slot {
-                Some(slot) => slot.cast::<SequenceString<crate::Latin1>>(),
-                None => {
-                    alloc_sequence_non_null_slow(layout).cast::<SequenceString<crate::Latin1>>()
-                }
-            };
-            // SAFETY: The allocation fits the header and `len` bytes, and both inputs are
-            // disjoint from it.
+            let ptr = SequenceString::<crate::Latin1>::allocate(len);
+            // SAFETY: The new allocation holds the sum of the input lengths.
+            // Each part is at most 64 bytes and disjoint from the destination.
             unsafe {
-                ptr.as_ptr()
-                    .write(SequenceString::<crate::Latin1>::new(len));
                 let dst = SequenceString::<crate::Latin1>::data(ptr);
-                copy_short_bytes_le64(a.as_ptr(), dst, a.len());
-                copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
+                SequenceString::<crate::Latin1>::copy_short_parts(&parts, dst);
             }
             let result = crate::JsString { ptr: ptr.cast() };
-            if reuse {
+            if let Some(cell_ptr) = cell_ptr {
                 // SAFETY: The cell is still live on this thread. Drop the previous result after
                 // releasing the exclusive borrow, since dropping a string can update the free list.
-                let replaced =
-                    unsafe { (*(*cell_ptr).get()).concat[entry].replace(result.clone()) };
+                let replaced = unsafe {
+                    (*cell_ptr.get()).concat[len % CONCAT_ENTRIES].replace(result.clone())
+                };
                 drop(replaced);
             }
             result
         }
 
-        let len = a.len() + b.len();
-        debug_assert!(a.len() <= 64 && b.len() <= 64);
-        #[cfg(target_vendor = "apple")]
-        let cell_ptr_opt = {
-            #[cfg(target_arch = "aarch64")]
-            {
-                fast_cache::try_get_fast()
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                SEQ_CACHE.try_with(ptr::from_ref).ok()
-            }
+        const { assert!(N == 2 || N == 3) };
+        let mut len = 0;
+        let mut long_parts = 0;
+        for part in &parts {
+            assert!(part.len() <= 64);
+            len += part.len();
+            long_parts += usize::from(part.len() >= 8);
+        }
+        debug_assert!(len > crate::common::MAX_STATIC_LENGTH);
+
+        // Avoid polluting the cache with incremental appends of small fragments.
+        let cell = if long_parts >= 2 {
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+            let cell = fast_cache::try_get_fast();
+            #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+            let cell = SEQ_CACHE.try_with(ptr::from_ref).ok();
+            // SAFETY: The cell belongs to this thread and is live for the call.
+            cell.map(|ptr| unsafe { &*ptr })
+        } else {
+            None
         };
-        #[cfg(not(target_vendor = "apple"))]
-        let cell_ptr_opt = SEQ_CACHE.try_with(ptr::from_ref).ok();
-        let Some(cell_ptr) = cell_ptr_opt else {
-            return concat_short_unclaimed(a, b);
-        };
-        let entry = len % CONCAT_ENTRIES;
-        let reuse = a.len().min(b.len()) >= 8;
-        if reuse {
+        if let Some(cell_ptr) = cell {
             // SAFETY: The cell belongs to this thread. The borrow ends before allocating
             // or dropping anything that can access the sequence cache.
-            if let Some(cached) = unsafe { &(*(*cell_ptr).get()).concat[entry] }.as_ref()
+            let entry = unsafe { &(*cell_ptr.get()).concat[len % CONCAT_ENTRIES] };
+            if let Some(cached) = entry.as_ref()
                 && cached.len() == len
             {
-                // SAFETY: This cache contains only short Latin1 sequence strings of length
-                // `len == a.len() + b.len()`, with `a.len() <= 64` and `b.len() <= 64`.
-                let data = unsafe { Self::data(cached.ptr.cast()) };
-                // SAFETY: `data` points to `len == a.len() + b.len()` readable Latin1 bytes, and
-                // both `a.len()` and `b.len()` are `<= 64`.
-                if unsafe {
-                    eq_short_bytes_le64(data, a.as_ptr(), a.len())
-                        && eq_short_bytes_le64(data.add(a.len()), b.as_ptr(), b.len())
-                } {
-                    // SAFETY: `cache.concat` only stores heap `SequenceString<Latin1>` entries
-                    // (`HeapHeader` prefix), never static strings.
-                    let refcount = unsafe { &cached.ptr.cast::<HeapHeader>().as_ref().refcount };
-                    let Some(count) = refcount.get().checked_add(1) else {
-                        std::process::abort();
-                    };
-                    refcount.set(count);
-                    return crate::JsString { ptr: cached.ptr };
+                // SAFETY: Only Latin1 sequences are cached. Each comparison reads at most
+                // 64 bytes and the lengths of all parts add up to the cached length.
+                let mut data = unsafe { Self::data(cached.ptr.cast()) };
+                let mut equal = true;
+                for part in &parts {
+                    // SAFETY: As above, data advances only over the parts already compared.
+                    unsafe {
+                        if !eq_short_bytes_le64(data, part.as_ptr(), part.len()) {
+                            equal = false;
+                            break;
+                        }
+                        data = data.add(part.len());
+                    }
+                }
+                if equal {
+                    return cached.clone();
                 }
             }
         }
-        concat_cached_miss(cell_ptr, a, b, entry, reuse)
+        concat_cached_miss(parts, len, cell)
     }
 }
 

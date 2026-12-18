@@ -641,6 +641,51 @@ impl JsString {
         }
     }
 
+    /// Join Latin1 inputs small enough to match a static string.
+    #[inline(never)]
+    fn concat_latin1_short<const N: usize>(parts: [&[u8]; N]) -> Self {
+        let mut len = 0usize;
+        let mut first = 0;
+        let mut last = 0;
+        for part in &parts {
+            if !part.is_empty() {
+                if len == 0 {
+                    first = part[0];
+                }
+                last = part[part.len() - 1];
+                let Some(sum) = len.checked_add(part.len()) else {
+                    alloc_overflow();
+                };
+                len = sum;
+            }
+        }
+        if len == 0 {
+            return StaticJsStrings::EMPTY_STRING;
+        }
+        assert!(len <= common::MAX_STATIC_LENGTH);
+        if common::may_be_static_bytes(len, first, last) {
+            let mut buffer = MaybeUninit::<[u8; common::MAX_STATIC_LENGTH]>::uninit();
+            let dst = buffer.as_mut_ptr().cast::<u8>();
+            // SAFETY: The buffer holds all inputs, with total length at most 64.
+            unsafe {
+                SequenceString::<Latin1>::copy_short_parts(&parts, dst);
+                let slice = std::slice::from_raw_parts(dst, len);
+                if let Some(s) = StaticJsStrings::get_string_cached(&JsStr::latin1(slice)) {
+                    return s;
+                }
+                let ptr = SequenceString::<Latin1>::allocate(len);
+                storage::copy_short_bytes_le64(dst, SequenceString::data(ptr), len);
+                return JsString { ptr: ptr.cast() };
+            }
+        }
+        let ptr = SequenceString::<Latin1>::allocate(len);
+        // SAFETY: The new allocation holds all inputs, with total length at most 64.
+        unsafe {
+            SequenceString::<Latin1>::copy_short_parts(&parts, SequenceString::data(ptr));
+        }
+        JsString { ptr: ptr.cast() }
+    }
+
     /// Creates a new [`JsString`] from the concatenation of `x` and `y`.
     #[inline]
     #[must_use]
@@ -669,56 +714,16 @@ impl JsString {
             }
         }
 
-        #[inline(never)]
-        fn concat_latin1_short(a: &[u8], b: &[u8]) -> JsString {
-            let len = a.len() + b.len();
-            if len == 0 {
-                return StaticJsStrings::EMPTY_STRING;
-            }
-            debug_assert!(len <= common::MAX_STATIC_LENGTH);
-            let first = if a.is_empty() { b[0] } else { a[0] };
-            let last = if b.is_empty() {
-                a[a.len() - 1]
-            } else {
-                b[b.len() - 1]
-            };
-            if common::may_be_static_bytes(len, first, last) {
-                let mut buffer = MaybeUninit::<[u8; common::MAX_STATIC_LENGTH]>::uninit();
-                let dst = buffer.as_mut_ptr().cast::<u8>();
-                // SAFETY: `len <= MAX_STATIC_LENGTH <= 64`, and `a`/`b` are disjoint from `buffer`.
-                unsafe {
-                    storage::copy_short_bytes_le64(a.as_ptr(), dst, a.len());
-                    storage::copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
-                    let slice = std::slice::from_raw_parts(dst, len);
-                    if let Some(s) = StaticJsStrings::get_string_cached(&JsStr::latin1(slice)) {
-                        return s;
-                    }
-                    let ptr = SequenceString::<Latin1>::allocate(len);
-                    storage::copy_short_bytes_le64(dst, SequenceString::data(ptr), len);
-                    return JsString { ptr: ptr.cast() };
-                }
-            }
-            // SAFETY: `1 <= len <= MAX_STATIC_LENGTH <= 64`, and the freshly allocated
-            // sequence does not overlap `a` or `b`.
-            unsafe {
-                let ptr = SequenceString::<Latin1>::allocate(len);
-                let dst = SequenceString::data(ptr);
-                storage::copy_short_bytes_le64(a.as_ptr(), dst, a.len());
-                storage::copy_short_bytes_le64(b.as_ptr(), dst.add(a.len()), b.len());
-                JsString { ptr: ptr.cast() }
-            }
-        }
-
         if let (JsStrVariant::Latin1(a), JsStrVariant::Latin1(b)) = (x.variant(), y.variant()) {
             #[cfg(not(miri))]
             {
                 const { assert!(64 > common::MAX_STATIC_LENGTH) };
-                if (a.len() | b.len()) <= 64 {
+                if a.len().max(b.len()) <= 64 {
                     let len = a.len() + b.len();
                     if len > common::MAX_STATIC_LENGTH {
-                        return SequenceString::<Latin1>::concat_short_cached(a, b);
+                        return SequenceString::<Latin1>::concat_short_cached([a, b]);
                     }
-                    return concat_latin1_short(a, b);
+                    return Self::concat_latin1_short([a, b]);
                 }
                 return concat_latin1_slow(a, b);
             }
@@ -738,7 +743,7 @@ impl JsString {
                         return Self { ptr: ptr.cast() };
                     }
                 }
-                return concat_latin1_short(a, b);
+                return Self::concat_latin1_short([a, b]);
             }
         } else if x.is_empty() && y.is_empty() {
             return StaticJsStrings::EMPTY_STRING;
@@ -799,6 +804,19 @@ impl JsString {
             [] => StaticJsStrings::EMPTY_STRING,
             [string] => Self::from_js_str(*string),
             [x, y] => Self::concat(*x, *y),
+            #[cfg(not(miri))]
+            [x, y, z] => {
+                if let (JsStrVariant::Latin1(a), JsStrVariant::Latin1(b), JsStrVariant::Latin1(c)) =
+                    (x.variant(), y.variant(), z.variant())
+                    && a.len().max(b.len()).max(c.len()) <= 64
+                {
+                    if a.len() + b.len() + c.len() <= common::MAX_STATIC_LENGTH {
+                        return Self::concat_latin1_short([a, b, c]);
+                    }
+                    return SequenceString::<Latin1>::concat_short_cached([a, b, c]);
+                }
+                Self::concat_array_slow(strings)
+            }
             _ => Self::concat_array_slow(strings),
         }
     }

@@ -801,6 +801,65 @@ fn sequence_cache_and_concat_all_short_and_long_lengths() {
 }
 
 #[test]
+fn concat_three_parts_preserves_contents_across_cache_reuse() {
+    fn join(a: &[u8], b: &[u8], c: &[u8]) -> JsString {
+        JsString::concat_array(&[JsStr::latin1(a), JsStr::latin1(b), JsStr::latin1(c)])
+    }
+    assert!(JsString::ptr_eq(
+        &join(b"le", b"ng", b"th"),
+        &StaticJsStrings::LENGTH
+    ));
+    assert!(JsString::ptr_eq(
+        &join(b"", b"", b""),
+        &StaticJsStrings::EMPTY_STRING
+    ));
+
+    let bytes = [b'x'; 192];
+    for (a, b, c) in [
+        (0, 8, 64),
+        (7, 8, 33),
+        (16, 17, 31),
+        (64, 64, 64),
+        (65, 32, 1),
+    ] {
+        let len = a + b + c;
+        let split = |input: &[u8]| join(&input[..a], &input[a..a + b], &input[a + b..len]);
+        let original = split(&bytes);
+        assert_eq!(original.as_str(), JsStr::latin1(&bytes[..len]));
+        assert_eq!(split(&bytes), original);
+        for index in 0..len {
+            let mut changed = bytes;
+            changed[index] = 0xff;
+            let result = split(&changed);
+            assert_eq!(result.as_str(), JsStr::latin1(&changed[..len]));
+            assert_eq!(split(&bytes), original);
+        }
+    }
+
+    let mixed = JsString::concat_array(&[
+        JsStr::latin1(&bytes[..64]),
+        JsStr::utf16(&[0xd800]),
+        JsStr::latin1(&bytes[..64]),
+    ]);
+    let mut expected = [u16::from(b'x'); 129];
+    expected[64] = 0xd800;
+    assert_eq!(mixed.as_str(), JsStr::utf16(&expected));
+}
+
+#[test]
+#[cfg(not(any(miri, all(target_vendor = "apple", target_arch = "aarch64"))))]
+fn short_latin1_cache_matches_contents_across_different_splits() {
+    let input = [b'Z'; 96];
+    let pair = JsString::concat(JsStr::latin1(&input[..64]), JsStr::latin1(&input[64..]));
+    let triple = JsString::concat_array(&[
+        JsStr::latin1(&input[..8]),
+        JsStr::latin1(&input[8..32]),
+        JsStr::latin1(&input[32..]),
+    ]);
+    assert!(JsString::ptr_eq(&pair, &triple));
+}
+
+#[test]
 fn concat_f64_and_after_f64_match_concat() {
     let numbers = [
         0.0,
