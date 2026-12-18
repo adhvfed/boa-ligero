@@ -306,22 +306,41 @@ impl BuiltInConstructor for Array {
 }
 
 impl Array {
-    /// Optimized helper function, that sets the length of the array.
+    /// Assign a validated length to an array with the original writable
+    /// length slot. A miss leaves the array untouched for ordinary assignment.
+    #[inline]
+    pub(crate) fn try_set_length(o: &JsObject, len: u32, intrinsics: &Intrinsics) -> bool {
+        if !o.is_array() {
+            return false;
+        }
+        let Ok(mut array) = o.try_borrow_mut() else {
+            return false;
+        };
+        if array.shape().to_addr_usize() != intrinsics.templates().array().shape().to_addr_usize() {
+            return false;
+        }
+        let properties = array.properties_mut();
+        let Some(old_len) = properties.storage[0].as_number() else {
+            return false;
+        };
+        // A constructor or callback may have installed elements beyond the
+        // requested length. For pop and shift the last index is already gone,
+        // even when the storage is sparse.
+        if f64::from(len) < old_len
+            && !properties.indexed_properties.try_truncate_dense(len)
+            && (old_len > f64::from(len) + 1.0 || properties.contains_key(&len.into()))
+        {
+            return false;
+        }
+        properties.storage[0] = JsValue::new(len);
+        true
+    }
+
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
-        if o.is_array() && len < (2u64.pow(32) - 1) {
-            let mut borrowed_object = o.borrow_mut();
-            if borrowed_object.properties().shape.to_addr_usize()
-                == context
-                    .intrinsics()
-                    .templates()
-                    .array()
-                    .shape()
-                    .to_addr_usize()
-            {
-                // NOTE: The "length" property is the first element.
-                borrowed_object.properties_mut().storage[0] = JsValue::new(len);
-                return Ok(());
-            }
+        if let Ok(length) = u32::try_from(len)
+            && Self::try_set_length(o, length, context.intrinsics())
+        {
+            return Ok(());
         }
 
         o.set(StaticJsStrings::LENGTH, len, true, context)?;

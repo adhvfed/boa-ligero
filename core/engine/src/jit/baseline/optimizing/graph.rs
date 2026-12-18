@@ -8155,6 +8155,14 @@ extern "C" fn write(
             return 0;
         };
         if !object.can_cache_named_write(&ic.name) {
+            if ic.name == StaticJsStrings::LENGTH
+                && bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG
+                && let Ok(len) = u32::try_from(bits as i32)
+                && Array::try_set_length(&object, len, (*function).realm.intrinsics())
+            {
+                activation.bump_const_gen();
+                return 2;
+            }
             return 0;
         }
         let result = {

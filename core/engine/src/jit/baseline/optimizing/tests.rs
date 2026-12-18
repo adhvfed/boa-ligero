@@ -795,6 +795,34 @@ fn optimized_property_copy_preserves_proxy_traps_and_order() {
 }
 
 #[test]
+fn optimized_array_length_stores_truncate_and_keep_live_elements_rooted() {
+    let stats = differential(
+        r#"
+        function trim(a, len) {
+            const saved = a[1];
+            a.length = len;
+            return saved;
+        }
+        function drive(a, len) { try { return trim(a, len); } finally {} }
+        let last;
+        for (let i = 0; i < 128; ++i) {
+            let a = [0, { value: i }, 2];
+            last = drive(a, 1);
+            if (a.length !== 1 || 1 in a || last.value !== i) throw Error("truncation");
+        }
+        const a = [0, last];
+        drive(a, 8);
+        const grew = a.length === 8 && !(7 in a);
+        let conversions = 0;
+        drive(a, { valueOf() { ++conversions; return 1; } });
+        [last.value, grew, a.length, 1 in a, conversions].join(",");
+        "#,
+        "127,true,1,false,2",
+    );
+    assert!(stats.entries > 80 && stats.exits < 8, "{stats:?}");
+}
+
+#[test]
 fn optimized_length_observes_array_updates_strings_and_getters() {
     let stats = differential(
         r#"

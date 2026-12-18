@@ -1268,6 +1268,19 @@ impl IndexedProperties {
         }
     }
 
+    /// Dense elements are configurable, so shrinking cannot partially fail.
+    /// Other representations are left untouched for ordinary array deletion.
+    #[inline]
+    pub(crate) fn try_truncate_dense(&mut self, len: u32) -> bool {
+        let Some(current) = self.dense_len() else {
+            return false;
+        };
+        if current > len as usize {
+            self.as_mut().truncate_dense(len as usize);
+        }
+        true
+    }
+
     /// Delete indices at or above `len` in descending order. Only sparse
     /// descriptors can stop deletion. On failure, keep the highest blocking
     /// index and everything below it, and return that index.

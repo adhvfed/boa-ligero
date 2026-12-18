@@ -27,6 +27,38 @@ fn is_array() {
 }
 
 #[test]
+fn builtin_length_updates_remove_extra_elements_from_custom_constructors() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            function Longer() { return [1, 2, 3]; }
+            const result = Array.of.call(Longer, 7);
+            function Fixed() {
+                return Object.defineProperty([1, 2, 3, 4], "2", { configurable: false });
+            }
+            let fixed;
+            function Capture() { return fixed = new Fixed(); }
+        "#,
+        ),
+        TestAction::assert(
+            "result.length === 1 && result[0] === 7 && !(1 in result) && !(2 in result)",
+        ),
+        TestAction::assert(
+            r#"
+            (() => {
+                try { Array.of.call(Capture, 7); }
+                catch (e) { return e instanceof TypeError; }
+                return false;
+            })()
+        "#,
+        ),
+        TestAction::assert(
+            "fixed.length === 3 && fixed[0] === 7 && fixed[2] === 3 && !(3 in fixed)",
+        ),
+    ]);
+}
+
+#[test]
 fn of() {
     run_test_actions([
         TestAction::run_harness(),

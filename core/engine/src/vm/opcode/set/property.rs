@@ -4,6 +4,7 @@ use crate::value::JsVariant;
 use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use crate::{
     Context, JsNativeError, JsResult,
+    builtins::Array,
     builtins::function::set_function_name,
     builtins::typed_array::typed_array_set_index,
     object::{
@@ -11,11 +12,12 @@ use crate::{
         shape::slot::SlotAttributes,
     },
     property::{PropertyDescriptor, PropertyKey},
+    string::StaticJsStrings,
     vm::{IndexedKind, opcode::Operation},
 };
 use boa_macros::js_str;
 
-/// Apply a cached ordinary property write without cloning the receiver.
+/// Try an ordinary cached write or a guarded array length update without cloning the receiver.
 #[inline(always)]
 pub(crate) fn try_write_by_name(
     target: &JsValue,
@@ -28,6 +30,12 @@ pub(crate) fn try_write_by_name(
     };
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
     if !object.can_cache_named_write(&ic.name) {
+        if ic.name == StaticJsStrings::LENGTH
+            && let Some(len) = value.as_i32().and_then(|n| u32::try_from(n).ok())
+            && Array::try_set_length(&object, len, context.intrinsics())
+        {
+            return Ok(());
+        }
         return Err(value);
     }
 
