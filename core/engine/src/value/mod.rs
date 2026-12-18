@@ -140,6 +140,7 @@ impl JsValue {
     pub(crate) const JIT_NULLISH_TAG: u64 = inner::InnerValue::JIT_NULLISH_TAG;
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = inner::InnerValue::JIT_FIRST_POINTER_TAG;
     pub(crate) const JIT_STRING_TAG: u64 = inner::InnerValue::JIT_STRING_TAG;
+    pub(crate) const JIT_SYMBOL_TAG: u64 = inner::InnerValue::JIT_SYMBOL_TAG;
     pub(crate) const JIT_POINTER_MASK: u64 = inner::InnerValue::JIT_POINTER_MASK;
 
     #[inline]

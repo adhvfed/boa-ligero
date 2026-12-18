@@ -265,6 +265,21 @@ impl ObjectRoots {
         address
     }
 
+    fn push_object_bits(&self, object: JsObject) -> u64 {
+        let index = self.len.get();
+        let Some(slot) = self.slots.get(index) else {
+            return 0;
+        };
+        let address = slot.get().cast::<JsValue>();
+        let raw = object.into_raw();
+        let value = ManuallyDrop::new(JsValue::from(unsafe { JsObject::from_raw(raw) }));
+        let bits = value.jit_bits();
+        unsafe { address.write(ptr::read(ptr::from_ref(&*value))) };
+        self.len.set(index + 1);
+        drop(unsafe { JsObject::from_raw(raw) });
+        bits
+    }
+
     /// Stores an already-unrooted (`ref_count == 0`) tagged object word directly into
     /// `ObjectRoots` without bouncing `Gc` reference counts.
     ///
@@ -285,6 +300,25 @@ impl ObjectRoots {
         unsafe { address.cast::<u64>().write(obj_bits) };
         self.len.set(index + 1);
         address
+    }
+
+    /// Stores an already-unrooted (`ref_count == 0`) tagged object word directly into
+    /// `ObjectRoots` and returns `obj_bits`.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::push_object_bits_unrooted`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn push_object_bits_unrooted_raw(&self, obj_bits: u64) -> u64 {
+        let index = self.len.get();
+        debug_assert!(index < MAX_ROOTS);
+        // SAFETY: Caller guarantees `index < MAX_ROOTS`.
+        let slot = unsafe { self.slots.get_unchecked(index) };
+        // SAFETY: `JsValue` on 64-bit NaN-boxed builds has the same layout as `u64`.
+        unsafe { slot.get().cast::<u64>().write(obj_bits) };
+        self.len.set(index + 1);
+        obj_bits
     }
 }
 
@@ -317,6 +351,11 @@ impl Activation {
         unsafe { (*self.objects).push_object(object) }
     }
 
+    fn push_object_bits(&self, object: JsObject) -> u64 {
+        // SAFETY: `objects` remains valid for the duration of the activation.
+        unsafe { (*self.objects).push_object_bits(object) }
+    }
+
     /// Pushes an already-unrooted (`ref_count == 0`) tagged `JsObject` word into `ObjectRoots`.
     ///
     /// # Safety
@@ -327,6 +366,19 @@ impl Activation {
     unsafe fn push_object_bits_unrooted(&self, obj_bits: u64) -> *const JsValue {
         // SAFETY: `objects` remains valid for the duration of the activation.
         unsafe { (*self.objects).push_object_bits_unrooted(obj_bits) }
+    }
+
+    /// Pushes an already-unrooted (`ref_count == 0`) tagged `JsObject` word into `ObjectRoots`
+    /// and returns its tagged `JsValue` bits directly.
+    ///
+    /// # Safety
+    ///
+    /// See [`ObjectRoots::push_object_bits_unrooted_raw`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn push_object_bits_unrooted_raw(&self, obj_bits: u64) -> u64 {
+        // SAFETY: `objects` remains valid for the duration of the activation.
+        unsafe { (*self.objects).push_object_bits_unrooted_raw(obj_bits) }
     }
 
     fn push_root(&self, value: JsValue) -> *const JsValue {

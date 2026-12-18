@@ -636,25 +636,28 @@ impl Emitter<'_, '_> {
             }
             S::EmptyObject(dst) => {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let owner = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
+                let value = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
                     let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
+                    let _ = meta.get_or_init(frame.function);
                     let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                     self.dependencies.object_literals.push(meta);
-                    self.helper(
+                    let bits = self.helper(
                         self.signatures.captured,
                         new_object_literal as *const () as usize,
                         &[self.activation, function, meta_ptr],
-                    )
+                    );
+                    self.require_nonzero(bits, miss);
+                    Pair { bits }
                 } else {
-                    self.helper(
+                    let owner = self.helper(
                         self.signatures.clone,
                         new_empty_object as *const () as usize,
                         &[self.activation, function],
-                    )
+                    );
+                    self.require_nonzero(owner, miss);
+                    self.root_value(owner)
                 };
-                self.require_nonzero(owner, miss);
                 self.invalidate_slot_cache_gc();
-                let value = self.root_value(owner);
                 reg(dst).set_pair(self.builder, value);
             }
             S::DefineOwnProperty(target, src, index) => {

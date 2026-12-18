@@ -24,7 +24,7 @@ pub(crate) struct StringHeader(u64);
 impl StringHeader {
     const UTF16: u64 = 1;
     const SLICE: u64 = 2;
-    const STATIC: u64 = 4;
+    pub(crate) const STATIC: u64 = 4;
     const TAG_BITS: u32 = 3;
     pub(crate) const MAX_LEN: usize = (u64::MAX >> Self::TAG_BITS) as usize;
 

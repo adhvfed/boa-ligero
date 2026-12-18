@@ -13,9 +13,7 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(mat_block);
         self.builder.ins().brif(active, mat_block, &[], done, &[]);
         self.builder.switch_to_block(mat_block);
-        let owner = self.materialize_fields(def.template_ptr, &def.fields, Slot::get);
-        self.require_nonzero(owner, miss);
-        let child_pair = self.root_value(owner);
+        let child_pair = self.materialize_fields(def.template_ptr, &def.fields, miss, Slot::get);
         let FieldSlot::Boxed(parent_slot) = vobj.fields.borrow()[def.field_idx] else {
             unreachable!("deferred field must stay boxed");
         };
@@ -225,9 +223,10 @@ impl Emitter<'_, '_> {
         &mut self,
         template: usize,
         fields: &[T],
+        miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
-    ) -> Value {
-        self.materialize_fields_inner(template, fields, false, load)
+    ) -> Pair {
+        self.materialize_fields_inner(template, fields, false, miss, load)
     }
 
     /// Materialize a fixed shape whose fields are known to be non-owning primitives when
@@ -237,9 +236,10 @@ impl Emitter<'_, '_> {
         template: usize,
         fields: &[T],
         all_primitive: bool,
+        miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
-    ) -> Value {
-        self.materialize_fields_inner(template, fields, all_primitive, load)
+    ) -> Pair {
+        self.materialize_fields_inner(template, fields, all_primitive, miss, load)
     }
 
     fn materialize_fields_inner<T: Copy>(
@@ -247,10 +247,11 @@ impl Emitter<'_, '_> {
         template: usize,
         fields: &[T],
         all_primitive: bool,
+        miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
-    ) -> Value {
+    ) -> Pair {
         let template = self.word(template);
-        match *fields {
+        let bits = match *fields {
             [a, b] => {
                 let a = load(a, self.builder).bits;
                 let b = load(b, self.builder).bits;
@@ -289,7 +290,9 @@ impl Emitter<'_, '_> {
                     &[self.activation, template, values, count],
                 )
             }
-        }
+        };
+        self.require_nonzero(bits, miss);
+        Pair { bits }
     }
 
     pub(super) fn emit_materialize_live_virtual(
@@ -299,28 +302,30 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         self.ensure_deferred_materialized(vobj, miss);
         let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
-        let owner = if let Some(ref layout) = vobj.states {
+        let pair = if let Some(ref layout) = vobj.states {
             let values_ptr = self.spill_borrowed_values(&vfields, FieldSlot::get_pair);
             let table_word = self.word(layout.table_ptr);
             let state_val = self.builder.use_var(layout.state_var);
             let state_word = self.builder.ins().uextend(WORD, state_val);
-            self.helper(
+            let bits = self.helper(
                 self.signatures.read,
                 materialize_live_virtual_object_state as *const () as usize,
                 &[self.activation, table_word, state_word, values_ptr],
-            )
+            );
+            self.require_nonzero(bits, miss);
+            Pair { bits }
         } else {
             let all_primitive = vfields.iter().all(|f| matches!(f, FieldSlot::F64(_)));
             self.materialize_fields_inner(
                 vobj.template_ptr,
                 &vfields,
                 all_primitive,
+                miss,
                 FieldSlot::get_pair,
             )
         };
-        self.require_nonzero(owner, miss);
         self.event(12);
-        self.root_value(owner)
+        pair
     }
 
     pub(super) fn emit_edge_actions(

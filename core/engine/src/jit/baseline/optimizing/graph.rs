@@ -8540,13 +8540,22 @@ impl ObjectLiteralMeta {
     }
 
     #[inline]
-    fn get_or_init(
+    pub(super) fn get_or_init(
         &self,
         func: &Function,
     ) -> Option<&(Shape, Option<JitInlineTemplate<OrdinaryObject>>)> {
         if let Some(entry) = self.cached.get() {
             return Some(entry);
         }
+        self.init_slow(func)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slow(
+        &self,
+        func: &Function,
+    ) -> Option<&(Shape, Option<JitInlineTemplate<OrdinaryObject>>)> {
         let empty = func
             .realm
             .intrinsics()
@@ -8562,14 +8571,14 @@ impl ObjectLiteralMeta {
 }
 
 /// Fast-path allocation for an object literal whose `count` inline slots are all initialized
-/// to `undefined`.
-#[allow(clippy::cast_ptr_alignment)]
-#[inline]
-unsafe fn try_alloc_ordinary_fast_undefined(
+/// to `undefined`, returning the tagged `JsObject` bits directly.
+#[allow(clippy::cast_ptr_alignment, clippy::inline_always)]
+#[inline(always)]
+unsafe fn try_alloc_ordinary_fast_undefined_bits(
     activation: &Activation,
     tpl: &JitInlineTemplate<OrdinaryObject>,
     count: usize,
-) -> Option<*const JsValue> {
+) -> Option<u64> {
     // SAFETY: The metadata pins the shape. The activation supplies this thread's
     // collector and we initialize the payload immediately, without a GC point.
     let (slot, payload) = unsafe { tpl.try_allocate(activation.fast_gc) }?;
@@ -8577,12 +8586,57 @@ unsafe fn try_alloc_ordinary_fast_undefined(
     unsafe {
         let undef = JsValue::undefined().jit_bits();
         let dst_slots = payload.cast::<u64>();
-        for idx in 0..count {
-            dst_slots.add(idx).write(undef);
+        if count == 2 {
+            dst_slots.write(undef);
+            dst_slots.add(1).write(undef);
+        } else {
+            for idx in 0..count {
+                dst_slots.add(idx).write(undef);
+            }
         }
         let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-        Some(activation.push_object_bits_unrooted(obj_bits))
+        Some(activation.push_object_bits_unrooted_raw(obj_bits))
     }
+}
+
+/// Move all fields into a matching inline template, returning the tagged `JsObject` bits.
+/// On a miss the ordinary allocator takes the same owned values.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
+    activation: &Activation,
+    shape: &Shape,
+    template: Option<&JitInlineTemplate<OrdinaryObject>>,
+    fields: [JsValue; N],
+) -> u64 {
+    if let Some(tpl) = template
+        // SAFETY: The metadata pins the shape. The activation supplies this
+        // thread's collector. All clones precede the reservation.
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation.fast_gc) }
+    {
+        // SAFETY: Initialize the N reserved slots and root the object without
+        // any intervening allocation or possible unwind.
+        unsafe {
+            payload.cast::<[JsValue; N]>().write(fields);
+            let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation.push_object_bits_unrooted_raw(bits);
+        }
+    }
+    alloc_owned_ordinary_bits(activation, shape, fields)
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_owned_ordinary_bits<const N: usize>(
+    activation: &Activation,
+    shape: &Shape,
+    fields: [JsValue; N],
+) -> u64 {
+    activation.push_object_bits(JsObject::from_shape_and_values(
+        shape.clone(),
+        fields.into_iter(),
+        OrdinaryObject,
+    ))
 }
 
 /// Move all fields into a matching inline template. On a miss the ordinary
@@ -8625,36 +8679,55 @@ fn alloc_owned_ordinary<const N: usize>(
     ))
 }
 
-/// Creates the object of a literal in its final shape, with every property
-/// set to `undefined`.
-extern "C" fn new_object_literal(
+#[cold]
+#[inline(never)]
+extern "C" fn new_object_literal_slow(
     activation: *mut Activation,
     function: *const Function,
     meta: *const ObjectLiteralMeta,
-) -> *const JsValue {
-    // SAFETY: activation, function metadata and the boxed literal metadata
-    // stay live for the native call.
+) -> u64 {
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return ptr::null();
-    }
     let meta = unsafe { &*meta };
     let func = unsafe { &*function };
     let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
-        return ptr::null();
+        return 0;
     };
     if let Some(tpl) = inline_alloc
-        && let Some(ptr) =
-            unsafe { try_alloc_ordinary_fast_undefined(activation_ref, tpl, meta.keys.len()) }
+        && let Some(bits) =
+            unsafe { try_alloc_ordinary_fast_undefined_bits(activation_ref, tpl, meta.keys.len()) }
     {
-        return ptr;
+        return bits;
     }
     let object = JsObject::from_shape_and_values(
         shape.clone(),
         std::iter::repeat_n(JsValue::undefined(), meta.keys.len()),
         OrdinaryObject,
     );
-    activation_ref.push_object(object)
+    activation_ref.push_object_bits(object)
+}
+
+/// Creates the object of a literal in its final shape, with every property
+/// set to `undefined`, returning the tagged `JsObject` bits (`0` on failure).
+extern "C" fn new_object_literal(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+) -> u64 {
+    // SAFETY: activation, function metadata and the boxed literal metadata
+    // stay live for the native call.
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return 0;
+    }
+    let meta_ref = unsafe { &*meta };
+    if let Some((_, Some(tpl))) = meta_ref.cached.get()
+        && let Some(bits) = unsafe {
+            try_alloc_ordinary_fast_undefined_bits(activation_ref, tpl, meta_ref.keys.len())
+        }
+    {
+        return bits;
+    }
+    new_object_literal_slow(activation, function, meta)
 }
 
 /// Fast-path allocation of a 1-slot (`length`) `Array` with `DenseI32` indexed storage using
@@ -8696,6 +8769,7 @@ unsafe fn try_alloc_array_fast_raw(
 }
 
 /// Allocate a nested array literal whose enclosing object will own its reference.
+#[inline]
 fn nested_i32_array(activation: &Activation, func: &Function, index: usize) -> JsObject {
     let (len, dense) = func.plan.i32_arrays[index].instantiate();
     let dense = if let Some(tpl) = &func.array_alloc {
@@ -8716,7 +8790,8 @@ fn nested_i32_array(activation: &Activation, func: &Function, index: usize) -> J
 }
 
 /// Creates a 2-property object literal with one constant integer array
-/// and one 3-part string concatenation in a single helper call.
+/// and one 3-part string concatenation in a single helper call, returning
+/// the tagged `JsObject` bits (`0` on failure).
 extern "C" fn new_object_literal_i32_array_concat3(
     activation: *mut Activation,
     function: *const Function,
@@ -8724,22 +8799,22 @@ extern "C" fn new_object_literal_i32_array_concat3(
     a_bits: u64,
     b_bits: u64,
     c_bits: u64,
-) -> *const JsValue {
+) -> u64 {
     // SAFETY: activation, function metadata, boxed literal metadata and
     // live operand words stay live for the native call.
     let activation_ref = unsafe { &*activation };
     if activation_ref.objects_is_full() {
-        return ptr::null();
+        return 0;
     }
     // Validate and build the concatenated string before allocating any GC
     // objects so a deopt leaves VM state untouched.
     let Some(string) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
-        return ptr::null();
+        return 0;
     };
     let meta = unsafe { &*meta };
     let func = unsafe { &*function };
     let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
-        return ptr::null();
+        return 0;
     };
     let array = nested_i32_array(activation_ref, func, meta.array_index);
     let (v0, v1) = if meta.array_slot == 0 {
@@ -8750,7 +8825,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
     // SAFETY: Root capacity was checked before building the fields. Only
     // use an inline template for an exact two-slot literal.
     unsafe {
-        alloc_fixed_ordinary(
+        alloc_fixed_ordinary_bits(
             activation_ref,
             shape,
             inline_alloc.as_ref().filter(|_| meta.keys.len() == 2),
@@ -11690,6 +11765,8 @@ pub(super) struct VirtualStateEntry {
     pub(super) slot_order: Box<[usize]>,
     #[unsafe_ignore_trace]
     pub(super) keys: Rc<[PropertyKey]>,
+    #[unsafe_ignore_trace]
+    pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
 }
 
 #[derive(Finalize, Trace)]
@@ -12005,11 +12082,13 @@ impl VirtualConstructMeta {
                 let idx = union_keys.iter().position(|k| k == key)?;
                 slot_order.push(idx);
             }
+            let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
             entries.push(VirtualStateEntry {
                 final_shape,
                 final_shape_addr,
                 slot_order: slot_order.into_boxed_slice(),
                 keys: Rc::from(keys.as_slice()),
+                inline_alloc,
             });
         }
         match &mut self.guard {
@@ -12137,32 +12216,93 @@ unsafe fn alloc_initialized_ordinary(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn retain_rc_overflow() -> ! {
+    std::process::abort();
+}
+
+/// Retains one live `JsValue` word known to be Primitive, Object, or String
+/// (`(bits as i64) < (JsValue::JIT_SYMBOL_TAG as i64)`).
+#[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+#[inline(always)]
+unsafe fn retain_fast_obj_or_str(bits: u64) {
+    if (bits as i64) < (JsValue::JIT_FIRST_POINTER_TAG as i64) {
+        return;
+    }
+    let ptr = (bits & JsValue::JIT_POINTER_MASK) as *mut u8;
+    if (bits as i64) < (JsValue::JIT_STRING_TAG as i64) {
+        // SAFETY: `bits` is a live Object tag; GcHeader refcount sits at JIT_REF_COUNT_OFFSET.
+        unsafe {
+            let rc = ptr.add(JsObject::JIT_REF_COUNT_OFFSET).cast::<u32>();
+            let next = (*rc).wrapping_add(1);
+            if (next & JsObject::JIT_REF_COUNT_MASK) == 0 {
+                retain_rc_overflow();
+            }
+            *rc = next;
+        }
+    } else {
+        // SAFETY: `bits` is a live String tag; StringHeader sits at offset 0.
+        unsafe {
+            let hdr = *ptr.cast::<u64>();
+            if hdr & JsString::JIT_STATIC_FLAG == 0 {
+                let rc = ptr.add(JsString::JIT_REFCOUNT_OFFSET).cast::<usize>();
+                let Some(next) = (*rc).checked_add(1) else {
+                    retain_rc_overflow();
+                };
+                *rc = next;
+            }
+        }
+    }
+}
+
 /// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
 /// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
-/// `JsValue` into its activation's object roots and returning null if the root table is
-/// full so the caller can deopt without side effects.
+/// `JsValue` into its activation's object roots and returning its tagged bits
+/// (`0` if the root table is full so the caller can deopt without side effects).
 pub(super) extern "C" fn materialize_live_virtual_object(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     values: *const JsValue,
     count: usize,
-) -> *const JsValue {
+) -> u64 {
     // SAFETY: activation, template, and spilled field values stay live for the
-    // duration of the call. Check root capacity before allocating so a null
+    // duration of the call. Check root capacity before allocating so a zero
     // return performs no side effects.
     let activation_ref = unsafe { &*activation };
     if activation_ref.objects_is_full() {
-        return ptr::null();
+        return 0;
     }
     let template = unsafe { &*template };
-    // SAFETY: The emitter spills one value per field of this template.
+    let slice = unsafe { std::slice::from_raw_parts(values, count) };
+    macro_rules! fixed {
+        ($n:literal) => {
+            alloc_fixed_ordinary_bits::<$n>(
+                activation_ref,
+                &template.final_shape,
+                template.inline_alloc.as_ref(),
+                <&[JsValue; $n]>::try_from(slice)
+                    .expect("matched length")
+                    .clone(),
+            )
+        };
+    }
     unsafe {
-        alloc_initialized_ordinary(
-            activation_ref,
-            &template.final_shape,
-            template.inline_alloc.as_ref(),
-            std::slice::from_raw_parts(values, count),
-        )
+        match slice.len() {
+            1 => fixed!(1),
+            2 => fixed!(2),
+            3 => fixed!(3),
+            4 => fixed!(4),
+            5 => fixed!(5),
+            6 => fixed!(6),
+            7 => fixed!(7),
+            8 => fixed!(8),
+            _ => activation_ref.push_object_bits(JsObject::from_shape_and_values(
+                template.final_shape.clone(),
+                slice.iter().cloned(),
+                OrdinaryObject,
+            )),
+        }
     }
 }
 
@@ -12173,27 +12313,21 @@ unsafe fn clone_field(word: u64) -> JsValue {
     unsafe { (&*ptr::from_ref(&word).cast::<JsValue>()).clone() }
 }
 
-// Keep small field lists in registers. Delay cloning until we have root space.
-#[inline]
-unsafe fn materialize_fixed<const N: usize>(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_2_slow(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
-    fields: impl FnOnce() -> [JsValue; N],
-) -> *const JsValue {
-    // SAFETY: The caller supplies a live activation and matching template.
-    let activation = unsafe { &*activation };
-    if activation.objects_is_full() {
-        return ptr::null();
-    }
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
     let template = unsafe { &*template };
-    // SAFETY: The template describes these N fields, and we checked
-    // root capacity before acquiring their references.
     unsafe {
-        alloc_fixed_ordinary(
-            activation,
+        alloc_owned_ordinary_bits(
+            activation_ref,
             &template.final_shape,
-            template.inline_alloc.as_ref(),
-            fields(),
+            [clone_field(a), clone_field(b)],
         )
     }
 }
@@ -12203,8 +12337,54 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     template: *const MaterializeTemplate,
     a: u64,
     b: u64,
-) -> *const JsValue {
-    unsafe { materialize_fixed(activation, template, || [clone_field(a), clone_field(b)]) }
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return 0;
+    }
+    let max_ab = (a as i64).max(b as i64);
+    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_2_slow(activation, template, a, b);
+    }
+    let tpl_ref = unsafe { &*template };
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
+                retain_fast_obj_or_str(a);
+                retain_fast_obj_or_str(b);
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_slow(activation, template, a, b)
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_2_prim_slow(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let template = unsafe { &*template };
+    unsafe {
+        alloc_owned_ordinary_bits(
+            activation_ref,
+            &template.final_shape,
+            [
+                JsValue::from_jit_primitive(a),
+                JsValue::from_jit_primitive(b),
+            ],
+        )
+    }
 }
 
 pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
@@ -12212,15 +12392,43 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
     template: *const MaterializeTemplate,
     a: u64,
     b: u64,
-) -> *const JsValue {
-    // SAFETY: Caller proved `a` and `b` are valid non-owning primitive bits.
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return 0;
+    }
+    let tpl_ref = unsafe { &*template };
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        unsafe {
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_prim_slow(activation, template, a, b)
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_3_slow(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let template = unsafe { &*template };
     unsafe {
-        materialize_fixed(activation, template, || {
-            [
-                JsValue::from_jit_primitive(a),
-                JsValue::from_jit_primitive(b),
-            ]
-        })
+        alloc_owned_ordinary_bits(
+            activation_ref,
+            &template.final_shape,
+            [clone_field(a), clone_field(b), clone_field(c)],
+        )
     }
 }
 
@@ -12230,11 +12438,57 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
     a: u64,
     b: u64,
     c: u64,
-) -> *const JsValue {
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return 0;
+    }
+    let max_abc = (a as i64).max(b as i64).max(c as i64);
+    if max_abc >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_3_slow(activation, template, a, b, c);
+    }
+    let tpl_ref = unsafe { &*template };
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_abc >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
+                retain_fast_obj_or_str(a);
+                retain_fast_obj_or_str(b);
+                retain_fast_obj_or_str(c);
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            dst.add(2).write(c);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+        }
+    }
+    materialize_live_virtual_object_3_slow(activation, template, a, b, c)
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_3_prim_slow(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let template = unsafe { &*template };
     unsafe {
-        materialize_fixed(activation, template, || {
-            [clone_field(a), clone_field(b), clone_field(c)]
-        })
+        alloc_owned_ordinary_bits(
+            activation_ref,
+            &template.final_shape,
+            [
+                JsValue::from_jit_primitive(a),
+                JsValue::from_jit_primitive(b),
+                JsValue::from_jit_primitive(c),
+            ],
+        )
     }
 }
 
@@ -12244,36 +12498,72 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
     a: u64,
     b: u64,
     c: u64,
-) -> *const JsValue {
-    // SAFETY: Caller proved `a`, `b`, and `c` are valid non-owning primitive bits.
-    unsafe {
-        materialize_fixed(activation, template, || {
-            [
-                JsValue::from_jit_primitive(a),
-                JsValue::from_jit_primitive(b),
-                JsValue::from_jit_primitive(c),
-            ]
-        })
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return 0;
     }
+    let tpl_ref = unsafe { &*template };
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        unsafe {
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            dst.add(2).write(c);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+        }
+    }
+    materialize_live_virtual_object_3_prim_slow(activation, template, a, b, c)
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_state_slow(
+    activation: *mut Activation,
+    table: *const VirtualStateTable,
+    state_id: usize,
+    values: *const JsValue,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let entry = unsafe { &(&*table).entries[state_id] };
+    let obj = unsafe { entry.materialize(values) };
+    activation_ref.push_object_bits(obj)
 }
 
 /// Materializes a multi-state (growing) virtual object on a live execution
-/// path, selecting the exact shape and property insertion order for `state_id`.
+/// path, selecting the exact shape and property insertion order for `state_id`,
+/// returning the tagged `JsObject` bits (`0` on failure).
 pub(super) extern "C" fn materialize_live_virtual_object_state(
     activation: *mut Activation,
     table: *const VirtualStateTable,
     state_id: usize,
     values: *const JsValue,
-) -> *const JsValue {
+) -> u64 {
     // SAFETY: activation, table, and spilled union field values stay live for
     // the duration of the call. Check root capacity before allocating.
     let activation_ref = unsafe { &*activation };
     if activation_ref.objects_is_full() {
-        return ptr::null();
+        return 0;
     }
     let entry = unsafe { &(&*table).entries[state_id] };
-    let obj = unsafe { entry.materialize(values) };
-    activation_ref.push_object(obj)
+    if let Some(tpl) = entry.inline_alloc.as_ref()
+        // SAFETY: The table pins `final_shape` and `values` stay live.
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        // SAFETY: `tpl` reserves `slot_order.len()` inline slots and `JsValue::clone`
+        // cannot allocate or trigger GC.
+        unsafe {
+            for (dst_idx, &src_idx) in entry.slot_order.iter().enumerate() {
+                payload.add(dst_idx).write((&*values.add(src_idx)).clone());
+            }
+            let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(bits);
+        }
+    }
+    materialize_live_virtual_object_state_slow(activation, table, state_id, values)
 }
 
 // Both exit and live materialization use the state's insertion order, which

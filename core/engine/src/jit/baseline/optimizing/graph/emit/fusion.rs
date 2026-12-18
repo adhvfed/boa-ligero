@@ -208,10 +208,11 @@ impl Emitter<'_, '_> {
             fusion.array_index,
             fusion.array_slot,
         ));
+        let _ = meta.get_or_init(frame.function);
         let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
         self.dependencies.object_literals.push(meta);
         let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-        let owner = self.helper(
+        let bits = self.helper(
             self.signatures.new_object_literal_leaf,
             new_object_literal_i32_array_concat3 as *const () as usize,
             &[
@@ -223,9 +224,9 @@ impl Emitter<'_, '_> {
                 third.bits,
             ],
         );
-        self.require_nonzero(owner, miss);
+        self.require_nonzero(bits, miss);
         self.invalidate_slot_cache_gc();
-        let value = self.root_value(owner);
+        let value = Pair { bits };
         frame.registers[usize::from(fusion.obj_reg)].set_pair(self.builder, value);
         for &(reg, operand) in &fusion.post_writes {
             let pair = self.eval_leaf_operand(frame, operand);

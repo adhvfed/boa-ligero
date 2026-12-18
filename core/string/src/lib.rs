@@ -529,6 +529,14 @@ static_assertions::const_assert!(align_of::<*const JsStr<'static>>() >= 2);
 
 /// Dealing with inner types.
 impl JsString {
+    /// Bit in the `StringHeader` at offset 0 indicating a static string with no heap refcount.
+    #[doc(hidden)]
+    pub const JIT_STATIC_FLAG: u64 = StringHeader::STATIC;
+
+    /// Byte offset of the `usize` refcount word in a non-static `JsString` allocation.
+    #[doc(hidden)]
+    pub const JIT_REFCOUNT_OFFSET: usize = std::mem::offset_of!(HeapHeader, refcount);
+
     /// Check if this is a static string.
     #[inline]
     #[must_use]

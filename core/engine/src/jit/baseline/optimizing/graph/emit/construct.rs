@@ -517,7 +517,7 @@ impl Emitter<'_, '_> {
                     )
                 }
             };
-            let this_owner = if let Some(vmeta) = VirtualConstructMeta::prepare(ordinary_site) {
+            let constructed = if let Some(vmeta) = VirtualConstructMeta::prepare(ordinary_site) {
                 let meta_idx = self.dependencies.virtual_construct_metas.len();
                 let boxed = Box::new(vmeta);
                 let template_ptr = std::ptr::from_ref(&boxed.template) as usize;
@@ -533,6 +533,7 @@ impl Emitter<'_, '_> {
                         template_ptr,
                         &staged_slots,
                         staged_all_primitive,
+                        miss,
                         Slot::get,
                     )
                 };
@@ -551,20 +552,22 @@ impl Emitter<'_, '_> {
                         .brif(is_primary, same_ctor, &[], other_ctor, &[]);
 
                     self.builder.switch_to_block(same_ctor);
-                    let fast_owner = emit_fast_materialize(self);
-                    self.builder.ins().jump(done, &[fast_owner.into()]);
+                    let fast_pair = emit_fast_materialize(self);
+                    self.builder.ins().jump(done, &[fast_pair.bits.into()]);
 
                     self.builder.switch_to_block(other_ctor);
                     let slow_owner = emit_direct(self);
-                    self.builder.ins().jump(done, &[slow_owner.into()]);
+                    self.require_nonzero(slow_owner, miss);
+                    let slow_pair = self.root_value(slow_owner);
+                    self.builder.ins().jump(done, &[slow_pair.bits.into()]);
 
                     self.builder.switch_to_block(done);
-                    self.builder.block_params(done)[0]
+                    Pair::block_params(self.builder, done)
                 } else {
                     emit_fast_materialize(self)
                 }
             } else {
-                match kind {
+                let this_owner = match kind {
                     ConstructKind::Direct => emit_direct(self),
                     #[cfg(not(feature = "trace"))]
                     ConstructKind::ApplyForward {
@@ -589,9 +592,10 @@ impl Emitter<'_, '_> {
                             &[self.activation, meta_ptr, values_ptr],
                         )
                     }
-                }
+                };
+                self.require_nonzero(this_owner, miss);
+                self.root_value(this_owner)
             };
-            self.require_nonzero(this_owner, miss);
             self.event(12);
             #[cfg(test)]
             {
@@ -602,7 +606,6 @@ impl Emitter<'_, '_> {
                     &[self.activation, marker],
                 );
             }
-            let constructed = self.root_value(this_owner);
             frame.operands[first].set(self.builder, constructed);
             return true;
         }
