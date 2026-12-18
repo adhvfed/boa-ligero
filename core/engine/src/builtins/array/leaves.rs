@@ -181,12 +181,17 @@ mod tests {
     a.push(5);
     return [seen, a.length, a[1]];
   });
-  t("proxy-array-proto", function () {
-    var seen = [];
+  (function () {
+    // Pushing into a log array here would enter the same trap recursively.
+    var seen = "";
     var saved = Object.getPrototypeOf(Array.prototype);
-    Object.setPrototypeOf(Array.prototype, new Proxy(saved, { set: function (t, k, v, r) { seen.push(k); return Reflect.set(t, k, v, r); } }));
-    try { var a = [0]; a.push(5); return [seen, a.length, a[1]]; } finally { Object.setPrototypeOf(Array.prototype, saved); }
-  });
+    Object.setPrototypeOf(Array.prototype, new Proxy(saved, { set: function (t, k, v, r) { seen += k; return Reflect.set(t, k, v, r); } }));
+    try {
+      var a = [0];
+      a.push(5);
+      if (seen !== "1" || a.length !== 2 || a[1] !== 5) throw Error("proxy-array-proto");
+    } finally { Object.setPrototypeOf(Array.prototype, saved); }
+  })();
   t("subclass", function () { class A extends Array {} var a = new A(); a.push(1, 2); return [a.length, a.pop(), a instanceof A]; });
   t("array-like", function () { var o = { length: 1, 0: "a" }; Array.prototype.push.call(o, "b"); return [o, Array.prototype.pop.call(o), o.length]; });
   t("big-length", function () { var a = []; a.length = 4294967295; a.push(1); });
