@@ -605,6 +605,16 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         let slot = self.resolve_captured_slot(frame, binding, miss);
         self.event(11);
+        self.load_binding_slot(slot, transient, no_gc_object, miss)
+    }
+
+    pub(super) fn load_binding_slot(
+        &mut self,
+        slot: Value,
+        transient: bool,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
         if transient {
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
             Pair { bits, owner: slot }
@@ -671,17 +681,15 @@ impl Emitter<'_, '_> {
         &mut self,
         function: &Gc<Function>,
         callee: Pair,
-        binding: usize,
-        cache: Option<usize>,
+        cache: usize,
         miss: Block,
     ) -> Pair {
         let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
-        let binding = self.word(binding);
-        let cache = self.word(cache.unwrap_or(usize::MAX));
+        let cache = self.word(cache);
         let owner = self.helper(
-            self.signatures.global,
+            self.signatures.read,
             global as *const () as usize,
-            &[self.activation, function, callee.bits, binding, cache],
+            &[self.activation, function, callee.bits, cache],
         );
         self.require_nonzero(owner, miss);
         self.root_value(owner)

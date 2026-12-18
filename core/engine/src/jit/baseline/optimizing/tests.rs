@@ -1795,6 +1795,74 @@ fn instance_of_edge_cases_deopt_and_preserve_spec_ordering() {
 }
 
 #[test]
+fn global_lexical_reads_follow_growth_and_keep_old_values_alive() {
+    let mut script = String::new();
+    for index in 0..512 {
+        script.push_str(&format!("let padding{index};"));
+    }
+    script.push_str(
+        r"
+        let warm = read().n;
+        const before = replace({ n: 42 });
+        collect();
+        [warm, before.n, read().n, total()].join('|');
+    ",
+    );
+    let stats = differential_with_setup(&script, "40|40|42|84", |context| {
+        install_collector(context);
+        context
+            .eval(Source::from_bytes(
+                r"
+            let current = { n: 0 };
+            const factor = 2;
+            function read() { return current; }
+            function total() { return current.n * factor; }
+            function replace(next) {
+                const old = current;
+                current = next;
+                return old;
+            }
+            for (let i = 1; i <= 40; ++i) {
+                replace({ n: i });
+                read();
+                total();
+            }
+        ",
+            ))
+            .expect("warm global lexical reads before growing the environment");
+    });
+    assert!(stats.global_loads >= 40, "{stats:?}");
+}
+
+#[test]
+fn global_lexical_reads_respect_initialization_and_eval_shadowing() {
+    let stats = differential(
+        r#"
+        function read(early) { return early ? x : 0; }
+        for (let i = 0; i < 100; ++i) read(false);
+        let failures = 0;
+        try { read(true); } catch (e) { if (e instanceof ReferenceError) ++failures; }
+        let x = 12;
+        for (let i = 0; i < 100; ++i) read(true);
+        function warm(fn) {
+            let sum = 0;
+            for (let i = 0; i < 100; ++i) sum += fn();
+            return sum;
+        }
+        function outer() {
+            function nested() { return x; }
+            const sum = warm(nested);
+            eval('var x = 31');
+            return sum + nested();
+        }
+        [failures, read(true), outer(), read(true)].join('|');
+        "#,
+        "1|12|1231|12",
+    );
+    assert!(stats.global_loads > 0 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn global_writes_fast_path_handles_direct_compound_and_declarative_bindings() {
     const SOURCE: &str = r#"
         var counter = 0;

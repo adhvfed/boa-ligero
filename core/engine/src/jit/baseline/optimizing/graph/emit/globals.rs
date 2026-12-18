@@ -173,6 +173,24 @@ impl Emitter<'_, '_> {
         no_gc_object: bool,
         miss: Block,
     ) -> (Pair, Option<JsObject>) {
+        let Some(cache) = cache else {
+            if let Some(poison_flag) = poison_flag {
+                self.guard_binding_env(poison_flag, miss);
+            }
+            let env = self.word(std::ptr::from_ref(&**function.realm.environment()) as usize);
+            let index = self.word(function.code().bindings[binding].binding_index() as usize);
+            let slot = self.helper(
+                self.signatures.env_poison_flag,
+                global_declarative_slot as *const () as usize,
+                &[env, index],
+            );
+            self.require_nonzero(slot, miss);
+            self.event(8);
+            return (
+                self.load_binding_slot(slot, transient, no_gc_object, miss),
+                None,
+            );
+        };
         let speculate_ic = self.allow_speculate_ic
             && !self
                 .ic_fallback_sites
@@ -183,14 +201,15 @@ impl Emitter<'_, '_> {
                 WrittenGlobals::Slots(slots) if slots.contains(&(obj, idx))
             )
         };
-        if let Some((access, expected_bits)) = cache
-            .and_then(|index| function.global_primitive_const(index))
-            .filter(|(access, _)| {
-                !self
-                    .skip_const_globals
-                    .contains(&(access.object, access.field.index))
-                    && !is_self_written(access.object, access.field.index)
-            })
+        if let Some((access, expected_bits)) =
+            function
+                .global_primitive_const(cache)
+                .filter(|(access, _)| {
+                    !self
+                        .skip_const_globals
+                        .contains(&(access.object, access.field.index))
+                        && !is_self_written(access.object, access.field.index)
+                })
         {
             let hkey = holder_key(access.object, &access.field, 0);
             let const_bit = self.const_global_bit(hkey, access.field.index);
@@ -264,7 +283,7 @@ impl Emitter<'_, '_> {
                 self.emit_ic_deopt(function, pc, false, miss);
             } else {
                 let prev_cold = std::mem::replace(&mut self.cold, true);
-                let slow_val = self.load_global_slow(function, callee, binding, cache, miss);
+                let slow_val = self.load_global_slow(function, callee, cache, miss);
                 self.cold = prev_cold;
                 let slow_changed = self.builder.ins().icmp_imm(
                     IntCC::NotEqual,
@@ -314,9 +333,7 @@ impl Emitter<'_, '_> {
             }
             return (self.immediate(expected_bits), None);
         }
-        if let Some((access, snapshot)) =
-            cache.and_then(|index| function.global_slot_with_snapshot(index))
-        {
+        if let Some((access, snapshot)) = function.global_slot_with_snapshot(cache) {
             let obj_addr = access.object;
             let slot_idx = access.field.index;
             let hkey = holder_key(obj_addr, &access.field, 0);
@@ -399,7 +416,7 @@ impl Emitter<'_, '_> {
                     self.emit_ic_deopt(function, pc, false, miss);
                 } else {
                     let prev_cold = std::mem::replace(&mut self.cold, true);
-                    let slow_val = self.load_global_slow(function, callee, binding, cache, miss);
+                    let slow_val = self.load_global_slow(function, callee, cache, miss);
                     self.cold = prev_cold;
                     let slow_changed = self.builder.ins().icmp_imm(
                         IntCC::NotEqual,
@@ -525,7 +542,7 @@ impl Emitter<'_, '_> {
             if speculate_ic {
                 self.emit_ic_deopt(function, pc, false, miss);
             } else {
-                let value = self.load_global_slow(function, callee, binding, cache, miss);
+                let value = self.load_global_slow(function, callee, cache, miss);
                 self.builder
                     .ins()
                     .jump(joined, &[value.bits.into(), value.owner.into()]);
@@ -533,10 +550,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(joined);
             (Pair::block_params(self.builder, joined), None)
         } else {
-            (
-                self.load_global_slow(function, callee, binding, cache, miss),
-                None,
-            )
+            (self.load_global_slow(function, callee, cache, miss), None)
         }
     }
 

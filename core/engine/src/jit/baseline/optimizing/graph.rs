@@ -1067,7 +1067,7 @@ impl Plan {
         self.operations.iter().any(|op| {
             matches!(
                 op.step,
-                Step::Global(_, _, Some(_))
+                Step::Global(..)
                     | Step::StoreGlobal(_, _, _)
                     | Step::CaptureGlobalLocator(_, _, _)
                     | Step::CaptureCapturedLocator(None, _)
@@ -9307,11 +9307,22 @@ extern "C" fn frame_binding_env_poison_flag(
     }
 }
 
+/// The realm keeps the environment alive, but later scripts can grow its
+/// binding storage. Resolve the current slot only after the environment guard.
+extern "C" fn global_declarative_slot(
+    environment: *const DeclarativeEnvironment,
+    index: usize,
+) -> *const JsValue {
+    // SAFETY: the compiled function keeps its realm alive for the activation.
+    unsafe { &*environment }
+        .jit_slot(index as u32)
+        .unwrap_or(ptr::null())
+}
+
 extern "C" fn global(
     activation: *mut Activation,
     function: *const Function,
     callee_bits: u64,
-    binding: usize,
     cache: usize,
 ) -> *const JsValue {
     // SAFETY: metadata and live callee bits remain live for the activation.
@@ -9329,35 +9340,28 @@ extern "C" fn global(
     if !unpoisoned {
         return ptr::null();
     }
-    let realm = &function.realm;
-    let value = if cache == usize::MAX {
-        realm
-            .environment()
-            .get(function.code().bindings[binding].binding_index())
-    } else {
-        let global = realm.global_object();
-        if !global.uses_ordinary_property_reads() {
-            return ptr::null();
-        }
-        let ic = &function.code().ic[cache];
-        let fast = global
-            .try_borrow()
-            .ok()
-            .and_then(|object| ic.read_data(&object));
-        match fast {
-            Some(value) => Some(value),
-            None => {
-                #[cfg(not(feature = "trace"))]
-                {
-                    if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
-                        return ptr::null();
-                    }
-                    read_data_through_chain(global, ic)
+    let global = function.realm.global_object();
+    if !global.uses_ordinary_property_reads() {
+        return ptr::null();
+    }
+    let ic = &function.code().ic[cache];
+    let fast = global
+        .try_borrow()
+        .ok()
+        .and_then(|object| ic.read_data(&object));
+    let value = match fast {
+        Some(value) => Some(value),
+        None => {
+            #[cfg(not(feature = "trace"))]
+            {
+                if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
+                    return ptr::null();
                 }
-                #[cfg(feature = "trace")]
-                {
-                    None
-                }
+                read_data_through_chain(global, ic)
+            }
+            #[cfg(feature = "trace")]
+            {
+                None
             }
         }
     };

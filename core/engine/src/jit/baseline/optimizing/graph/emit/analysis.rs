@@ -29,6 +29,7 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         read_indexed as *const () as usize,
         write_indexed as *const () as usize,
         global as *const () as usize,
+        global_declarative_slot as *const () as usize,
         instance_of as *const () as usize,
         captured_slot as *const () as usize,
         frame_captured_slot as *const () as usize,
