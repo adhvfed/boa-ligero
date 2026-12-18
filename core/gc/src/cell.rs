@@ -387,6 +387,7 @@ impl<'a, T: ?Sized> GcRef<'a, T> {
     /// # Safety
     /// * The caller must ensure that `T` can be safely cast to `U`.
     #[must_use]
+    #[inline]
     pub unsafe fn cast<U>(orig: Self) -> GcRef<'a, U> {
         let value = orig.value.cast::<U>();
 
@@ -443,6 +444,7 @@ impl<'a, T: ?Sized> GcRef<'a, T> {
     /// This is an associated function that needs to be used as `GcCellRef::map(...)`.
     /// A method would interfere with methods of the same name on the contents
     /// of a `GcCellRef` used through `Deref`.
+    #[inline]
     pub fn map<U, F>(orig: Self, f: F) -> GcRef<'a, U>
     where
         U: ?Sized,

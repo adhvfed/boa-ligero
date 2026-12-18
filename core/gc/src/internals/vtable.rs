@@ -330,6 +330,7 @@ impl VTable {
         self.dealloc_boxed_fn
     }
 
+    #[inline]
     pub(crate) const fn type_id(&self) -> TypeId {
         self.type_id
     }

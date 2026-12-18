@@ -5,6 +5,28 @@ use crate::{
 use indoc::indoc;
 
 #[test]
+fn downcasts_only_borrow_matching_data_and_release_each_guard() {
+    let object = JsObject::from_proto_and_data(None, OrdinaryObject);
+    let exclusive = object.borrow_mut();
+    assert!(object.is_ordinary());
+    assert!(
+        object
+            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .is_none()
+    );
+    assert!(object.try_borrow().is_err());
+    drop(exclusive);
+
+    let first = object.downcast_ref::<OrdinaryObject>().unwrap();
+    let second = object.downcast_ref::<OrdinaryObject>().unwrap();
+    assert!(object.try_borrow_mut().is_err());
+    drop(first);
+    assert!(object.try_borrow_mut().is_err());
+    drop(second);
+    assert!(object.try_borrow_mut().is_ok());
+}
+
+#[test]
 fn ordinary_property_read_guard_excludes_exotic_objects() {
     let mut context = crate::Context::default();
     for (script, ordinary_reads) in [

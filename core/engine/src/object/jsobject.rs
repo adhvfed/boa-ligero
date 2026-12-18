@@ -1117,10 +1117,6 @@ impl JsObject {
 
     /// Downcasts the object's inner data if the object is of type `T`.
     ///
-    /// # Panics
-    ///
-    /// Panics if the object is currently mutably borrowed.
-    ///
     /// # Examples
     ///
     /// ```
@@ -1172,7 +1168,7 @@ impl JsObject {
     ///
     /// # Panics
     ///
-    /// Panics if the object is currently mutably borrowed.
+    /// Panics if the type matches and the object is currently mutably borrowed.
     ///
     /// # Examples
     ///
@@ -1192,16 +1188,13 @@ impl JsObject {
     /// ```
     #[must_use]
     #[track_caller]
+    #[inline]
     pub fn downcast_ref<T: NativeObject>(&self) -> Option<Ref<'_, T>> {
-        if self.is::<T>() {
-            let obj = self.borrow();
-
-            // SAFETY: We have verified that the object is of type `T`, so we can safely cast it.
-            let obj = unsafe { GcRef::cast::<Object<T>>(obj) };
-
-            return Some(Ref::map(obj, |r| r.data()));
+        if !self.is::<T>() {
+            return None;
         }
-        None
+        // SAFETY: the runtime type check above established that the data is a `T`.
+        Some(unsafe { self.downcast_ref_unchecked::<T>() })
     }
 
     /// Downcasts a reference to the object's inner data as `T` without
@@ -1219,6 +1212,7 @@ impl JsObject {
     /// the returned `Ref` is undefined behavior.
     #[must_use]
     #[track_caller]
+    #[inline]
     pub unsafe fn downcast_ref_unchecked<T: NativeObject>(&self) -> Ref<'_, T> {
         debug_assert!(
             self.is::<T>(),
@@ -1279,12 +1273,11 @@ impl JsObject {
         unsafe { self.inner.object.try_borrow_unguarded() }.ok()
     }
 
-    /// Downcasts a mutable reference to the object,
-    /// if the object is type native object type `T`.
+    /// Borrows the inner data mutably if the object is of type `T`.
     ///
     /// # Panics
     ///
-    /// Panics if the object is currently borrowed.
+    /// Panics if the type matches and the object is currently borrowed.
     ///
     /// # Examples
     ///
@@ -1318,10 +1311,6 @@ impl JsObject {
 
     /// Checks if this object is an instance of a certain `NativeObject`.
     ///
-    /// # Panics
-    ///
-    /// Panics if the object is currently mutably borrowed.
-    ///
     /// # Examples
     ///
     /// ```
@@ -1343,10 +1332,6 @@ impl JsObject {
     }
 
     /// Checks if it's an ordinary object.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the object is currently mutably borrowed.
     ///
     /// # Examples
     ///

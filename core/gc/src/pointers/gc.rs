@@ -639,6 +639,7 @@ impl<T: Trace + ?Sized> Gc<T> {
 }
 
 impl<T: Trace + ?Sized> Gc<T> {
+    #[inline]
     pub(crate) fn vtable(&self) -> &'static VTable {
         // SAFETY: The inner pointer is valid at all times.
         unsafe { self.inner_ptr.as_ref() }.vtable
