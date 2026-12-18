@@ -624,7 +624,7 @@ impl JsObject {
     // constant so the hot allocation path can inline the entire header copy.
     const JIT_PAYLOAD_OFFSET: usize = boa_gc::jit::extended_box_layout::<ErasedVTableObject>(0)
         .expect("the erased object header fits an arena slot")
-        .payload_offset;
+        .payload_offset();
     pub(super) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
         + std::mem::offset_of!(PropertyMap, storage)
         + ObjectStorage::DATA_OFFSET;
@@ -639,11 +639,10 @@ impl JsObject {
     target_pointer_width = "64",
     not(feature = "jsvalue-enum")
 ))]
-pub(crate) struct JitInlineTemplate<T> {
-    pub(super) layout: boa_gc::jit::ExtendedBoxLayout,
+pub(crate) struct JitInlineTemplate<T: NativeObject> {
+    pub(super) layout: boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
     shape_gc_ptr: usize,
     pub(super) words: Box<[u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()]>,
-    kind: std::marker::PhantomData<T>,
 }
 
 #[cfg(all(
@@ -686,7 +685,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         let layout = boa_gc::jit::extended_box_layout::<VTableObject<T>>(
             inline_capacity * size_of::<JsValue>(),
         )?;
-        if layout.payload_offset != JsObject::JIT_PAYLOAD_OFFSET {
+        if layout.payload_offset() != JsObject::JIT_PAYLOAD_OFFSET {
             return None;
         }
         let mut words = Box::new([0u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()]);
@@ -713,7 +712,6 @@ impl<T: NativeObject> JitInlineTemplate<T> {
             layout,
             shape_gc_ptr,
             words,
-            kind: std::marker::PhantomData,
         })
     }
 
@@ -740,8 +738,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         // SAFETY: The caller supplies the thread's unborrowed collector. The
         // reservation cannot trigger GC, and the layout includes the payload.
         unsafe {
-            let slot =
-                boa_gc::jit::try_alloc_fast_slot(gc, self.layout.class, self.layout.element_size)?;
+            let slot = boa_gc::jit::try_alloc_fast_slot(gc, &self.layout)?;
             *rc = count + 1;
             let base = slot.as_ptr();
             std::ptr::copy_nonoverlapping(

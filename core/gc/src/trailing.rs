@@ -78,19 +78,93 @@ pub unsafe fn release_dropped_head_from_payload(own_payload: NonNull<u8>) -> Dro
     DropStorage::Leased
 }
 
+/// A validated arena size class for an extended `GcBox<T>`. The header
+/// size and payload offset depend only on T, so only the class is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedBoxLayout<T> {
+    class: usize,
+    kind: PhantomData<T>,
+}
+
+/// Compute the layout of a box with trailing storage, or return `None` if
+/// it does not fit in one arena slot.
+#[inline]
+#[must_use]
+pub const fn extended_box_layout<T: Trace + 'static>(
+    trailing_bytes: usize,
+) -> Option<ExtendedBoxLayout<T>> {
+    if align_of::<GcBox<T>>() > arena::BOX_ALIGNMENT {
+        return None;
+    }
+    let Some(size) = payload_offset::<T>().checked_add(trailing_bytes) else {
+        return None;
+    };
+    let class = size.div_ceil(arena::BOX_ALIGNMENT);
+    // Both the collector and the JIT index the class table without a bounds check.
+    if class == 0 || class >= arena::CLASSES {
+        return None;
+    }
+    Some(ExtendedBoxLayout {
+        class,
+        kind: PhantomData,
+    })
+}
+
+impl<T: Trace + 'static> ExtendedBoxLayout<T> {
+    /// Index of the smallest arena slot that holds the box and its payload.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> usize {
+        self.class
+    }
+
+    /// Byte offset of the first trailing value.
+    #[inline]
+    #[must_use]
+    pub const fn payload_offset(&self) -> usize {
+        payload_offset::<T>()
+    }
+
+    /// Reserve the matching slot and initialize the trailing storage lease.
+    ///
+    /// # Safety
+    /// The caller must initialize the head with a matching resurrection
+    /// policy before any operation that can unwind or trigger collection.
+    #[inline]
+    unsafe fn reserve(self, can_resurrect: bool) -> (NonNull<GcBox<T>>, RawTrailingStorage) {
+        let payload_off = self.payload_offset();
+        let owner_off = owner_offset::<T>();
+        debug_assert!(owner_off >= size_of::<GcBox<T>>());
+        debug_assert!(owner_off > 0 && owner_off & 1 == 0);
+        debug_assert!(owner_off.is_multiple_of(align_of::<Cell<usize>>()));
+        debug_assert!(payload_off.is_multiple_of(arena::BOX_ALIGNMENT));
+
+        // Like raw property blocks, the trailing bytes do not spend the tracing budget.
+        let slot = Allocator::alloc_arena_slot(self.class(), size_of::<GcBox<T>>(), can_resurrect);
+        // SAFETY: The validated layout fits the head, owner and payload in
+        // disjoint, aligned regions. The caller initializes the head next.
+        unsafe {
+            let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
+            owner_ptr.as_ptr().write(Cell::new(owner_off));
+            let payload = slot.byte_add(payload_off);
+            (
+                slot.cast(),
+                RawTrailingStorage {
+                    payload,
+                    marker: PhantomData,
+                },
+            )
+        }
+    }
+}
+
 pub(crate) struct ExtendedBox<T: Trace + 'static>(PhantomData<T>);
 
 impl<T: Trace + 'static> ExtendedBox<T> {
-    /// Whether `T` plus `bytes` of 8-byte-aligned trailing storage fits in a single arena slot.
+    /// Whether T and the requested trailing storage fit in a single arena slot.
     #[inline]
     pub(crate) const fn fits_bytes(bytes: usize) -> bool {
-        if align_of::<GcBox<T>>() > arena::BOX_ALIGNMENT {
-            return false;
-        }
-        let Some(size) = payload_offset::<T>().checked_add(bytes) else {
-            return false;
-        };
-        size <= raw::MAX_BYTES
+        extended_box_layout::<T>(bytes).is_some()
     }
 
     /// Allocates an extended arena slot with initialized GC header and trailing owner word,
@@ -108,39 +182,13 @@ impl<T: Trace + 'static> ExtendedBox<T> {
         bytes: usize,
         non_resurrecting: bool,
     ) -> (NonNull<GcBox<T>>, *mut T, RawTrailingStorage) {
-        debug_assert!(Self::fits_bytes(bytes));
-        let payload_off = payload_offset::<T>();
-        let owner_off = owner_offset::<T>();
-        let size = payload_off + bytes;
-
-        debug_assert!(owner_off >= size_of::<GcBox<T>>());
-        debug_assert!(owner_off > 0 && owner_off & 1 == 0);
-        debug_assert!(owner_off.is_multiple_of(align_of::<Cell<usize>>()));
-        debug_assert!(payload_off.is_multiple_of(arena::BOX_ALIGNMENT));
-
+        let layout = extended_box_layout::<T>(bytes).expect("validated trailing storage");
         let can_resurrect = !non_resurrecting && T::needs_finalize_resurrection_check();
-        // Like raw property blocks, the trailing bytes do not spend the tracing budget.
-        let slot = Allocator::alloc_arena_slot(
-            size.div_ceil(arena::BOX_ALIGNMENT),
-            size_of::<GcBox<T>>(),
-            can_resurrect,
-        );
-        // SAFETY: The arena slot has at least `size` bytes, aligned to `BOX_ALIGNMENT`.
-        // The head, owner word, and payload are disjoint.
+        // SAFETY: The header matches the reservation and the caller initializes T.
         unsafe {
-            let head = slot.cast::<GcBox<T>>();
+            let (head, lease) = layout.reserve(can_resurrect);
             let value_ptr = GcBox::write_header_in_extended(head, non_resurrecting);
-            let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
-            owner_ptr.as_ptr().write(Cell::new(owner_off));
-            let payload = slot.byte_add(payload_off);
-            (
-                head,
-                value_ptr,
-                RawTrailingStorage {
-                    payload,
-                    marker: PhantomData,
-                },
-            )
+            (head, value_ptr, lease)
         }
     }
 
@@ -159,32 +207,13 @@ impl<T: Trace + 'static> ExtendedBox<T> {
     pub(crate) unsafe fn allocate_bytes_uninit_canonical<C: Trace + 'static>(
         bytes: usize,
     ) -> (NonNull<GcBox<T>>, *mut T, RawTrailingStorage) {
-        debug_assert!(Self::fits_bytes(bytes));
-        let payload_off = payload_offset::<T>();
-        let owner_off = owner_offset::<T>();
-        let size = payload_off + bytes;
-
-        let slot = Allocator::alloc_arena_slot(
-            size.div_ceil(arena::BOX_ALIGNMENT),
-            size_of::<GcBox<T>>(),
-            false,
-        );
-        // SAFETY: The arena slot has at least `size` bytes, aligned to `BOX_ALIGNMENT`.
-        // The head, owner word, and payload are disjoint.
+        let layout = extended_box_layout::<T>(bytes).expect("validated trailing storage");
+        // SAFETY: The caller guarantees C has the same layout and GC behavior,
+        // is non-resurrecting and that T is initialized immediately.
         unsafe {
-            let head = slot.cast::<GcBox<T>>();
+            let (head, lease) = layout.reserve(false);
             let value_ptr = GcBox::write_header_in_extended_canonical::<C>(head);
-            let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
-            owner_ptr.as_ptr().write(Cell::new(owner_off));
-            let payload = slot.byte_add(payload_off);
-            (
-                head,
-                value_ptr,
-                RawTrailingStorage {
-                    payload,
-                    marker: PhantomData,
-                },
-            )
+            (head, value_ptr, lease)
         }
     }
 
@@ -234,41 +263,15 @@ impl<T: Trace + 'static> ExtendedBox<T> {
         bytes: usize,
         non_resurrecting: bool,
     ) -> Result<(NonNull<GcBox<T>>, RawTrailingStorage), T> {
-        if !Self::fits_bytes(bytes) {
+        let Some(layout) = extended_box_layout::<T>(bytes) else {
             return Err(value);
-        }
-        let payload_off = payload_offset::<T>();
-        let owner_off = owner_offset::<T>();
-        let size = payload_off + bytes;
-
-        debug_assert!(owner_off >= size_of::<GcBox<T>>());
-        debug_assert!(owner_off > 0 && owner_off & 1 == 0);
-        debug_assert!(owner_off.is_multiple_of(align_of::<Cell<usize>>()));
-        debug_assert!(payload_off.is_multiple_of(arena::BOX_ALIGNMENT));
-
+        };
         let can_resurrect = !non_resurrecting && T::needs_finalize_resurrection_check();
-        // Like raw property blocks, the trailing bytes do not spend the tracing budget.
-        let slot = Allocator::alloc_arena_slot(
-            size.div_ceil(arena::BOX_ALIGNMENT),
-            size_of::<GcBox<T>>(),
-            can_resurrect,
-        );
-        // SAFETY: The arena slot has at least `size` bytes, aligned to `BOX_ALIGNMENT`.
-        // The head, owner word, and payload are disjoint, and none of these writes can invoke
-        // the collector.
+        // SAFETY: The reserved head is initialized immediately with the same policy.
         unsafe {
-            let head = slot.cast::<GcBox<T>>();
+            let (head, lease) = layout.reserve(can_resurrect);
             GcBox::write_in_extended(head, non_resurrecting, value);
-            let owner_ptr = slot.byte_add(owner_off).cast::<Cell<usize>>();
-            owner_ptr.as_ptr().write(Cell::new(owner_off));
-            let payload = slot.byte_add(payload_off);
-            Ok((
-                head,
-                RawTrailingStorage {
-                    payload,
-                    marker: PhantomData,
-                },
-            ))
+            Ok((head, lease))
         }
     }
 

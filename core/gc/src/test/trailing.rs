@@ -36,6 +36,30 @@ struct Holder {
 }
 
 #[test]
+fn jit_layout_bounds_and_rounding_match_the_arena() {
+    use crate::{arena, jit, raw, trailing};
+
+    #[repr(align(16))]
+    #[derive(Finalize, Trace)]
+    struct OverAligned;
+
+    assert!(jit::extended_box_layout::<OverAligned>(0).is_none());
+    let offset = trailing::payload_offset::<u64>();
+    let max_tail = raw::MAX_BYTES - offset;
+    for tail in 0..=max_tail {
+        let layout = jit::extended_box_layout::<u64>(tail).expect("fits in a slot");
+        assert_eq!(layout.payload_offset(), offset);
+        assert_eq!(
+            layout.class(),
+            (offset + tail).div_ceil(arena::BOX_ALIGNMENT)
+        );
+        assert!((1..arena::CLASSES).contains(&layout.class()));
+    }
+    assert!(jit::extended_box_layout::<u64>(max_tail + 1).is_none());
+    assert!(jit::extended_box_layout::<u64>(usize::MAX).is_none());
+}
+
+#[test]
 fn a_layout_beyond_an_arena_slot_is_refused() {
     run_test(|| {
         let Err(value) = Gc::try_new_with_trailing_storage::<[u8; 4096]>(7_u64) else {

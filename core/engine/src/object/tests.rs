@@ -403,7 +403,10 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
                 assert_ne!(tpl_word, 0);
                 assert_ne!(live_word, 0);
             } else if off == JsObject::JIT_STORAGE_DATA_OFFSET {
-                assert_eq!(live_word as usize, base.addr() + tpl.layout.payload_offset);
+                assert_eq!(
+                    live_word as usize,
+                    base.addr() + tpl.layout.payload_offset()
+                );
             } else {
                 assert_eq!(
                     tpl_word, live_word,
@@ -449,7 +452,10 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
             assert_ne!(tpl_word, 0);
             assert_ne!(live_word, 0);
         } else if off == JsObject::JIT_STORAGE_DATA_OFFSET {
-            assert_eq!(live_word as usize, base.addr() + tpl.layout.payload_offset);
+            assert_eq!(
+                live_word as usize,
+                base.addr() + tpl.layout.payload_offset()
+            );
         } else {
             assert_eq!(
                 tpl_word, live_word,
@@ -514,8 +520,8 @@ fn constructor_slack_tracking_reserves_observed_inline_capacity() {
         )
         .is_none()
     );
-    assert!(slack.layout.class > exact.layout.class);
-    assert_eq!(slack.layout.payload_offset, exact.layout.payload_offset);
+    assert!(slack.layout.class() > exact.layout.class());
+    assert_eq!(slack.layout.payload_offset(), exact.layout.payload_offset());
 }
 
 #[test]

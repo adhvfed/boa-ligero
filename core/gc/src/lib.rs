@@ -62,32 +62,7 @@ pub mod jit {
 
     pub const BOX_ALIGNMENT: usize = arena::BOX_ALIGNMENT;
 
-    /// Size class and offsets for an extended arena `GcBox<T>` with fixed trailing bytes.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct ExtendedBoxLayout {
-        pub class: usize,
-        pub element_size: usize,
-        pub payload_offset: usize,
-    }
-
-    /// Computes the arena layout of an extended `GcBox<T>` with `trailing_bytes` bytes of trailing
-    /// storage, or `None` if it does not fit in an arena slot.
-    #[must_use]
-    pub const fn extended_box_layout<T: Trace + 'static>(
-        trailing_bytes: usize,
-    ) -> Option<ExtendedBoxLayout> {
-        if !trailing::ExtendedBox::<T>::fits_bytes(trailing_bytes) {
-            return None;
-        }
-        let payload_offset = trailing::payload_offset::<T>();
-        let size = payload_offset + trailing_bytes;
-        let class = size.div_ceil(arena::BOX_ALIGNMENT);
-        Some(ExtendedBoxLayout {
-            class,
-            element_size: size_of::<GcBox<T>>(),
-            payload_offset,
-        })
-    }
+    pub use crate::trailing::{ExtendedBoxLayout, extended_box_layout};
 
     /// Returns a raw pointer to the calling thread's `BoaGc` state for JIT inline arena
     /// allocation, or null if GC stress mode is active or the heap is currently borrowed.
@@ -125,20 +100,21 @@ pub mod jit {
         crate::GC_EPOCH.with(|cell| cell.as_ptr().cast_const())
     }
 
-    /// Reserves an arena slot for a non-resurrecting box of size class `class`, appends it to
-    /// `strongs`, and accounts for `element_size` bytes using the thread-local `fast_gc_ptr()`.
+    /// Reserve a slot for a non-resurrecting extended box. Like the ordinary
+    /// allocator, charge only the head to the collector's allocation budget.
     ///
     /// # Safety
     ///
     /// `gc_ptr` must be a non-null pointer returned by [`fast_gc_ptr`] on the current thread,
-    /// and the thread-local `BOA_GC` must not be borrowed.
+    /// and the thread-local `BOA_GC` must not be borrowed. On success the
+    /// caller must initialize the matching box and root it before any
+    /// operation that can unwind or trigger collection.
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
     #[inline(always)]
     #[must_use]
-    pub unsafe fn try_alloc_fast_slot(
+    pub unsafe fn try_alloc_fast_slot<T: Trace + 'static>(
         gc_ptr: *mut u8,
-        class: usize,
-        element_size: usize,
+        layout: &ExtendedBoxLayout<T>,
     ) -> Option<NonNull<u8>> {
         // SAFETY: Caller guarantees `gc_ptr` points to this thread's unborrowed `BoaGc`.
         let gc = unsafe { &mut *gc_ptr.cast::<BoaGc>() };
@@ -147,13 +123,13 @@ pub mod jit {
         if gc.runtime.bytes_allocated > gc.config.threshold || cur == end {
             return None;
         }
-        let slot = gc.arena.try_reserve_box_class(class)?;
+        let slot = gc.arena.try_reserve_box_class(layout.class())?;
         // SAFETY: `cur < end` was verified above.
         unsafe {
             cur.write(slot.cast());
             gc.strongs.cur = cur.add(1);
         }
-        gc.runtime.bytes_allocated += element_size;
+        gc.runtime.bytes_allocated += size_of::<GcBox<T>>();
         Some(slot)
     }
 
