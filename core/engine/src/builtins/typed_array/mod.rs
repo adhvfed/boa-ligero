@@ -696,54 +696,63 @@ impl TypedArrayElement {
 }
 
 impl From<i8> for TypedArrayElement {
+    #[inline]
     fn from(value: i8) -> Self {
         Self::Int8(value)
     }
 }
 
 impl From<u8> for TypedArrayElement {
+    #[inline]
     fn from(value: u8) -> Self {
         Self::Uint8(value)
     }
 }
 
 impl From<ClampedU8> for TypedArrayElement {
+    #[inline]
     fn from(value: ClampedU8) -> Self {
         Self::Uint8Clamped(value)
     }
 }
 
 impl From<i16> for TypedArrayElement {
+    #[inline]
     fn from(value: i16) -> Self {
         Self::Int16(value)
     }
 }
 
 impl From<u16> for TypedArrayElement {
+    #[inline]
     fn from(value: u16) -> Self {
         Self::Uint16(value)
     }
 }
 
 impl From<i32> for TypedArrayElement {
+    #[inline]
     fn from(value: i32) -> Self {
         Self::Int32(value)
     }
 }
 
 impl From<u32> for TypedArrayElement {
+    #[inline]
     fn from(value: u32) -> Self {
         Self::Uint32(value)
     }
 }
 
 impl From<i64> for TypedArrayElement {
+    #[inline]
     fn from(value: i64) -> Self {
         Self::BigInt64(value)
     }
 }
 
 impl From<u64> for TypedArrayElement {
+    #[inline]
     fn from(value: u64) -> Self {
         Self::BigUint64(value)
     }
@@ -751,24 +760,32 @@ impl From<u64> for TypedArrayElement {
 
 #[cfg(feature = "float16")]
 impl From<Float16> for TypedArrayElement {
+    #[inline]
     fn from(value: Float16) -> Self {
         Self::Float16(value)
     }
 }
 
 impl From<f32> for TypedArrayElement {
+    #[inline]
     fn from(value: f32) -> Self {
         Self::Float32(value)
     }
 }
 
 impl From<f64> for TypedArrayElement {
+    #[inline]
     fn from(value: f64) -> Self {
         Self::Float64(value)
     }
 }
 
 impl From<TypedArrayElement> for JsValue {
+    #[allow(
+        clippy::inline_always,
+        reason = "fold the known variant at each buffer load"
+    )]
+    #[inline(always)]
     fn from(value: TypedArrayElement) -> Self {
         // Integers that fit in an `i32` keep the engine's integer representation. Cursors and
         // indices computed from them then stay on the integer paths.

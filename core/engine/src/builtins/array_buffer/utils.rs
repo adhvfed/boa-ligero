@@ -56,6 +56,7 @@ pub(crate) enum SliceRef<'a> {
 
 impl SliceRef<'_> {
     /// Gets the byte length of this `SliceRef`.
+    #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Slice(buf) => buf.len(),
@@ -64,6 +65,7 @@ impl SliceRef<'_> {
     }
 
     /// Gets a subslice of this `SliceRef`.
+    #[inline]
     pub(crate) fn subslice<I>(&self, index: I) -> SliceRef<'_>
     where
         I: SliceIndex<[u8], Output = [u8]> + SliceIndex<[AtomicU8], Output = [AtomicU8]>,
@@ -121,6 +123,8 @@ impl SliceRef<'_> {
     /// [`GetValueFromBuffer ( arrayBuffer, byteIndex, type, isTypedArray, order [ , isLittleEndian ] )`][spec]
     ///
     /// The start offset is determined by the input buffer instead of a `byteIndex` parameter.
+    /// Convert to the requested result inside each match arm so a JavaScript
+    /// read can box the number without dispatching on the element kind twice.
     ///
     /// # Safety
     ///
@@ -128,12 +132,21 @@ impl SliceRef<'_> {
     /// - `buffer` must be aligned to the alignment of said element.
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getvaluefrombuffer
-    pub(crate) unsafe fn get_value(
+    #[allow(
+        clippy::inline_always,
+        reason = "specialize each element load for its constant memory ordering"
+    )]
+    #[inline(always)]
+    pub(crate) unsafe fn get_value<R: From<TypedArrayElement>>(
         &self,
         kind: TypedArrayKind,
         order: Ordering,
-    ) -> TypedArrayElement {
-        unsafe fn read_elem<T: Element>(buffer: SliceRef<'_>, order: Ordering) -> T {
+    ) -> R {
+        #[inline]
+        unsafe fn read_elem<T: Element, R: From<TypedArrayElement>>(
+            buffer: SliceRef<'_>,
+            order: Ordering,
+        ) -> R {
             // <https://tc39.es/ecma262/#sec-getvaluefrombuffer>
 
             // 1. Assert: IsDetachedBuffer(arrayBuffer) is false.
@@ -162,7 +175,8 @@ impl SliceRef<'_> {
             // 9. Return RawBytesToNumeric(type, rawValue, isLittleEndian).
 
             // SAFETY: The invariants of this operation are ensured by the caller.
-            unsafe { T::read(buffer).load(order) }
+            let element = unsafe { T::read(buffer).load(order) };
+            R::from(element.into())
         }
 
         let buffer = *self;
@@ -170,21 +184,21 @@ impl SliceRef<'_> {
         // SAFETY: The invariants of this operation are ensured by the caller.
         unsafe {
             match kind {
-                TypedArrayKind::Int8 => read_elem::<i8>(buffer, order).into(),
-                TypedArrayKind::Uint8 => read_elem::<u8>(buffer, order).into(),
-                TypedArrayKind::Uint8Clamped => read_elem::<ClampedU8>(buffer, order).into(),
-                TypedArrayKind::Int16 => read_elem::<i16>(buffer, order).into(),
-                TypedArrayKind::Uint16 => read_elem::<u16>(buffer, order).into(),
-                TypedArrayKind::Int32 => read_elem::<i32>(buffer, order).into(),
-                TypedArrayKind::Uint32 => read_elem::<u32>(buffer, order).into(),
-                TypedArrayKind::BigInt64 => read_elem::<i64>(buffer, order).into(),
-                TypedArrayKind::BigUint64 => read_elem::<u64>(buffer, order).into(),
+                TypedArrayKind::Int8 => read_elem::<i8, R>(buffer, order),
+                TypedArrayKind::Uint8 => read_elem::<u8, R>(buffer, order),
+                TypedArrayKind::Uint8Clamped => read_elem::<ClampedU8, R>(buffer, order),
+                TypedArrayKind::Int16 => read_elem::<i16, R>(buffer, order),
+                TypedArrayKind::Uint16 => read_elem::<u16, R>(buffer, order),
+                TypedArrayKind::Int32 => read_elem::<i32, R>(buffer, order),
+                TypedArrayKind::Uint32 => read_elem::<u32, R>(buffer, order),
+                TypedArrayKind::BigInt64 => read_elem::<i64, R>(buffer, order),
+                TypedArrayKind::BigUint64 => read_elem::<u64, R>(buffer, order),
                 #[cfg(feature = "float16")]
                 TypedArrayKind::Float16 => {
-                    read_elem::<crate::builtins::typed_array::Float16>(buffer, order).into()
+                    read_elem::<crate::builtins::typed_array::Float16, R>(buffer, order)
                 }
-                TypedArrayKind::Float32 => read_elem::<f32>(buffer, order).into(),
-                TypedArrayKind::Float64 => read_elem::<f64>(buffer, order).into(),
+                TypedArrayKind::Float32 => read_elem::<f32, R>(buffer, order),
+                TypedArrayKind::Float64 => read_elem::<f64, R>(buffer, order),
             }
         }
     }

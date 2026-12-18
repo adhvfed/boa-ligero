@@ -441,6 +441,22 @@ fn display_array_string() {
 }
 
 #[test]
+fn display_typed_array_elements() {
+    run_test_actions([
+        TestAction::assert_with_op("new Uint32Array([9, 0, 4294967295]).subarray(1)", |v, _| {
+            v.display().to_string() == "Uint32Array(2) [ 0, 4294967295 ]"
+        }),
+        TestAction::assert_with_op("new Float64Array([-0, NaN])", |v, _| {
+            v.display().to_string() == "Float64Array(2) [ -0, NaN ]"
+        }),
+        TestAction::assert_with_op(
+            "new BigInt64Array(new SharedArrayBuffer(16)).fill(-7n)",
+            |v, _| v.display().to_string() == "BigInt64Array(2) [ -7n, -7n ]",
+        ),
+    ]);
+}
+
+#[test]
 fn display_boolean_object() {
     run_test_actions([TestAction::assert_with_op(
         indoc! {r#"

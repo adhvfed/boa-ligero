@@ -91,6 +91,70 @@ fn reads_every_element_kind() {
 }
 
 #[test]
+fn canonical_numeric_keys_and_integer_reads_share_bounds() {
+    check(
+        "
+        const a = new Int32Array([99, 7, 8]).subarray(1);
+        expect(Reflect.get(a, -0), 7, 'numeric negative zero');
+        for (const key of ['-0', '-1', '0.25', 'NaN', 'Infinity', '-Infinity',
+                           '2', '4294967295', '18446744073709552000', '1e+100']) {
+            expect(Reflect.get(a, key), undefined, key);
+            expect(Reflect.has(a, key), false, key);
+            expect(Object.getOwnPropertyDescriptor(a, key), undefined, key);
+            expect(Reflect.set(a, key, -1), true, key);
+        }
+        a['01'] = 22;
+        expect(a['01'], 22, 'noncanonical string');
+        expect(a[0], 7, 'first element');
+        expect(a[1], 8, 'last element');
+        ",
+    );
+}
+
+#[test]
+fn shared_integer_loads_match_indexed_reads_and_copies() {
+    check(
+        "
+        const cases = [
+            [Int8Array, -128], [Uint8Array, 255], [Int16Array, -32768],
+            [Uint16Array, 65535], [Int32Array, -2147483648], [Uint32Array, 4294967295],
+            [BigInt64Array, -9223372036854775808n], [BigUint64Array, 18446744073709551615n],
+        ];
+        for (const [Kind, expected] of cases) {
+            const size = Kind.BYTES_PER_ELEMENT;
+            const view = new Kind(new SharedArrayBuffer(3 * size), size);
+            Atomics.store(view, 1, expected);
+            expect(Atomics.load(view, 1), expected, Kind.name);
+            expect(view[1], expected, Kind.name);
+            const Copy = typeof expected === 'bigint' ? Kind : Float64Array;
+            expect(new Copy(view)[1], expected, Kind.name);
+            const copy = new Copy(2);
+            copy.set(view);
+            expect(copy[1], expected, Kind.name);
+        }
+        ",
+    );
+}
+
+#[cfg(feature = "float16")]
+#[test]
+fn float16_reads_preserve_signed_zero_and_nan() {
+    check(
+        "
+        for (const Buffer of [ArrayBuffer, SharedArrayBuffer]) {
+            const a = new Float16Array(new Buffer(8));
+            a.set([-0, NaN, Infinity, 0.5]);
+            const copy = new Float32Array(a);
+            for (const [i, value] of [-0, NaN, Infinity, 0.5].entries()) {
+                expect(a[i], value, 'float16 read');
+                expect(copy[i], value, 'float16 copy');
+            }
+        }
+        ",
+    );
+}
+
+#[test]
 fn writes_convert_like_set() {
     // `Reflect.set` takes the generic `[[Set]]`, so it says what each write must store.
     check(

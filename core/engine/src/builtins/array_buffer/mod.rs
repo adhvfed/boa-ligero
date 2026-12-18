@@ -59,6 +59,7 @@ where
     S: Deref<Target = SharedArrayBuffer>,
 {
     /// Gets the inner data of the buffer.
+    #[inline]
     pub(crate) fn bytes(&self, ordering: Ordering) -> Option<SliceRef<'_>> {
         match self {
             Self::Buffer(buf) => buf.deref().bytes().map(SliceRef::Slice),
@@ -247,6 +248,7 @@ impl Block {
         }
     }
 
+    #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Owned(vec) => vec,
@@ -384,6 +386,7 @@ impl ArrayBuffer {
         self.data.as_ref().map_or(0, Block::len)
     }
 
+    #[inline]
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
         self.data.as_ref().map(Block::as_slice)
     }

@@ -212,9 +212,7 @@ impl Atomics {
         // 5. Return GetValueFromBuffer(buffer, indexedPosition, elementType, true, seq-cst).
         // SAFETY: The integer indexed object guarantees that the buffer is aligned.
         // The revalidated access fits in the current buffer.
-        let value = unsafe { data.get_value(access.kind, Ordering::SeqCst) };
-
-        Ok(value.into())
+        Ok(unsafe { data.get_value(access.kind, Ordering::SeqCst) })
     }
 
     /// [`Atomics.store ( typedArray, index, value )`][spec]

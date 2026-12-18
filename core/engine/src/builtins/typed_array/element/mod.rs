@@ -33,6 +33,7 @@ pub(crate) enum ElementRef<'a, E: Element> {
 
 impl<E: Element> ElementRef<'_, E> {
     /// Loads the value of this reference.
+    #[inline]
     pub(crate) fn load(&self, order: Ordering) -> E {
         match self {
             ElementRef::Atomic(num) => E::from_plain(num.load(order)),
@@ -286,6 +287,7 @@ macro_rules! element {
                 $from_js(value, context)
             }
 
+            #[inline]
             fn from_plain(plain: <Self::Atomic as Atomic>::Plain) -> Self {
                 $from_plain(plain)
             }
@@ -302,6 +304,7 @@ macro_rules! element {
                 $to_le(self)
             }
 
+            #[inline]
             unsafe fn read(buffer: SliceRef<'_>) -> ElementRef<'_, Self> {
                 #[cfg(debug_assertions)]
                 {

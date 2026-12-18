@@ -56,6 +56,7 @@ macro_rules! atomic {
         impl Atomic for $atomic {
             type Plain = $plain;
 
+            #[inline]
             fn load(&self, order: Ordering) -> Self::Plain {
                 <$atomic>::load(self, order)
             }

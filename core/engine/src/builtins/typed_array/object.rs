@@ -19,7 +19,7 @@ use crate::{
 use boa_gc::{Finalize, Trace};
 use boa_macros::js_str;
 
-use super::{AccessMode, ContentType, TypedArrayElement, TypedArrayKind, is_valid_integer_index};
+use super::{AccessMode, ContentType, TypedArrayKind, is_valid_integer_index};
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
@@ -82,6 +82,7 @@ impl TypedArray {
     /// Abstract operation [`IsTypedArrayOutOfBounds ( taRecord )`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/sec-istypedarrayoutofbounds
+    #[inline]
     pub(crate) fn is_out_of_bounds(&self, buf_byte_len: usize) -> bool {
         // Checks when allocating the buffer ensure the length fits inside an `u64`.
         let buf_byte_len = buf_byte_len as u64;
@@ -170,6 +171,7 @@ impl TypedArray {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-typedarraylength
     #[must_use]
+    #[inline]
     pub fn array_length(&self, buf_byte_len: usize) -> u64 {
         // 1. Assert: IsTypedArrayOutOfBounds(taRecord) is false.
         debug_assert!(!self.is_out_of_bounds(buf_byte_len));
@@ -239,7 +241,7 @@ impl TypedArray {
     }
 
     /// The element at `index`, or `None` if the buffer is detached or the index is out of bounds.
-    fn element(&self, index: u64) -> Option<TypedArrayElement> {
+    fn element(&self, index: u64) -> Option<JsValue> {
         let buffer = self.viewed_array_buffer.as_buffer();
         let buffer = buffer.bytes(Ordering::Relaxed)?;
         let index = self.validate_index_u64(index, buffer.len())?;
@@ -289,30 +291,16 @@ impl TypedArray {
     /// Note: if this is only used for bounds checking, it is recommended to use
     /// the `Ordering::Relaxed` ordering to get the buffer slice.
     pub(crate) fn validate_index(&self, index: f64, buf_len: usize) -> Option<u64> {
-        // 2. If IsIntegralNumber(index) is false, return false.
-        if index.is_nan() || index.is_infinite() || index.fract() != 0.0 {
+        self.validate_index_u64(Self::integer_index(index)?, buf_len)
+    }
+
+    /// Integer-indexed exotic objects reject negative zero as well as negative,
+    /// non-integral and non-finite indices. Values above the `u64` range saturate
+    /// to `u64::MAX`, which is outside every possible typed array.
+    fn integer_index(index: f64) -> Option<u64> {
+        if index.is_sign_negative() || !index.is_finite() || index.fract() != 0.0 {
             return None;
         }
-
-        // 3. If index is -0𝔽, return false.
-        if index == 0.0 && index.is_sign_negative() {
-            return None;
-        }
-
-        // 6. If IsTypedArrayOutOfBounds(taRecord) is true, return false.
-        if self.is_out_of_bounds(buf_len) {
-            return None;
-        }
-
-        // 7. Let length be TypedArrayLength(taRecord).
-        let length = self.array_length(buf_len);
-
-        // 8. If ℝ(index) < 0 or ℝ(index) ≥ length, return false.
-        if index < 0.0 || index >= length as f64 {
-            return None;
-        }
-
-        // 9. Return true.
         Some(index as u64)
     }
 
@@ -321,6 +309,7 @@ impl TypedArray {
     /// This is an optimized variant of [`validate_index`](Self::validate_index) for cases where
     /// the index is already known to be a non-negative integer (`u64`), skipping the redundant
     /// checks for `NaN`, infinity, fractional values, and negative zero.
+    #[inline]
     pub(crate) fn validate_index_u64(&self, index: u64, buf_len: usize) -> Option<u64> {
         // 1. If IsTypedArrayOutOfBounds(taRecord) is true, return false.
         if self.is_out_of_bounds(buf_len) {
@@ -424,11 +413,7 @@ fn has_immutable_buffer(obj: &JsObject) -> JsResult<bool> {
 /// this is the whole of `[[Get]]` for an array index.
 pub(crate) fn typed_array_get_index(object: &JsObject, index: u32) -> Option<JsValue> {
     let array = object.downcast_ref::<TypedArray>()?;
-    Some(
-        array
-            .element(index.into())
-            .map_or_else(JsValue::undefined, JsValue::from),
-    )
+    Some(array.element(index.into()).unwrap_or_default())
 }
 
 /// `object[index] = value`, for the writes that need no conversion and cannot throw. Returns
@@ -787,40 +772,7 @@ fn typed_array_get_element(obj: &JsObject, index: f64) -> JsResult<Option<JsValu
     let inner = obj
         .downcast_ref::<TypedArray>()
         .js_expect("typed_array_get_element should only be called on TypedArray objects")?;
-    let buffer = inner.viewed_array_buffer();
-    let buffer = buffer.as_buffer();
-
-    // 1. If IsValidIntegerIndex(O, index) is false, return undefined.
-    let Some(buffer) = buffer.bytes(Ordering::Relaxed) else {
-        return Ok(None);
-    };
-
-    let Some(index) = inner.validate_index(index, buffer.len()) else {
-        return Ok(None);
-    };
-
-    // 2. Let offset be O.[[ByteOffset]].
-    let offset = inner.byte_offset();
-
-    // 3. Let elementSize be TypedArrayElementSize(O).
-    let size = inner.kind.element_size();
-
-    // 4. Let byteIndexInBuffer be (ℝ(index) × elementSize) + offset.
-    let byte_index = ((index * size) + offset) as usize;
-
-    // 5. Let elementType be TypedArrayElementType(O).
-    let elem_type = inner.kind();
-
-    // 6. Return GetValueFromBuffer(O.[[ViewedArrayBuffer]], byteIndexInBuffer, elementType, true, unordered).
-    // SAFETY: The TypedArray object guarantees that the buffer is aligned.
-    // The call to `is_valid_integer_index` guarantees that the index is in-bounds.
-    let value = unsafe {
-        buffer
-            .subslice(byte_index..)
-            .get_value(elem_type, Ordering::Relaxed)
-    };
-
-    Ok(Some(value.into()))
+    Ok(TypedArray::integer_index(index).and_then(|i| inner.element(i)))
 }
 
 /// Abstract operation `TypedArraySetElement ( O, index, value )`.

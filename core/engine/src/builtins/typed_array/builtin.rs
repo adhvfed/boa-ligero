@@ -6,7 +6,7 @@ use std::{
 use num_traits::Zero;
 
 use super::{
-    AccessMode, ContentType, TypedArray, TypedArrayKind, TypedArrayMarker,
+    AccessMode, ContentType, TypedArray, TypedArrayElement, TypedArrayKind, TypedArrayMarker,
     object::typed_array_set_element,
 };
 use crate::{
@@ -1971,13 +1971,11 @@ impl BuiltinTypedArray {
             while target_byte_index < limit {
                 // i. Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, srcType, true, Unordered).
 
-                let value = unsafe {
+                let value: JsValue = unsafe {
                     src_buffer
                         .subslice(src_byte_index..)
                         .get_value(src_type, Ordering::Relaxed)
                 };
-
-                let value = JsValue::from(value);
 
                 let value = target_type
                     .get_element(&value, context)
@@ -3056,7 +3054,7 @@ impl BuiltinTypedArray {
                     // i. Let value be GetValueFromBuffer(srcData, srcByteIndex, srcType, true, unordered).
                     // SAFETY: All integer indexed objects are always in-bounds and properly
                     // aligned to their underlying buffer.
-                    let value = unsafe {
+                    let value: TypedArrayElement = unsafe {
                         src_data
                             .subslice(src_byte_index..)
                             .get_value(src_type, Ordering::Relaxed)
