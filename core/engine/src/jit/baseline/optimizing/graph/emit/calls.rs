@@ -3,6 +3,40 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    /// The caller cannot collect a closure and reuse its address. Only carry
+    /// captured slot batches across iterations when all calls inline leaves,
+    /// so a nested invocation cannot repopulate the same batch for another
+    /// closure. Binding values and poison flags are still read at each use.
+    pub(super) fn predeclare_loop_callees(&mut self, frame: &mut Frame<'_>) {
+        let selected = frame.selected;
+        if !selected.constructs.is_empty()
+            || !selected.virtual_closures.is_empty()
+            || !selected.calls.values().all(|site| {
+                !site.boundary
+                    && site
+                        .targets
+                        .iter()
+                        .all(|target| matches!(target, Call::Inline(_, child) if child.depth == 1))
+            })
+        {
+            return;
+        }
+        for (&pc, site) in &selected.calls {
+            if site.method.is_none()
+                && let [Call::Inline(callee, _)] = site.targets.as_slice()
+                && callee.primary_callee_bits.is_none()
+                && frame.in_loop(pc)
+            {
+                let bits = self.builder.declare_var(WORD);
+                let batch = self.builder.declare_var(WORD);
+                let zero = self.word(0);
+                self.builder.def_var(bits, zero);
+                self.builder.def_var(batch, zero);
+                frame.loop_callees.insert(pc, LoopCallee { bits, batch });
+            }
+        }
+    }
+
     pub(super) fn call(
         &mut self,
         frame: &Frame<'_>,
@@ -197,6 +231,7 @@ impl Emitter<'_, '_> {
         };
         let call_depth = frame.current_depth(self.builder);
         let entry = FrameEntry {
+            loop_batch: frame.loop_callees.get(&op.pc).map(|last| last.batch),
             input_ptr: None,
             inputs: &inputs,
             depth: call_depth,
@@ -286,6 +321,25 @@ impl Emitter<'_, '_> {
             }
         }
         if !all_paths_selected {
+            if let Some(last) = frame.loop_callees.get(&op.pc) {
+                // An empty cache must also miss when the input is numeric zero.
+                let previous = self.builder.use_var(last.bits);
+                let valid = self.builder.ins().icmp_imm(IntCC::NotEqual, previous, 0);
+                let same = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::Equal, previous, function.bits);
+                let hit = self.builder.ins().band(valid, same);
+                let validate = self.builder.create_block();
+                self.builder.set_cold_block(validate);
+                self.builder.ins().brif(hit, arms[0], &[], validate, &[]);
+                self.builder.switch_to_block(validate);
+                // Failed validation exits the frame. A different instance of
+                // the same bytecode must resolve its own captured bindings.
+                self.builder.def_var(last.bits, function.bits);
+                let zero = self.word(0);
+                self.builder.def_var(last.batch, zero);
+            }
             let is_fast_self =
                 |target: &Call| callers.is_empty() && matches!(target, Call::SelfRecursive(..));
             let primary_count = targets
@@ -1066,6 +1120,7 @@ impl Emitter<'_, '_> {
             &site.callee,
             &site.selected,
             FrameEntry {
+                loop_batch: None,
                 input_ptr: None,
                 inputs: &inputs,
                 depth: next_depth,

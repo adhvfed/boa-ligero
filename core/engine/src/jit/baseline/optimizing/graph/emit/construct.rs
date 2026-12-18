@@ -136,6 +136,7 @@ impl Emitter<'_, '_> {
                 ctor_fn,
                 ctor_selected,
                 FrameEntry {
+                    loop_batch: None,
                     input_ptr: None,
                     inputs: &inputs,
                     depth,
@@ -271,6 +272,7 @@ impl Emitter<'_, '_> {
                 ctor_fn,
                 ctor_selected,
                 FrameEntry {
+                    loop_batch: None,
                     input_ptr: None,
                     inputs: &inputs,
                     depth,
@@ -462,6 +464,7 @@ impl Emitter<'_, '_> {
                 ctor_fn,
                 ctor_selected,
                 FrameEntry {
+                    loop_batch: None,
                     input_ptr: None,
                     inputs: &inputs,
                     depth,
@@ -729,6 +732,7 @@ impl Emitter<'_, '_> {
                     ctor_fn,
                     ctor_selected,
                     FrameEntry {
+                        loop_batch: None,
                         input_ptr: None,
                         inputs: &inputs,
                         depth,

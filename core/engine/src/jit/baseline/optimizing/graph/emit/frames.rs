@@ -30,7 +30,6 @@ pub(super) struct CapturedBatch {
     pub(super) cache_addr: usize,
     pub(super) slots_addr: usize,
     pub(super) local_slots: Option<StackSlot>,
-    pub(super) list_ptr: usize,
     pub(super) function_word: usize,
     pub(super) count: usize,
     pub(super) indices: FxHashMap<usize, usize>,
@@ -81,6 +80,12 @@ pub(super) struct VClosureTailTarget {
 }
 
 impl Frame<'_> {
+    pub(super) fn in_loop(&self, pc: u32) -> bool {
+        self.loop_max_pc
+            .iter()
+            .any(|(&start, &end)| (start..=end).contains(&pc))
+    }
+
     pub(super) fn input(&self, builder: &mut FunctionBuilder<'_>, index: usize) -> Option<Pair> {
         if let Some(ref tco) = self.self_tail_call {
             tco.input_slots.get(index).map(|slot| slot.get(builder))
@@ -152,8 +157,17 @@ pub(super) struct CallerExit {
     pub(super) shared_virtuals: Vec<(u32, VirtualObject)>,
 }
 
+/// State carried between visits to one inlined closure call site.
+#[derive(Clone, Copy)]
+pub(super) struct LoopCallee {
+    pub(super) bits: Variable,
+    pub(super) batch: Variable,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct FrameEntry<'a> {
+    /// Outer binding slots carried by the caller while the same closure is active.
+    pub(super) loop_batch: Option<Variable>,
     pub(super) input_ptr: Option<Value>,
     pub(super) inputs: &'a [Pair],
     pub(super) depth: Value,

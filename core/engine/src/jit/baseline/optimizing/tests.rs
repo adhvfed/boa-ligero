@@ -5109,6 +5109,61 @@ fn const_mask_cache_mutual_recursion_mutation_and_getter_reentrancy() {
 }
 
 #[test]
+fn loop_callee_checks_identity_and_reloads_captured_slots() {
+    let stats = differential(
+        r#"
+        function counter(value) {
+            return function() { return ++value; };
+        }
+        function run(first, second, split) {
+            let sum = 0;
+            for (let i = 0; i < 8192; ++i) {
+                const next = i < split ? first : second;
+                sum = (sum + next()) | 0;
+            }
+            return sum;
+        }
+        const a = counter(0), b = counter(100000);
+        run(a, a, 4096);
+        run(a, a, 4096);
+        const mixed = run(a, b, 4096);
+        const swapped = run(b, a, 4096);
+        let errors = 0;
+        try { run(0, a, 1); } catch (e) { errors += e instanceof TypeError; }
+        try { run(a, null, 3); } catch (e) { errors += e instanceof TypeError; }
+        [mixed, swapped, a(), b(), errors].join(',');
+        "#,
+        "493490176,527044608,24580,108193,2",
+    );
+    assert!(stats.inlined >= 16384, "{stats:?}");
+}
+
+#[test]
+fn partial_capture_batch_preserves_tdz_across_scopes() {
+    let stats = differential(
+        r#"
+        function outer(base) {
+            return function middle(offset) {
+                function read(includeLate) {
+                    const first = base + offset;
+                    return includeLate ? first + late : first;
+                }
+                let sum = 0, throws = 0;
+                for (let i = 0; i < 128; ++i) sum += read(false);
+                try { read(true); } catch (e) { throws += e instanceof ReferenceError; }
+                let late = 10;
+                for (let i = 0; i < 128; ++i) sum += read(true);
+                return sum + "/" + throws;
+            };
+        }
+        [outer(2)(3), outer(7)(4)].join(",");
+        "#,
+        "2560/1,4096/1",
+    );
+    assert!(stats.entries > 128, "{stats:?}");
+}
+
+#[test]
 fn captured_slots_cache_distinct_closures_eval_delete_tdz_and_cross_call() {
     const SOURCE: &str = r#"
         function helper(x) {

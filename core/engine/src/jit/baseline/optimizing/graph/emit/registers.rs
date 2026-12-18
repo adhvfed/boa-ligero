@@ -74,7 +74,7 @@ impl Signatures {
             env_poison_flag: signature(&[WORD; 2], Some(WORD)),
             global: signature(&[WORD; 5], Some(WORD)),
             captured: signature(&[WORD; 3], Some(WORD)),
-            fetch_captured_batch: signature(&[WORD; 7], Some(WORD)),
+            fetch_captured_batch: signature(&[WORD; 6], Some(WORD)),
             materialize_lazy_vm_env: signature(&[WORD; 4], None),
             materialize_virtual_closure: signature(
                 &[WORD, WORD, WORD, WORD, types::I32],

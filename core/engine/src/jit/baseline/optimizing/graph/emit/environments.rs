@@ -516,7 +516,6 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(done, &[hit_slot.into()]);
         self.builder.switch_to_block(cache_miss);
         let function_word = self.word(batch.function_word);
-        let list_ptr = self.word(batch.list_ptr);
         let local_ptr = match batch.local_slots {
             Some(stack_slot) => self.builder.ins().stack_addr(WORD, stack_slot, 0),
             None => self.word(0),
@@ -529,7 +528,6 @@ impl Emitter<'_, '_> {
                 function_word,
                 callee.bits,
                 callee.owner,
-                list_ptr,
                 cache_ptr,
                 local_ptr,
             ],

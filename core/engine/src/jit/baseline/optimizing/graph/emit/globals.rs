@@ -176,10 +176,7 @@ impl Emitter<'_, '_> {
     pub(super) fn predeclare_global_lexical_slots(&mut self, frame: &mut Frame<'_>) {
         for op in &frame.function.plan.operations {
             if let Step::Global(_, binding, None) = op.step
-                && frame
-                    .loop_max_pc
-                    .iter()
-                    .any(|(&start, &end)| (start..=end).contains(&op.pc))
+                && frame.in_loop(op.pc)
             {
                 let index = frame.function.code().bindings[binding].binding_index();
                 frame

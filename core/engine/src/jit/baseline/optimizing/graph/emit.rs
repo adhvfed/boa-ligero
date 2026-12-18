@@ -249,8 +249,6 @@ pub(in super::super) struct Dependencies {
     #[unsafe_ignore_trace]
     boundary_sites: Vec<(u64, u32)>,
     #[unsafe_ignore_trace]
-    captured_binding_lists: Vec<Box<[u32]>>,
-    #[unsafe_ignore_trace]
     speculative_ic_sites: Vec<(u64, u32, bool)>,
     #[unsafe_ignore_trace]
     const_globals: Vec<(usize, u32)>,
@@ -701,6 +699,7 @@ pub(in super::super) fn compile(
         function,
         selected,
         FrameEntry {
+            loop_batch: None,
             input_ptr: Some(input_ptr),
             inputs: &inputs,
             depth,

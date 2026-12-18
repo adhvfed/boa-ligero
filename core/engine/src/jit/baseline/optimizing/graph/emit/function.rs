@@ -10,6 +10,7 @@ impl Emitter<'_, '_> {
         entry: FrameEntry<'_>,
     ) {
         let FrameEntry {
+            loop_batch,
             input_ptr,
             inputs,
             depth,
@@ -814,55 +815,41 @@ impl Emitter<'_, '_> {
                 *captured_counts.entry(binding).or_default() += 1;
             }
         }
-        let mut outer_candidates: Vec<(usize, usize)> = captured_counts
+        let mut outer_candidates: Vec<_> = captured_counts
             .iter()
-            .filter(|&(&binding, _)| {
-                let in_ancestor_lazy = vclosure.is_some()
-                    && matches!(
-                        code.bindings[binding].scope(),
-                        boa_ast::scope::BindingLocatorScope::Stack(idx) if {
-                            let mut found = false;
-                            for vf in self.vclosure_frames.iter().rev() {
-                                if vf.lazy_vm_env.is_some() && vf.own_scope_stack_idx == Some(idx) {
-                                    found = true;
-                                    break;
-                                }
-                                if vf.vclosure_id.is_none() {
-                                    break;
-                                }
-                            }
-                            found
+            .filter_map(|(&binding, &count)| {
+                if locally_init_bindings.contains(&binding) {
+                    return None;
+                }
+                let capture = function.plan.outer_capture(code, binding)?;
+                if vclosure.is_some() {
+                    for vf in self.vclosure_frames.iter().rev() {
+                        if vf.lazy_vm_env.is_some() && vf.own_scope_stack_idx == Some(capture.scope)
+                        {
+                            return None;
                         }
-                    );
-                !locally_init_bindings.contains(&binding)
-                    && !in_ancestor_lazy
-                    && function.plan.is_outer_captured(code, binding)
+                        if vf.vclosure_id.is_none() {
+                            break;
+                        }
+                    }
+                }
+                Some((binding, count, capture))
             })
-            .map(|(&binding, &count)| (binding, count))
             .collect();
         outer_candidates
-            .sort_unstable_by_key(|&(binding, count)| (std::cmp::Reverse(count), binding));
+            .sort_unstable_by_key(|&(binding, count, _)| (std::cmp::Reverse(count), binding));
         outer_candidates.truncate(32);
-        let code_bindings = &function.code().bindings;
-        outer_candidates.sort_unstable_by_key(|&(binding, _)| {
-            let scope = match code_bindings[binding].scope() {
-                boa_ast::scope::BindingLocatorScope::Stack(index) => index as usize,
-                _ => usize::MAX,
-            };
-            (scope, binding)
-        });
+        outer_candidates.sort_unstable_by_key(|&(binding, _, capture)| (capture.scope, binding));
         let mut captured_batch = None;
         let mut zero_slot = None;
         if !outer_candidates.is_empty() {
-            let binding_list: Box<[u32]> = outer_candidates
+            let count = outer_candidates.len();
+            let bindings = outer_candidates
                 .iter()
-                .map(|&(b, _)| u32::try_from(b).expect("binding index fits in u32"))
+                .map(|&(_, _, capture)| capture)
                 .collect();
-            let count = binding_list.len();
-            let list_ptr = binding_list.as_ptr() as usize;
-            self.dependencies.captured_binding_lists.push(binding_list);
             let promote_immediately = selected.recursive || selected.has_self_recursion;
-            let cache = Box::new(CapturedSlotsCache::new(count, promote_immediately));
+            let cache = Box::new(CapturedSlotsCache::new(bindings, promote_immediately));
             let cache_addr = std::ptr::from_ref(&*cache) as usize;
             let slots_addr = cache.slots_ptr() as usize;
             self.dependencies.captured_slots_caches.push(cache);
@@ -873,22 +860,24 @@ impl Emitter<'_, '_> {
                 .any(|op| matches!(op.step, Step::Call(_) | Step::Construct(_)));
             let local_slots =
                 frame_has_calls.then(|| self.stack((count + 1) * size_of::<*const JsValue>()));
-            let z = *zero_slot.get_or_insert_with(|| self.word(0));
-            let base_var = self.builder.declare_var(WORD);
-            self.builder.def_var(base_var, z);
+            let base_var = loop_batch.filter(|_| !frame_has_calls).unwrap_or_else(|| {
+                let z = *zero_slot.get_or_insert_with(|| self.word(0));
+                let base_var = self.builder.declare_var(WORD);
+                self.builder.def_var(base_var, z);
+                base_var
+            });
             self.captured_batch_vars
                 .push((base_var, cache_addr, slots_addr, captured_callee.bits));
             let indices = outer_candidates
                 .iter()
                 .enumerate()
-                .map(|(idx, &(binding, _))| (binding, idx))
+                .map(|(idx, &(binding, _, _))| (binding, idx))
                 .collect();
             captured_batch = Some(CapturedBatch {
                 base_var,
                 cache_addr,
                 slots_addr,
                 local_slots,
-                list_ptr,
                 function_word: std::ptr::from_ref(&**function) as usize,
                 count,
                 indices,
@@ -1036,6 +1025,7 @@ impl Emitter<'_, '_> {
             is_construct,
             caller_exit,
             this_checked,
+            loop_callees: FxHashMap::default(),
             global_lexical_slots: FxHashMap::default(),
             captured_slots,
             captured_batch,
@@ -1192,6 +1182,9 @@ impl Emitter<'_, '_> {
             && selected.written_globals.is_empty()
             && !has_vclosure_tail
             && construct_miss.is_none();
+        if frame_loop_stable && self.no_gc {
+            self.predeclare_loop_callees(&mut frame);
+        }
         if frame_loop_stable && frame.poison_flag.is_none() {
             self.predeclare_global_lexical_slots(&mut frame);
         }

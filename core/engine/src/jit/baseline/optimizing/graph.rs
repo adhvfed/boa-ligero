@@ -184,10 +184,16 @@ pub(super) struct StoreCache {
     inner: GcRefCell<StoreCacheInner>,
 }
 
-/// Per-site cache of outer captured binding slot pointers (plus trailing
-/// binding-environment poison-flag pointer at index `binding_count`) for
-/// closures with outer captures, keyed by `(callee_bits, Tier::const_gen)` and
-/// pinning the cached closure object across GC.
+/// A validated outer binding's location in a closure's environment stack.
+#[derive(Clone, Copy)]
+struct CapturedBinding {
+    scope: u32,
+    index: u32,
+}
+
+/// Per-site outer binding slots followed by the environment poison flag.
+/// Raw pointers do not retain the closure. Cache hits require matching
+/// callee identity, binding generation, and GC epoch.
 #[repr(C)]
 #[derive(Trace, Finalize)]
 pub(super) struct CapturedSlotsCache {
@@ -200,7 +206,7 @@ pub(super) struct CapturedSlotsCache {
     #[unsafe_ignore_trace]
     last_miss_callee: Cell<u64>,
     #[unsafe_ignore_trace]
-    binding_count: usize,
+    bindings: Box<[CapturedBinding]>,
     #[unsafe_ignore_trace]
     promote_immediately: bool,
     #[unsafe_ignore_trace]
@@ -208,8 +214,8 @@ pub(super) struct CapturedSlotsCache {
 }
 
 impl CapturedSlotsCache {
-    pub(super) fn new(binding_count: usize, promote_immediately: bool) -> Self {
-        let slots = (0..=binding_count)
+    fn new(bindings: Box<[CapturedBinding]>, promote_immediately: bool) -> Self {
+        let slots = (0..=bindings.len())
             .map(|_| Cell::new(ptr::null()))
             .collect();
         Self {
@@ -217,7 +223,7 @@ impl CapturedSlotsCache {
             generation: Cell::new(0),
             gc_epoch: Cell::new(0),
             last_miss_callee: Cell::new(0),
-            binding_count,
+            bindings,
             promote_immediately,
             slots,
         }
@@ -950,16 +956,22 @@ unsafe impl Trace for Plan {
 
 impl Plan {
     pub(super) fn is_outer_captured(&self, code: &CodeBlock, binding: usize) -> bool {
-        let Some(locator) = code.bindings.get(binding) else {
-            return false;
+        self.outer_capture(code, binding).is_some()
+    }
+
+    fn outer_capture(&self, code: &CodeBlock, binding: usize) -> Option<CapturedBinding> {
+        let locator = code.bindings.get(binding)?;
+        let BindingLocatorScope::Stack(scope) = locator.scope() else {
+            return None;
         };
-        let BindingLocatorScope::Stack(scope_idx) = locator.scope() else {
-            return false;
-        };
-        match self.own_scope_stack_idx {
-            Some(own_idx) => scope_idx < own_idx,
+        let outer = match self.own_scope_stack_idx {
+            Some(own_idx) => scope < own_idx,
             None => !code.has_function_scope(),
-        }
+        };
+        outer.then(|| CapturedBinding {
+            scope,
+            index: locator.binding_index(),
+        })
     }
 
     pub(super) fn own_binding_index(&self, code: &CodeBlock, binding: usize) -> Option<u32> {
@@ -9961,71 +9973,37 @@ extern "C" fn init_frame_bindings_batch(
 }
 
 fn fill_captured_slots_from(
-    code: &CodeBlock,
     realm: &crate::realm::Realm,
     environments: &crate::environments::EnvironmentStack,
-    binding_ids: &[u32],
+    bindings: &[CapturedBinding],
     out: &mut [*const JsValue],
 ) -> Option<*const u8> {
-    let Some(current_env) = environments
+    let current_env = environments
         .current_declarative_ref(realm.environment())
-        .filter(|environment| !environment.with() && !environment.poisoned())
-    else {
-        out.fill(ptr::null());
-        return None;
-    };
-    let poison_flag = current_env.jit_poison_flag().cast::<u8>();
-    let mut cached_scope = usize::MAX;
-    let mut cached_env: Option<&DeclarativeEnvironment> = None;
-    let mut cached_func = None;
-    let mut all_non_null = true;
-    for (&binding, dst) in binding_ids.iter().zip(out.iter_mut()) {
-        let locator = &code.bindings[binding as usize];
-        let BindingLocatorScope::Stack(index) = locator.scope() else {
-            *dst = ptr::null();
-            all_non_null = false;
-            continue;
+        .filter(|environment| !environment.with() && !environment.poisoned())?;
+    // The compiler groups captures by scope. Resolve each live environment
+    // once, and let the caller clear the entire batch on any failed lookup.
+    let mut index = 0;
+    while index < bindings.len() {
+        let scope = bindings[index].scope;
+        let Environment::Declarative(env) = environments.get(scope as usize)? else {
+            return None;
         };
-        let scope_idx = index as usize;
-        if scope_idx != cached_scope {
-            cached_scope = scope_idx;
-            let Some(Environment::Declarative(env)) = environments.get(scope_idx) else {
-                cached_env = None;
-                cached_func = None;
-                *dst = ptr::null();
-                all_non_null = false;
-                continue;
-            };
-            if let Some(func_env) = env.kind().as_function() {
-                if env.poisoned() {
-                    cached_env = None;
-                    cached_func = None;
-                    *dst = ptr::null();
-                    all_non_null = false;
-                    continue;
-                }
-                cached_env = Some(env);
-                cached_func = Some(func_env);
+        let function = env.kind().as_function();
+        if function.is_some() && env.poisoned() {
+            return None;
+        }
+        while index < bindings.len() && bindings[index].scope == scope {
+            let binding = bindings[index].index;
+            out[index] = if let Some(function) = function {
+                function.jit_slot(binding)?
             } else {
-                cached_env = Some(env);
-                cached_func = None;
-            }
+                env.jit_slot(binding)?
+            };
+            index += 1;
         }
-        let slot = if let Some(func_env) = cached_func {
-            func_env
-                .jit_slot(locator.binding_index())
-                .unwrap_or(ptr::null())
-        } else if let Some(env) = cached_env {
-            env.jit_slot(locator.binding_index()).unwrap_or(ptr::null())
-        } else {
-            ptr::null()
-        };
-        if slot.is_null() {
-            all_non_null = false;
-        }
-        *dst = slot;
     }
-    all_non_null.then_some(poison_flag)
+    Some(current_env.jit_poison_flag().cast::<u8>())
 }
 
 extern "C" fn fetch_captured_slots_batch_cached(
@@ -10033,14 +10011,13 @@ extern "C" fn fetch_captured_slots_batch_cached(
     function: *const Function,
     callee_bits: u64,
     callee: *const JsValue,
-    bindings_ptr: *const u32,
     cache_ptr: *const CapturedSlotsCache,
     local_slots_ptr: *mut *const JsValue,
 ) -> usize {
-    // SAFETY: activation, function, callee owner, bindings slice, boxed cache, and optional
+    // SAFETY: activation, function, callee owner, boxed cache, and optional
     // caller stack buffer stay live for the duration of this call.
     let cache = unsafe { &*cache_ptr };
-    let count = cache.binding_count;
+    let count = cache.bindings.len();
     let total = count + 1;
     let use_local = !local_slots_ptr.is_null();
     let target_ptr = if use_local {
@@ -10050,13 +10027,6 @@ extern "C" fn fetch_captured_slots_batch_cached(
     };
     let out_slots = unsafe { std::slice::from_raw_parts_mut(target_ptr, total) };
     let function = unsafe { &*function };
-    let code = function.code();
-    let binding_ids = unsafe { std::slice::from_raw_parts(bindings_ptr, count) };
-    debug_assert!(
-        binding_ids
-            .iter()
-            .all(|&b| function.plan.is_outer_captured(code, b as usize))
-    );
     let clear_on_fail = |cache: &CapturedSlotsCache, out_slots: &mut [*const JsValue]| {
         if !use_local || cache.callee_bits.get() == callee_bits {
             cache.callee_bits.set(0);
@@ -10093,10 +10063,9 @@ extern "C" fn fetch_captured_slots_batch_cached(
         return 0;
     };
     let Some(poison_flag) = fill_captured_slots_from(
-        code,
         &function.realm,
         &ordinary.environments,
-        binding_ids,
+        &cache.bindings,
         &mut out_slots[..count],
     ) else {
         clear_on_fail(cache, out_slots);
