@@ -46,6 +46,28 @@ fn program(body: &str) -> String {
 }
 
 #[test]
+fn strict_and_loose_nullish_comparisons_keep_their_distinct_results() {
+    let stats = differential(
+        r#"
+        function count(a, b) {
+            let score = 0;
+            for (let i = 0; i < 1000; ++i) {
+                if (a === b) score += 1;
+                if (a !== b) score += 2;
+                if (a == b) score += 4;
+                if (a != b) score += 8;
+            }
+            return score;
+        }
+        [count(null, undefined), count(undefined, null), count(null, null),
+         count(undefined, undefined), count(0, null), count(undefined, false)].join()
+        "#,
+        "6000,6000,5000,5000,10000,10000",
+    );
+    assert!(stats.loop_iterations >= 900, "{stats:?}");
+}
+
+#[test]
 fn aliased_arrays_keep_the_order_of_loads_and_stores() {
     let stats = differential(
         &program(

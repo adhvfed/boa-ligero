@@ -128,6 +128,15 @@ extern "C" fn remainder(lhs: f64, rhs: f64) -> f64 {
 #[derive(Clone, Copy)]
 struct Operand(Kind, Value);
 
+#[derive(Clone, Copy)]
+enum Comparison {
+    /// A relational operator or strict equality.
+    Direct,
+    LooseEquality,
+    /// Conditional jumps use the inverted relation, including unordered inputs.
+    Branch,
+}
+
 struct FastSigs {
     append_dense: SigRef,
     fill_dense: SigRef,
@@ -1212,6 +1221,7 @@ impl<'a> Emitter<'a, '_> {
             | Step::Not(_)
             | Step::Int32(..)
             | Step::Compare(..)
+            | Step::LooseEqual(..)
             | Step::Test(..)
             | Step::Load(..)
             | Step::Binary(
@@ -3378,23 +3388,22 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
-    /// Compare two values. A branch on an inverted relation must also be
-    /// taken when a number is `NaN`.
-    fn compare(&mut self, lhs: Operand, rhs: Operand, condition: IntCC, inverted: bool) -> Value {
-        match (lhs.0, rhs.0) {
-            (Kind::Null | Kind::Undefined, Kind::Null | Kind::Undefined) => {
-                return self
-                    .builder
-                    .ins()
-                    .iconst(types::I8, i64::from(condition == IntCC::Equal));
-            }
-            (Kind::Null | Kind::Undefined, _) | (_, Kind::Null | Kind::Undefined) => {
-                return self
-                    .builder
-                    .ins()
-                    .iconst(types::I8, i64::from(condition == IntCC::NotEqual));
-            }
-            _ => {}
+    fn compare(&mut self, lhs: Operand, rhs: Operand, condition: IntCC, mode: Comparison) -> Value {
+        let lhs_nullish = matches!(lhs.0, Kind::Null | Kind::Undefined);
+        let rhs_nullish = matches!(rhs.0, Kind::Null | Kind::Undefined);
+        if lhs_nullish || rhs_nullish {
+            // Only equality is admitted here. Both kinds have the same
+            // unboxed bits, so decide from their guarded types.
+            let equal = match mode {
+                Comparison::LooseEquality => lhs_nullish && rhs_nullish,
+                Comparison::Direct | Comparison::Branch => lhs.0 == rhs.0,
+            };
+            let result = if condition == IntCC::Equal {
+                equal
+            } else {
+                !equal
+            };
+            return self.builder.ins().iconst(types::I8, i64::from(result));
         }
         if lhs.0 == rhs.0 && lhs.0 != Kind::Double {
             let res = self.builder.ins().icmp(condition, lhs.1, rhs.1);
@@ -3403,7 +3412,7 @@ impl<'a> Emitter<'a, '_> {
             }
             return res;
         }
-        let condition = match (condition, inverted) {
+        let condition = match (condition, matches!(mode, Comparison::Branch)) {
             (IntCC::Equal, _) => FloatCC::Equal,
             (IntCC::NotEqual, _) => FloatCC::NotEqual,
             (IntCC::SignedLessThan, false) => FloatCC::LessThan,
@@ -3436,7 +3445,9 @@ impl<'a> Emitter<'a, '_> {
         dst: Option<u8>,
     ) -> Value {
         match operation {
-            Binary::Compare(condition) => return self.compare(lhs, rhs, condition, false),
+            Binary::Compare(condition) => {
+                return self.compare(lhs, rhs, condition, Comparison::Direct);
+            }
             Binary::Add if result == Kind::Int => {
                 if let Some(&cached) = self
                     .expr_cse
@@ -3838,6 +3849,10 @@ impl<'a> Emitter<'a, '_> {
                 );
                 Some(val)
             }
+            Step::LooseEqual(_, lhs, rhs, condition) => {
+                let (lhs, rhs) = (self.operand(state, lhs), self.operand(state, rhs));
+                Some(self.compare(lhs, rhs, condition, Comparison::LooseEquality))
+            }
             Step::Binary(dst, lhs_reg, rhs_reg, operation) => {
                 let (lhs, rhs) = (self.operand(state, lhs_reg), self.operand(state, rhs_reg));
                 let val = self.binary(
@@ -3886,7 +3901,7 @@ impl<'a> Emitter<'a, '_> {
             }
             Step::Compare(lhs, rhs, condition) => {
                 let (lhs, rhs) = (self.operand(state, lhs), self.operand(state, rhs));
-                return Some(self.compare(lhs, rhs, condition, true));
+                return Some(self.compare(lhs, rhs, condition, Comparison::Branch));
             }
             Step::Test(value, sense) => {
                 let value = self.operand(state, value);

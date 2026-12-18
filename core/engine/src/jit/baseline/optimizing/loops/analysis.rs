@@ -1379,6 +1379,15 @@ impl Layout {
                 truthy(read(state, value, is_callee)?)?;
                 (value, Kind::Bool)
             }
+            Step::LooseEqual(dst, lhs, rhs, condition)
+            | Step::Binary(dst, lhs, rhs, Binary::Compare(condition)) => {
+                comparable(
+                    condition,
+                    read(state, lhs, is_callee)?,
+                    read(state, rhs, is_callee)?,
+                )?;
+                (dst, Kind::Bool)
+            }
             Step::Binary(dst, lhs, rhs, operation) => {
                 let kind = match operation {
                     Binary::Add | Binary::Sub | Binary::Mul => arithmetic(lhs, rhs)?,
@@ -1391,14 +1400,6 @@ impl Layout {
                         numeric(lhs)?;
                         numeric(rhs)?;
                         if wide { Kind::Double } else { Kind::Int }
-                    }
-                    Binary::Compare(condition) => {
-                        comparable(
-                            condition,
-                            read(state, lhs, is_callee)?,
-                            read(state, rhs, is_callee)?,
-                        )?;
-                        Kind::Bool
                     }
                     _ => {
                         numeric(lhs)?;

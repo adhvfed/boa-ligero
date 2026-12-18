@@ -427,6 +427,9 @@ enum Step {
     Constant(u8, Kind, u64),
     Move(u8, u8),
     Binary(u8, u8, u8, Binary),
+    /// Unlike the strict comparisons decoded by Primitive, == and !=
+    /// treat null and undefined as equal.
+    LooseEqual(u8, u8, u8, IntCC),
     Remainder(u8, u8, u8),
     Update(u8, u8, i32),
     Negate(u8),
@@ -464,21 +467,23 @@ impl Step {
                 .ok()
                 .filter(|register| usize::from(*register) < MAX_REGISTERS)
         };
-        let compare = |dst, lhs, rhs, condition| {
-            Some(Self::Binary(
-                reg(dst)?,
-                reg(lhs)?,
-                reg(rhs)?,
-                Binary::Compare(condition),
-            ))
-        };
         match *instruction {
             I::Mod { dst, lhs, rhs } => Some(Self::Remainder(reg(dst)?, reg(lhs)?, reg(rhs)?)),
             I::Neg { value } => Some(Self::Negate(reg(value)?)),
             I::LogicalNot { value } => Some(Self::Not(reg(value)?)),
             I::ToInt32 { dst, src } => Some(Self::Int32(reg(dst)?, reg(src)?)),
-            I::Eq { dst, lhs, rhs } => compare(dst, lhs, rhs, IntCC::Equal),
-            I::NotEq { dst, lhs, rhs } => compare(dst, lhs, rhs, IntCC::NotEqual),
+            I::Eq { dst, lhs, rhs } => Some(Self::LooseEqual(
+                reg(dst)?,
+                reg(lhs)?,
+                reg(rhs)?,
+                IntCC::Equal,
+            )),
+            I::NotEq { dst, lhs, rhs } => Some(Self::LooseEqual(
+                reg(dst)?,
+                reg(lhs)?,
+                reg(rhs)?,
+                IntCC::NotEqual,
+            )),
             I::This { dst } => Some(Self::Hoisted(reg(dst)?, Source::This)),
             I::GetName { dst, binding_index } => Some(Self::Hoisted(
                 reg(dst)?,
@@ -588,6 +593,7 @@ impl Step {
             | Self::Int32(dst, src)
             | Self::Named(dst, src, ..) => (bit(src), bit(dst)),
             Self::Binary(dst, lhs, rhs, _)
+            | Self::LooseEqual(dst, lhs, rhs, _)
             | Self::Remainder(dst, lhs, rhs)
             | Self::Load(dst, lhs, rhs, _) => (bit(lhs) | bit(rhs), bit(dst)),
             Self::Negate(value) | Self::Not(value) => (bit(value), bit(value)),
@@ -2324,6 +2330,7 @@ impl Site {
             for (index, op) in loop_operations.iter().enumerate().skip(1) {
                 let can_fail = match op.step {
                     Step::Binary(_, _, _, Binary::Compare(_))
+                    | Step::LooseEqual(..)
                     | Step::Constant(..)
                     | Step::Move(..)
                     | Step::Not(..)
