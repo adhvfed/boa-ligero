@@ -768,6 +768,11 @@ impl Emitter<'_, '_> {
                 let last_bits = JsValue::new(last_val).jit_bits();
                 reg(tmp).set_const(self.builder, last_bits);
             }
+            S::CoerceToString(dst, src) => {
+                let input = reg(src).get_pair(self.builder);
+                let value = self.primitive_string::<true>(input, miss);
+                reg(dst).set_pair(self.builder, value);
+            }
             S::Concat3(dst, a, b, third) => {
                 let first = reg(a).get_pair(self.builder);
                 let second = reg(b).get_pair(self.builder);

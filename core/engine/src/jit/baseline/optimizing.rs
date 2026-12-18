@@ -3238,6 +3238,7 @@ extern "C" fn collect_at_call(activation: *mut Activation, _: u8) {
 )]
 #[derive(Trace, Finalize)]
 struct Candidate {
+    prefers_inline_entry: bool,
     function: Gc<Function>,
     #[unsafe_ignore_trace]
     target: Rc<NativeTarget>,
@@ -3255,6 +3256,11 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// The baseline caller still records the target for future inlining.
+    fn prefers_baseline_entry(&self, backend_id: u64) -> bool {
+        self.prefers_inline_entry || self.function.prefers_indexed_scan(backend_id)
+    }
+
     fn version_limit(&self) -> u8 {
         MAX_VERSIONS
             + self
@@ -3668,6 +3674,7 @@ impl Tier {
                 max_frame_stack.set(frame_stack);
             }
             Candidate {
+                prefers_inline_entry: function.plan.prefers_inline_entry(),
                 function: Gc::new(function),
                 target: Rc::new(NativeTarget::new()),
                 shape_target: None,
@@ -4544,7 +4551,7 @@ impl Tier {
             {
                 self.boundary_calls.insert((caller_code, pc));
             }
-            if candidate.function.prefers_indexed_scan(self.backend_id) {
+            if candidate.prefers_baseline_entry(self.backend_id) {
                 return None;
             }
             if let Some(artifact) = &candidate.artifact
@@ -4606,6 +4613,9 @@ impl Tier {
             }
         }
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        if candidate.prefers_inline_entry {
+            return None;
+        }
         if let Some(artifact) = &candidate.artifact {
             if artifact.enabled.get() != 0 {
                 *viable = true;
@@ -4698,7 +4708,7 @@ impl Tier {
             {
                 self.boundary_calls.insert((caller_code, pc));
             }
-            if candidate.function.prefers_indexed_scan(self.backend_id) {
+            if candidate.prefers_baseline_entry(self.backend_id) {
                 return None;
             }
             if let Some(artifact) = &candidate.artifact
@@ -4776,6 +4786,9 @@ impl Tier {
             artifact
         } else {
             let candidate = self.functions.get_mut(&key)?.as_mut()?;
+            if candidate.prefers_inline_entry {
+                return None;
+            }
             if let Some(artifact) = &candidate.artifact {
                 if artifact.enabled.get() != 0 {
                     *viable = true;

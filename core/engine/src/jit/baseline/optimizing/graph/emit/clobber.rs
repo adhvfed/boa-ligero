@@ -258,6 +258,7 @@ impl Emitter<'_, '_> {
                     | Step::EmptyObject(..)
                     | Step::NewArray(..)
                     | Step::NewI32Array(..)
+                    | Step::CoerceToString(..)
                     | Step::Concat3(..)
                     | Step::GetFunction(..)
                     | Step::Construct(..)

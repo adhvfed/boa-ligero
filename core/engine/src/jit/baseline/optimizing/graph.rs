@@ -23,7 +23,6 @@ use crate::{
         function::{BoundFunction, OrdinaryFunction, ThisMode, try_construct_ordinary_receiver},
     },
     environments::{DeclarativeEnvironment, Environment},
-    js_string,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         ErasedObject, IndexedProperties, JitInlineTemplate, ObjectStorage, PROTOTYPE, SharedI32,
@@ -398,6 +397,7 @@ enum Step {
     VirtualArguments(RegisterOperand, bool),
     /// A string of the constant pool.
     Literal(RegisterOperand, usize),
+    CoerceToString(RegisterOperand, RegisterOperand),
     TypeOf(RegisterOperand),
     InstanceOf(RegisterOperand, RegisterOperand, RegisterOperand),
     Remainder(RegisterOperand, RegisterOperand, RegisterOperand),
@@ -618,6 +618,19 @@ impl Step {
             {
                 Self::Literal(dst, index.into())
             }
+            I::CoerceToString { dst, src } => Self::CoerceToString(dst, src),
+            // The template compiler has already converted every register in this range.
+            I::ConcatStrings { dst, first, last } if u32::from(last) == u32::from(first) + 1 => {
+                Self::Primitive(Primitive::Binary(dst, first, last, Binary::Add))
+            }
+            I::ConcatStrings { dst, first, last } if u32::from(last) == u32::from(first) + 2 => {
+                Self::Concat3(
+                    dst,
+                    first,
+                    (u32::from(first) + 1).into(),
+                    ConcatThird::Register(last),
+                )
+            }
             I::TypeOf { value } => Self::TypeOf(value),
             I::InstanceOf { dst, lhs, rhs } => Self::InstanceOf(dst, lhs, rhs),
             I::Mod { dst, lhs, rhs } => Self::Remainder(dst, lhs, rhs),
@@ -696,6 +709,7 @@ impl Step {
             Self::Interpret => (u64::MAX, 0),
             Self::Load(dst, src, _)
             | Self::Length(dst, src, _)
+            | Self::CoerceToString(dst, src)
             | Self::Int32(dst, src)
             | Self::Primitive(Primitive::Move(dst, src) | Primitive::Update(dst, src, _)) => {
                 (bit(src), bit(dst))
@@ -1005,6 +1019,18 @@ impl Plan {
             && !self.has_loop_count
             && !self.materializes
             && self.bytecodes <= MAX_INLINE_BYTECODES
+    }
+
+    /// In a small template leaf the VM already performs the conversion and
+    /// join in native helpers. A fresh optimizing activation costs more than
+    /// the surrounding register operations. Keep the plan for inlining into
+    /// a hot caller, which shares its activation and root storage.
+    pub(super) fn prefers_inline_entry(&self) -> bool {
+        self.is_tiny_leaf()
+            && self
+                .operations
+                .iter()
+                .any(|op| matches!(op.step, Step::CoerceToString(..)))
     }
 
     pub(super) fn mono_inlineable(&self) -> bool {
@@ -2085,7 +2111,7 @@ impl Plan {
                 }
             }
             match op.step {
-                Step::Literal(dst, _) | Step::TypeOf(dst) => {
+                Step::Literal(dst, _) | Step::TypeOf(dst) | Step::CoerceToString(dst, _) => {
                     known_string |= 1_u64 << u32::from(dst);
                 }
                 Step::Primitive(Primitive::Move(dst, src)) => {
@@ -3409,7 +3435,7 @@ impl ValueTypes {
                 let _ = last_val;
                 KnownType::Any
             }
-            Step::Concat3(..) => KnownType::String,
+            Step::Concat3(..) | Step::CoerceToString(..) => KnownType::String,
             _ => KnownType::Any,
         }
     }
@@ -3719,6 +3745,7 @@ impl Plan {
                         KnownType::String
                     };
                 }
+                Step::CoerceToString(dst, _) => state[reg(dst)] = KnownType::String,
                 Step::TypeOf(val) => state[reg(val)] = KnownType::TypeName,
                 Step::InstanceOf(dst, _, _) | Step::Equal(dst, _, _, _, _) => {
                     state[reg(dst)] = KnownType::Bool;
@@ -7888,6 +7915,7 @@ fn choose(
             Step::EmptyObject(..)
             | Step::NewArray(..)
             | Step::NewI32Array(..)
+            | Step::CoerceToString(..)
             | Step::Concat3(..)
             | Step::GetFunction(..)
             | Step::Interpret => {
@@ -9162,37 +9190,44 @@ extern "C" fn concat_strings_3_into_slot(
     1
 }
 
-extern "C" fn to_string_primitive(
+/// Both String(value) and template substitution convert non-symbol primitives
+/// the same way. Objects and symbols resume the appropriate bytecode instead.
+/// A template result must outlive a potentially borrowed property or binding.
+extern "C" fn to_string_primitive<const ROOT_STRING: bool>(
     activation: *mut Activation,
     bits: u64,
     owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: a non-null owner stays live for the activation; a null owner holds
-    // a valid non-owning primitive.
-    if let Some(value) = unsafe { owner.as_ref() } {
-        return if value.is_string() {
-            owner
-        } else {
-            ptr::null()
-        };
-    }
-    if (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
-        return ptr::null();
-    }
+    // SAFETY: A non-null owner stays live for this call. Avoid touching
+    // objects, including virtual objects with no materialized owner.
+    let primitive = if let Some(value) = unsafe { owner.as_ref() } {
+        if value.is_string() {
+            if ROOT_STRING {
+                // SAFETY: The activation is live, and push returns null if full.
+                return unsafe { (*activation).roots.push(value.clone()) };
+            }
+            return owner;
+        }
+        if !value.is_bigint() {
+            return ptr::null();
+        }
+        value.variant()
+    } else {
+        if (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
+            return ptr::null();
+        }
+        // SAFETY: Only non-owning primitives pass the pointer-tag check.
+        unsafe { JsValue::from_jit_primitive(bits) }.variant()
+    };
+    // SAFETY: The activation is live. Avoid formatting if the result cannot be rooted.
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
         return ptr::null();
     }
-    let primitive = unsafe { JsValue::from_jit_primitive(bits) };
-    let string = match primitive.variant() {
-        JsVariant::Integer32(integer) => JsString::from(integer),
-        JsVariant::Float64(rational) => JsString::from(rational),
-        JsVariant::Boolean(true) => js_string!("true"),
-        JsVariant::Boolean(false) => js_string!("false"),
-        JsVariant::Null => js_string!("null"),
-        JsVariant::Undefined => js_string!("undefined"),
-        _ => return ptr::null(),
+    let Ok(string) = primitive.into_primitive_string() else {
+        return ptr::null();
     };
-    unsafe { (&*activation).roots.push(JsValue::from(string)) }
+    // SAFETY: The activation is live, and push returns null if full.
+    unsafe { (*activation).roots.push(JsValue::from(string)) }
 }
 
 extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {

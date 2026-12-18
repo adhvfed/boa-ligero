@@ -1286,25 +1286,20 @@ impl JsValue {
         }
     }
 
-    /// Converts the value to a string.
-    ///
-    /// This function is equivalent to `String(value)` in JavaScript.
+    /// Applies ECMAScript `ToString`. Unlike a call to `String(value)`, this
+    /// throws a type error for symbols.
     pub fn to_string(&self, context: &mut Context) -> JsResult<JsString> {
-        match self.variant() {
-            JsVariant::Null => Ok(js_string!("null")),
-            JsVariant::Undefined => Ok(js_string!("undefined")),
-            JsVariant::Boolean(true) => Ok(js_string!("true")),
-            JsVariant::Boolean(false) => Ok(js_string!("false")),
-            JsVariant::Float64(rational) => Ok(JsString::from(rational)),
-            JsVariant::Integer32(integer) => Ok(JsString::from(integer)),
-            JsVariant::String(string) => Ok(string),
-            JsVariant::Symbol(_) => Err(JsNativeError::typ()
-                .with_message("can't convert symbol to string")
-                .into()),
-            JsVariant::BigInt(bigint) => Ok(bigint.to_string().into()),
-            JsVariant::Object(o) => o
+        match self.variant().into_primitive_string() {
+            Ok(string) => Ok(string),
+            Err(JsVariant::Object(o)) => o
                 .to_primitive(context, PreferredType::String)?
                 .to_string(context),
+            Err(value) => {
+                debug_assert!(matches!(value, JsVariant::Symbol(_)));
+                Err(JsNativeError::typ()
+                    .with_message("can't convert symbol to string")
+                    .into())
+            }
         }
     }
 

@@ -6093,6 +6093,82 @@ fn intersect_slot_caches_across_if_else_diamonds() {
 }
 
 #[test]
+fn templates_convert_primitives_natively_and_keep_earlier_values_alive() {
+    let stats = differential(
+        r#"
+        function render(x, i) {
+            const old = `${x.name}|${x.name = "after"}`;
+            const pair = `${i}${i}`;
+            return `${old}:${pair}`;
+        }
+        function batch(x) {
+            let result;
+            for (let i = 0; i < 5; ++i) {
+                x.name = "before" + i;
+                result = render(x, i);
+            }
+            return result;
+        }
+        let result;
+        for (let i = 0; i < 100; ++i) result = batch({name:""});
+        result;
+    "#,
+        "before4|after:44",
+    );
+    assert!(stats.entries > 50 && stats.inlined > 0, "{stats:?}");
+    assert_eq!(stats.exits, 0, "{stats:?}");
+}
+
+#[test]
+fn template_and_string_call_agree_on_primitives_but_distinguish_symbols() {
+    let stats = differential(
+        r#"
+        function label(x) { return `(${x})`; }
+        function render(x) {
+            let value;
+            for (let i = 0; i < 3; ++i) value = label(x);
+            return value;
+        }
+        function explicit(x) { return String(x); }
+        const inputs = [null, undefined, -0, NaN, Infinity, -1.25, false, true, 42n, "β"];
+        const out = [];
+        for (let i = 0; i < 100; ++i) {
+            const x = inputs[i % inputs.length];
+            const result = render(x);
+            if (result !== "(" + explicit(x) + ")") throw Error("different conversions");
+            if (i < inputs.length) out.push(result);
+        }
+        const symbol = Symbol("test");
+        out.push(explicit(symbol));
+        try { render(symbol); } catch (e) { out.push(e instanceof TypeError); }
+        out.join("");
+    "#,
+        "(null)(undefined)(0)(NaN)(Infinity)(-1.25)(false)(true)(42)(β)Symbol(test)true",
+    );
+    assert!(stats.entries > 100 && stats.inlined > 0, "{stats:?}");
+}
+
+#[test]
+fn template_guard_exits_resume_at_the_failing_substitution() {
+    let stats = differential(
+        r#"
+        let log = "";
+        function render(x, y) { return `${x}|${y()}`; }
+        function next() { log += "N"; return "ok"; }
+        for (let i = 0; i < 80; ++i) render(i, next);
+        log = "";
+        const part = { [Symbol.toPrimitive](hint) { log += hint; return "obj"; } };
+        const result = render(part, next);
+        try { render(Symbol(), next); } catch (e) { if (e instanceof TypeError) log += "T"; }
+        const later = render("first", () => { log += "L"; return part; });
+        result + ":" + later + ":" + log;
+    "#,
+        "obj|ok:first|obj:stringNTLstring",
+    );
+    assert!(stats.entries > 50 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn literal_slot_fusion_i32_array_and_concat_strings_3() {
     const SOURCE: &str = r#"
         function makeNode(prefix, mid, suffix, n) {

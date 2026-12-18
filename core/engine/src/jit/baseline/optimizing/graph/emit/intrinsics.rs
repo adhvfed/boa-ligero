@@ -3,6 +3,23 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    /// Convert only values that cannot invoke user code or throw. A miss
+    /// resumes the caller's original instruction with its inputs intact.
+    pub(super) fn primitive_string<const ROOT_STRING: bool>(
+        &mut self,
+        input: Pair,
+        miss: Block,
+    ) -> Pair {
+        let owner = self.helper(
+            self.signatures.type_of,
+            to_string_primitive::<ROOT_STRING> as *const () as usize,
+            &[self.activation, input.bits, input.owner],
+        );
+        self.require_nonzero(owner, miss);
+        self.invalidate_slot_cache_gc();
+        self.root_value(owner)
+    }
+
     /// Compute a call of a built-in function. The guard on the function word
     /// comes first, so any other callee leaves with the call still pending.
     #[allow(clippy::too_many_arguments)]
@@ -270,14 +287,7 @@ impl Emitter<'_, '_> {
             }
             Intrinsic::String => {
                 let arg = frame.operands[first + 2].get(self.builder);
-                let owner = self.helper(
-                    self.signatures.type_of,
-                    to_string_primitive as *const () as usize,
-                    &[self.activation, arg.bits, arg.owner],
-                );
-                self.require_nonzero(owner, miss);
-                self.invalidate_slot_cache_gc();
-                self.root_value(owner)
+                self.primitive_string::<false>(arg, miss)
             }
             Intrinsic::Sqrt
             | Intrinsic::Floor

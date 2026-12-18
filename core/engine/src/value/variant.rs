@@ -46,6 +46,23 @@ impl From<JsVariant> for JsValue {
 }
 
 impl JsVariant {
+    /// Convert primitives without running JavaScript or constructing exceptions.
+    /// Objects and symbols need the caller's conversion semantics.
+    #[inline]
+    pub(crate) fn into_primitive_string(self) -> Result<JsString, Self> {
+        match self {
+            Self::Null => Ok(js_string!("null")),
+            Self::Undefined => Ok(js_string!("undefined")),
+            Self::Boolean(true) => Ok(js_string!("true")),
+            Self::Boolean(false) => Ok(js_string!("false")),
+            Self::Float64(number) => Ok(JsString::from(number)),
+            Self::Integer32(number) => Ok(JsString::from(number)),
+            Self::String(string) => Ok(string),
+            Self::BigInt(bigint) => Ok(bigint.to_string().into()),
+            Self::Object(_) | Self::Symbol(_) => Err(self),
+        }
+    }
+
     /// Check if the variant is an `undefined` value.
     #[inline]
     #[must_use]
