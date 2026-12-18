@@ -17,10 +17,15 @@ fn nursery_budget_responds_to_survival_and_respects_the_major_limit() {
     let mut config = GcConfig::default();
     for (allocated, survived, expected) in [
         (1023, 0, NURSERY_CAPACITY),
-        (1024, 512, SMALL_NURSERY_STEP),
+        (1024, 128, SMALL_NURSERY_STEP),
+        (1024, 129, SMALL_NURSERY_STEP * 4),
+        (1024, 512, SMALL_NURSERY_STEP * 4),
         (1024, 513, NURSERY_CAPACITY),
         (1024, 767, NURSERY_CAPACITY),
         (1024, 768, config.major_threshold),
+        (1025, 768, NURSERY_CAPACITY),
+        (1025, 769, config.major_threshold),
+        (usize::MAX, usize::MAX / 2, SMALL_NURSERY_STEP * 4),
         (1024, 0, SMALL_NURSERY_STEP),
         (1024, 1024, NURSERY_CAPACITY),
     ] {
@@ -63,6 +68,37 @@ fn a_burst_of_temporary_objects_shortens_the_next_allocation_interval() {
         drop((live, retained));
         force_collect();
         super::Harness::assert_empty_gc();
+    });
+}
+
+#[test]
+fn a_partly_live_nursery_gives_temporary_roots_time_to_expire() {
+    use crate::{BOA_GC, SMALL_NURSERY_STEP};
+
+    run_test(|| {
+        without_stress();
+        let retained: Vec<_> = (0..512).map(Gc::new).collect();
+        for i in 0..1536 {
+            drop(Gc::new(i));
+        }
+        force_collect_young();
+        BOA_GC.with(|heap| {
+            let gc = heap.borrow();
+            assert_eq!(
+                gc.config.threshold,
+                gc.runtime.bytes_allocated + SMALL_NURSERY_STEP * 4
+            );
+        });
+        assert_eq!(*retained[511], 511);
+        assert!(!is_old(&retained[0]));
+
+        drop(retained);
+        for i in 0..1536 {
+            drop(Gc::new(i));
+        }
+        force_collect_young();
+        super::Harness::assert_empty_gc();
+        BOA_GC.with(|heap| assert_eq!(heap.borrow().config.threshold, SMALL_NURSERY_STEP));
     });
 }
 

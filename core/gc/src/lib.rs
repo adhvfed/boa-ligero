@@ -524,15 +524,20 @@ impl GcConfig {
         self.nursery_step = if allocated < 1024 {
             // A small sample (for example a forced collection) is not predictive.
             NURSERY_CAPACITY
-        } else if survived.saturating_mul(4) >= allocated.saturating_mul(3) {
+        } else if survived >= allocated - allocated / 4 {
             // Avoid repeatedly scanning a mostly live generation. Bound the
             // next allocation interval by the existing full collection limit.
             self.nursery_step
                 .saturating_mul(4)
                 .max(NURSERY_CAPACITY)
                 .min(self.major_threshold)
-        } else if survived <= allocated / 2 {
+        } else if survived <= allocated / 8 {
             SMALL_NURSERY_STEP
+        } else if survived <= allocated / 2 {
+            // A small interval repeatedly scans live objects and can promote
+            // them just before their last owner disappears. Give this cohort
+            // one growth step while staying below the normal nursery budget.
+            SMALL_NURSERY_STEP * 4
         } else {
             NURSERY_CAPACITY
         };
