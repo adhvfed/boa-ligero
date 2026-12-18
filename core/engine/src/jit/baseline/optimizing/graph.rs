@@ -12378,6 +12378,23 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     unsafe { materialize_fixed(activation, template, || [clone_field(a), clone_field(b)]) }
 }
 
+pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> *const JsValue {
+    // SAFETY: Caller proved `a` and `b` are valid non-owning primitive bits.
+    unsafe {
+        materialize_fixed(activation, template, || {
+            [
+                JsValue::from_jit_primitive(a),
+                JsValue::from_jit_primitive(b),
+            ]
+        })
+    }
+}
+
 pub(super) extern "C" fn materialize_live_virtual_object_3(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
@@ -12388,6 +12405,25 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
     unsafe {
         materialize_fixed(activation, template, || {
             [clone_field(a), clone_field(b), clone_field(c)]
+        })
+    }
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> *const JsValue {
+    // SAFETY: Caller proved `a`, `b`, and `c` are valid non-owning primitive bits.
+    unsafe {
+        materialize_fixed(activation, template, || {
+            [
+                JsValue::from_jit_primitive(a),
+                JsValue::from_jit_primitive(b),
+                JsValue::from_jit_primitive(c),
+            ]
         })
     }
 }

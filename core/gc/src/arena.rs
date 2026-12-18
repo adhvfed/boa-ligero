@@ -625,10 +625,16 @@ impl Arena {
             let slot = NonNull::new(ptr)?;
             // SAFETY: The slot is the first of the class's free list (A2).
             alloc.ptr = unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
-            // Fetch the next free slot while initializing this box. At the end
-            // of the list the non-faulting hint receives a null pointer.
+            // Fetch the next free slot while initializing this box. Objects
+            // larger than one cache line span two lines, so fetch both. At the
+            // end of the list the non-faulting hints receive a null-based address.
             #[cfg(target_arch = "x86_64")]
-            crate::prefetch_write(alloc.ptr);
+            {
+                crate::prefetch_write(alloc.ptr);
+                if class > 8 {
+                    crate::prefetch_write(alloc.ptr.wrapping_add(64));
+                }
+            }
             return Some(slot);
         }
         None

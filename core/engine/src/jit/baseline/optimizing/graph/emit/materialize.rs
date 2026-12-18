@@ -237,14 +237,29 @@ impl Emitter<'_, '_> {
         fields: &[T],
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Value {
+        self.materialize_fields_inner(template, fields, false, load)
+    }
+
+    fn materialize_fields_inner<T: Copy>(
+        &mut self,
+        template: usize,
+        fields: &[T],
+        all_primitive: bool,
+        load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
+    ) -> Value {
         let template = self.word(template);
         match *fields {
             [a, b] => {
                 let a = load(a, self.builder).bits;
                 let b = load(b, self.builder).bits;
+                let helper = if all_primitive {
+                    materialize_live_virtual_object_2_prim as *const () as usize
+                } else {
+                    materialize_live_virtual_object_2 as *const () as usize
+                };
                 self.helper(
                     self.signatures.read,
-                    materialize_live_virtual_object_2 as *const () as usize,
+                    helper,
                     &[self.activation, template, a, b],
                 )
             }
@@ -252,9 +267,14 @@ impl Emitter<'_, '_> {
                 let a = load(a, self.builder).bits;
                 let b = load(b, self.builder).bits;
                 let c = load(c, self.builder).bits;
+                let helper = if all_primitive {
+                    materialize_live_virtual_object_3_prim as *const () as usize
+                } else {
+                    materialize_live_virtual_object_3 as *const () as usize
+                };
                 self.helper(
                     self.signatures.global,
-                    materialize_live_virtual_object_3 as *const () as usize,
+                    helper,
                     &[self.activation, template, a, b, c],
                 )
             }
@@ -288,7 +308,13 @@ impl Emitter<'_, '_> {
                 &[self.activation, table_word, state_word, values_ptr],
             )
         } else {
-            self.materialize_fields(vobj.template_ptr, &vfields, FieldSlot::get_pair)
+            let all_primitive = vfields.iter().all(|f| matches!(f, FieldSlot::F64(_)));
+            self.materialize_fields_inner(
+                vobj.template_ptr,
+                &vfields,
+                all_primitive,
+                FieldSlot::get_pair,
+            )
         };
         self.require_nonzero(owner, miss);
         self.event(12);

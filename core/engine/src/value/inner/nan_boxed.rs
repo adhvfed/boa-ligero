@@ -409,11 +409,8 @@ impl Clone for NanBoxedValue {
         unsafe {
             if self.is_string() {
                 mem::forget((*self.as_string_unchecked()).clone());
-            } else if self.is_symbol() {
-                mem::forget((*self.as_symbol_unchecked()).clone());
             } else {
-                debug_assert!(self.is_bigint());
-                mem::forget((*self.as_bigint_unchecked()).clone());
+                self.clone_symbol_or_bigint();
             }
         }
 
@@ -426,6 +423,19 @@ impl Clone for NanBoxedValue {
 }
 
 impl NanBoxedValue {
+    #[cold]
+    #[inline(never)]
+    unsafe fn clone_symbol_or_bigint(&self) {
+        // SAFETY: Caller verified `self` is a Symbol or BigInt pointer value.
+        unsafe {
+            if self.is_symbol() {
+                mem::forget((*self.as_symbol_unchecked()).clone());
+            } else {
+                debug_assert!(self.is_bigint());
+                mem::forget((*self.as_bigint_unchecked()).clone());
+            }
+        }
+    }
     /// What `==` and `===` look at to tell the types of two values apart.
     #[cfg(not(feature = "trace"))]
     #[inline(always)]
