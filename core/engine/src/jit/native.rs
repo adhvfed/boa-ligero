@@ -77,7 +77,7 @@ pub(super) struct NativeRejection {
 pub(super) enum LoopOpportunity {
     None,
     IndexedFusion,
-    Inlining,
+    Kernel,
 }
 
 /// Return the source-free static shape used by context-tier admission.
@@ -111,17 +111,17 @@ pub(super) fn admission_profile(
         collect_diagnostic_metadata,
         MAX_FUNCTION_BYTECODE_INSTRUCTIONS,
     )?;
-    let (profile, has_loop_call) = instructions.static_profile();
+    let (profile, has_kernel_candidate) = instructions.static_profile(code);
     // A call-free loop can amortize a second compilation if the specialized
     // entry replaces its indexed accesses with a guarded range operation.
-    let opportunity = if has_loop_call {
-        LoopOpportunity::Inlining
-    } else if profile.backward_branches != 0
+    let opportunity = if profile.backward_branches != 0
         && profile.call_instructions == 0
         && !code.element_ic.is_empty()
         && instructions.has_indexed_fusion(code)
     {
         LoopOpportunity::IndexedFusion
+    } else if has_kernel_candidate {
+        LoopOpportunity::Kernel
     } else {
         LoopOpportunity::None
     };
@@ -752,7 +752,7 @@ pub(super) fn compile(
         Err(rejection) => return NativeCompileResult::Rejected(rejection),
     };
     let bytecode_instructions = instructions.instructions.len();
-    let (profile, _) = instructions.static_profile();
+    let (profile, _) = instructions.static_profile(code);
     let mode = select_mode(&instructions);
     let Some(mut compiler) = NativeCompiler::new(backend, code, instructions, mode, options) else {
         return NativeCompileResult::Rejected(NativeRejection::new(
@@ -827,25 +827,41 @@ impl DecodedInstructions {
             })
     }
 
-    fn static_profile(&self) -> (NativeStaticProfile, bool) {
+    fn static_profile(&self, code: &CodeBlock) -> (NativeStaticProfile, bool) {
         let mut profile = NativeStaticProfile {
             bytecode_instructions: self.instructions.len() as u32,
             ..NativeStaticProfile::default()
         };
 
-        // The last call before a backedge is in its loop if any call is.
-        let mut last_call = None;
-        let mut has_loop_call = false;
+        // A boxed loop header can enter a kernel that inlines calls or
+        // reads guarded array storage. The last candidate before a backedge
+        // lies in its loop if any candidate does.
+        let mut last_candidate = None;
+        let mut has_kernel_candidate = false;
         for (pc, _, instruction) in &self.instructions {
             if let Some(target) = branch_target(instruction)
                 && target < *pc
             {
-                has_loop_call |= last_call.is_some_and(|call| call >= target);
+                has_kernel_candidate |= last_candidate.is_some_and(|candidate| candidate >= target);
                 profile.backward_branches = profile.backward_branches.saturating_add(1);
             }
-            if matches!(instruction, Instruction::Call { .. }) {
-                last_call = Some(*pc);
-                profile.call_instructions = profile.call_instructions.saturating_add(1);
+            match instruction {
+                Instruction::Call { .. } => {
+                    last_candidate = Some(*pc);
+                    profile.call_instructions = profile.call_instructions.saturating_add(1);
+                }
+                // Preserve specialized loads and their deopt guards when the
+                // interpreter has already observed indexed storage. Typed
+                // views and cold sites have no such feedback.
+                Instruction::GetPropertyByValue { ic_index, .. }
+                    if code
+                        .element_ic
+                        .get(usize::from(*ic_index))
+                        .is_some_and(|ic| ic.indexed_kind().is_none()) =>
+                {
+                    last_candidate = Some(*pc);
+                }
+                _ => {}
             }
             if matches!(
                 instruction,
@@ -861,7 +877,7 @@ impl DecodedInstructions {
             }
         }
 
-        (profile, has_loop_call)
+        (profile, has_kernel_candidate)
     }
 }
 

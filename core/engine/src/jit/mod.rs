@@ -3006,7 +3006,7 @@ impl JitBackend {
                 true,
                 match opportunity {
                     native::LoopOpportunity::IndexedFusion => JitAdmissionState::AllowedIndexedLoop,
-                    native::LoopOpportunity::Inlining => JitAdmissionState::AllowedCallLoop,
+                    native::LoopOpportunity::Kernel => JitAdmissionState::AllowedKernelLoop,
                     native::LoopOpportunity::None => JitAdmissionState::Allowed,
                 },
                 JitAdmissionReason::AllowedBackwardBranch,
@@ -3464,8 +3464,8 @@ impl JitBackend {
         use crate::vm::JitAdmissionState;
         let (entries, backedges) = code.jit_hotness(self.id);
         // After boxed OSR, reuse the boxed entry or enter a proven bulk loop
-        // at PC zero. For loops with calls, require a completed hot run
-        // before trying to inline callees at the next function entry.
+        // at PC zero. Other kernel candidates need a completed hot run
+        // before promotion at the next function entry.
         // Backedge heat alone does not justify another scalar compilation.
         entries >= self.thresholds.function_entries
             || (self.thresholds.function_entries != u32::MAX
@@ -3473,7 +3473,7 @@ impl JitBackend {
                 && match code.jit_admission(self.id) {
                     JitAdmissionState::AllowedIndexedLoop | JitAdmissionState::AllowedBoxed => true,
                     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-                    JitAdmissionState::AllowedCallLoop => self
+                    JitAdmissionState::AllowedKernelLoop => self
                         .optimizing
                         .as_ref()
                         .is_some_and(|tier| tier.has_hot_loop(code.debug_id)),
@@ -3801,14 +3801,14 @@ impl JitBackend {
     ) -> Option<u64> {
         let charge_execution_checkpoints = context.requires_exact_instruction_budget();
         let charge_loop_iterations = context.runtime_limits().loop_iteration_limit() != u64::MAX;
-        // Only the boxed baseline checks for an inlinable kernel at loop
-        // headers. Use that same entry for a call loop that gets hot at PC
-        // zero, so it need not dispatch every call until the next invocation.
+        // Only the boxed baseline checks for a kernel at loop headers.
+        // Use it for calls and indexed reads that get hot at PC zero so
+        // their first invocation can specialize inside the loop.
         let admission = code.jit_admission(self.id);
         let boxed = osr || admission == crate::vm::JitAdmissionState::AllowedBoxed;
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let boxed = boxed
-            || (admission == crate::vm::JitAdmissionState::AllowedCallLoop
+            || (admission == crate::vm::JitAdmissionState::AllowedKernelLoop
                 && self.optimizing.is_some()
                 && !charge_execution_checkpoints
                 && !charge_loop_iterations
@@ -9044,17 +9044,17 @@ mod tests {
     }
 
     #[test]
-    fn backedge_heat_alone_does_not_promote_specialized_scalar_or_call_loops() {
-        use crate::vm::JitAdmissionState::{Allowed, AllowedBoxed, AllowedCallLoop};
+    fn backedge_heat_alone_does_not_promote_scalar_or_kernel_loops() {
+        use crate::vm::JitAdmissionState::{Allowed, AllowedBoxed, AllowedKernelLoop};
 
         let mut backend = JitBackend::new();
         backend.thresholds.loop_backedges = 1;
         for (body, state) in [
             // A cold IC alone cannot justify an early dense integer specialization.
-            ("sum = (sum + values[i]) | 0;", Allowed),
+            ("sum = (sum + values[i]) | 0;", AllowedKernelLoop),
             ("sum = (sum + i) | 0;", Allowed),
-            ("sum = (sum + add(i)) | 0;", AllowedCallLoop),
-            ("sum = (sum + values[i + 1]) | 0;", Allowed),
+            ("sum = (sum + add(i)) | 0;", AllowedKernelLoop),
+            ("sum = (sum + values[i + 1]) | 0;", AllowedKernelLoop),
             ("sum = (sum + values[i & 1]) | 0;", AllowedBoxed),
         ] {
             let code = first_function_code(&format!(
@@ -9088,6 +9088,23 @@ mod tests {
                 let sum = f(n);
                 for (let i = 0; i < n; ++i) sum = (sum + i) | 0;
                 return f(sum);
+            }",
+        );
+        assert!(backend.admit_function_entry(&code));
+        assert_eq!(
+            code.jit_admission(backend.id),
+            crate::vm::JitAdmissionState::Allowed
+        );
+    }
+
+    #[test]
+    fn indexed_reads_outside_a_loop_do_not_request_a_kernel() {
+        let mut backend = JitBackend::new();
+        let code = first_function_code(
+            "function run(values, n) {
+                let sum = values[0];
+                for (let i = 0; i < n; ++i) sum = (sum + i) | 0;
+                return sum + values[n];
             }",
         );
         assert!(backend.admit_function_entry(&code));

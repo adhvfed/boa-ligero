@@ -778,6 +778,36 @@ fn first_function_entry_can_inline_a_parameter_call_loop() {
 }
 
 #[test]
+fn first_function_entry_can_specialize_indexed_reads_and_guard_later_getters() {
+    let stats = differential_with(
+        r#"
+        function sum(values, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total += values[i];
+            return total;
+        }
+        const first = sum(new Int32Array(256).fill(3), 256);
+        const sparse = new Array(8).fill(2);
+        let hits = 0;
+        Object.defineProperty(sparse, 4, {
+            get() { ++hits; sparse[5] = 7; return 3; }
+        });
+        [first, sum(sparse, 8), hits].join();
+        "#,
+        "768,22,1",
+        |context| {
+            if context.jit_enabled() {
+                context.set_jit_thresholds(JitThresholds {
+                    function_entries: 1,
+                    loop_backedges: 1,
+                });
+            }
+        },
+    );
+    assert!(stats.loop_iterations >= 250, "{stats:?}");
+}
+
+#[test]
 fn lexical_call_kernels_recheck_mutable_bindings() {
     let stats = differential_with(
         r#"
