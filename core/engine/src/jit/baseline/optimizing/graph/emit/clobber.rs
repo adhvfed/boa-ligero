@@ -346,9 +346,6 @@ impl Emitter<'_, '_> {
         if let Some(mask_var) = self.vconstruct_valid_mask {
             self.builder.def_var(mask_var, zero);
         }
-        if let Some(dirty) = self.const_mask_dirty {
-            self.builder.def_var(dirty, zero);
-        }
     }
 
     /// Revalidates every active lazy outer captured-slots batch pointer against

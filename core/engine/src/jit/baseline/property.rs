@@ -607,8 +607,9 @@ pub(super) struct StorageCache<'a> {
     /// Receives each address the generated code verifies. Such an address is
     /// never zero, so a later branch on the variable can be resolved.
     pub(super) nonzero: &'a mut Vec<Value>,
-    /// Optional dirty flag set to `1` when the cold verification path runs.
-    pub(super) dirty: Option<Variable>,
+    /// Optional address of the artifact's shared cache entry. Only a freshly
+    /// verified holder can publish its storage for subsequent calls.
+    pub(super) publish_to: Option<usize>,
 }
 
 /// [`inherited_slot`] that can reuse the holder's verified storage address,
@@ -705,7 +706,7 @@ fn fixed_named_slot_cached_with_chain(
     let data = if let Some(StorageCache {
         variable,
         nonzero,
-        dirty,
+        publish_to,
     }) = known
     {
         let cached = builder.use_var(variable);
@@ -720,9 +721,9 @@ fn fixed_named_slot_cached_with_chain(
         let data = verified_holder_storage(builder, miss, object, field, chain_valid_ptr, true);
         nonzero.push(data);
         builder.def_var(variable, data);
-        if let Some(dirty_var) = dirty {
-            let one = builder.ins().iconst(types::I64, 1);
-            builder.def_var(dirty_var, one);
+        if let Some(address) = publish_to {
+            let slot = builder.ins().iconst(types::I64, address as i64);
+            builder.ins().store(MemFlags::trusted(), data, slot, 0);
         }
         builder.ins().jump(ready, &[data.into()]);
         builder.switch_to_block(ready);

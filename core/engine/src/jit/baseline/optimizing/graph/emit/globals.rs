@@ -276,7 +276,7 @@ impl Emitter<'_, '_> {
                 fixed_named_slot_cold(self.builder, fallback, access.object, &access.field)
             } else {
                 let holder = self.holder(access.object, &access.field);
-                let dirty = self.holder_dirty(access.object, &access.field);
+                let publish_to = self.holder_cache_address(access.object, &access.field);
                 fixed_named_slot_cached(
                     self.builder,
                     fallback,
@@ -285,7 +285,7 @@ impl Emitter<'_, '_> {
                     Some(StorageCache {
                         variable: holder,
                         nonzero: &mut self.nonzero,
-                        dirty,
+                        publish_to,
                     }),
                 )
             };
@@ -341,10 +341,7 @@ impl Emitter<'_, '_> {
 
             self.builder.switch_to_block(ok);
             if let Some((mask_var, bit_mask)) = const_bit {
-                let cur_mask = self.builder.use_var(mask_var);
-                let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-                self.builder.def_var(mask_var, next_mask);
-                self.mark_const_mask_dirty();
+                self.mark_mask_valid(mask_var, bit_mask);
             } else if let Some(cached) = cached {
                 let one = self.word(1);
                 let val = self.immediate(expected_bits);
@@ -412,7 +409,7 @@ impl Emitter<'_, '_> {
                     fixed_named_slot_cold(self.builder, fallback, obj_addr, &access.field)
                 } else {
                     let holder = self.holder(obj_addr, &access.field);
-                    let dirty = self.holder_dirty(obj_addr, &access.field);
+                    let publish_to = self.holder_cache_address(obj_addr, &access.field);
                     fixed_named_slot_cached(
                         self.builder,
                         fallback,
@@ -421,7 +418,7 @@ impl Emitter<'_, '_> {
                         Some(StorageCache {
                             variable: holder,
                             nonzero: &mut self.nonzero,
-                            dirty,
+                            publish_to,
                         }),
                     )
                 };
@@ -474,10 +471,7 @@ impl Emitter<'_, '_> {
 
                 self.builder.switch_to_block(ok);
                 if let Some((mask_var, bit_mask)) = const_bit {
-                    let cur_mask = self.builder.use_var(mask_var);
-                    let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-                    self.builder.def_var(mask_var, next_mask);
-                    self.mark_const_mask_dirty();
+                    self.mark_mask_valid(mask_var, bit_mask);
                 } else if let Some(cached) = cached {
                     let one = self.word(1);
                     let bits_const = self.word(expected_bits as usize);
@@ -522,7 +516,7 @@ impl Emitter<'_, '_> {
             let fallback = self.builder.create_block();
             self.builder.set_cold_block(fallback);
             let holder = self.holder(obj_addr, &access.field);
-            let dirty = self.holder_dirty(obj_addr, &access.field);
+            let publish_to = self.holder_cache_address(obj_addr, &access.field);
             let slot = fixed_named_slot_cached(
                 self.builder,
                 fallback,
@@ -531,7 +525,7 @@ impl Emitter<'_, '_> {
                 Some(StorageCache {
                     variable: holder,
                     nonzero: &mut self.nonzero,
-                    dirty,
+                    publish_to,
                 }),
             );
             self.dependencies.global_slots.push(access.field);
@@ -655,7 +649,7 @@ impl Emitter<'_, '_> {
                 self.builder.set_cold_block(fallback);
                 let done = self.builder.create_block();
                 let holder = self.holder(access.object, &access.field);
-                let dirty = self.holder_dirty(access.object, &access.field);
+                let publish_to = self.holder_cache_address(access.object, &access.field);
                 let slot = fixed_named_slot_cached(
                     self.builder,
                     fallback,
@@ -664,7 +658,7 @@ impl Emitter<'_, '_> {
                     Some(StorageCache {
                         variable: holder,
                         nonzero: &mut self.nonzero,
-                        dirty,
+                        publish_to,
                     }),
                 );
                 let field_index = access.field.index;

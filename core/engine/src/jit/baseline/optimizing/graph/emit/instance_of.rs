@@ -261,10 +261,7 @@ impl Emitter<'_, '_> {
                 .ins()
                 .brif(verify_miss_valid, set_valid_bit, &[], fallback, &[]);
             self.builder.switch_to_block(set_valid_bit);
-            let cur_mask = self.builder.use_var(mask_var);
-            let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-            self.builder.def_var(mask_var, next_mask);
-            self.mark_const_mask_dirty();
+            self.mark_mask_valid(mask_var, bit_mask);
         }
         self.builder.ins().jump(after_rhs_proto, &[]);
 

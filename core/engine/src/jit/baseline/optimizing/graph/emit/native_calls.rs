@@ -212,9 +212,6 @@ impl Emitter<'_, '_> {
             result,
             depth,
         ];
-        if indirect_entry.is_none() {
-            self.flush_const_mask_cache();
-        }
         let pre_call_gen = (matches!(clobber, CallClobber::Full)
             && (self.const_mask_cache_addr != 0
                 || !self.captured_slots.is_empty()

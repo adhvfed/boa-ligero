@@ -138,7 +138,9 @@ const WORD: Type = types::I64;
 const IMMUTABLE_WORD: MemFlags = MemFlags::trusted().with_readonly().with_can_move();
 
 /// Per-artifact cache of verified constant-global, inherited-prototype, and
-/// `instanceof` validity bitmasks keyed by `Tier::const_gen`.
+/// `instanceof` and constructor guards, plus a mutable global holder address.
+/// Each successful guard can update its entry immediately. Only entries from
+/// the current `Tier::const_gen` can be read by generated code.
 #[repr(C)]
 #[derive(Default)]
 struct ConstMaskCache {
@@ -253,7 +255,7 @@ pub(in super::super) struct Dependencies {
     #[unsafe_ignore_trace]
     const_globals: Vec<(usize, u32)>,
     #[unsafe_ignore_trace]
-    const_mask_cache: Option<Box<ConstMaskCache>>,
+    const_mask_cache: Option<Box<Cell<ConstMaskCache>>>,
 }
 
 impl Dependencies {
@@ -469,8 +471,6 @@ pub(in super::super) fn compile(
         const_global_cacheable_mask: 0,
         inherited_cacheable_mask: 0,
         vconstruct_cacheable_mask: 0,
-        const_mask_dirty: None,
-        const_mask_entry_gen: None,
         const_shared_shapes: FxHashSet::default(),
         spec_written_shapes: Vec::new(),
         const_global_slots: FxHashSet::default(),
@@ -673,22 +673,7 @@ pub(in super::super) fn compile(
     const_global_slots.extend(new_const_global_slots.iter().copied());
     emitter.const_global_slots = const_global_slots;
 
-    if const_global_cacheable_mask != 0
-        || inherited_cacheable_mask != 0
-        || vconstruct_cacheable_mask != 0
-        || emitter.instanceof_valid_mask.is_some()
-        || emitter.primary_holder.is_some()
-    {
-        let cache = Box::new(ConstMaskCache::default());
-        let cache_addr = std::ptr::from_ref(&*cache) as usize;
-        emitter.dependencies.const_mask_cache = Some(cache);
-        emitter.const_mask_cache_addr = cache_addr;
-        let dirty = emitter.builder.declare_var(WORD);
-        let entry_gen = emitter.builder.declare_var(WORD);
-        emitter.const_mask_dirty = Some(dirty);
-        emitter.const_mask_entry_gen = Some(entry_gen);
-        emitter.load_const_masks_from_cache();
-    }
+    emitter.init_const_mask_cache();
 
     let inputs = emitter.inputs(
         input_ptr,
@@ -722,7 +707,6 @@ pub(in super::super) fn compile(
         },
     );
     emitter.builder.switch_to_block(returns);
-    emitter.flush_const_mask_cache();
     let dependencies = emitter.dependencies;
     let nonzero = emitter.nonzero;
     let spec_written_shapes = emitter.spec_written_shapes;
@@ -839,11 +823,6 @@ struct Emitter<'a, 'b> {
     inherited_cacheable_mask: u64,
     /// Subset of `vconstruct_valid_mask` bits safe to persist in `ConstMaskCache`.
     vconstruct_cacheable_mask: u64,
-    /// Non-zero once any const-global, inherited, or `instanceof` mask bit was
-    /// verified during this call and should be flushed into `ConstMaskCache`.
-    const_mask_dirty: Option<Variable>,
-    /// `Tier::const_gen` observed when the current local masks were loaded.
-    const_mask_entry_gen: Option<Variable>,
     /// `SharedShape` pointers read by any `ConstMaskCache` in this tier (including
     /// this artifact); speculative stores to these shapes bump `const_gen`.
     const_shared_shapes: FxHashSet<usize>,

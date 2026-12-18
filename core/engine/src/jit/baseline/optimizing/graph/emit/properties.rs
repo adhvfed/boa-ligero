@@ -113,7 +113,7 @@ impl Emitter<'_, '_> {
                 Some(StorageCache {
                     variable: holder,
                     nonzero: &mut self.nonzero,
-                    dirty: None,
+                    publish_to: None,
                 }),
             )
         };
@@ -168,10 +168,7 @@ impl Emitter<'_, '_> {
 
         self.builder.switch_to_block(ok);
         if let Some((mask_var, bit_mask)) = const_bit {
-            let cur_mask = self.builder.use_var(mask_var);
-            let next_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-            self.builder.def_var(mask_var, next_mask);
-            self.mark_const_mask_dirty();
+            self.mark_mask_valid(mask_var, bit_mask);
         } else if let Some(cached) = cached {
             let one = self.word(1);
             let bits_const = self.word(expected_bits as usize);
@@ -293,7 +290,7 @@ impl Emitter<'_, '_> {
                     Some(StorageCache {
                         variable: holder,
                         nonzero: &mut self.nonzero,
-                        dirty: None,
+                        publish_to: None,
                     }),
                 )
             };
@@ -467,7 +464,7 @@ impl Emitter<'_, '_> {
                     let replaced = self.builder.create_block();
                     self.builder.set_cold_block(replaced);
                     let slot = self.verify_inherited_value(entry, inherited_miss, replaced);
-                    self.mark_inherited_valid(mask_var, bit_mask);
+                    self.mark_mask_valid(mask_var, bit_mask);
                     self.builder.ins().jump(verified, &[]);
 
                     self.builder.switch_to_block(replaced);
@@ -507,7 +504,7 @@ impl Emitter<'_, '_> {
                     Some(StorageCache {
                         variable: holder,
                         nonzero: &mut self.nonzero,
-                        dirty: None,
+                        publish_to: None,
                     }),
                 );
                 self.event(6);
@@ -722,12 +719,7 @@ impl Emitter<'_, '_> {
             self.cold = true;
             self.emit_virtual_construct_guard_body(meta_idx, miss, false);
             self.cold = prev_cold;
-            let cur_mask = self.builder.use_var(mask_var);
-            let updated_mask = self.builder.ins().bor_imm(cur_mask, bit_mask as i64);
-            self.builder.def_var(mask_var, updated_mask);
-            if (self.vconstruct_cacheable_mask & bit_mask) != 0 {
-                self.mark_const_mask_dirty();
-            }
+            self.mark_mask_valid(mask_var, bit_mask);
             self.builder.ins().jump(ok, &[]);
 
             self.builder.switch_to_block(ok);
@@ -765,7 +757,7 @@ impl Emitter<'_, '_> {
                 let cache = holder.map(|variable| StorageCache {
                     variable,
                     nonzero: &mut self.nonzero,
-                    dirty: None,
+                    publish_to: None,
                 });
                 let slot = fixed_named_slot_cached(
                     self.builder,
@@ -824,7 +816,7 @@ impl Emitter<'_, '_> {
                 let cache = holder.map(|variable| StorageCache {
                     variable,
                     nonzero: &mut self.nonzero,
-                    dirty: None,
+                    publish_to: None,
                 });
                 let slot = fixed_named_slot_cached(
                     self.builder,
@@ -846,7 +838,7 @@ impl Emitter<'_, '_> {
                 let cache = holder.map(|variable| StorageCache {
                     variable,
                     nonzero: &mut self.nonzero,
-                    dirty: None,
+                    publish_to: None,
                 });
                 let slot = fixed_named_slot_cached(
                     self.builder,
@@ -896,7 +888,7 @@ impl Emitter<'_, '_> {
                 let cache = holder.map(|variable| StorageCache {
                     variable,
                     nonzero: &mut self.nonzero,
-                    dirty: None,
+                    publish_to: None,
                 });
                 let slot = fixed_named_slot_cached(
                     self.builder,
@@ -1000,7 +992,7 @@ impl Emitter<'_, '_> {
                 let replaced = self.builder.create_block();
                 self.builder.set_cold_block(replaced);
                 let slot = self.verify_inherited_value(&entry, miss, replaced);
-                self.mark_inherited_valid(mask_var, bit_mask);
+                self.mark_mask_valid(mask_var, bit_mask);
                 self.builder.ins().jump(verified, &[]);
 
                 self.builder.switch_to_block(replaced);
@@ -1036,7 +1028,7 @@ impl Emitter<'_, '_> {
                 Some(StorageCache {
                     variable: holder,
                     nonzero: &mut self.nonzero,
-                    dirty: None,
+                    publish_to: None,
                 }),
             );
             self.event(6);

@@ -826,7 +826,7 @@ impl Emitter<'_, '_> {
 
                 self.builder.switch_to_block(verify);
                 self.verify_inherited_value(entry, fallback, fallback);
-                self.mark_inherited_valid(mask_var, bit_mask);
+                self.mark_mask_valid(mask_var, bit_mask);
                 self.builder.ins().jump(verified, &[]);
 
                 self.builder.switch_to_block(verified);

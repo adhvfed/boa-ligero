@@ -461,13 +461,6 @@ impl Emitter<'_, '_> {
         slot
     }
 
-    pub(super) fn mark_inherited_valid(&mut self, mask_var: Variable, bits: u64) {
-        let mask = self.builder.use_var(mask_var);
-        let updated = self.builder.ins().bor_imm(mask, bits as i64);
-        self.builder.def_var(mask_var, updated);
-        self.mark_const_mask_dirty();
-    }
-
     /// Check the prototype slots of inlined methods together before entering
     /// a loop. Only the holder and target are invariant. Each call still checks
     /// its own receiver shape, including when the receiver changes every trip.
@@ -539,7 +532,7 @@ impl Emitter<'_, '_> {
             self.dependencies.inherited_slots.push(entry);
             failures.push((function, pc, fail));
         }
-        self.mark_inherited_valid(mask_var, bits);
+        self.mark_mask_valid(mask_var, bits);
         self.builder.ins().jump(ready, &[]);
         for (function, pc, fail) in failures {
             self.builder.switch_to_block(fail);
@@ -786,10 +779,7 @@ impl Emitter<'_, '_> {
             self.dependencies.const_globals.push((obj_addr, slot_idx));
             failures.push((obj_addr, slot_idx, fail));
         }
-        let cur_mask = self.builder.use_var(mask_var);
-        let next_mask = self.builder.ins().bor_imm(cur_mask, bits as i64);
-        self.builder.def_var(mask_var, next_mask);
-        self.mark_const_mask_dirty();
+        self.mark_mask_valid(mask_var, bits);
         self.builder.ins().jump(ready, &[]);
 
         for (obj_addr, slot_idx, fail) in failures {
@@ -834,26 +824,93 @@ impl Emitter<'_, '_> {
             .store(MemFlags::trusted(), next_gen, gen_ptr, 0);
     }
 
-    /// Loads cached validity bitmasks from `ConstMaskCache` if `Tier::const_gen`
-    /// matches `cache.generation`, otherwise zeroes them branchlessly.
-    /// Returns the loaded `Tier::const_gen` value when `const_mask_cache_addr != 0`.
+    /// Each frame has local facts, only a subset of which can survive a call.
+    /// Keep the shared cache layout and eligibility identical for loads and stores.
+    fn mask_fields(&self) -> [(Option<Variable>, u64, usize); 4] {
+        [
+            (
+                self.const_global_valid_mask,
+                self.const_global_cacheable_mask,
+                offset_of!(ConstMaskCache, const_global_mask),
+            ),
+            (
+                self.inherited_valid_mask,
+                self.inherited_cacheable_mask,
+                offset_of!(ConstMaskCache, inherited_mask),
+            ),
+            (
+                self.instanceof_valid_mask,
+                u64::MAX,
+                offset_of!(ConstMaskCache, instanceof_mask),
+            ),
+            (
+                self.vconstruct_valid_mask,
+                self.vconstruct_cacheable_mask,
+                offset_of!(ConstMaskCache, vconstruct_mask),
+            ),
+        ]
+    }
+
+    pub(super) fn init_const_mask_cache(&mut self) {
+        if self.primary_holder.is_none()
+            && !self
+                .mask_fields()
+                .iter()
+                .any(|(var, bits, _)| var.is_some() && *bits != 0)
+        {
+            return;
+        }
+        // The generated code updates this cell through its pinned address,
+        // including during recursive calls sharing the same artifact.
+        let cache = Box::new(Cell::new(ConstMaskCache::default()));
+        self.const_mask_cache_addr = cache.as_ptr() as usize;
+        self.dependencies.const_mask_cache = Some(cache);
+        self.load_const_masks_from_cache();
+    }
+
+    /// Publish only bits verified by this guard. An intervening recursive
+    /// call may already have added other bits to the same cache. Never copy
+    /// the frame's entire local mask back across a generation change.
+    pub(super) fn mark_mask_valid(&mut self, variable: Variable, bits: u64) {
+        let local = self.builder.use_var(variable);
+        let next = self.builder.ins().bor_imm(local, bits as i64);
+        self.builder.def_var(variable, next);
+        let (_, cacheable, offset) = self
+            .mask_fields()
+            .into_iter()
+            .find(|&(var, _, _)| var == Some(variable))
+            .expect("declared validity mask");
+        let shared = bits & cacheable;
+        if shared != 0 {
+            debug_assert_ne!(self.const_mask_cache_addr, 0);
+            let cache = self.word(self.const_mask_cache_addr);
+            let previous = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), cache, offset as i32);
+            let updated = self.builder.ins().bor_imm(previous, shared as i64);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), updated, cache, offset as i32);
+        }
+    }
+
+    /// Only a load advances the shared cache generation. A guard may still
+    /// write to a stale cache after invalidation. The next load clears these
+    /// entries before reading any bits or the holder pointer.
     pub(super) fn load_const_masks_from_cache(&mut self) -> Option<Value> {
         self.known_valid_masks = KnownValidMasks::default();
         let zero = self.word(0);
-        if let Some(dirty) = self.const_mask_dirty {
-            self.builder.def_var(dirty, zero);
-        }
+        let fields = self.mask_fields().into_iter().chain([(
+            self.primary_holder.map(|(_, var)| var),
+            u64::MAX,
+            offset_of!(ConstMaskCache, primary_holder_data),
+        )]);
         if self.const_mask_cache_addr == 0 {
-            for mask_var in [
-                self.const_global_valid_mask,
-                self.inherited_valid_mask,
-                self.instanceof_valid_mask,
-                self.vconstruct_valid_mask,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                self.builder.def_var(mask_var, zero);
+            for (variable, _, _) in fields {
+                if let Some(var) = variable {
+                    self.builder.def_var(var, zero);
+                }
             }
             return None;
         }
@@ -862,303 +919,46 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), gen_ptr, 0);
-        if let Some(entry_gen) = self.const_mask_entry_gen {
-            self.builder.def_var(entry_gen, act_gen);
-        }
-        let cache_ptr = self.word(self.const_mask_cache_addr);
-        let cache_gen = self.builder.ins().load(
+        let cache = self.word(self.const_mask_cache_addr);
+        let cached_gen = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
-            cache_ptr,
+            cache,
             offset_of!(ConstMaskCache, generation) as i32,
         );
-        let same = self.builder.ins().icmp(IntCC::Equal, act_gen, cache_gen);
-        if let Some(mask_var) = self.const_global_valid_mask {
-            if self.const_global_cacheable_mask != 0 {
-                let cached = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    cache_ptr,
-                    offset_of!(ConstMaskCache, const_global_mask) as i32,
-                );
-                let mask = self.builder.ins().select(same, cached, zero);
-                self.builder.def_var(mask_var, mask);
-            } else {
-                self.builder.def_var(mask_var, zero);
-            }
-        }
-        if let Some(mask_var) = self.inherited_valid_mask {
-            if self.inherited_cacheable_mask != 0 {
-                let cached = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    cache_ptr,
-                    offset_of!(ConstMaskCache, inherited_mask) as i32,
-                );
-                let mask = self.builder.ins().select(same, cached, zero);
-                self.builder.def_var(mask_var, mask);
-            } else {
-                self.builder.def_var(mask_var, zero);
-            }
-        }
-        if let Some(mask_var) = self.instanceof_valid_mask {
-            let cached = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, instanceof_mask) as i32,
-            );
-            let mask = self.builder.ins().select(same, cached, zero);
-            self.builder.def_var(mask_var, mask);
-        }
-        if let Some(mask_var) = self.vconstruct_valid_mask {
-            if self.vconstruct_cacheable_mask != 0 {
-                let cached = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    cache_ptr,
-                    offset_of!(ConstMaskCache, vconstruct_mask) as i32,
-                );
-                let mask = self.builder.ins().select(same, cached, zero);
-                self.builder.def_var(mask_var, mask);
-            } else {
-                self.builder.def_var(mask_var, zero);
-            }
-        }
-        if let Some((_, holder_var)) = self.primary_holder {
-            let cached = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, primary_holder_data) as i32,
-            );
-            let data = self.builder.ins().select(same, cached, zero);
-            self.builder.def_var(holder_var, data);
-        }
-        Some(act_gen)
-    }
-
-    pub(super) fn mark_const_mask_dirty(&mut self) {
-        if let Some(dirty) = self.const_mask_dirty {
-            let one = self.word(1);
-            self.builder.def_var(dirty, one);
-        }
-    }
-
-    pub(super) fn masked_const_var(
-        &mut self,
-        mask_var: Option<Variable>,
-        cacheable_mask: u64,
-        zero: Value,
-    ) -> Value {
-        let Some(var) = mask_var else {
-            return zero;
-        };
-        if cacheable_mask == 0 {
-            return zero;
-        }
-        let val = self.builder.use_var(var);
-        if cacheable_mask == u64::MAX {
-            val
-        } else {
-            self.builder.ins().band_imm(val, cacheable_mask as i64)
-        }
-    }
-
-    /// Flushes newly verified local mask bits into `ConstMaskCache` once (at
-    /// return or before self-recursion) if `dirty != 0` and `Tier::const_gen`
-    /// has not changed since `const_mask_entry_gen`.
-    pub(super) fn flush_const_mask_cache(&mut self) {
-        let (Some(dirty_var), Some(entry_gen_var)) =
-            (self.const_mask_dirty, self.const_mask_entry_gen)
-        else {
-            return;
-        };
-        let dirty = self.builder.use_var(dirty_var);
-        let flush = self.builder.create_block();
-        self.builder.set_cold_block(flush);
-        let done = self.create_block();
-        self.builder.ins().brif(dirty, flush, &[], done, &[]);
-
-        self.builder.switch_to_block(flush);
-        let gen_ptr = self.word(self.const_gen_addr);
-        let act_gen = self
-            .builder
-            .ins()
-            .load(WORD, MemFlags::trusted(), gen_ptr, 0);
-        let entry_gen = self.builder.use_var(entry_gen_var);
-        let unchanged = self.builder.ins().icmp(IntCC::Equal, act_gen, entry_gen);
-        let do_flush = self.builder.create_block();
-        self.builder.set_cold_block(do_flush);
-        self.builder.ins().brif(unchanged, do_flush, &[], done, &[]);
-
-        self.builder.switch_to_block(do_flush);
-        let zero = self.word(0);
-        let cache_ptr = self.word(self.const_mask_cache_addr);
-        let cache_gen = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            cache_ptr,
-            offset_of!(ConstMaskCache, generation) as i32,
-        );
-        let same = self.builder.ins().icmp(IntCC::Equal, act_gen, cache_gen);
-        let merge = self.builder.create_block();
-        self.builder.set_cold_block(merge);
+        let same = self.builder.ins().icmp(IntCC::Equal, act_gen, cached_gen);
         let reset = self.builder.create_block();
         self.builder.set_cold_block(reset);
-        self.builder.ins().brif(same, merge, &[], reset, &[]);
-
+        let ready = self.builder.create_block();
+        self.builder.ins().brif(same, ready, &[], reset, &[]);
         self.builder.switch_to_block(reset);
+        for (variable, cacheable, offset) in fields.clone() {
+            if variable.is_some() && cacheable != 0 {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), zero, cache, offset as i32);
+            }
+        }
         self.builder.ins().store(
             MemFlags::trusted(),
             act_gen,
-            cache_ptr,
+            cache,
             offset_of!(ConstMaskCache, generation) as i32,
         );
-        let cg = self.masked_const_var(
-            self.const_global_valid_mask,
-            self.const_global_cacheable_mask,
-            zero,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            cg,
-            cache_ptr,
-            offset_of!(ConstMaskCache, const_global_mask) as i32,
-        );
-        let inh = self.masked_const_var(
-            self.inherited_valid_mask,
-            self.inherited_cacheable_mask,
-            zero,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            inh,
-            cache_ptr,
-            offset_of!(ConstMaskCache, inherited_mask) as i32,
-        );
-        let io = self.masked_const_var(self.instanceof_valid_mask, u64::MAX, zero);
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            io,
-            cache_ptr,
-            offset_of!(ConstMaskCache, instanceof_mask) as i32,
-        );
-        let vc = self.masked_const_var(
-            self.vconstruct_valid_mask,
-            self.vconstruct_cacheable_mask,
-            zero,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            vc,
-            cache_ptr,
-            offset_of!(ConstMaskCache, vconstruct_mask) as i32,
-        );
-        let ph = self
-            .primary_holder
-            .map_or(zero, |(_, var)| self.builder.use_var(var));
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            ph,
-            cache_ptr,
-            offset_of!(ConstMaskCache, primary_holder_data) as i32,
-        );
-        self.builder.ins().jump(done, &[]);
-
-        self.builder.switch_to_block(merge);
-        if let Some(mask_var) = self.const_global_valid_mask
-            && self.const_global_cacheable_mask != 0
-        {
-            let prev = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, const_global_mask) as i32,
-            );
-            let cur = self.masked_const_var(Some(mask_var), self.const_global_cacheable_mask, zero);
-            let merged = self.builder.ins().bor(prev, cur);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                merged,
-                cache_ptr,
-                offset_of!(ConstMaskCache, const_global_mask) as i32,
-            );
+        self.builder.ins().jump(ready, &[]);
+        self.builder.switch_to_block(ready);
+        for (variable, cacheable, offset) in fields {
+            let Some(var) = variable else { continue };
+            let value = if cacheable != 0 {
+                self.builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), cache, offset as i32)
+            } else {
+                zero
+            };
+            self.builder.def_var(var, value);
         }
-        if let Some(mask_var) = self.inherited_valid_mask
-            && self.inherited_cacheable_mask != 0
-        {
-            let prev = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, inherited_mask) as i32,
-            );
-            let cur = self.masked_const_var(Some(mask_var), self.inherited_cacheable_mask, zero);
-            let merged = self.builder.ins().bor(prev, cur);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                merged,
-                cache_ptr,
-                offset_of!(ConstMaskCache, inherited_mask) as i32,
-            );
-        }
-        if let Some(mask_var) = self.instanceof_valid_mask {
-            let prev = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, instanceof_mask) as i32,
-            );
-            let cur = self.builder.use_var(mask_var);
-            let merged = self.builder.ins().bor(prev, cur);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                merged,
-                cache_ptr,
-                offset_of!(ConstMaskCache, instanceof_mask) as i32,
-            );
-        }
-        if let Some(mask_var) = self.vconstruct_valid_mask
-            && self.vconstruct_cacheable_mask != 0
-        {
-            let prev = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, vconstruct_mask) as i32,
-            );
-            let cur = self.masked_const_var(Some(mask_var), self.vconstruct_cacheable_mask, zero);
-            let merged = self.builder.ins().bor(prev, cur);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                merged,
-                cache_ptr,
-                offset_of!(ConstMaskCache, vconstruct_mask) as i32,
-            );
-        }
-        if let Some((_, holder_var)) = self.primary_holder {
-            let prev = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                cache_ptr,
-                offset_of!(ConstMaskCache, primary_holder_data) as i32,
-            );
-            let cur = self.builder.use_var(holder_var);
-            let has_cur = self.builder.ins().icmp_imm(IntCC::NotEqual, cur, 0);
-            let merged = self.builder.ins().select(has_cur, cur, prev);
-            self.builder.ins().store(
-                MemFlags::trusted(),
-                merged,
-                cache_ptr,
-                offset_of!(ConstMaskCache, primary_holder_data) as i32,
-            );
-        }
-        self.builder.ins().jump(done, &[]);
-
-        self.builder.switch_to_block(done);
-        let zero_dirty = self.word(0);
-        self.builder.def_var(dirty_var, zero_dirty);
+        Some(act_gen)
     }
 
     pub(super) fn predeclare_array_proto_clean(

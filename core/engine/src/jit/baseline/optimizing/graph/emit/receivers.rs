@@ -24,13 +24,16 @@ impl Emitter<'_, '_> {
             .or_insert_with(|| self.builder.declare_var(WORD))
     }
 
-    /// Returns the `ConstMaskCache` dirty variable if `(object, field)` is the
-    /// cached primary mutable global holder.
-    pub(super) fn holder_dirty(&self, object: usize, field: &NativeNamedSlot) -> Option<Variable> {
+    /// Only the primary mutable global holder can share storage across calls.
+    pub(super) fn holder_cache_address(
+        &self,
+        object: usize,
+        field: &NativeNamedSlot,
+    ) -> Option<usize> {
         let key = holder_key(object, field, 0);
         self.primary_holder
             .filter(|(k, _)| *k == key)
-            .and(self.const_mask_dirty)
+            .map(|_| self.const_mask_cache_addr + offset_of!(ConstMaskCache, primary_holder_data))
     }
 
     /// The variable holding the verified storage of an inherited prototype

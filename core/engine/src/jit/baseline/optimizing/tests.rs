@@ -5113,6 +5113,41 @@ fn fast_call_cache_finalizer_releases_cached_artifact() {
 }
 
 #[test]
+fn const_mask_cache_rechecks_recursive_guards_after_a_reentrant_getter() {
+    let stats = differential(
+        r#"
+        var offset = 2, ticks = 0;
+        function Box(n) { this.n = n; }
+        Box.prototype.bias = 4;
+        function visit(depth, original) {
+            ++ticks;
+            if (depth === 0) return original.n;
+            const before = original.bias + offset;
+            const value = visit(depth - 1, original);
+            const fresh = new Box(value);
+            return before + fresh.n + fresh.bias + offset + (original instanceof Box ? 1 : 0);
+        }
+        const original = new Box(1);
+        let sum = 0;
+        for (let i = 0; i < 80; ++i) sum += visit(3, original);
+        Object.defineProperty(original, "n", {
+            get() {
+                // Grow the global storage and replace the constructor's prototype
+                // while callers still hold facts about both. Re-enter before returning.
+                for (let i = 0; i < 256; ++i) globalThis["extra" + i] = i;
+                offset = 5;
+                Box.prototype = {bias: 13};
+                return visit(2, new Box(3));
+            }
+        });
+        [sum, visit(3, original), visit(3, new Box(2)), ticks].join();
+        "#,
+        "3200,149,113,331",
+    );
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}
+
+#[test]
 fn const_mask_cache_mutual_recursion_mutation_and_getter_reentrancy() {
     const SOURCE: &str = r#"
         var CONST_A = 7;
