@@ -1029,3 +1029,144 @@ fn legacy_regexp_static_properties() {
         TestAction::assert("true"),
     ]);
 }
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_regexp_loops_publish_the_last_successful_match() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        const data = ['xabb', 'yyy', 'zzz', 'yabbb', 'z', 'z'];
+        const re = /(ab+)/g;
+        function scan() {
+            for (var i = 0; i < 6; i++) re.exec(data[i]);
+        }
+        function replace() {
+            for (let i = 0; i < 6; i++) data[i].replace(/(b)/g, '');
+        }
+        function repeat() {
+            for (let i = 0; i < 20; i++) {
+                /(A)(Ω)/.exec('!AΩ!');
+                /missing/.exec('ignored');
+            }
+        }
+        function result() {
+            return [RegExp.input, RegExp.lastMatch, RegExp.$1, RegExp.$2,
+                    RegExp.leftContext, RegExp.rightContext, re.lastIndex].join('/');
+        }
+        /(bad)/.exec('bad');
+        scan();
+        const first = result();
+        replace();
+        const second = result();
+        repeat();
+        const third = result();
+        let observed;
+        data[3] = { toString() { observed = result(); return 'xa'; } };
+        scan();
+        [first, second, third, observed, result()].join('|');
+    "#;
+    let expected = "yabbb/abbb/abbb//y//0|yabbb/b/b//yabb//0|!AΩ!/AΩ/A/Ω/!/!/0|xabb/abb/abb//x//0|xabb/abb/abb//x//0";
+    for jit in [false, true] {
+        let mut context = Context::builder().jit(jit).build().unwrap();
+        if jit {
+            crate::jit::configure_for_tests(&mut context, false);
+        }
+        let output = context.eval(Source::from_bytes(source)).unwrap();
+        assert_eq!(
+            output.as_string().unwrap().to_std_string_lossy(),
+            expected,
+            "jit={jit}"
+        );
+    }
+}
+
+#[test]
+fn discarded_global_replace_resolves_the_final_match_only_after_success() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const global = /(a+)(.)/gu;
+            global.lastIndex = 8;
+            "a1-aaΩ-a🚀!".replace(global, "");
+            RegExp.input = "overridden";
+            "miss".replace(global, "");
+        "#}),
+        TestAction::assert_eq(
+            "[global.lastIndex, RegExp.input, RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.leftContext, RegExp.rightContext].join('/')",
+            js_str!("0/overridden/a🚀/a/🚀/a1-aaΩ-/!"),
+        ),
+        TestAction::run(r#""x🚀".replace(/(?:)/gu, "");"#),
+        TestAction::assert_eq(
+            "[RegExp.input, RegExp.lastMatch, RegExp.leftContext, RegExp.rightContext, RegExp.$1].join('/')",
+            js_str!("x🚀//x🚀//"),
+        ),
+    ]);
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_regexp_loops_preserve_state_across_repeated_inputs() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        function scan(re, input, n) {
+            for (var i = 0; i < n; ++i) re.exec(input);
+            return [i, re.lastIndex, RegExp.$1, RegExp.leftContext].join(':');
+        }
+        const re = /(a+)/g;
+        const empty = /()/gy;
+        const out = [scan(re, 'axaa', 9), scan(re, 'axaa', 10),
+                     scan(re, 'axaa', 10), scan(empty, 'abc', 100)];
+        re.lastIndex = 1e20;
+        out.push(scan(re, 'axaa', 1));
+        re.lastIndex = 2;
+        out.push(scan(re, 'axaa', 18));
+        out.join('|');
+    "#;
+    for jit in [false, true] {
+        let mut context = Context::builder().jit(jit).build().unwrap();
+        if jit {
+            crate::jit::configure_for_tests(&mut context, false);
+        }
+        let output = context.eval(Source::from_bytes(source)).unwrap();
+        assert_eq!(
+            output.as_string().unwrap().to_std_string_lossy(),
+            "9:0:aa:ax|10:1:a:|10:4:aa:ax|100:0::|1:0::|18:1:a:",
+            "jit={jit}"
+        );
+    }
+}
+
+#[test]
+fn unicode_last_index_selects_the_character_containing_the_code_unit() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const input = 'x😀y';
+            for (const re of [/(😀)/uy, /(😀)/vg]) {
+                re.lastIndex = 2;
+                if (!re.test(input) || re.lastIndex !== 3 || RegExp.$1 !== '😀') return false;
+                re.lastIndex = 2;
+                re.exec(input);
+                if (re.lastIndex !== 3 || RegExp.leftContext !== 'x') return false;
+            }
+            const unit = /./y;
+            unit.lastIndex = 2;
+            if (unit.exec(input)[0] !== '\uDE00') return false;
+            const lone = /./uy;
+            lone.lastIndex = 1;
+            if (lone.exec('x\uDE00')[0] !== '\uDE00') return false;
+            lone.lastIndex = input.length;
+            return lone.exec(input) === null && lone.lastIndex === 0;
+        })()
+    "#,
+    )]);
+}

@@ -45,6 +45,13 @@ use std::str::FromStr;
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(crate) mod fused;
 mod regexp_string_iterator;
 pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
@@ -56,7 +63,9 @@ enum PendingKind {
     NoCaptures,
     Resolved,
     CapturesOnly,
-    FullMatch,
+    FullMatch {
+        find_last: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -66,8 +75,6 @@ struct LegacyRegExpStaticsInner {
     match_end: usize,
     pending_kind: PendingKind,
     pending_flags: RegExpFlags,
-    pending_sticky: bool,
-    pending_find_last: bool,
     pending_matcher: Option<Rc<Regex>>,
     input_override: Option<JsString>,
     captures: [Option<(usize, usize)>; 9],
@@ -135,7 +142,7 @@ impl LegacyRegExpStaticsInner {
 
     #[inline]
     fn resolve_range(&mut self) {
-        if self.pending_kind == PendingKind::FullMatch {
+        if matches!(self.pending_kind, PendingKind::FullMatch { .. }) {
             self.resolve_pending();
         }
     }
@@ -144,7 +151,7 @@ impl LegacyRegExpStaticsInner {
     fn resolve_captures(&mut self) {
         if matches!(
             self.pending_kind,
-            PendingKind::CapturesOnly | PendingKind::FullMatch
+            PendingKind::CapturesOnly | PendingKind::FullMatch { .. }
         ) {
             self.resolve_pending();
         }
@@ -163,22 +170,44 @@ impl LegacyRegExpStaticsInner {
         let haystack = MatchInput::new(&self.match_input, full_unicode);
         let found = match kind {
             PendingKind::CapturesOnly => haystack.find_at(&matcher, self.match_start, None),
-            PendingKind::FullMatch => {
-                if self.pending_find_last {
-                    haystack.find_from(&matcher, self.match_start, None).last()
-                } else if self.pending_sticky {
-                    haystack.find_at(&matcher, self.match_start, None)
-                } else {
-                    haystack.find_first(&matcher, self.match_start, None)
-                }
+            PendingKind::FullMatch { find_last: true } => {
+                haystack.find_from(&matcher, 0, None).last()
             }
+            PendingKind::FullMatch { find_last: false } => haystack.find_first(&matcher, 0, None),
             PendingKind::NoCaptures | PendingKind::Resolved => return,
         };
         if let Some(found) = found {
             self.apply_match_captures(&found);
-        } else if kind == PendingKind::FullMatch {
+        } else if matches!(kind, PendingKind::FullMatch { .. }) {
             self.match_start = 0;
             self.match_end = 0;
+        }
+    }
+}
+
+/// A successful match whose result object is unnecessary. The caller may
+/// delay publishing it until the next observable JavaScript boundary.
+pub(crate) enum MatchSummary {
+    Range(Range),
+    First,
+    Last,
+}
+
+impl MatchSummary {
+    #[inline]
+    fn publish(
+        self,
+        matcher: &Rc<Regex>,
+        flags: RegExpFlags,
+        input: &JsString,
+        intrinsics: &Intrinsics,
+    ) {
+        let statics = intrinsics.legacy_regexp_statics();
+        match self {
+            Self::Range(range) => statics.update_range(input, range, matcher, flags),
+            Self::First | Self::Last => {
+                statics.update_lazy_full(input, matcher, flags, matches!(self, Self::Last));
+            }
         }
     }
 }
@@ -222,19 +251,14 @@ impl LegacyRegExpStatics {
         input: &JsString,
         matcher: &Rc<Regex>,
         flags: RegExpFlags,
-        search_start: usize,
-        sticky: bool,
         find_last: bool,
     ) {
         // SAFETY: `LegacyRegExpStatics` lives inside single-threaded `Intrinsics` and
         // never re-enters JS or calls back into `LegacyRegExpStatics`.
         let inner = unsafe { &mut *self.0.get() };
         inner.set_match_input(input);
-        inner.match_start = search_start;
-        inner.pending_kind = PendingKind::FullMatch;
+        inner.pending_kind = PendingKind::FullMatch { find_last };
         inner.pending_flags = flags;
-        inner.pending_sticky = sticky;
-        inner.pending_find_last = find_last;
         inner.ensure_pending_matcher(matcher);
     }
 
@@ -405,13 +429,18 @@ pub(crate) struct RegExpPrototypeSlots {
     constructor_shape: Shape,
     species: IntrinsicSlot,
     constructor_prototype: IntrinsicSlot,
-    string_prototype: JsObject,
-    string_shape: Shape,
-    string_replace: IntrinsicSlot,
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    string_replace: fused::StringReplaceGuard,
 }
 
 impl RegExpPrototypeSlots {
-    fn new(prototype: &JsObject, string_prototype: &JsObject) -> Self {
+    fn new(intrinsics: &Intrinsics) -> Self {
+        let prototype = intrinsics.constructors().regexp().prototype();
         let object = prototype.borrow();
         let shape = object.shape().clone();
         let storage = &object.properties().storage;
@@ -444,13 +473,6 @@ impl RegExpPrototypeSlots {
             let prototype = IntrinsicSlot::new(shape, storage, &js_string!("prototype").into());
             (shape.clone(), species, prototype)
         };
-        let (string_shape, string_replace) = {
-            let object = string_prototype.borrow();
-            let shape = object.shape();
-            let storage = &object.properties().storage;
-            let replace = IntrinsicSlot::new(shape, storage, &js_string!("replace").into());
-            (shape.clone(), replace)
-        };
         Self {
             prototype: prototype.clone(),
             shape,
@@ -465,9 +487,13 @@ impl RegExpPrototypeSlots {
             constructor_shape,
             species,
             constructor_prototype,
-            string_prototype: string_prototype.clone(),
-            string_shape,
-            string_replace,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum"),
+                not(feature = "trace")
+            ))]
+            string_replace: fused::StringReplaceGuard::new(intrinsics),
         }
     }
 
@@ -582,20 +608,6 @@ impl RegExpPrototypeSlots {
         self.exec.is_original(&prototype.properties().storage)
     }
 
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    fn string_replace_is_original(&self) -> bool {
-        // SAFETY: No JS or GC allocation runs while `prototype` is borrowed.
-        let Some(prototype) = (unsafe { self.string_prototype.try_borrow_unguarded() }) else {
-            return false;
-        };
-        if prototype.shape().to_addr_usize() != self.string_shape.to_addr_usize() {
-            return false;
-        }
-        self.string_replace
-            .is_original(&prototype.properties().storage)
-    }
-
     fn splitter_is_builtin(&self, require_builtin_split: bool) -> bool {
         if !self.getters_are_original(|storage| {
             self.constructor.is_original(storage)
@@ -630,6 +642,23 @@ impl<'a> MatchInput<'a> {
             JsStrVariant::Utf16(units) if full_unicode => Self::Utf16(units),
             JsStrVariant::Utf16(units) => Self::Ucs2(units),
         }
+    }
+
+    /// `RegExpBuiltinExec` starts at the character containing `lastIndex`.
+    /// Regress takes a code-unit offset, including in Unicode mode.
+    #[inline]
+    fn input_index(&self, last_index: usize) -> usize {
+        if let Self::Utf16(units) = self
+            && last_index != 0
+            && last_index < units.len()
+            && JsStr::utf16(units)
+                .code_point_at(last_index - 1)
+                .code_unit_count()
+                == 2
+        {
+            return last_index - 1;
+        }
+        last_index
     }
 
     fn find_at<'b, 'c: 'b>(
@@ -1015,16 +1044,6 @@ fn cached_literal(
     })
 }
 
-#[cfg(all(feature = "jit", not(feature = "trace")))]
-#[inline]
-fn with_cached_literal<R>(
-    source: &JsString,
-    flags_source: &JsString,
-    f: impl FnOnce(&Rc<Regex>, RegExpFlags) -> R,
-) -> Option<R> {
-    with_literal_entry(source, flags_source, |entry| f(&entry.matcher, entry.flags))
-}
-
 fn cache_literal(regexp: &RegExp) {
     let slot = literal_regexp_slot(&regexp.original_source);
     let new_entry = LiteralRegExp {
@@ -1331,11 +1350,9 @@ impl IntrinsicObject for RegExp {
 
         regexp.build();
         let intrinsics = realm.intrinsics();
-        let prototype = intrinsics.constructors().regexp().prototype();
-        let string_prototype = intrinsics.constructors().string().prototype();
         intrinsics
             .regexp_prototype_slots
-            .set(RegExpPrototypeSlots::new(&prototype, &string_prototype))
+            .set(RegExpPrototypeSlots::new(intrinsics))
             .expect("RegExp intrinsics must be initialized once");
     }
 
@@ -2481,22 +2498,21 @@ impl RegExp {
         Self::abstract_builtin_exec(this, &input, context)
     }
 
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
+    /// Verify the original layout, including the writable lastIndex slot,
+    /// before matching can change any observable state.
     #[inline]
-    fn matches_from_start_unchecked(matcher: &Regex, flags: RegExpFlags, input: &JsString) -> bool {
-        if matcher.has_unconditional_match() {
-            return true;
+    fn borrow_standard<'a>(
+        this: &'a JsObject,
+        intrinsics: &Intrinsics,
+    ) -> Option<GcRefMut<'a, Object<Self>>> {
+        if !this.is::<Self>() {
+            return None;
         }
-        match input.as_str().variant() {
-            JsStrVariant::Latin1(bytes) => matcher.find_first_range_latin1(bytes, 0).is_some(),
-            JsStrVariant::Utf16(units) => {
-                if flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) {
-                    matcher.find_first_range_utf16(units, 0).is_some()
-                } else {
-                    matcher.find_first_range_ucs2(units, 0).is_some()
-                }
-            }
-        }
+        let borrowed = this.try_borrow_mut().ok()?;
+        // SAFETY: The type check above established the layout of the object.
+        let object = unsafe { GcRefMut::cast::<Object<Self>>(borrowed) };
+        let template = intrinsics.templates().regexp().shape();
+        (object.shape().to_addr_usize() == template.to_addr_usize()).then_some(object)
     }
 
     /// Execute a standard `RegExp` range match on a borrowed `JsObject` and `JsString`,
@@ -2508,50 +2524,25 @@ impl RegExp {
         input: &JsString,
         context: &mut Context,
     ) -> JsResult<Option<bool>> {
-        if !this.is::<Self>() {
-            return Ok(None);
-        }
-        let Ok(borrowed) = this.try_borrow_mut() else {
+        let Some(mut object) = Self::borrow_standard(this, context.intrinsics()) else {
             return Ok(None);
         };
-        // SAFETY: Verified `this.is::<Self>()` above, so the object has layout `Object<Self>`.
-        let mut object = unsafe { GcRefMut::cast::<Object<Self>>(borrowed) };
-        let template = context.intrinsics().templates().regexp().shape();
-        if object.shape().to_addr_usize() != template.to_addr_usize() {
-            return Ok(None);
-        }
         let Some(index) = object.properties().storage[0].as_number() else {
             return Ok(None);
         };
 
+        if !context.requires_execution_checkpoints() {
+            return Ok(Some(Self::exec_standard_unchecked(
+                &mut object,
+                index,
+                input,
+                context.intrinsics(),
+            )));
+        }
         let flags = object.data().flags;
         let sticky = flags.contains(RegExpFlags::STICKY);
         let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
         let legacy_enabled = object.data().legacy_realm_id == context.realm().id();
-        if !update_last_index && !context.requires_execution_checkpoints() {
-            let matcher = &object.data().matcher;
-            if matcher.has_unconditional_match() {
-                if legacy_enabled {
-                    context
-                        .intrinsics()
-                        .legacy_regexp_statics()
-                        .update_lazy_full(input, matcher, flags, 0, false, false);
-                }
-                return Ok(Some(true));
-            }
-            let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-            let range = MatchInput::new(input, unicode).find_first_range(matcher, 0, None);
-            if let Some(range) = range {
-                if legacy_enabled {
-                    context
-                        .intrinsics()
-                        .legacy_regexp_statics()
-                        .update_range(input, range, matcher, flags);
-                }
-                return Ok(Some(true));
-            }
-            return Ok(Some(false));
-        }
         let start = if update_last_index {
             (index as u64).min(Number::MAX_SAFE_INTEGER as u64)
         } else {
@@ -2561,11 +2552,12 @@ impl RegExp {
         let range = if start <= input.len() as u64 {
             let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
             let haystack = MatchInput::new(input, unicode);
+            let start = haystack.input_index(start as usize);
             let matcher = &object.data().matcher;
             limit_match!(context, |check| if sticky {
-                haystack.find_range_at(matcher, start as usize, check)
+                haystack.find_range_at(matcher, start, check)
             } else {
-                haystack.find_first_range(matcher, start as usize, check)
+                haystack.find_first_range(matcher, start, check)
             })
         } else {
             None
@@ -2596,358 +2588,78 @@ impl RegExp {
         input: &JsString,
         intrinsics: &Intrinsics,
     ) -> bool {
-        if !this.is::<Self>() {
+        let Some(mut object) = Self::borrow_standard(this, intrinsics) else {
             return false;
-        }
-        #[cfg(not(feature = "trace"))]
-        let next_last_index = {
-            // SAFETY: Caller holds a strong reference to `this` on the VM stack; only pure Rust
-            // matching runs while `erased` is borrowed, with no JS or mutable borrows of `this`.
-            let Some(erased) = (unsafe { this.try_borrow_unguarded() }) else {
-                return false;
-            };
-            // SAFETY: Verified `this.is::<Self>()` above, so the object has layout `Object<Self>`.
-            let object = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
-            let template = intrinsics.templates().regexp().shape();
-            if object.shape().to_addr_usize() != template.to_addr_usize() {
-                return false;
-            }
-            let Some(index) = object.properties().storage[0].as_number() else {
-                return false;
-            };
-
-            let flags = object.data().flags;
-            let sticky = flags.contains(RegExpFlags::STICKY);
-            let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-            let legacy_enabled = object.data().legacy_realm_id == intrinsics.realm_id();
-            if !update_last_index {
-                let matcher = &object.data().matcher;
-                if matcher.has_unconditional_match() {
-                    if legacy_enabled {
-                        intrinsics
-                            .legacy_regexp_statics()
-                            .update_lazy_full(input, matcher, flags, 0, false, false);
-                    }
-                    return true;
-                }
-                let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-                let range = MatchInput::new(input, unicode).find_first_range(matcher, 0, None);
-                if let Some(range) = range {
-                    if legacy_enabled {
-                        intrinsics
-                            .legacy_regexp_statics()
-                            .update_range(input, range, matcher, flags);
-                    }
-                } else {
-                    std::hint::black_box(range);
-                }
-                return true;
-            }
-            let start = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
-
-            let range = if start <= input.len() as u64 {
-                let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-                let haystack = MatchInput::new(input, unicode);
-                let matcher = &object.data().matcher;
-                if sticky {
-                    haystack.find_range_at(matcher, start as usize, None)
-                } else {
-                    haystack.find_first_range(matcher, start as usize, None)
-                }
-            } else {
-                None
-            };
-            let next = range.as_ref().map_or(0, |range| range.end);
-            if let Some(range) = range
-                && legacy_enabled
-            {
-                intrinsics.legacy_regexp_statics().update_range(
-                    input,
-                    range,
-                    &object.data().matcher,
-                    flags,
-                );
-            }
-            if object.properties().storage[0].as_i32() == i32::try_from(next).ok() {
-                None
-            } else {
-                Some(next)
-            }
         };
-        #[cfg(not(feature = "trace"))]
-        {
-            if let Some(next_last_index) = next_last_index {
-                let Ok(mut object) = this.try_borrow_mut() else {
-                    return false;
-                };
-                object.properties_mut().storage[0] = JsValue::new(next_last_index);
-            }
-            true
-        }
-        #[cfg(feature = "trace")]
-        {
-            let Ok(borrowed) = this.try_borrow_mut() else {
-                return false;
-            };
-            // SAFETY: Verified `this.is::<Self>()` above, so the object has layout `Object<Self>`.
-            let mut object = unsafe { GcRefMut::cast::<Object<Self>>(borrowed) };
-            let template = intrinsics.templates().regexp().shape();
-            if object.shape().to_addr_usize() != template.to_addr_usize() {
-                return false;
-            }
-            let Some(index) = object.properties().storage[0].as_number() else {
-                return false;
-            };
-
-            let flags = object.data().flags;
-            let sticky = flags.contains(RegExpFlags::STICKY);
-            let update_last_index = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-            let legacy_enabled = object.data().legacy_realm_id == intrinsics.realm_id();
-            if !update_last_index {
-                let matcher = &object.data().matcher;
-                if matcher.has_unconditional_match() {
-                    if legacy_enabled {
-                        intrinsics
-                            .legacy_regexp_statics()
-                            .update_lazy_full(input, matcher, flags, 0, false, false);
-                    }
-                    return true;
-                }
-                let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-                let range = MatchInput::new(input, unicode).find_first_range(matcher, 0, None);
-                if let Some(range) = range {
-                    if legacy_enabled {
-                        intrinsics
-                            .legacy_regexp_statics()
-                            .update_range(input, range, matcher, flags);
-                    }
-                } else {
-                    std::hint::black_box(range);
-                }
-                return true;
-            }
-            let start = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
-
-            let range = if start <= input.len() as u64 {
-                let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-                let haystack = MatchInput::new(input, unicode);
-                let matcher = &object.data().matcher;
-                if sticky {
-                    haystack.find_range_at(matcher, start as usize, None)
-                } else {
-                    haystack.find_first_range(matcher, start as usize, None)
-                }
-            } else {
-                None
-            };
-
-            object.properties_mut().storage[0] =
-                JsValue::new(range.as_ref().map_or(0, |range| range.end));
-            if let Some(range) = range
-                && legacy_enabled
-            {
-                intrinsics.legacy_regexp_statics().update_range(
-                    input,
-                    range,
-                    &object.data().matcher,
-                    flags,
-                );
-            }
-            true
-        }
+        let Some(index) = object.properties().storage[0].as_number() else {
+            return false;
+        };
+        Self::exec_standard_unchecked(&mut object, index, input, intrinsics);
+        true
     }
 
-    /// Execute a fused `re.exec(str)` whose result is discarded when
-    /// `RegExp.prototype.exec` is original and `re` has the standard shape.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
     #[inline]
-    pub(crate) fn try_fused_discarded_exec_obj(
-        this: &JsObject,
+    fn exec_standard_unchecked(
+        object: &mut Object<Self>,
+        index: f64,
         input: &JsString,
         intrinsics: &Intrinsics,
     ) -> bool {
-        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
-            return false;
-        };
-        if !slots.exec_is_original() {
-            return false;
+        let re = object.data();
+        let mut last_index = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
+        let matched = Self::exec_matcher_unchecked(&re.matcher, re.flags, &mut last_index, input);
+        let success = matched.is_some();
+        if let Some(summary) = matched
+            && re.legacy_realm_id == intrinsics.realm_id()
+        {
+            summary.publish(&re.matcher, re.flags, input, intrinsics);
         }
-        Self::try_discarded_exec_unchecked(this, input, intrinsics)
+        if re
+            .flags
+            .intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY)
+            && !object.properties().storage[0]
+                .as_i32()
+                .is_some_and(|old| u64::try_from(old) == Ok(last_index))
+        {
+            object.properties_mut().storage[0] = JsValue::new(last_index);
+        }
+        success
     }
 
-    /// Execute a fused `/pattern/flags.exec(str)` whose result is discarded
-    /// without allocating a temporary `RegExp` object when `RegExp.prototype.exec`
-    /// is original and the compiled pattern is already in `LITERAL_REGEXP_CACHE`.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    pub(crate) fn try_fused_discarded_exec_literal(
-        source: &JsString,
-        flags_source: &JsString,
+    /// Executes one match without checkpoints. Failed matches reset a stateful
+    /// expression's index but leave the realm's last successful match intact.
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keep match ranges in registers inside fused loops"
+    )]
+    fn exec_matcher_unchecked(
+        matcher: &Regex,
+        flags: RegExpFlags,
+        last_index: &mut u64,
         input: &JsString,
-        intrinsics: &Intrinsics,
-    ) -> bool {
-        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
-            return false;
-        };
-        if !slots.exec_is_original() {
-            return false;
+    ) -> Option<MatchSummary> {
+        let stateful = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
+        if !stateful && matcher.has_unconditional_match() {
+            return Some(MatchSummary::First);
         }
-        with_cached_literal(source, flags_source, |matcher, flags| {
-            let sticky = flags.contains(RegExpFlags::STICKY);
-            if !sticky && matcher.has_unconditional_match() {
-                intrinsics
-                    .legacy_regexp_statics()
-                    .update_lazy_full(input, matcher, flags, 0, false, false);
-                return;
-            }
+        let start = if stateful { *last_index } else { 0 };
+        let range = if start <= input.len() as u64 {
             let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
             let haystack = MatchInput::new(input, unicode);
-            let range = if sticky {
-                haystack.find_range_at(matcher, 0, None)
+            let start = haystack.input_index(start as usize);
+            if flags.contains(RegExpFlags::STICKY) {
+                haystack.find_range_at(matcher, start, None)
             } else {
-                haystack.find_first_range(matcher, 0, None)
-            };
-            if let Some(range) = range {
-                intrinsics
-                    .legacy_regexp_statics()
-                    .update_range(input, range, matcher, flags);
-            } else {
-                std::hint::black_box(range);
+                haystack.find_first_range(matcher, start, None)
             }
-        })
-        .is_some()
-    }
-
-    /// Check whether `RegExp.prototype.exec` is unmodified for fused loop execution.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    pub(crate) fn fused_exec_prototypes_original(intrinsics: &Intrinsics) -> bool {
-        intrinsics
-            .regexp_prototype_slots
-            .get()
-            .is_some_and(RegExpPrototypeSlots::exec_is_original)
-    }
-
-    /// Check whether `String.prototype.replace` and `RegExp.prototype` methods/flag
-    /// getters are unmodified for fused loop execution.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    pub(crate) fn fused_replace_prototypes_original(intrinsics: &Intrinsics) -> bool {
-        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
-            return false;
+        } else {
+            None
         };
-        slots.string_replace_is_original() && slots.replace_methods_are_original()
-    }
-
-    /// Clone a cached literal pattern's compiled `Regex` and flags once before a loop.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    pub(crate) fn clone_cached_literal(
-        source: &JsString,
-        flags_source: &JsString,
-    ) -> Option<(Rc<Regex>, RegExpFlags)> {
-        with_literal_entry(source, flags_source, |entry| {
-            (Rc::clone(&entry.matcher), entry.flags)
-        })
-    }
-
-    /// Borrow a standard `RegExp` object's compiled matcher, flags, and numeric
-    /// `lastIndex` without cloning or refcount traffic.
-    ///
-    /// # Safety
-    /// Caller must keep `this` rooted and must not execute JavaScript, allocate on
-    /// the GC heap, or mutably borrow `this` while the returned `&Regex` is live.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    pub(crate) unsafe fn borrow_standard_matcher<'a>(
-        this: &'a JsObject,
-        intrinsics: &Intrinsics,
-    ) -> Option<(&'a Regex, RegExpFlags, u64, Option<i32>)> {
-        if !this.is::<Self>() {
-            return None;
+        if stateful {
+            *last_index = range.as_ref().map_or(0, |range| range.end) as u64;
         }
-        // SAFETY: Guaranteed by caller's contract.
-        let erased = unsafe { this.try_borrow_unguarded() }?;
-        // SAFETY: Verified `this.is::<Self>()` above.
-        let object = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
-        let template = intrinsics.templates().regexp().shape();
-        if object.shape().to_addr_usize() != template.to_addr_usize() {
-            return None;
-        }
-        let raw_last_index = &object.properties().storage[0];
-        let index = raw_last_index.as_number()?;
-        let flags = object.data().flags;
-        let last_index = (index as u64).min(Number::MAX_SAFE_INTEGER as u64);
-        Some((
-            &object.data().matcher,
-            flags,
-            last_index,
-            raw_last_index.as_i32(),
-        ))
-    }
-
-    /// Run a single discarded `exec` match against a pre-validated matcher,
-    /// updating `last_index` in place for global/sticky regexes.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    pub(crate) fn run_fused_exec_matcher(
-        matcher: &Regex,
-        flags: RegExpFlags,
-        last_index: &mut u64,
-        input: &JsString,
-    ) {
-        let update = flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-        if !update {
-            std::hint::black_box(Self::matches_from_start_unchecked(matcher, flags, input));
-            return;
-        }
-        let sticky = flags.contains(RegExpFlags::STICKY);
-        let range =
-            usize::try_from(*last_index)
-                .ok()
-                .and_then(|start| match input.as_str().variant() {
-                    JsStrVariant::Latin1(bytes) => {
-                        if sticky {
-                            matcher.find_range_at_latin1(bytes, start)
-                        } else {
-                            matcher.find_first_range_latin1(bytes, start)
-                        }
-                    }
-                    JsStrVariant::Utf16(units) => {
-                        let unicode =
-                            flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-                        if sticky {
-                            if unicode {
-                                matcher.find_range_at_utf16(units, start)
-                            } else {
-                                matcher.find_range_at_ucs2(units, start)
-                            }
-                        } else if unicode {
-                            matcher.find_first_range_utf16(units, start)
-                        } else {
-                            matcher.find_first_range_ucs2(units, start)
-                        }
-                    }
-                });
-        *last_index = range.map_or(0, |r| r.end) as u64;
-    }
-
-    /// Run a single discarded literal-replacement `replace` scan against a
-    /// pre-validated non-sticky matcher, resetting `last_index` to 0 if global.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    pub(crate) fn run_fused_replace_matcher(
-        matcher: &Regex,
-        flags: RegExpFlags,
-        last_index: &mut u64,
-        input: &JsString,
-    ) {
-        Self::scan_literal_matches(matcher, flags, input);
-        if flags.contains(RegExpFlags::GLOBAL) {
-            *last_index = 0;
-        }
+        range.map(MatchSummary::Range)
     }
 
     /// Execute a standard `RegExp` with primitive input when the caller discards the result.
@@ -3056,7 +2768,7 @@ impl RegExp {
         // 13.b. Let inputIndex be the index into input of the character that was obtained from element lastIndex of S.
         // 13.c. Let r be matcher(input, inputIndex).
         let haystack = MatchInput::new(input, full_unicode);
-        let start = last_index as usize;
+        let start = haystack.input_index(last_index as usize);
         let r = limit_match!(context, |check| if sticky {
             haystack.find_at(&matcher, start, check)
         } else {
@@ -3807,182 +3519,35 @@ impl RegExp {
             replacement,
             intrinsics,
             |matcher, flags, input, _, legacy_enabled| {
-                Self::scan_literal_matches_with_legacy(
-                    matcher,
-                    flags,
-                    input,
-                    legacy_enabled,
-                    intrinsics,
-                );
+                if legacy_enabled
+                    && let Some(summary) = Self::discarded_replace_match(matcher, flags, input)
+                {
+                    summary.publish(matcher, flags, input, intrinsics);
+                }
             },
         )
         .is_some()
     }
 
-    /// Execute a fused `str.replace(re, 'lit')` whose result is discarded and
-    /// whose literal replacement has already been verified to contain no `$`.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
     #[inline]
-    pub(crate) fn try_fused_discarded_replace_obj(
-        input: &JsString,
-        pattern: &JsObject,
-        intrinsics: &Intrinsics,
-    ) -> bool {
-        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
-            return false;
-        };
-        if !slots.string_replace_is_original() || !slots.replace_methods_are_original() {
-            return false;
-        }
-        if !pattern.is::<Self>() {
-            return false;
-        }
-        let template = intrinsics.templates().regexp().shape();
-        let needs_reset = {
-            // SAFETY: Caller keeps `pattern` rooted; only pure Rust matching runs
-            // while `erased` is borrowed.
-            let Some(erased) = (unsafe { pattern.try_borrow_unguarded() }) else {
-                return false;
-            };
-            // SAFETY: Verified `pattern.is::<Self>()` above, so layout is `Object<Self>`.
-            let borrowed = unsafe { &*std::ptr::from_ref(erased).cast::<Object<Self>>() };
-            if borrowed.shape().to_addr_usize() != template.to_addr_usize() {
-                return false;
-            }
-            let flags = borrowed.data().flags;
-            if flags.contains(RegExpFlags::STICKY) {
-                return false;
-            }
-            let needs_reset = if flags.contains(RegExpFlags::GLOBAL) {
-                borrowed.properties().storage[0].as_i32() != Some(0)
-            } else {
-                if borrowed.properties().storage[0].as_number().is_none() {
-                    return false;
-                }
-                false
-            };
-            let legacy_enabled = borrowed.data().legacy_realm_id == intrinsics.realm_id();
-            Self::scan_literal_matches_with_legacy(
-                &borrowed.data().matcher,
-                flags,
-                input,
-                legacy_enabled,
-                intrinsics,
-            );
-            needs_reset
-        };
-        if needs_reset {
-            let Ok(mut mut_obj) = pattern.try_borrow_mut() else {
-                return false;
-            };
-            mut_obj.properties_mut().storage[0] = JsValue::new(0);
-        }
-        true
-    }
-
-    /// Execute a fused `str.replace(/pattern/flags, 'lit')` whose result is
-    /// discarded without allocating a temporary `RegExp` object when the
-    /// compiled literal is already cached in `LITERAL_REGEXP_CACHE`.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    pub(crate) fn try_fused_discarded_replace_literal(
-        input: &JsString,
-        source: &JsString,
-        flags_source: &JsString,
-        intrinsics: &Intrinsics,
-    ) -> bool {
-        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
-            return false;
-        };
-        if !slots.string_replace_is_original() || !slots.replace_methods_are_original() {
-            return false;
-        }
-        with_cached_literal(source, flags_source, |matcher, flags| {
-            if flags.contains(RegExpFlags::STICKY) {
-                return false;
-            }
-            Self::scan_literal_matches_with_legacy(matcher, flags, input, true, intrinsics);
-            true
-        })
-        .unwrap_or(false)
-    }
-
-    /// Checks for a non-global match or counts the matches of a global replacement.
-    #[cfg(all(feature = "jit", not(feature = "trace")))]
-    #[inline]
-    fn scan_literal_matches(matcher: &Regex, flags: RegExpFlags, input: &JsString) {
-        if !flags.contains(RegExpFlags::GLOBAL) {
-            std::hint::black_box(Self::matches_from_start_unchecked(matcher, flags, input));
-            return;
-        }
-        let found = match input.as_str().variant() {
-            JsStrVariant::Latin1(bytes) => matcher.count_ranges_latin1(bytes),
-            JsStrVariant::Utf16(units) => {
-                if flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) {
-                    matcher.find_ranges_from_utf16(units, 0).count()
-                } else {
-                    matcher.find_ranges_from_ucs2(units, 0).count()
-                }
-            }
-        };
-        std::hint::black_box(found);
-    }
-
-    #[inline]
-    fn scan_literal_matches_with_legacy(
-        matcher: &Rc<Regex>,
+    fn discarded_replace_match(
+        matcher: &Regex,
         flags: RegExpFlags,
         input: &JsString,
-        legacy_enabled: bool,
-        intrinsics: &Intrinsics,
-    ) {
+    ) -> Option<MatchSummary> {
+        debug_assert!(!flags.contains(RegExpFlags::STICKY));
         if !flags.contains(RegExpFlags::GLOBAL) {
-            if matcher.has_unconditional_match() {
-                if legacy_enabled {
-                    intrinsics
-                        .legacy_regexp_statics()
-                        .update_lazy_full(input, matcher, flags, 0, false, false);
-                }
-                return;
-            }
-            let range = match input.as_str().variant() {
-                JsStrVariant::Latin1(bytes) => matcher.find_first_range_latin1(bytes, 0),
-                JsStrVariant::Utf16(units) => {
-                    if flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) {
-                        matcher.find_first_range_utf16(units, 0)
-                    } else {
-                        matcher.find_first_range_ucs2(units, 0)
-                    }
-                }
-            };
-            if let Some(range) = range {
-                if legacy_enabled {
-                    intrinsics
-                        .legacy_regexp_statics()
-                        .update_range(input, range, matcher, flags);
-                }
-            } else {
-                std::hint::black_box(range);
-            }
-            return;
+            return Self::exec_matcher_unchecked(matcher, flags, &mut 0, input);
         }
-        let found = match input.as_str().variant() {
-            JsStrVariant::Latin1(bytes) => matcher.count_ranges_latin1(bytes),
-            JsStrVariant::Utf16(units) => {
-                if flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) {
-                    matcher.find_ranges_from_utf16(units, 0).count()
-                } else {
-                    matcher.find_ranges_from_ucs2(units, 0).count()
-                }
-            }
-        };
-        if found > 0 && legacy_enabled {
-            intrinsics
-                .legacy_regexp_statics()
-                .update_lazy_full(input, matcher, flags, 0, false, true);
-        } else {
-            std::hint::black_box(found);
-        }
+        // Global replacement resets lastIndex even on failure. A first match
+        // suffices to establish success. Resolve the last one lazily only
+        // when JavaScript reads the legacy captures or match boundaries.
+        let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        (matcher.has_unconditional_match()
+            || MatchInput::new(input, unicode)
+                .find_first_range(matcher, 0, None)
+                .is_some())
+        .then_some(MatchSummary::Last)
     }
 
     /// Replace a primitive string using the original `RegExp` methods and a literal replacement
@@ -4951,8 +4516,6 @@ impl RegExp {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-advancestringindex
 fn advance_string_index(s: &JsString, index: u64, unicode: bool) -> u64 {
-    // Regress only works with utf8, so this function differs from the spec.
-
     // 1. Assert: index ≤ 2^53 - 1.
 
     // 2. If unicode is false, return index + 1.
@@ -4964,7 +4527,7 @@ fn advance_string_index(s: &JsString, index: u64, unicode: bool) -> u64 {
     let length = s.len() as u64;
 
     // 4. If index + 1 ≥ length, return index + 1.
-    if index + 1 > length {
+    if index + 1 >= length {
         return index + 1;
     }
 

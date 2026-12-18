@@ -1516,10 +1516,8 @@ extern "C" fn fused_discarded_replace(
     reason = "the loop's types sit beside the code that fills them"
 )]
 extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpLoop) -> u8 {
-    use std::rc::Rc;
-
+    use crate::builtins::regexp::fused::FusedMatcher;
     use arrayvec::ArrayVec;
-    use boa_parser::lexer::regex::RegExpFlags;
     use boa_string::JsString;
 
     use crate::JsObject;
@@ -1583,8 +1581,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
 
     struct ResolvedOp {
         is_replace: bool,
-        matcher: *const regress::Regex,
-        flags: RegExpFlags,
+        matcher: FusedMatcher,
         state_slot: Option<u8>,
         input: LoopInput,
     }
@@ -1597,8 +1594,6 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     let mut state_slots = ArrayVec::<StateSlot, MAX_FUSED_LOOP_OPS>::new();
 
     let cur = {
-        let mut owned_globals = ArrayVec::<JsValue, MAX_FUSED_LOOP_OPS>::new();
-        let mut owned_literals = ArrayVec::<Rc<regress::Regex>, MAX_FUSED_LOOP_OPS>::new();
         let mut resolved = ArrayVec::<ResolvedOp, MAX_FUSED_LOOP_OPS>::new();
         let mut min_indexed_len = usize::MAX;
         let mut has_indexed = false;
@@ -1607,110 +1602,87 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
 
         for op in ops {
             // 1. Resolve the RegExp matcher, flags, and optional mutable lastIndex slot.
-            let (matcher, flags, state_slot): (*const regress::Regex, RegExpFlags, Option<u8>) =
-                if op.re_kind == RE_LITERAL {
-                    let (Some(Constant::String(source)), Some(Constant::String(flags_src))) = (
-                        constants.get(op.re_a as usize),
-                        constants.get(op.re_b as usize),
-                    ) else {
-                        return 0;
-                    };
-                    let Some((rc_matcher, flags)) = RegExp::clone_cached_literal(source, flags_src)
-                    else {
-                        return 0;
-                    };
-                    if op.is_replace && flags.contains(RegExpFlags::STICKY) {
-                        return 0;
-                    }
-                    let ptr = Rc::as_ptr(&rc_matcher);
-                    owned_literals.push(rc_matcher);
-                    // Literals allocate a fresh RegExp with `lastIndex = 0` on every iteration.
-                    (ptr, flags, None)
-                } else {
-                    let mut resolve_obj = |obj: &JsObject| -> Option<(
-                        *const regress::Regex,
-                        RegExpFlags,
-                        Option<u8>,
-                    )> {
-                        // SAFETY: `obj` is rooted in a live environment, register, or
-                        // `owned_globals`; no JS, GC, or mutable borrows run inside this block.
-                        let (matcher_ref, flags, last_index, initial_i32) =
-                            unsafe { RegExp::borrow_standard_matcher(obj, intrinsics) }?;
-                        if op.is_replace && flags.contains(RegExpFlags::STICKY) {
-                            return None;
-                        }
-                        let ptr = std::ptr::from_ref(matcher_ref);
-                        let needs_state =
-                            flags.intersects(RegExpFlags::GLOBAL | RegExpFlags::STICKY);
-                        let slot = if needs_state {
-                            if let Some(existing) = state_slots
-                                .iter()
-                                .position(|slot| JsObject::equals(&slot.obj, obj))
-                            {
-                                Some(existing as u8)
-                            } else {
-                                // Verify the object is currently unborrowed so post-loop
-                                // writeback via `try_borrow_mut()` is guaranteed to succeed.
-                                if obj.try_borrow_mut().is_err() {
-                                    return None;
-                                }
-                                let idx = state_slots.len() as u8;
-                                state_slots.push(StateSlot {
-                                    obj: obj.clone(),
-                                    last_index,
-                                    initial_i32,
-                                });
-                                Some(idx)
-                            }
-                        } else {
-                            None
-                        };
-                        Some((ptr, flags, slot))
-                    };
-
-                    let resolved_re = match op.re_kind {
-                        RE_BINDING => {
-                            let Some(slot) = GetName::try_read_slot(op.re_a, context) else {
-                                return 0;
-                            };
-                            // SAFETY: `slot` points to an initialized binding in a live
-                            // declarative environment; no JS or GC runs here.
-                            let Some(obj) = (unsafe { (*slot).as_object_borrowed() }) else {
-                                return 0;
-                            };
-                            resolve_obj(&obj)
-                        }
-                        RE_LOCAL => {
-                            let Some(obj) = context
-                                .vm
-                                .get_register(op.re_a as usize)
-                                .as_object_borrowed()
-                            else {
-                                return 0;
-                            };
-                            resolve_obj(&obj)
-                        }
-                        RE_GLOBAL => {
-                            let Some(val) =
-                                GetNameGlobal::try_read(op.re_a.into(), op.re_b.into(), context)
-                            else {
-                                return 0;
-                            };
-                            owned_globals.push(val);
-                            let Some(obj) =
-                                owned_globals.last().and_then(JsValue::as_object_borrowed)
-                            else {
-                                return 0;
-                            };
-                            resolve_obj(&obj)
-                        }
-                        _ => None,
-                    };
-                    let Some(resolved_re) = resolved_re else {
-                        return 0;
-                    };
-                    resolved_re
+            let (matcher, state_slot) = if op.re_kind == RE_LITERAL {
+                let (Some(Constant::String(source)), Some(Constant::String(flags_src))) = (
+                    constants.get(op.re_a as usize),
+                    constants.get(op.re_b as usize),
+                ) else {
+                    return 0;
                 };
+                let Some(matcher) = FusedMatcher::literal(source, flags_src) else {
+                    return 0;
+                };
+                // Each literal starts at lastIndex zero on every iteration.
+                (matcher, None)
+            } else {
+                let mut resolve_obj = |obj: &JsObject| -> Option<(FusedMatcher, Option<u8>)> {
+                    let (matcher, last_index, initial_i32) =
+                        FusedMatcher::from_object(obj, intrinsics)?;
+                    let slot = if matcher.stateful() {
+                        if let Some(existing) = state_slots
+                            .iter()
+                            .position(|slot| JsObject::equals(&slot.obj, obj))
+                        {
+                            Some(existing as u8)
+                        } else {
+                            let idx = state_slots.len() as u8;
+                            state_slots.push(StateSlot {
+                                obj: obj.clone(),
+                                last_index,
+                                initial_i32,
+                            });
+                            Some(idx)
+                        }
+                    } else {
+                        None
+                    };
+                    Some((matcher, slot))
+                };
+
+                let resolved_re = match op.re_kind {
+                    RE_BINDING => {
+                        let Some(slot) = GetName::try_read_slot(op.re_a, context) else {
+                            return 0;
+                        };
+                        // SAFETY: `slot` points to an initialized binding in a live
+                        // declarative environment; no JS or GC runs here.
+                        let Some(obj) = (unsafe { (*slot).as_object_borrowed() }) else {
+                            return 0;
+                        };
+                        resolve_obj(&obj)
+                    }
+                    RE_LOCAL => {
+                        let Some(obj) = context
+                            .vm
+                            .get_register(op.re_a as usize)
+                            .as_object_borrowed()
+                        else {
+                            return 0;
+                        };
+                        resolve_obj(&obj)
+                    }
+                    RE_GLOBAL => {
+                        let Some(val) =
+                            GetNameGlobal::try_read(op.re_a.into(), op.re_b.into(), context)
+                        else {
+                            return 0;
+                        };
+                        let Some(obj) = val.as_object_borrowed() else {
+                            return 0;
+                        };
+                        resolve_obj(&obj)
+                    }
+                    _ => None,
+                };
+                let Some(resolved_re) = resolved_re else {
+                    return 0;
+                };
+                resolved_re
+            };
+
+            if op.is_replace && matcher.sticky() {
+                return 0;
+            }
 
             // 2. Resolve the input string or dense array slice.
             let input = match op.str_kind {
@@ -1816,7 +1788,6 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
             resolved.push(ResolvedOp {
                 is_replace: op.is_replace,
                 matcher,
-                flags,
                 state_slot,
                 input,
             });
@@ -1828,94 +1799,68 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
             end_i
         };
 
-        let mut cur = i_start;
-        if resolved.len() == 1 {
-            let op = &resolved[0];
-            // SAFETY: `op.matcher` points into a live `Rc<Regex>` rooted for this block.
-            let matcher = unsafe { &*op.matcher };
-            let flags = op.flags;
-            let mut local_last = op
+        // With invariant inputs and no exec reading a carried lastIndex,
+        // every iteration repeats the same matches and observable writes.
+        // Execute one complete iteration in order and charge the full batch.
+        let invariant = !has_indexed
+            && resolved
+                .iter()
+                .all(|op| op.is_replace || op.state_slot.is_none());
+        let mut cur = if invariant { fast_end - 1 } else { i_start };
+        // No JavaScript runs inside the batch. Preserve the last successful
+        // match, including across later misses, and publish it before a
+        // partial batch can fall back to observable coercions or getters.
+        let mut pending = None;
+        if let [op] = resolved.as_slice() {
+            // Keep the single expression's index in a local across matches.
+            let mut last = op
                 .state_slot
-                .map_or(0u64, |idx| state_slots[idx as usize].last_index);
-            let stateful = op.state_slot.is_some();
-
+                .map_or(0, |slot| state_slots[slot as usize].last_index);
             match &op.input {
-                LoopInput::Indexed(slice_ptr) => {
-                    let slice_ptr = *slice_ptr;
-                    if op.is_replace {
-                        while cur < fast_end {
-                            // SAFETY: `0 <= i_start <= cur < fast_end <= min_indexed_len`.
-                            let Some(input) =
-                                (unsafe { (*slice_ptr.add(cur as usize)).as_string_borrowed() })
-                            else {
-                                break;
-                            };
-                            let mut fresh = 0u64;
-                            let li = if stateful {
-                                &mut local_last
-                            } else {
-                                &mut fresh
-                            };
-                            RegExp::run_fused_replace_matcher(matcher, flags, li, &input);
-                            cur += 1;
-                        }
-                    } else {
-                        while cur < fast_end {
-                            // SAFETY: `0 <= i_start <= cur < fast_end <= min_indexed_len`.
-                            let Some(input) =
-                                (unsafe { (*slice_ptr.add(cur as usize)).as_string_borrowed() })
-                            else {
-                                break;
-                            };
-                            let mut fresh = 0u64;
-                            let li = if stateful {
-                                &mut local_last
-                            } else {
-                                &mut fresh
-                            };
-                            RegExp::run_fused_exec_matcher(matcher, flags, li, &input);
-                            cur += 1;
-                        }
-                    }
-                }
                 LoopInput::Const(input) => {
-                    if op.is_replace {
-                        while cur < fast_end {
-                            let mut fresh = 0u64;
-                            let li = if stateful {
-                                &mut local_last
-                            } else {
-                                &mut fresh
-                            };
-                            RegExp::run_fused_replace_matcher(matcher, flags, li, input);
-                            cur += 1;
-                        }
+                    let summary = if invariant {
+                        op.matcher.run(op.is_replace, input, &mut last)
                     } else {
+                        op.matcher.repeat_exec(input, &mut last, run_iters as u32)
+                    };
+                    if let Some(summary) = summary {
+                        op.matcher.publish(summary, input, intrinsics);
+                    }
+                    cur = fast_end;
+                }
+                LoopInput::Indexed(ptr) => {
+                    let mut run = |replace| {
+                        let mut latest = None;
                         while cur < fast_end {
-                            let mut fresh = 0u64;
-                            let li = if stateful {
-                                &mut local_last
-                            } else {
-                                &mut fresh
+                            let idx = cur as usize;
+                            // SAFETY: 0 <= idx < fast_end <= min_indexed_len.
+                            let Some(input) = (unsafe { (*ptr.add(idx)).as_string_borrowed() })
+                            else {
+                                break;
                             };
-                            RegExp::run_fused_exec_matcher(matcher, flags, li, input);
+                            if op.state_slot.is_none() {
+                                last = 0;
+                            }
+                            if let Some(summary) = op.matcher.run(replace, &input, &mut last) {
+                                latest = Some((idx, summary));
+                            }
                             cur += 1;
                         }
-                    }
+                        latest.map(|(idx, summary)| (op, idx, summary))
+                    };
+                    pending = if op.is_replace { run(true) } else { run(false) };
                 }
             }
-
-            if let Some(idx) = op.state_slot {
-                state_slots[idx as usize].last_index = local_last;
+            if let Some(slot) = op.state_slot {
+                state_slots[slot as usize].last_index = last;
             }
         } else {
-            while cur < fast_end {
+            'batch: while cur < fast_end {
                 let idx = cur as usize;
-                // Validate every indexed input for this iteration before running any op
-                // so a non-string element leaves iteration `cur` untouched for slow fallback.
+                // Check all indexed inputs before changing any object's state.
                 if has_indexed
                     && resolved.iter().any(|op| match &op.input {
-                        // SAFETY: `0 <= idx < fast_end <= min_indexed_len`.
+                        // SAFETY: 0 <= idx < fast_end <= min_indexed_len.
                         LoopInput::Indexed(ptr) => unsafe { !(*ptr.add(idx)).is_string() },
                         LoopInput::Const(_) => false,
                     })
@@ -1924,40 +1869,44 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                 }
 
                 for op in &resolved {
-                    // SAFETY: `op.matcher` points into a live `Rc<Regex>` rooted for this block.
-                    let matcher = unsafe { &*op.matcher };
                     let mut fresh = 0u64;
                     let li = match op.state_slot {
                         Some(slot_idx) => &mut state_slots[slot_idx as usize].last_index,
                         None => &mut fresh,
                     };
-                    match &op.input {
+                    let matched = match &op.input {
                         LoopInput::Indexed(ptr) => {
-                            // SAFETY: validated `is_string()` above and `idx < min_indexed_len`.
-                            let input = unsafe {
-                                (*ptr.add(idx))
-                                    .as_string_borrowed()
-                                    .expect("verified string")
+                            // SAFETY: 0 <= idx < fast_end <= min_indexed_len.
+                            let Some(input) = (unsafe { (*ptr.add(idx)).as_string_borrowed() })
+                            else {
+                                break 'batch;
                             };
-                            if op.is_replace {
-                                RegExp::run_fused_replace_matcher(matcher, op.flags, li, &input);
-                            } else {
-                                RegExp::run_fused_exec_matcher(matcher, op.flags, li, &input);
-                            }
+                            op.matcher.run(op.is_replace, &input, li)
                         }
-                        LoopInput::Const(input) => {
-                            if op.is_replace {
-                                RegExp::run_fused_replace_matcher(matcher, op.flags, li, input);
-                            } else {
-                                RegExp::run_fused_exec_matcher(matcher, op.flags, li, input);
-                            }
-                        }
+                        LoopInput::Const(input) => op.matcher.run(op.is_replace, input, li),
+                    };
+                    if let Some(summary) = matched {
+                        pending = Some((op, idx, summary));
                     }
                 }
                 cur += 1;
             }
         }
-
+        if let Some((op, idx, summary)) = pending {
+            match &op.input {
+                LoopInput::Indexed(ptr) => {
+                    // SAFETY: This input matched inside the checked span.
+                    // No JS, GC, or array mutation can occur before publication.
+                    let input = unsafe {
+                        (*ptr.add(idx))
+                            .as_string_borrowed()
+                            .expect("matched string")
+                    };
+                    op.matcher.publish(summary, &input, intrinsics);
+                }
+                LoopInput::Const(input) => op.matcher.publish(summary, input, intrinsics),
+            }
+        }
         cur
     };
 
@@ -1968,7 +1917,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
             .set_register(site.i_reg as usize, JsValue::new(cur));
         context.preemption_countdown = context.preemption_countdown.saturating_sub(executed);
         for slot in &state_slots {
-            if i32::try_from(slot.last_index).ok() != slot.initial_i32
+            if slot.initial_i32.and_then(|old| u64::try_from(old).ok()) != Some(slot.last_index)
                 && let Ok(mut obj) = slot.obj.try_borrow_mut()
             {
                 obj.properties_mut().storage[0] = JsValue::new(slot.last_index);

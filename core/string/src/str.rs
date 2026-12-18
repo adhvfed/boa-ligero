@@ -281,7 +281,7 @@ impl<'a> JsStr<'a> {
     ///
     /// # Panics
     ///
-    /// If `position` is smaller than size of string.
+    /// Panics if `position` is at or past the end of the string.
     #[inline]
     #[must_use]
     pub fn code_point_at(&self, position: usize) -> CodePoint {
