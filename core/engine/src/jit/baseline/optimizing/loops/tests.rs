@@ -953,6 +953,97 @@ fn int32_truncation_preserves_live_results_and_number_rounding() {
 }
 
 #[test]
+fn typed_array_length_tracks_the_view_and_rechecks_the_getter() {
+    let stats = differential_with(
+        r#"
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < a.length; ++i) total += a[i];
+            return total;
+        }
+        const buffer = new ArrayBuffer(520, {maxByteLength: 2048});
+        const view = new Int32Array(buffer, 8).fill(3);
+        const results = [sum(view)];
+        buffer.resize(1032);
+        view.fill(2);
+        results.push(sum(view));
+        // Keep misses short so each restored getter re-enters the kernel before backoff.
+        const proto = Object.getPrototypeOf(Int32Array.prototype);
+        const original = Object.getOwnPropertyDescriptor(proto, "length");
+        let reads = 0;
+        Object.defineProperty(proto, "length", {get() { reads++; return 3; }});
+        results.push(sum(view), reads);
+        Object.defineProperty(proto, "length", original);
+        results.push(sum(view));
+        Object.defineProperty(view, "length", {value: 4, configurable: true});
+        results.push(sum(view));
+        delete view.length;
+        results.push(sum(view));
+        Object.setPrototypeOf(view, new Proxy(Int32Array.prototype, {
+            get(target, key, receiver) { reads++; return 2; }
+        }));
+        results.push(sum(view), reads);
+        Object.setPrototypeOf(view, Int32Array.prototype);
+        results.push(sum(view));
+        Object.defineProperty(proto, "length", {get() { reads++; return 17; }});
+        results.push(sum(view), reads);
+        Object.defineProperty(proto, "length", original);
+        results.push(sum(view));
+        buffer.transferToImmutable();
+        results.push(sum(view));
+        results.join();
+        "#,
+        "384,512,6,4,512,8,512,4,7,512,34,25,512,0",
+        |context| {
+            if context.jit_enabled() {
+                context.set_jit_thresholds(JitThresholds {
+                    function_entries: u32::MAX,
+                    loop_backedges: 1,
+                });
+            }
+        },
+    );
+    assert!(stats.loop_iterations >= 1100, "{stats:?}");
+}
+
+#[test]
+fn typed_array_length_in_inlined_loops_preserves_own_accessor_effects() {
+    let stats = differential(
+        r#"
+        function read(a, i) { return a[i]; }
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < a.length; ++i) total += read(a, i);
+            return total;
+        }
+        const view = new Int32Array(256).fill(4);
+        const first = sum(view);
+        let reads = 0;
+        Object.defineProperty(view, "length", {get() { return 12 - reads++; }});
+        [first, sum(view), reads].join();
+        "#,
+        "1024,24,7",
+    );
+    assert!(stats.loop_iterations >= 240, "{stats:?}");
+}
+
+#[test]
+fn typed_array_length_respects_the_getter_call_limit() {
+    let mut context = Context::default();
+    let view = context
+        .eval(Source::from_bytes("new Int32Array(16)"))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        super::read_int32_length(&view, Some(&context)),
+        Some(16.into())
+    );
+    context.runtime_limits_mut().set_recursion_limit(0);
+    assert!(super::read_int32_length(&view, Some(&context)).is_none());
+}
+
+#[test]
 fn int32_views_recheck_offsets_lengths_and_detachment_at_entry() {
     let stats = differential_with(
         r#"

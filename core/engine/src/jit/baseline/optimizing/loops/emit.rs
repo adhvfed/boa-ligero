@@ -6365,7 +6365,7 @@ impl<'a> Emitter<'a, '_> {
                     let call = self.builder.ins().call_indirect(
                         sig_array_len,
                         helper,
-                        &[obj_owner, len_ptr],
+                        &[opt_activation, obj_owner, len_ptr],
                     );
                     let ok = self.builder.inst_results(call)[0];
                     let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
@@ -15724,7 +15724,7 @@ fn compile_fast(
             ],
             Some(types::I8),
         ),
-        array_len: make_sig(&[types::I64, types::I64], Some(types::I8)),
+        array_len: make_sig(&[types::I64, types::I64, types::I64], Some(types::I8)),
         binding: make_sig(
             &[
                 types::I64,

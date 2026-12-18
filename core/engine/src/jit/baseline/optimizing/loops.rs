@@ -34,7 +34,7 @@ use crate::{
         array_buffer::BufferObject,
         function::{OrdinaryFunction, ThisMode},
         string::String as JsStringBuiltin,
-        typed_array::{TypedArray, TypedArrayKind},
+        typed_array::{BuiltinTypedArray, TypedArray, TypedArrayKind},
     },
     environments::{DeclarativeEnvironment, Environment},
     jit::{compile_clock::CompileClock, with_native_backend},
@@ -1341,7 +1341,49 @@ impl OptimizedLoopEnv<'_> {
     }
 }
 
+/// A typed array has no own length slot. Check the actual inherited getter on
+/// each entry, since even replacing it in place can leave the shape unchanged.
+/// No JavaScript runs while the kernel holds the unshared view.
+fn read_int32_length(object: &JsObject, context: Option<&Context>) -> Option<JsValue> {
+    // Layout inference only inspects the value. Every execution checks the call limit.
+    if context.is_some_and(Context::exceeds_runtime_limits) {
+        return None;
+    }
+    let view = View::int32_array(object)?;
+    let key = PropertyKey::from(StaticJsStrings::LENGTH);
+    let receiver = object.try_borrow().ok()?;
+    if receiver.shape().lookup(&key).is_some() {
+        return None;
+    }
+    let mut next = receiver.prototype();
+    while let Some(holder) = next {
+        if !holder.uses_ordinary_named_reads() {
+            return None;
+        }
+        let holder = holder.try_borrow().ok()?;
+        if let Some(slot) = holder.shape().lookup(&key) {
+            if !slot.attributes.has_get() {
+                return None;
+            }
+            let getter = holder
+                .properties()
+                .storage
+                .get(slot.index as usize)?
+                .as_object_borrowed()?;
+            getter.try_borrow().ok()?;
+            let native = getter.downcast_ref::<NativeFunctionObject>()?;
+            return native
+                .f
+                .is_pointer(BuiltinTypedArray::length)
+                .then(|| JsValue::new(view.len as i32));
+        }
+        next = holder.prototype();
+    }
+    None
+}
+
 fn read_named_in_code(
+    context: Option<&Context>,
     code: &CodeBlock,
     object: &JsObject,
     ic: u32,
@@ -1351,7 +1393,11 @@ fn read_named_in_code(
         return Some(object.try_borrow().ok()?.properties().storage[0].clone());
     }
     if !object.uses_ordinary_named_reads() {
-        return None;
+        return if length {
+            read_int32_length(object, context)
+        } else {
+            None
+        };
     }
     let cache = &code.ic[ic as usize];
     let own = {
@@ -1648,7 +1694,9 @@ impl Source {
             } => {
                 let object = &inputs[usize::from(object)];
                 if length {
-                    try_read_by_name_or_chain::<true>(object, context, ic.into())
+                    try_read_by_name_or_chain::<true>(object, context, ic.into()).or_else(|| {
+                        read_int32_length(&*object.as_object_borrowed()?, Some(context))
+                    })
                 } else {
                     try_read_by_name_or_chain::<false>(object, context, ic.into())
                 }
@@ -1720,7 +1768,7 @@ impl Source {
             } => {
                 let object = inputs[usize::from(object)].as_object_borrowed()?;
                 let (block, _) = resolve_code(code);
-                read_named_in_code(block, &object, ic, length)
+                read_named_in_code(None, block, &object, ic, length)
             }
             Self::StringProto { code, ic } => {
                 let (block, _) = resolve_code(code);
@@ -1733,6 +1781,7 @@ impl Source {
     #[inline]
     fn read_optimized_native(
         self,
+        context: &Context,
         env: &OptimizedLoopEnv<'_>,
         inputs: &[NativeValue],
     ) -> Option<NativeValue> {
@@ -1774,6 +1823,7 @@ impl Source {
                 let object = (unsafe { inputs[usize::from(object)].owner.as_ref() })?
                     .as_object_borrowed()?;
                 env.root_value(read_named_in_code(
+                    Some(context),
                     env.function.code(),
                     &object,
                     ic,
@@ -4006,18 +4056,28 @@ extern "C" fn append_fast_dense(
     aliased_mask
 }
 
-extern "C" fn read_fast_array_length(owner: *const JsValue, out_bits: *mut u64) -> u8 {
+extern "C" fn read_fast_array_length(
+    activation: *const super::Activation,
+    owner: *const JsValue,
+    out_bits: *mut u64,
+) -> u8 {
     // SAFETY: caller passes a live `JsValue` pointer and writable `u64` slot.
     let Some(object) = (unsafe { owner.as_ref() }).and_then(JsValue::as_object_borrowed) else {
         return 0;
     };
-    if !object.is_array() {
-        return 0;
-    }
-    let Ok(borrowed) = object.try_borrow() else {
-        return 0;
+    let bits = if object.is_array() {
+        let Ok(borrowed) = object.try_borrow() else {
+            return 0;
+        };
+        borrowed.properties().storage[0].jit_bits()
+    } else {
+        // SAFETY: the activation and its context are live for the prologue.
+        let context = unsafe { &*(*activation).context };
+        let Some(length) = read_int32_length(&object, Some(context)) else {
+            return 0;
+        };
+        length.jit_bits()
     };
-    let bits = borrowed.properties().storage[0].jit_bits();
     unsafe { out_bits.write(bits) };
     1
 }
@@ -5029,7 +5089,7 @@ impl Kernel {
                 let prefix = unsafe {
                     std::slice::from_raw_parts(inputs.as_ptr().cast::<NativeValue>(), index)
                 };
-                let value = input.source.read_optimized_native(env, prefix)?;
+                let value = input.source.read_optimized_native(context, env, prefix)?;
                 slot.write(input.kind.encode_native(value)?);
                 inputs[index].write(value);
             }
