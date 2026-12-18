@@ -760,6 +760,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
 impl JsObject {
     /// Converts the `JsObject` into a raw pointer to its inner `GcBox<ErasedVTableObject>`.
     #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline]
     pub(crate) fn into_raw(self) -> NonNull<GcBox<ErasedVTableObject>> {
         Gc::into_raw(self.inner)
     }
@@ -770,6 +771,7 @@ impl JsObject {
     /// The caller must ensure that the pointer is valid and points to a `GcBox<ErasedVTableObject>`.
     /// The pointer must not be null.
     #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline]
     pub(crate) unsafe fn from_raw(raw: NonNull<GcBox<ErasedVTableObject>>) -> Self {
         // SAFETY: The caller guaranteed the value to be a valid pointer to a `GcBox<ErasedVTableObject>`.
         let inner = unsafe { Gc::from_raw(raw) };

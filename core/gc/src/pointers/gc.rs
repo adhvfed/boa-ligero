@@ -539,6 +539,7 @@ impl<T: Trace + ?Sized> Gc<T> {
     ///
     /// To avoid a memory leak, the pointer must be converted back to a `Gc` using [`Gc::from_raw`].
     #[must_use]
+    #[inline]
     pub fn into_raw(this: Self) -> NonNull<GcBox<T>> {
         let ptr = this.inner_ptr();
         std::mem::forget(this);
@@ -568,6 +569,7 @@ impl<T: Trace + ?Sized> Gc<T> {
     /// This function is unsafe because improper use may lead to memory corruption, double-free,
     /// or misbehaviour of the garbage collector.
     #[must_use]
+    #[inline]
     pub const unsafe fn from_raw(inner_ptr: NonNull<GcBox<T>>) -> Self {
         Self {
             inner_ptr,
