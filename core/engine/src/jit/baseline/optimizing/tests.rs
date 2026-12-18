@@ -1482,6 +1482,35 @@ fn boxed_arithmetic_checks_each_operand_before_conversion() {
 }
 
 #[test]
+fn integer_products_with_constants_preserve_signed_zero_and_overflow() {
+    let stats = differential(
+        r#"
+        function right(x) { return x * 3; }
+        function left(x) { return 3 * x; }
+        function negative(x) { return x * (-3); }
+        function zero(x) { return 0 * x; }
+        function square(x) { return x * x; }
+        function check(x) {
+            try {
+                if (!Object.is(right(x), x * 3) || !Object.is(left(x), 3 * x) ||
+                    !Object.is(negative(x), x * (-3)) || !Object.is(zero(x), 0 * x) ||
+                    !Object.is(square(x), x * x)) throw Error("product");
+            } finally {}
+        }
+        for (let i = 0; i < 64; ++i) check(i);
+        for (const x of [~2147483647, -9, -1, 0, 1, 9, 2147483647]) check(x | 0);
+        check(-0);
+        check(-1.5);
+        check(Infinity);
+        check(NaN);
+        "ok"
+        "#,
+        "ok",
+    );
+    assert!(stats.compiled >= 5 && stats.entries >= 250, "{stats:?}");
+}
+
+#[test]
 fn int32_arithmetic_keeps_negative_zero_and_overflow() {
     // Every operand goes through `| 0`, so the values are int32 and not the
     // doubles that a negative literal can produce.

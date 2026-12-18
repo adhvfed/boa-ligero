@@ -26,7 +26,7 @@ use crate::{
 use super::{
     super::{
         super::{
-            primitive::checked_integer_arithmetic,
+            primitive::{checked_integer_arithmetic, product_is_negative_zero},
             property::{
                 ReadReceiver, WriteReceiver, fixed_named_slot, inherited_slot,
                 readable_dense_storage,
@@ -3564,10 +3564,7 @@ impl<'a> Emitter<'a, '_> {
                     }
                     (false, false) => {
                         let value = self.builder.ins().imul(lhs.1, rhs.1);
-                        let zero = self.builder.ins().icmp_imm(IntCC::Equal, value, 0);
-                        let sign = self.builder.ins().bor(lhs.1, rhs.1);
-                        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
-                        let neg_zero = self.builder.ins().band(zero, negative);
+                        let neg_zero = product_is_negative_zero(self.builder, lhs.1, rhs.1, value);
                         self.check(neg_zero, index, state, operands, Failure::Overflow);
                         value
                     }

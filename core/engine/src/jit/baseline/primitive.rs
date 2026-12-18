@@ -673,6 +673,38 @@ impl Emitter<'_, '_> {
     }
 }
 
+/// An integer product is negative zero only for zero times a negative
+/// operand. Overflow is handled separately, including a wrapped zero.
+pub(super) fn product_is_negative_zero(
+    builder: &mut FunctionBuilder<'_>,
+    lhs: Value,
+    rhs: Value,
+    product: Value,
+) -> Value {
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    if lhs == rhs {
+        return builder.ins().iconst(types::I8, 0);
+    }
+    for (constant, other) in [(lhs, rhs), (rhs, lhs)] {
+        if let Some(inst) = builder.func.dfg.value_def(constant).inst()
+            && let InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } = builder.func.dfg.insts[inst]
+        {
+            return match imm.bits() as i32 {
+                0 => builder.ins().icmp_imm(IntCC::SignedLessThan, other, 0),
+                ..0 => builder.ins().icmp_imm(IntCC::Equal, other, 0),
+                _ => builder.ins().iconst(types::I8, 0),
+            };
+        }
+    }
+    let zero = builder.ins().icmp_imm(IntCC::Equal, product, 0);
+    let sign = builder.ins().bor(lhs, rhs);
+    let negative = builder.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
+    builder.ins().band(zero, negative)
+}
+
 pub(super) fn checked_integer_arithmetic(
     builder: &mut FunctionBuilder<'_>,
     operation: Binary,
@@ -686,10 +718,7 @@ pub(super) fn checked_integer_arithmetic(
         _ => unreachable!(),
     };
     let needs_float = if matches!(operation, Binary::Mul) {
-        let zero = builder.ins().icmp_imm(IntCC::Equal, result, 0);
-        let sign = builder.ins().bor(lhs, rhs);
-        let negative = builder.ins().icmp_imm(IntCC::SignedLessThan, sign, 0);
-        let negative_zero = builder.ins().band(zero, negative);
+        let negative_zero = product_is_negative_zero(builder, lhs, rhs, result);
         builder.ins().bor(overflow, negative_zero)
     } else {
         overflow
