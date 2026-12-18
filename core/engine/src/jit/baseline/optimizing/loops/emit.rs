@@ -5235,6 +5235,7 @@ impl<'a> Emitter<'a, '_> {
             }
         }
         let mut saved_caches: FxHashMap<usize, BlockCache> = FxHashMap::default();
+        let mut truncation_end = operations.start;
         for ci in operations {
             if self.ir_budget_exceeded || self.builder.func.dfg.num_insts() > MAX_IR + 512 {
                 self.ir_budget_exceeded = true;
@@ -5280,7 +5281,10 @@ impl<'a> Emitter<'a, '_> {
                     self.clear_block_cache();
                     self.pending_dirty = None;
                 }
-                self.analyze_callee_block_truncation(call, callee_blocks, ci, ops_end);
+            }
+            if ci >= truncation_end {
+                truncation_end =
+                    self.analyze_callee_region_truncation(call, callee_blocks, ci, ops_end);
             }
             {
                 let callee = self.callee_mut().expect("active callee");
@@ -14769,27 +14773,21 @@ impl<'a> Emitter<'a, '_> {
         truncate
     }
 
-    fn analyze_outer_block_truncation(&mut self, start: usize, ops_end: usize) {
+    // Return the end of this straight-line region even when no operations can
+    // wrap. A single block may contain several regions separated by calls.
+    fn analyze_outer_region_truncation(&mut self, start: usize, ops_end: usize) -> usize {
         self.truncate_ops.clear();
         self.truncate_start = start;
         let site = self.site;
-        if self.layout.is_outer_deopt(start)
-            || matches!(
-                site.operations[start].step,
-                Step::Push(_) | Step::Pop(_) | Step::Call(_)
-            )
-        {
-            return;
+        let is_truncatable = |index| {
+            !self.layout.is_outer_deopt(index) && TruncOp::supports(site.operations[index].step)
+        };
+        if !is_truncatable(start) {
+            return start + 1;
         }
         let mut end = start + 1;
         while end < ops_end {
-            if self.blocks[end].is_some()
-                || self.layout.is_outer_deopt(end)
-                || matches!(
-                    site.operations[end].step,
-                    Step::Push(_) | Step::Pop(_) | Step::Call(_)
-                )
-            {
+            if self.blocks[end].is_some() || !is_truncatable(end) {
                 break;
             }
             let prev = &site.operations[end - 1];
@@ -14799,17 +14797,14 @@ impl<'a> Emitter<'a, '_> {
             end += 1;
         }
         if end - start < 2 {
-            return;
+            return end;
         }
         let mut ops = Vec::with_capacity(end - start);
         for index in start..end {
             let op = &site.operations[index];
             let Some(state) = self.layout.states[index] else {
-                return;
+                return end;
             };
-            if matches!(op.step, Step::Push(_) | Step::Pop(_) | Step::Call(_)) {
-                return;
-            }
             let mut after = state;
             let written = self.layout.advance(op, &mut after);
             ops.push(TruncOp {
@@ -14830,27 +14825,27 @@ impl<'a> Emitter<'a, '_> {
             live_after |= target_live(branch);
         }
         self.truncate_ops = self.compute_truncation_mask(&ops, live_after);
+        end
     }
 
-    fn analyze_callee_block_truncation(
+    fn analyze_callee_region_truncation(
         &mut self,
         call: &InlinedCall,
         callee_blocks: &[Option<Block>],
         start: usize,
         ops_end: usize,
-    ) {
+    ) -> usize {
         self.truncate_ops.clear();
         self.truncate_start = start;
         let is_truncatable = |ci: usize| {
             !call.cold_deopts[ci]
                 && matches!(
                     call.plan.operations[ci].step,
-                    CalleeStep::Loop(step)
-                        if !matches!(step, Step::Push(_) | Step::Pop(_) | Step::Call(_))
+                    CalleeStep::Loop(step) if TruncOp::supports(step)
                 )
         };
         if !is_truncatable(start) {
-            return;
+            return start + 1;
         }
         let mut end = start + 1;
         while end < ops_end {
@@ -14864,19 +14859,19 @@ impl<'a> Emitter<'a, '_> {
             end += 1;
         }
         if end - start < 2 {
-            return;
+            return end;
         }
         let mut ops = Vec::with_capacity(end - start);
         for ci in start..end {
             let cop = &call.plan.operations[ci];
             let CalleeStep::Loop(step) = cop.step else {
-                return;
+                return end;
             };
             let Some(state) = call.states[ci] else {
-                return;
+                return end;
             };
             let Some(mut acc) = call.acc_states[ci] else {
-                return;
+                return end;
             };
             let mut after = state;
             let written = self.layout.advance_callee(call, cop, &mut after, &mut acc);
@@ -14897,6 +14892,7 @@ impl<'a> Emitter<'a, '_> {
             live_after |= call.plan.operations[branch].live;
         }
         self.truncate_ops = self.compute_truncation_mask(&ops, live_after);
+        end
     }
 
     fn swap_int_cc(cc: IntCC) -> Option<IntCC> {
@@ -15319,6 +15315,7 @@ impl<'a> Emitter<'a, '_> {
             (vec![false; ops_end], FxHashMap::default())
         };
         let mut saved_caches: FxHashMap<usize, BlockCache> = FxHashMap::default();
+        let mut truncation_end = operations.start;
         for node in operations {
             if self.builder.func.dfg.num_insts() > MAX_IR + 512 {
                 self.ir_budget_exceeded = true;
@@ -15412,9 +15409,9 @@ impl<'a> Emitter<'a, '_> {
                         self.checked_addr.insert((peeled.array, key_val), elem_addr);
                     }
                 }
-                if self.layout.phase_count == 1 {
-                    self.analyze_outer_block_truncation(node, ops_end);
-                }
+            }
+            if self.layout.phase_count == 1 && node >= truncation_end {
+                truncation_end = self.analyze_outer_region_truncation(node, ops_end);
             }
             if self.layout.is_outer_deopt(node) {
                 self.pending_dirty = None;
@@ -15598,6 +15595,14 @@ struct TruncOp {
     written: Option<(u8, Kind)>,
     live: u64,
     proven: bool,
+}
+
+impl TruncOp {
+    // The analysis tracks registers only. Keep operand stack values exact
+    // across calls and start a fresh region after the result is popped.
+    fn supports(step: Step) -> bool {
+        !matches!(step, Step::Push(_) | Step::Pop(_) | Step::Call(_))
+    }
 }
 
 fn create_loop_blocks(

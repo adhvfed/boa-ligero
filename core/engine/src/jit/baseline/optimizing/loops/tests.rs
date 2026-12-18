@@ -462,6 +462,73 @@ fn double_indices_and_remainders_match_the_interpreter() {
 }
 
 #[test]
+fn int32_truncation_after_inlined_calls() {
+    let stats = differential(
+        r#"
+        "use strict";
+        function helper(x) { return x * 3 + 7; }
+        function calc() {
+            let sum = 2147480000;
+            for (let i = 0; i < 256; ++i) sum = (sum + helper(i ^ 7)) | 0;
+            return sum;
+        }
+        String(calc());
+        "#,
+        "-2147387584",
+    );
+    assert!(stats.loop_iterations >= 250, "{stats:?}");
+    assert_eq!(stats.loop_exits, 0, "{stats:?}");
+}
+
+#[test]
+fn int32_truncation_inside_inlined_calls() {
+    let stats = differential(
+        r#"
+        "use strict";
+        function wrap(x) { return (2147483600 + x) | 0; }
+        function calc() {
+            let last = 0;
+            for (let i = 0; i < 256; ++i) last = wrap(i);
+            return last;
+        }
+        String(calc());
+        "#,
+        "-2147483441",
+    );
+    assert!(stats.loop_iterations >= 250, "{stats:?}");
+    assert_eq!(stats.loop_exits, 0, "{stats:?}");
+}
+
+#[test]
+fn int32_truncation_preserves_live_results_and_number_rounding() {
+    let stats = differential(
+        r#"
+        "use strict";
+        function identity(x) { return x; }
+        function live() {
+            let exact = 0, wrapped = 0;
+            for (let i = 0; i < 64; ++i) {
+                exact = identity(i) + 2147483600;
+                wrapped = exact | 0;
+            }
+            return [exact, wrapped].join();
+        }
+        function product(x) { return (x * 2147483647) | 0; }
+        function rounded() {
+            let last = 0;
+            for (let i = 0; i < 64; ++i) last = product((i >> 5) * 4194307);
+            return last;
+        }
+        [live(), rounded()].join();
+        "#,
+        // JavaScript rounds 9007205692997629 down by one
+        // before ToInt32. A wrapping multiply would yield 2143289341.
+        "2147483663,-2147483633,2143289340",
+    );
+    assert!(stats.loop_entries >= 2, "{stats:?}");
+}
+
+#[test]
 fn int32_kernels_keep_negative_zero_and_overflow() {
     // The operands are int32 values from `| 0`, in a plain array and in an
     // `Int32Array`. A negative literal can be a double instead.
