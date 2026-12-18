@@ -152,20 +152,25 @@ impl Pair {
     }
 
     pub(super) fn load(builder: &mut FunctionBuilder<'_>, address: Value, index: usize) -> Self {
+        Self::load_record(builder, address, index, MemFlags::trusted(), None)
+    }
+
+    pub(super) fn load_record(
+        builder: &mut FunctionBuilder<'_>,
+        address: Value,
+        index: usize,
+        flags: MemFlags,
+        fast_bits: Option<Value>,
+    ) -> Self {
         let offset = (index * size_of::<NativeValue>()) as i32;
+        let mut load = |field: usize| {
+            builder
+                .ins()
+                .load(WORD, flags, address, offset + field as i32)
+        };
         Self {
-            bits: builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                address,
-                offset + offset_of!(NativeValue, bits) as i32,
-            ),
-            owner: builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                address,
-                offset + offset_of!(NativeValue, owner) as i32,
-            ),
+            bits: fast_bits.unwrap_or_else(|| load(offset_of!(NativeValue, bits))),
+            owner: load(offset_of!(NativeValue, owner)),
         }
     }
 }

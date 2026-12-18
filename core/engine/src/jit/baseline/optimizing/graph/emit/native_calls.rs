@@ -127,7 +127,7 @@ impl Emitter<'_, '_> {
     pub(super) fn emit_tail_call_depth_check(&mut self, depth: Value, miss: Block) {
         let tail_limit = self.builder.ins().load(
             WORD,
-            MemFlags::trusted(),
+            IMMUTABLE_WORD,
             self.activation,
             offset_of!(Activation, tail_call_depth_limit) as i32,
         );

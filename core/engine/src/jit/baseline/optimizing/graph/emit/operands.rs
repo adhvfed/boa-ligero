@@ -104,7 +104,7 @@ impl Emitter<'_, '_> {
         // The floor is fixed when the native activation is created.
         let limit = self.builder.ins().load(
             WORD,
-            MemFlags::trusted().with_readonly(),
+            IMMUTABLE_WORD,
             self.activation,
             offset_of!(Activation, stack_floor) as i32,
         );
@@ -122,6 +122,9 @@ impl Emitter<'_, '_> {
         address
     }
 
+    /// The caller owns the immutable input record until this entry returns.
+    /// Tail calls rewrite a separate local copy. Only the words in the record
+    /// are immutable, not the objects or slots they reference.
     pub(super) fn inputs(&mut self, input: Value, fast: &[Value; 3], argc: usize) -> Vec<Pair> {
         (0..argc + 2)
             .map(|index| {
@@ -131,18 +134,7 @@ impl Emitter<'_, '_> {
                     3 => Some(fast[2]),
                     _ => None,
                 };
-                if let Some(bits) = fast_bits {
-                    let offset = (index * size_of::<NativeValue>()) as i32;
-                    let owner = self.builder.ins().load(
-                        WORD,
-                        MemFlags::trusted(),
-                        input,
-                        offset + offset_of!(NativeValue, owner) as i32,
-                    );
-                    Pair { bits, owner }
-                } else {
-                    Pair::load(self.builder, input, index)
-                }
+                Pair::load_record(self.builder, input, index, IMMUTABLE_WORD, fast_bits)
             })
             .collect()
     }

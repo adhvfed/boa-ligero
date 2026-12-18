@@ -133,6 +133,10 @@ const MAX_IR: usize = 131_072;
 const MAX_RECEIVER_CLASSES: usize = 32;
 const WORD: Type = types::I64;
 
+/// Loads from initialized words that remain accessible and unchanged for the
+/// entire native invocation. Cranelift may sink or eliminate unused loads.
+const IMMUTABLE_WORD: MemFlags = MemFlags::trusted().with_readonly().with_can_move();
+
 /// Per-artifact cache of verified constant-global, inherited-prototype, and
 /// `instanceof` validity bitmasks keyed by `Tier::const_gen`.
 #[repr(C)]
@@ -433,13 +437,13 @@ pub(in super::super) fn compile(
     };
     let context_ptr = builder.ins().load(
         WORD,
-        MemFlags::trusted(),
+        IMMUTABLE_WORD,
         activation,
         offset_of!(Activation, context) as i32,
     );
     let objects_ptr = builder.ins().load(
         WORD,
-        MemFlags::trusted(),
+        IMMUTABLE_WORD,
         activation,
         offset_of!(Activation, objects) as i32,
     );

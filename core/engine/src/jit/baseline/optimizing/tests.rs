@@ -2075,6 +2075,31 @@ fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
 }
 
 #[test]
+fn native_input_records_survive_tail_rotation_and_reentry() {
+    let stats = differential_with_setup(
+        r#"
+        "use strict";
+        function rotate(n, a, b, c, obj) {
+            if (n > 0) return rotate(n - 1, b, c, a, obj);
+            return obj.value + c;
+        }
+        const obj = { value: "warm:" };
+        let result;
+        for (let i = 0; i < 80; ++i) result = rotate(8, "x", "y", "z", obj);
+        let reads = 0;
+        Object.defineProperty(obj, "value", {
+            get() { ++reads; collect(); return "cold:"; }
+        });
+        const next = rotate(7, "first", "second", "third", obj);
+        [result, next, reads].join("|");
+        "#,
+        "warm:y|cold:first|1",
+        install_collector,
+    );
+    assert!(stats.entries > 32 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn successive_native_calls_keep_distinct_inputs_on_a_recursive_exit() {
     let stats = differential(
         r#"
