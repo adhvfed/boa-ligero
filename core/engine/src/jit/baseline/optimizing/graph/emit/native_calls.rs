@@ -25,27 +25,27 @@ impl Emitter<'_, '_> {
             .chain(std::iter::once(saved))
             .enumerate()
         {
+            if index == self.active_frames.len() {
+                self.active_frames
+                    .push(operands::ActiveFrameSlots::default());
+            }
+            let slots = &mut self.active_frames[index];
             let frame_inputs = match &snapshot.inputs {
                 SnapshotInputs::Stack(address) => *address,
                 SnapshotInputs::Ssa(values) => {
-                    let pairs: Vec<Pair> = values
-                        .iter()
-                        .map(|value| match value {
-                            SnapshotValue::Concrete(pair) => *pair,
-                            SnapshotValue::Virtual(_)
-                            | SnapshotValue::VirtualArguments(..)
-                            | SnapshotValue::VirtualClosure(_) => {
-                                unreachable!(
-                                    "escape analysis forbids virtual inputs across materializing calls"
-                                )
-                            }
-                        })
-                        .collect();
-                    self.spill_values(&pairs)
+                    let address = slots.inputs.values(self.builder, values.len());
+                    for (slot, value) in values.iter().enumerate() {
+                        let SnapshotValue::Concrete(pair) = value else {
+                            unreachable!(
+                                "escape analysis forbids virtual inputs across materializing calls"
+                            );
+                        };
+                        pair.store(self.builder, address, slot);
+                    }
+                    address
                 }
             };
-            let slot = self.stack(size_of::<ActiveFrame>());
-            let record = self.builder.ins().stack_addr(WORD, slot, 0);
+            let record = slots.record.address(self.builder, size_of::<ActiveFrame>());
             let function = self.word(snapshot.function as usize);
             let pc = self.word(snapshot.pc as usize);
             let frame_depth = if index == callers.len() {
@@ -193,18 +193,7 @@ impl Emitter<'_, '_> {
         caller_exit: Option<&CallerExit>,
         miss: Block,
     ) {
-        let input_ptr = self.spill_values(inputs);
-        let limit = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.activation,
-            offset_of!(Activation, stack_floor) as i32,
-        );
-        let overflow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
-        self.check(overflow, miss);
+        let input_ptr = self.spill_call_inputs(inputs, miss);
         let prev_active =
             push_active_frame.then(|| self.push_active_frames(callers, saved, caller_depth, false));
         let root_bases =

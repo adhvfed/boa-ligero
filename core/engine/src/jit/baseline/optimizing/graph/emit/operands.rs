@@ -25,6 +25,12 @@ impl ScratchSlot {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ActiveFrameSlots {
+    pub(super) record: ScratchSlot,
+    pub(super) inputs: ScratchSlot,
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn word(&mut self, value: usize) -> Value {
         self.builder.ins().iconst(WORD, value as i64)
@@ -79,13 +85,37 @@ impl Emitter<'_, '_> {
         )
     }
 
-    pub(super) fn values(&mut self, count: usize) -> Value {
-        let slot = self.stack(count * size_of::<NativeValue>());
-        self.builder.ins().stack_addr(WORD, slot, 0)
+    /// Staged fields are consumed synchronously by the allocation helper.
+    pub(super) fn spill_fields<T: Copy>(
+        &mut self,
+        fields: &[T],
+        load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
+    ) -> Value {
+        let address = self.call_inputs.values(self.builder, fields.len());
+        for (index, &field) in fields.iter().enumerate() {
+            load(field, self.builder).store(self.builder, address, index);
+        }
+        address
     }
 
-    pub(super) fn spill_values(&mut self, values: &[Pair]) -> Value {
-        let address = self.values(values.len());
+    /// Check stack headroom before any observable effects of the call.
+    /// The location of a reused input slot within the frame is arbitrary.
+    pub(super) fn call_input_area(&mut self, count: usize, miss: Block) -> Value {
+        // The floor is fixed when the native activation is created.
+        let limit = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted().with_readonly(),
+            self.activation,
+            offset_of!(Activation, stack_floor) as i32,
+        );
+        let sp = self.builder.ins().get_stack_pointer(WORD);
+        let overflow = self.builder.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
+        self.check(overflow, miss);
+        self.call_inputs.values(self.builder, count)
+    }
+
+    pub(super) fn spill_call_inputs(&mut self, values: &[Pair], miss: Block) -> Value {
+        let address = self.call_input_area(values.len(), miss);
         for (index, value) in values.iter().copied().enumerate() {
             value.store(self.builder, address, index);
         }

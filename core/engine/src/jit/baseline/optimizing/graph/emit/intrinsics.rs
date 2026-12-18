@@ -478,18 +478,7 @@ impl Emitter<'_, '_> {
                         .ins()
                         .load(WORD, MemFlags::trusted(), entry_slot, 0);
                 self.require_nonzero(callee_entry, miss);
-                let input_ptr = self.spill_values(inputs);
-                let limit = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    self.activation,
-                    offset_of!(Activation, stack_floor) as i32,
-                );
-                let overflow = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
-                self.check(overflow, miss);
+                let input_ptr = self.spill_call_inputs(inputs, miss);
                 let (prev, prev_env) = self.push_active_frames(callers, saved, caller_depth, false);
                 let object_base = self.root_count::<true>();
                 let owned_base = self.root_count::<false>();

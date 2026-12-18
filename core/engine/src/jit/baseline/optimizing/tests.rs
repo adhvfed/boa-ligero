@@ -1973,6 +1973,35 @@ fn direct_self_recursion_runs_natively_reclaims_roots_and_unwinds_deep_deopt() {
 }
 
 #[test]
+fn successive_native_calls_keep_distinct_inputs_on_a_recursive_exit() {
+    let stats = differential(
+        r#"
+        function narrow(n) {
+            return n === 0 ? 1 : narrow(n - 1) + 1;
+        }
+        function wide(n, a, b, c, d, e, box) {
+            if (n === 0) return box.value;
+            return wide(n - 1, b, c, d, e, a, box) + a.id;
+        }
+        function run(box, a, b, c, d, e) {
+            const first = narrow(3);
+            const second = wide(6, a, b, c, d, e, box);
+            return first + second + narrow(4) + e.id;
+        }
+        const box = { value: 1 };
+        const args = [box, {id: 1}, {id: 2}, {id: 3}, {id: 4}, {id: 5}];
+        let sum = 0;
+        for (let i = 0; i < 100; ++i) sum += run(...args);
+        let reads = 0;
+        Object.defineProperty(box, "value", { get() { ++reads; return 7; } });
+        [sum, run(...args), reads].join(",");
+        "#,
+        "3100,37,1",
+    );
+    assert!(stats.direct > 500 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn mutual_recursion_runs_natively_for_small_and_large_cycles() {
     const SOURCE: &str = r#"
         // Small mutual recursion (inlines one step into a self-recursive loop).

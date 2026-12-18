@@ -711,8 +711,7 @@ impl Emitter<'_, '_> {
 
         self.builder.switch_to_block(fallback);
         let array_shape = self.word(array_shape_addr);
-        let slot = self.stack(size_of::<NativeValue>());
-        let out = self.builder.ins().stack_addr(WORD, slot, 0);
+        let out = self.call_result.values(self.builder, 1);
         let ok = self.helper(
             self.signatures.array_pop,
             array_pop as *const () as usize,
@@ -882,8 +881,7 @@ impl Emitter<'_, '_> {
             .jump(joined, &[bits.into(), no_owner.into()]);
 
         self.builder.switch_to_block(fallback);
-        let slot = self.stack(size_of::<NativeValue>());
-        let out = self.builder.ins().stack_addr(WORD, slot, 0);
+        let out = self.call_result.values(self.builder, 1);
         let ok = self.helper(
             self.signatures.read_indexed,
             read_indexed as *const () as usize,

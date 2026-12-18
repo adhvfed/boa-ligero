@@ -14,11 +14,7 @@ impl Emitter<'_, '_> {
         self.builder.ins().brif(active, mat_block, &[], done, &[]);
         self.builder.switch_to_block(mat_block);
         let count = def.fields.len();
-        let values_ptr = self.values(count);
-        for (index, slot) in def.fields.iter().enumerate() {
-            let field_val = slot.get(self.builder);
-            field_val.store(self.builder, values_ptr, index);
-        }
+        let values_ptr = self.spill_fields(&def.fields, Slot::get);
         let template_word = self.word(def.template_ptr);
         let count_word = self.word(count);
         let owner = self.helper(
@@ -251,11 +247,7 @@ impl Emitter<'_, '_> {
         let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
         let count = vfields.len();
         let owner = if let Some(ref layout) = vobj.states {
-            let values_ptr = self.values(count);
-            for (index, slot) in vfields.iter().enumerate() {
-                let field_val = slot.get_pair(self.builder);
-                field_val.store(self.builder, values_ptr, index);
-            }
+            let values_ptr = self.spill_fields(&vfields, FieldSlot::get_pair);
             let table_word = self.word(layout.table_ptr);
             let state_val = self.builder.use_var(layout.state_var);
             let state_word = self.builder.ins().uextend(WORD, state_val);
@@ -300,11 +292,7 @@ impl Emitter<'_, '_> {
                 ],
             )
         } else {
-            let values_ptr = self.values(count);
-            for (index, slot) in vfields.iter().enumerate() {
-                let field_val = slot.get_pair(self.builder);
-                field_val.store(self.builder, values_ptr, index);
-            }
+            let values_ptr = self.spill_fields(&vfields, FieldSlot::get_pair);
             let template_word = self.word(vobj.template_ptr);
             let count_word = self.word(count);
             self.helper(

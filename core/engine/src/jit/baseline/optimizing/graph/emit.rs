@@ -531,6 +531,8 @@ pub(in super::super) fn compile(
         frame_state: ScratchSlot::default(),
         exit_inputs: ScratchSlot::default(),
         exit_fields: ScratchSlot::default(),
+        call_inputs: ScratchSlot::default(),
+        active_frames: Vec::new(),
         call_result: ScratchSlot::default(),
         slot_cache: FxHashMap::default(),
         return_slot_cache: ReturnMerge::Disabled,
@@ -545,10 +547,6 @@ pub(in super::super) fn compile(
         return_known_masks: ReturnMerge::Disabled,
         last_return_known_masks: None,
         roots_emitted: 0,
-        root_callee: Pair {
-            bits: receiver,
-            owner: receiver,
-        },
         vclosure_frames: Vec::new(),
         vclosure_defs: FxHashMap::default(),
         vclosure_targets: FxHashMap::default(),
@@ -695,7 +693,6 @@ pub(in super::super) fn compile(
         &[receiver, first, second],
         function.key.arguments,
     );
-    emitter.root_callee = inputs[1];
     emitter.function(
         function,
         selected,
@@ -971,6 +968,12 @@ struct Emitter<'a, 'b> {
     frame_state: ScratchSlot,
     exit_inputs: ScratchSlot,
     exit_fields: ScratchSlot,
+    // Outgoing calls and allocation helpers consume their spilled inputs
+    // before returning. Every recursive callee owns a separate machine frame.
+    call_inputs: ScratchSlot,
+    // The inlined caller records must coexist with each other and the
+    // outgoing inputs until the callee unwinds or returns.
+    active_frames: Vec<operands::ActiveFrameSlots>,
     // Each call reads its return pair into SSA before the next call.
     call_result: ScratchSlot,
     /// Straight-line / single-predecessor property value cache for the current
@@ -1009,9 +1012,6 @@ struct Emitter<'a, 'b> {
     /// `ObjectRoots` or `RootSlots`, allowing truly non-rooting loops to skip
     /// dead `release_loop_roots` checks on their backedges.
     roots_emitted: u32,
-    /// Root function's callee `Pair` (used by virtual closure frames for outer
-    /// captured-binding and global environment lookups).
-    root_callee: Pair,
     /// Active virtual-closure / lazy-vm-env enclosing frame stack (outermost first).
     vclosure_frames: Vec<ActiveVClosureFrame>,
     /// State for every elided virtual closure definition (`vc_id -> VClosureDefState`).

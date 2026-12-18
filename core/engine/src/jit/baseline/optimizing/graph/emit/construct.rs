@@ -531,11 +531,7 @@ impl Emitter<'_, '_> {
                             ],
                         )
                     } else {
-                        let values_ptr = this.values(staged_slots.len());
-                        for (index, slot) in staged_slots.iter().enumerate() {
-                            let value = slot.get(this.builder);
-                            value.store(this.builder, values_ptr, index);
-                        }
+                        let values_ptr = this.spill_fields(&staged_slots, Slot::get);
                         let count = this.word(staged_slots.len());
                         this.helper(
                             this.signatures.read,
@@ -585,11 +581,7 @@ impl Emitter<'_, '_> {
                             ],
                         )
                     } else {
-                        let values_ptr = self.values(staged_slots.len());
-                        for (index, slot) in staged_slots.iter().enumerate() {
-                            let value = slot.get(self.builder);
-                            value.store(self.builder, values_ptr, index);
-                        }
+                        let values_ptr = self.spill_fields(&staged_slots, Slot::get);
                         self.helper(
                             self.signatures.read,
                             construct_initialized_direct as *const () as usize,
@@ -628,11 +620,7 @@ impl Emitter<'_, '_> {
                                 ],
                             )
                         } else {
-                            let values_ptr = self.values(staged_slots.len());
-                            for (index, slot) in staged_slots.iter().enumerate() {
-                                let value = slot.get(self.builder);
-                                value.store(self.builder, values_ptr, index);
-                            }
+                            let values_ptr = self.spill_fields(&staged_slots, Slot::get);
                             self.helper(
                                 self.signatures.read,
                                 construct_initialized_direct as *const () as usize,
@@ -646,11 +634,7 @@ impl Emitter<'_, '_> {
                         wrapper_code,
                         forward,
                     } => {
-                        let values_ptr = self.values(staged_slots.len());
-                        for (index, slot) in staged_slots.iter().enumerate() {
-                            let value = slot.get(self.builder);
-                            value.store(self.builder, values_ptr, index);
-                        }
+                        let values_ptr = self.spill_fields(&staged_slots, Slot::get);
                         let meta = Box::new(ApplyForwardInitConstructMeta::new(
                             wrapper.clone(),
                             wrapper_code.clone(),
@@ -704,18 +688,7 @@ impl Emitter<'_, '_> {
                         .ins()
                         .load(WORD, MemFlags::trusted(), entry_slot, 0);
                 self.require_nonzero(callee_entry, miss);
-                let input_ptr = self.values(argc + 2);
-                let limit = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    self.activation,
-                    offset_of!(Activation, stack_floor) as i32,
-                );
-                let stack_overflow =
-                    self.builder
-                        .ins()
-                        .icmp(IntCC::UnsignedLessThan, input_ptr, limit);
-                self.check(stack_overflow, miss);
+                let input_ptr = self.call_input_area(argc + 2, miss);
                 Some((callee_entry, input_ptr, *callee_materializes))
             }
             Call::Inline(..) => None,
@@ -754,8 +727,7 @@ impl Emitter<'_, '_> {
                 ));
                 let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                 self.dependencies.apply_forward_metas.push(meta);
-                let target_slot = self.stack(size_of::<usize>());
-                let target_slot_addr = self.builder.ins().stack_addr(WORD, target_slot, 0);
+                let target_slot_addr = self.call_result.address(self.builder, size_of::<usize>());
                 let this_owner = self.helper(
                     self.signatures.construct_receiver,
                     construct_apply_forward_receiver as *const () as usize,
