@@ -1450,6 +1450,38 @@ fn optimized_code_does_not_keep_a_realm_alive() {
 }
 
 #[test]
+fn boxed_arithmetic_checks_each_operand_before_conversion() {
+    let stats = differential(
+        r#"
+        function add(a, b) { return a + b; }
+        function sub(a, b) { return a - b; }
+        function mul(a, b) { return a * b; }
+        function div(a, b) { return a / b; }
+        function less(a, b) { return a < b; }
+        // Keep the reference operations in the interpreter.
+        function check(a, b) {
+            try {
+                if (!Object.is(add(a, b), a + b) || !Object.is(sub(a, b), a - b) ||
+                    !Object.is(mul(a, b), a * b) || !Object.is(div(a, b), a / b) ||
+                    less(a, b) !== (a < b)) throw Error("mismatch");
+            } finally {}
+        }
+        for (let i = 0; i < 64; ++i) check(i, 2);
+        const values = [0, -0, -1, 3, -1.5, 2.25, NaN, Infinity, -Infinity,
+                        ~2147483647, 2147483647, 2147483648, Number.MIN_VALUE];
+        for (const a of values) for (const b of values) check(a, b);
+        for (const other of [false, true, null, undefined, "42", {valueOf() { return 9; }}]) {
+            check(other, 2);
+            check(-0.5, other);
+        }
+        "ok"
+        "#,
+        "ok",
+    );
+    assert!(stats.entries >= 5 * 13 * 13, "{stats:?}");
+}
+
+#[test]
 fn int32_arithmetic_keeps_negative_zero_and_overflow() {
     // Every operand goes through `| 0`, so the values are int32 and not the
     // doubles that a negative literal can produce.

@@ -29,120 +29,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn read_boxed_f64_pair_fast(
-        &mut self,
-        lhs: Pair,
-        lhs_kind: Value,
-        lhs_ty: KnownType,
-        rhs: Pair,
-        rhs_kind: Value,
-        rhs_ty: KnownType,
-        non_number: Block,
-    ) -> (Value, Value) {
-        let lhs_is_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
-            lhs_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let rhs_is_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
-            rhs_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let both_float = self.builder.ins().band(lhs_is_float, rhs_is_float);
-        let fast = self.builder.create_block();
-        let mixed = self.builder.create_block();
-        self.builder.set_cold_block(mixed);
-        let ready = self.builder.create_block();
-        self.builder.append_block_param(ready, types::F64);
-        self.builder.append_block_param(ready, types::F64);
-        self.builder.ins().brif(both_float, fast, &[], mixed, &[]);
-
-        self.builder.switch_to_block(fast);
-        let lf = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlags::new(), lhs.bits);
-        let rf = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlags::new(), rhs.bits);
-        self.builder.ins().jump(ready, &[lf.into(), rf.into()]);
-
-        self.builder.switch_to_block(mixed);
-        if !lhs_ty.is_number() {
-            let lhs_bad = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                lhs_kind,
-                JsValue::JIT_INT32_TAG as i64,
-            );
-            self.check(lhs_bad, non_number);
-        }
-        if !rhs_ty.is_number() {
-            let rhs_bad = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                rhs_kind,
-                JsValue::JIT_INT32_TAG as i64,
-            );
-            self.check(rhs_bad, non_number);
-        }
-        let l_low = self.builder.ins().ireduce(types::I32, lhs.bits);
-        let l_conv = self.builder.ins().fcvt_from_sint(types::F64, l_low);
-        let l_orig = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlags::new(), lhs.bits);
-        let l_val = self.builder.ins().select(lhs_is_float, l_orig, l_conv);
-        let r_low = self.builder.ins().ireduce(types::I32, rhs.bits);
-        let r_conv = self.builder.ins().fcvt_from_sint(types::F64, r_low);
-        let r_orig = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlags::new(), rhs.bits);
-        let r_val = self.builder.ins().select(rhs_is_float, r_orig, r_conv);
-        self.builder
-            .ins()
-            .jump(ready, &[l_val.into(), r_val.into()]);
-
-        self.builder.switch_to_block(ready);
-        let &[left, right] = self.builder.block_params(ready) else {
-            unreachable!()
-        };
-        (left, right)
-    }
-
-    pub(super) fn read_non_int32_boxed_f64(
-        &mut self,
-        pair: Pair,
-        kind: Value,
-        ty: KnownType,
-        non_number: Block,
-    ) -> Value {
-        // Caller proved `kind != JIT_INT32_TAG`, so any numeric value here is
-        // already an unboxed IEEE-754 f64 with no int32 conversion needed.
-        if !ty.is_number() {
-            let bad = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                kind,
-                JsValue::JIT_INT32_TAG as i64,
-            );
-            self.check(bad, non_number);
-        }
-        self.builder
-            .ins()
-            .bitcast(types::F64, MemFlags::new(), pair.bits)
-    }
-
-    pub(super) fn is_boxed_unknown_or_number(slot: RegSlot, ty: KnownType) -> bool {
-        matches!(slot, RegSlot::Boxed(_))
-            && !ty.is_int32()
-            && !ty.is_float()
-            && ty.as_const_i32().is_none()
-            && ty.as_const_f64().is_none()
-    }
-
-    pub(super) fn read_f64_pair(
+    fn read_f64_pair(
         &mut self,
         lhs_slot: RegSlot,
         lhs_ty: KnownType,
@@ -150,23 +37,27 @@ impl Emitter<'_, '_> {
         rhs_ty: KnownType,
         miss: Block,
     ) -> (Value, Value) {
-        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let lhs = lhs_slot.get_pair(self.builder);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let rhs_kind = self.kind(rhs.bits);
-            return self
-                .read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
-        }
         let left = self.read_f64(lhs_slot, lhs_ty, miss);
         let right = self.read_f64(rhs_slot, rhs_ty, miss);
         (left, right)
     }
 
-    pub(super) fn is_known_int32_operand(slot: RegSlot, ty: KnownType) -> bool {
-        matches!(slot, RegSlot::I32(_)) || ty.is_int32() || ty.as_const_i32().is_some()
+    fn concat_string_operands(
+        &mut self,
+        lhs_slot: RegSlot,
+        rhs_slot: RegSlot,
+        miss: Block,
+    ) -> Pair {
+        let lhs = lhs_slot.get_pair(self.builder);
+        let rhs = rhs_slot.get_pair(self.builder);
+        let owner = self.helper(
+            self.signatures.global,
+            concat_strings as *const () as usize,
+            &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
+        );
+        self.require_nonzero(owner, miss);
+        self.invalidate_slot_cache_gc();
+        self.root_value(owner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,316 +74,40 @@ impl Emitter<'_, '_> {
         if matches!(lhs_ty.kind(), KnownType::String | KnownType::TypeName)
             || matches!(rhs_ty.kind(), KnownType::String | KnownType::TypeName)
         {
-            let lhs = lhs_slot.get_pair(self.builder);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let owner = self.helper(
-                self.signatures.global,
-                concat_strings as *const () as usize,
-                &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
-            );
-            self.require_nonzero(owner, miss);
-            self.invalidate_slot_cache_gc();
-            let value = self.root_value(owner);
+            let value = self.concat_string_operands(lhs_slot, rhs_slot, miss);
             dst.set_pair(self.builder, value);
             return;
         }
-        if force_f64
-            || (lhs_ty.is_number()
-                && rhs_ty.is_number()
-                && (lhs_ty.is_float() || rhs_ty.is_float()))
-        {
-            let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
-            let result = self.builder.ins().fadd(left, right);
-            dst.set_f64(self.builder, result);
-            return;
-        }
-        if lhs_ty.is_float() || rhs_ty.is_float() {
-            let string = self.builder.create_block();
-            self.builder.set_cold_block(string);
-            let joined = self.builder.create_block();
-            self.builder.append_block_param(joined, WORD);
-            self.builder.append_block_param(joined, WORD);
-            let zero = self.word(0);
-
-            let left = self.read_f64(lhs_slot, lhs_ty, string);
-            let right = self.read_f64(rhs_slot, rhs_ty, string);
-            let result = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(string);
-            let lhs = lhs_slot.get_pair(self.builder);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let owner = self.helper(
-                self.signatures.global,
-                concat_strings as *const () as usize,
-                &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
+        if force_f64 || (lhs_ty.is_number() && rhs_ty.is_number()) {
+            self.arithmetic_typed(
+                Binary::Add,
+                dst,
+                lhs_slot,
+                lhs_ty,
+                rhs_slot,
+                rhs_ty,
+                force_f64,
+                miss,
             );
-            self.require_nonzero(owner, miss);
-            self.invalidate_slot_cache_gc();
-            let value = self.root_value(owner);
-            self.builder
-                .ins()
-                .jump(joined, &[value.bits.into(), value.owner.into()]);
-
-            self.builder.switch_to_block(joined);
-            let pair = Pair::block_params(self.builder, joined);
-            dst.set_pair(self.builder, pair);
             return;
         }
-        if lhs_ty.is_int32() && rhs_ty.is_int32() {
-            let float = self.builder.create_block();
-            self.builder.set_cold_block(float);
-            let joined = self.builder.create_block();
-            self.builder.append_block_param(joined, WORD);
-
-            let left = self.read_i32(lhs_slot, lhs_ty, miss);
-            let right = self.read_i32(rhs_slot, rhs_ty, miss);
-            let (result, needs_float) =
-                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-            self.check(needs_float, float);
-            let bits = self.integer_value(result).bits;
-            self.builder.ins().jump(joined, &[bits.into()]);
-
-            self.builder.switch_to_block(float);
-            let left = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let right = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let sum = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(sum);
-            self.builder.ins().jump(joined, &[bits.into()]);
-
-            self.builder.switch_to_block(joined);
-            let pair = Pair::block_params_with_primitive(self.builder, joined);
-            dst.set_pair(self.builder, pair);
-            return;
-        }
-        if lhs_ty.is_number() && rhs_ty.is_number() {
-            let float = self.builder.create_block();
-            let joined = self.builder.create_block();
-            self.builder.append_block_param(joined, WORD);
-
-            if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-                && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-            {
-                let int_block = self.builder.create_block();
-                let int_ovf = self.builder.create_block();
-                self.builder.set_cold_block(int_ovf);
-                let lhs = lhs_slot.get_pair(self.builder);
-                let rhs = rhs_slot.get_pair(self.builder);
-                let lhs_kind = self.kind(lhs.bits);
-                let rhs_kind = self.kind(rhs.bits);
-                let lhs_int = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    lhs_kind,
-                    JsValue::JIT_INT32_TAG as i64,
-                );
-                let rhs_int = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    rhs_kind,
-                    JsValue::JIT_INT32_TAG as i64,
-                );
-                let both_int = self.builder.ins().band(lhs_int, rhs_int);
-                self.builder
-                    .ins()
-                    .brif(both_int, int_block, &[], float, &[]);
-
-                self.builder.switch_to_block(int_block);
-                let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-                let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-                let (result, needs_float) =
-                    checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-                self.check(needs_float, int_ovf);
-                let bits = self.integer_value(result).bits;
-                self.builder.ins().jump(joined, &[bits.into()]);
-
-                self.builder.switch_to_block(int_ovf);
-                let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-                let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-                let sum = self.builder.ins().fadd(lf, rf);
-                let bits = self.float_bits(sum);
-                self.builder.ins().jump(joined, &[bits.into()]);
-
-                self.builder.switch_to_block(float);
-                let (left, right) = self
-                    .read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
-                let sum = self.builder.ins().fadd(left, right);
-                let bits = self.float_bits(sum);
-                self.builder.ins().jump(joined, &[bits.into()]);
-            } else {
-                let left = self.read_i32(lhs_slot, lhs_ty, float);
-                let right = self.read_i32(rhs_slot, rhs_ty, float);
-                let (result, needs_float) =
-                    checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-                self.check(needs_float, float);
-                let bits = self.integer_value(result).bits;
-                self.builder.ins().jump(joined, &[bits.into()]);
-
-                self.builder.switch_to_block(float);
-                let left = self.read_f64(lhs_slot, lhs_ty, miss);
-                let right = self.read_f64(rhs_slot, rhs_ty, miss);
-                let sum = self.builder.ins().fadd(left, right);
-                let bits = self.float_bits(sum);
-                self.builder.ins().jump(joined, &[bits.into()]);
-            }
-
-            self.builder.switch_to_block(joined);
-            let pair = Pair::block_params_with_primitive(self.builder, joined);
-            dst.set_pair(self.builder, pair);
-            return;
-        }
-        let float = self.builder.create_block();
         let string = self.builder.create_block();
         self.builder.set_cold_block(string);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
-        let zero = self.word(0);
-
-        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let int_ovf = self.builder.create_block();
-            self.builder.set_cold_block(int_ovf);
-            let lhs = lhs_slot.get_pair(self.builder);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let rhs_kind = self.kind(rhs.bits);
-            let lhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
-            let rhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
-            let both_int = self.builder.ins().band(lhs_int, rhs_int);
-            self.builder
-                .ins()
-                .brif(both_int, int_block, &[], float, &[]);
-
-            self.builder.switch_to_block(int_block);
-            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-            let (result, needs_float) =
-                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-            self.check(needs_float, int_ovf);
-            let bits = self.integer_value(result).bits;
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(int_ovf);
-            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let result = self.builder.ins().fadd(lf, rf);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(float);
-            let (left, right) =
-                self.read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, string);
+        let sum = if lhs_ty.is_float() || rhs_ty.is_float() {
+            let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, string);
             let result = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-        } else if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_known_int32_operand(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let int_ovf = self.builder.create_block();
-            self.builder.set_cold_block(int_ovf);
-            let lhs = lhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let lhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
-            self.builder.ins().brif(lhs_int, int_block, &[], float, &[]);
-
-            self.builder.switch_to_block(int_block);
-            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-            let right = self.read_i32(rhs_slot, rhs_ty, miss);
-            let (result, needs_float) =
-                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-            self.check(needs_float, int_ovf);
-            let bits = self.integer_value(result).bits;
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(int_ovf);
-            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let result = self.builder.ins().fadd(lf, rf);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(float);
-            let left = self.read_non_int32_boxed_f64(lhs, lhs_kind, lhs_ty, string);
-            let right = self.read_f64(rhs_slot, rhs_ty, string);
-            let result = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-        } else if Self::is_known_int32_operand(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let int_ovf = self.builder.create_block();
-            self.builder.set_cold_block(int_ovf);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let rhs_kind = self.kind(rhs.bits);
-            let rhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
-            self.builder.ins().brif(rhs_int, int_block, &[], float, &[]);
-
-            self.builder.switch_to_block(int_block);
-            let left = self.read_i32(lhs_slot, lhs_ty, miss);
-            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-            let (result, needs_float) =
-                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-            self.check(needs_float, int_ovf);
-            let bits = self.integer_value(result).bits;
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(int_ovf);
-            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let result = self.builder.ins().fadd(lf, rf);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, string);
-            let right = self.read_non_int32_boxed_f64(rhs, rhs_kind, rhs_ty, string);
-            let result = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
+            self.float_bits(result)
         } else {
-            let left = self.read_i32(lhs_slot, lhs_ty, float);
-            let right = self.read_i32(rhs_slot, rhs_ty, float);
-            let (result, needs_float) =
-                checked_integer_arithmetic(self.builder, Binary::Add, left, right);
-            self.check(needs_float, float);
-            let bits = self.integer_value(result).bits;
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, string);
-            let right = self.read_f64(rhs_slot, rhs_ty, string);
-            let result = self.builder.ins().fadd(left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into(), zero.into()]);
-        }
+            self.boxed_arithmetic_bits(Binary::Add, lhs_slot, lhs_ty, rhs_slot, rhs_ty, string)
+        };
+        let zero = self.word(0);
+        self.builder.ins().jump(joined, &[sum.into(), zero.into()]);
 
         self.builder.switch_to_block(string);
-        let lhs = lhs_slot.get_pair(self.builder);
-        let rhs = rhs_slot.get_pair(self.builder);
-        let owner = self.helper(
-            self.signatures.global,
-            concat_strings as *const () as usize,
-            &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
-        );
-        self.require_nonzero(owner, miss);
-        self.invalidate_slot_cache_gc();
-        let value = self.root_value(owner);
+        let value = self.concat_string_operands(lhs_slot, rhs_slot, miss);
         self.builder
             .ins()
             .jump(joined, &[value.bits.into(), value.owner.into()]);
@@ -502,7 +117,7 @@ impl Emitter<'_, '_> {
         dst.set_pair(self.builder, pair);
     }
 
-    pub(super) fn emit_int32_arithmetic_body(
+    fn emit_int32_arithmetic_body(
         &mut self,
         operation: Binary,
         left: Value,
@@ -544,13 +159,9 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn emit_f64_arithmetic_op(
-        &mut self,
-        operation: Binary,
-        left: Value,
-        right: Value,
-    ) -> Value {
+    fn emit_f64_arithmetic_op(&mut self, operation: Binary, left: Value, right: Value) -> Value {
         match operation {
+            Binary::Add => self.builder.ins().fadd(left, right),
             Binary::Sub => self.builder.ins().fsub(left, right),
             Binary::Mul => self.builder.ins().fmul(left, right),
             Binary::Div => self.builder.ins().fdiv(left, right),
@@ -576,128 +187,47 @@ impl Emitter<'_, '_> {
             dst.set_f64(self.builder, result);
             return;
         }
-        let float = self.builder.create_block();
+        let bits = self.boxed_arithmetic_bits(operation, lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
+        let owner = self.word(0);
+        dst.set_pair(self.builder, Pair { bits, owner });
+    }
+
+    fn boxed_arithmetic_bits(
+        &mut self,
+        operation: Binary,
+        lhs_slot: RegSlot,
+        lhs_ty: KnownType,
+        rhs_slot: RegSlot,
+        rhs_ty: KnownType,
+        miss: Block,
+    ) -> Value {
+        let float = (!lhs_ty.is_int32() || !rhs_ty.is_int32()).then(|| self.builder.create_block());
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
-        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let int_ovf = self.builder.create_block();
-            self.builder.set_cold_block(int_ovf);
-            let lhs = lhs_slot.get_pair(self.builder);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let rhs_kind = self.kind(rhs.bits);
-            let lhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
-            let rhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
-            let both_int = self.builder.ins().band(lhs_int, rhs_int);
-            self.builder
-                .ins()
-                .brif(both_int, int_block, &[], float, &[]);
+        let overflow = self.builder.create_block();
+        self.builder.set_cold_block(overflow);
+        let left = self.read_i32(lhs_slot, lhs_ty, float.unwrap_or(miss));
+        let right = self.read_i32(rhs_slot, rhs_ty, float.unwrap_or(miss));
+        self.emit_int32_arithmetic_body(operation, left, right, joined, overflow);
 
-            self.builder.switch_to_block(int_block);
-            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-            self.emit_int32_arithmetic_body(operation, left, right, joined, int_ovf);
+        // Even when the result needs a double, both operands have already
+        // passed their integer guards. Convert them without testing again.
+        self.builder.switch_to_block(overflow);
+        let left = self.builder.ins().fcvt_from_sint(types::F64, left);
+        let right = self.builder.ins().fcvt_from_sint(types::F64, right);
+        let result = self.emit_f64_arithmetic_op(operation, left, right);
+        let bits = self.float_bits(result);
+        self.builder.ins().jump(joined, &[bits.into()]);
 
-            self.builder.switch_to_block(int_ovf);
-            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let result = self.emit_f64_arithmetic_op(operation, lf, rf);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into()]);
-
+        if let Some(float) = float {
             self.builder.switch_to_block(float);
-            let (left, right) =
-                self.read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
-            let result = self.emit_f64_arithmetic_op(operation, left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into()]);
-        } else if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_known_int32_operand(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let int_ovf = self.builder.create_block();
-            self.builder.set_cold_block(int_ovf);
-            let lhs = lhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let lhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
-            self.builder.ins().brif(lhs_int, int_block, &[], float, &[]);
-
-            self.builder.switch_to_block(int_block);
-            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-            let right = self.read_i32(rhs_slot, rhs_ty, miss);
-            self.emit_int32_arithmetic_body(operation, left, right, joined, int_ovf);
-
-            self.builder.switch_to_block(int_ovf);
-            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let result = self.emit_f64_arithmetic_op(operation, lf, rf);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into()]);
-
-            self.builder.switch_to_block(float);
-            let left = self.read_non_int32_boxed_f64(lhs, lhs_kind, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
-            let result = self.emit_f64_arithmetic_op(operation, left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into()]);
-        } else if Self::is_known_int32_operand(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let int_ovf = self.builder.create_block();
-            self.builder.set_cold_block(int_ovf);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let rhs_kind = self.kind(rhs.bits);
-            let rhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
-            self.builder.ins().brif(rhs_int, int_block, &[], float, &[]);
-
-            self.builder.switch_to_block(int_block);
-            let left = self.read_i32(lhs_slot, lhs_ty, miss);
-            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-            self.emit_int32_arithmetic_body(operation, left, right, joined, int_ovf);
-
-            self.builder.switch_to_block(int_ovf);
-            let lf = self.builder.ins().fcvt_from_sint(types::F64, left);
-            let rf = self.builder.ins().fcvt_from_sint(types::F64, right);
-            let result = self.emit_f64_arithmetic_op(operation, lf, rf);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into()]);
-
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_non_int32_boxed_f64(rhs, rhs_kind, rhs_ty, miss);
-            let result = self.emit_f64_arithmetic_op(operation, left, right);
-            let bits = self.float_bits(result);
-            self.builder.ins().jump(joined, &[bits.into()]);
-        } else {
-            let left = self.read_i32(lhs_slot, lhs_ty, float);
-            let right = self.read_i32(rhs_slot, rhs_ty, float);
-            self.emit_int32_arithmetic_body(operation, left, right, joined, float);
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
             let result = self.emit_f64_arithmetic_op(operation, left, right);
             let bits = self.float_bits(result);
             self.builder.ins().jump(joined, &[bits.into()]);
         }
         self.builder.switch_to_block(joined);
-        let pair = Pair::block_params_with_primitive(self.builder, joined);
-        dst.set_pair(self.builder, pair);
+        self.builder.block_params(joined)[0]
     }
 
     pub(super) fn emit_float_rem_pow2(&mut self, left: Value, abs_divisor: f64) -> Value {
@@ -827,96 +357,20 @@ impl Emitter<'_, '_> {
             _ => unreachable!("relational comparison"),
         };
         if lhs_ty.is_float() || rhs_ty.is_float() {
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
+            let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
             return self.builder.ins().fcmp(float_cc, left, right);
         }
         let float = self.builder.create_block();
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, types::I8);
-        if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let lhs = lhs_slot.get_pair(self.builder);
-            let rhs = rhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let rhs_kind = self.kind(rhs.bits);
-            let lhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
-            let rhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
-            let both_int = self.builder.ins().band(lhs_int, rhs_int);
-            self.builder
-                .ins()
-                .brif(both_int, int_block, &[], float, &[]);
-            self.builder.switch_to_block(int_block);
-            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-            let result = self.builder.ins().icmp(condition, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-            self.builder.switch_to_block(float);
-            let (left, right) =
-                self.read_boxed_f64_pair_fast(lhs, lhs_kind, lhs_ty, rhs, rhs_kind, rhs_ty, miss);
-            let result = self.builder.ins().fcmp(float_cc, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-        } else if Self::is_boxed_unknown_or_number(lhs_slot, lhs_ty)
-            && Self::is_known_int32_operand(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let lhs = lhs_slot.get_pair(self.builder);
-            let lhs_kind = self.kind(lhs.bits);
-            let lhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, lhs_kind, JsValue::JIT_INT32_TAG as i64);
-            self.builder.ins().brif(lhs_int, int_block, &[], float, &[]);
-            self.builder.switch_to_block(int_block);
-            let left = self.builder.ins().ireduce(types::I32, lhs.bits);
-            let right = self.read_i32(rhs_slot, rhs_ty, miss);
-            let result = self.builder.ins().icmp(condition, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-            self.builder.switch_to_block(float);
-            let left = self.read_non_int32_boxed_f64(lhs, lhs_kind, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
-            let result = self.builder.ins().fcmp(float_cc, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-        } else if Self::is_known_int32_operand(lhs_slot, lhs_ty)
-            && Self::is_boxed_unknown_or_number(rhs_slot, rhs_ty)
-        {
-            let int_block = self.builder.create_block();
-            let rhs = rhs_slot.get_pair(self.builder);
-            let rhs_kind = self.kind(rhs.bits);
-            let rhs_int =
-                self.builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, rhs_kind, JsValue::JIT_INT32_TAG as i64);
-            self.builder.ins().brif(rhs_int, int_block, &[], float, &[]);
-            self.builder.switch_to_block(int_block);
-            let left = self.read_i32(lhs_slot, lhs_ty, miss);
-            let right = self.builder.ins().ireduce(types::I32, rhs.bits);
-            let result = self.builder.ins().icmp(condition, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_non_int32_boxed_f64(rhs, rhs_kind, rhs_ty, miss);
-            let result = self.builder.ins().fcmp(float_cc, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-        } else {
-            let left = self.read_i32(lhs_slot, lhs_ty, float);
-            let right = self.read_i32(rhs_slot, rhs_ty, float);
-            let result = self.builder.ins().icmp(condition, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-            self.builder.switch_to_block(float);
-            let left = self.read_f64(lhs_slot, lhs_ty, miss);
-            let right = self.read_f64(rhs_slot, rhs_ty, miss);
-            let result = self.builder.ins().fcmp(float_cc, left, right);
-            self.builder.ins().jump(joined, &[result.into()]);
-        }
+        let left = self.read_i32(lhs_slot, lhs_ty, float);
+        let right = self.read_i32(rhs_slot, rhs_ty, float);
+        let result = self.builder.ins().icmp(condition, left, right);
+        self.builder.ins().jump(joined, &[result.into()]);
+        self.builder.switch_to_block(float);
+        let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
+        let result = self.builder.ins().fcmp(float_cc, left, right);
+        self.builder.ins().jump(joined, &[result.into()]);
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }

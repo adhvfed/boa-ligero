@@ -303,17 +303,8 @@ impl Emitter<'_, '_> {
     }
 
     fn both_numbers(&mut self, left: Pair, right: Pair) -> Value {
-        // In signed word order, negative doubles precede positive doubles,
-        // canonical NaN and the int32 range. False is the first non-number.
-        let first_non_number = JsValue::from(false).jit_bits() as i64;
-        let left = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::SignedLessThan, left.bits, first_non_number);
-        let right =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::SignedLessThan, right.bits, first_non_number);
+        let left = self.is_boxed_number(left);
+        let right = self.is_boxed_number(right);
         self.builder.ins().band(left, right)
     }
 

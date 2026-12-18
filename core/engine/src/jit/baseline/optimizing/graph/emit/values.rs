@@ -133,36 +133,6 @@ impl Emitter<'_, '_> {
         self.number(value, miss)
     }
 
-    pub(super) fn number_unchecked(&mut self, value: Pair) -> Value {
-        let kind = self.kind(value.bits);
-        let is_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
-            kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let fast = self.builder.create_block();
-        let slow = self.builder.create_block();
-        self.builder.set_cold_block(slow);
-        let ready = self.builder.create_block();
-        self.builder.append_block_param(ready, types::F64);
-        self.builder.ins().brif(is_float, fast, &[], slow, &[]);
-
-        self.builder.switch_to_block(fast);
-        let original = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlags::new(), value.bits);
-        self.builder.ins().jump(ready, &[original.into()]);
-
-        self.builder.switch_to_block(slow);
-        let low = self.builder.ins().ireduce(types::I32, value.bits);
-        let converted = self.builder.ins().fcvt_from_sint(types::F64, low);
-        self.builder.ins().jump(ready, &[converted.into()]);
-
-        self.builder.switch_to_block(ready);
-        self.builder.block_params(ready)[0]
-    }
-
     pub(super) fn read_bool_truth(&mut self, slot: RegSlot, ty: KnownType) -> Value {
         if let Some(bits) = ty.as_const_bits() {
             if ty.is_bool() {
@@ -226,11 +196,12 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn integer(&mut self, value: Pair, miss: Block) -> Value {
-        let kind = self.kind(value.bits);
-        let failed =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, kind, JsValue::JIT_INT32_TAG as i64);
+        // Integer tags have a clear sign bit. Compare the high word with an
+        // immediate so neither the kind mask nor the full tag needs a load.
+        const SHIFT: u32 = JsValue::JIT_KIND_MASK.trailing_zeros();
+        const TAG: i64 = (JsValue::JIT_INT32_TAG >> SHIFT) as i64;
+        let tag = self.builder.ins().ushr_imm(value.bits, i64::from(SHIFT));
+        let failed = self.builder.ins().icmp_imm(IntCC::NotEqual, tag, TAG);
         self.check(failed, miss);
         self.builder.ins().ireduce(types::I32, value.bits)
     }
@@ -319,33 +290,48 @@ impl Emitter<'_, '_> {
         self.builder.block_params(joined)[0]
     }
 
+    // In signed word order, negative doubles precede positive doubles,
+    // canonical NaN and the int32 range. False is the first non-number.
+    pub(super) fn is_boxed_number(&mut self, value: Pair) -> Value {
+        self.builder.ins().icmp_imm(
+            IntCC::SignedLessThan,
+            value.bits,
+            JsValue::from(false).jit_bits() as i64,
+        )
+    }
+
+    pub(super) fn number_unchecked(&mut self, value: Pair) -> Value {
+        self.boxed_number(value, None)
+    }
+
     pub(super) fn number(&mut self, value: Pair, miss: Block) -> Value {
-        let kind = self.kind(value.bits);
+        self.boxed_number(value, Some(miss))
+    }
+
+    fn boxed_number(&mut self, value: Pair, miss: Option<Block>) -> Value {
         let is_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
-            kind,
+            IntCC::SignedLessThan,
+            value.bits,
             JsValue::JIT_INT32_TAG as i64,
         );
-        let fast = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);
         let ready = self.builder.create_block();
         self.builder.append_block_param(ready, types::F64);
-        self.builder.ins().brif(is_float, fast, &[], slow, &[]);
-
-        self.builder.switch_to_block(fast);
         let original = self
             .builder
             .ins()
             .bitcast(types::F64, MemFlags::new(), value.bits);
-        self.builder.ins().jump(ready, &[original.into()]);
+        self.builder
+            .ins()
+            .brif(is_float, ready, &[original.into()], slow, &[]);
 
         self.builder.switch_to_block(slow);
-        let invalid =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, kind, JsValue::JIT_INT32_TAG as i64);
-        self.check(invalid, miss);
+        if let Some(miss) = miss {
+            let number = self.is_boxed_number(value);
+            let invalid = self.builder.ins().icmp_imm(IntCC::Equal, number, 0);
+            self.check(invalid, miss);
+        }
         let low = self.builder.ins().ireduce(types::I32, value.bits);
         let converted = self.builder.ins().fcvt_from_sint(types::F64, low);
         self.builder.ins().jump(ready, &[converted.into()]);
