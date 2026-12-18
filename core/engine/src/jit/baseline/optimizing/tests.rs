@@ -5528,6 +5528,67 @@ fn wave2_loop_invariant_slot_cache_and_mutation_invalidation() {
 }
 
 #[test]
+fn array_named_stores_stay_optimized_across_additions_and_updates() {
+    let stats = differential(
+        r#"
+        function make(n) {
+            const a = [];
+            a.x = n;
+            a.y = n + 1;
+            a.x = a.y + 1;
+            return a.x + a.length;
+        }
+        function drive(n) { try { return make(n); } finally {} }
+        let sum = 0;
+        for (let i = 0; i < 128; ++i) sum += drive(i);
+        String(sum);
+        "#,
+        "8384",
+    );
+    assert!(stats.entries > 80 && stats.exits < 8, "{stats:?}");
+}
+
+#[test]
+fn array_named_stores_respect_exotic_definitions_and_setters() {
+    differential(
+        r#"
+        function write(a, n) { "use strict"; a.field = n; }
+        function resize(a, n) { "use strict"; a.field = n; a.length = n; }
+        function error(f, a, n) {
+            try { f(a, n); } catch (e) { return e.name; }
+            return "missing";
+        }
+        for (let i = 0; i < 96; ++i) {
+            const a = [1, 2, 3];
+            write(a, i); write(a, i + 1); resize(a, 1);
+            if (a.length !== 1 || 1 in a) throw Error("truncation");
+        }
+        const a = [1, 2];
+        const result = [error(resize, a, -1), a.length, a.field];
+        Object.defineProperty(a, "length", { writable: false });
+        result.push(error(resize, a, 0), a.length, a.field);
+        result.push(error(write, Object.freeze(a), 2), error(write, Object.seal([]), 3));
+        const locked = Object.defineProperty([], "length", { writable: false });
+        write(locked, 4);
+        result.push(locked.field, locked.length);
+        let observed = 0;
+        write(new Proxy([], { set(t, k, v) { observed += v; return true; } }), 5);
+        const own = Object.defineProperty([], "field", { set(v) { observed += v; } });
+        write(own, 6);
+        Object.defineProperty(Array.prototype, "field", {
+            configurable: true, set(v) { observed += v; }
+        });
+        const fresh = [];
+        write(fresh, 7);
+        delete Array.prototype.field;
+        result.push(observed, Object.hasOwn(fresh, "field"));
+        result.join(",");
+        "#,
+        "RangeError,2,-1,TypeError,2,0,TypeError,TypeError,4,0,18,false",
+    );
+}
+
+#[test]
 fn wave2_write_indexed_array_proto_meta_and_shadowing() {
     const SOURCE: &str = r#"
         function writeAt(arr, idx, val) {

@@ -1470,6 +1470,17 @@ impl JsObject {
                 ))
     }
 
+    /// Array `[[DefineOwnProperty]]` delegates to the ordinary algorithm
+    /// for every name except "length" and array indices. Keep this check
+    /// specific to the cache key, never a fact about all receiver writes.
+    #[inline]
+    pub(crate) fn can_cache_named_write(&self, name: &JsString) -> bool {
+        self.uses_ordinary_named_writes()
+            || (self.is_array()
+                && name != &crate::string::StaticJsStrings::LENGTH
+                && !matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_)))
+    }
+
     /// Checks if it's an `Array` object.
     ///
     /// # Examples

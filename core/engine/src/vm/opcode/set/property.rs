@@ -15,7 +15,7 @@ use crate::{
 };
 use boa_macros::js_str;
 
-/// Store a named property on an ordinary object without cloning the receiver.
+/// Apply a cached ordinary property write without cloning the receiver.
 #[inline(always)]
 pub(crate) fn try_write_by_name(
     target: &JsValue,
@@ -26,14 +26,14 @@ pub(crate) fn try_write_by_name(
     let Some(object) = target.as_object_borrowed() else {
         return Err(value);
     };
-    if !object.uses_ordinary_named_writes() {
+    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    if !object.can_cache_named_write(&ic.name) {
         return Err(value);
     }
 
     let Ok(mut object) = object.try_borrow_mut() else {
         return Err(value);
     };
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
     ic.write_data(&mut object, value)
 }
 
@@ -52,7 +52,7 @@ fn set_by_name<const SAME_RECEIVER: bool>(
     let cacheable = SAME_RECEIVER
         && target.is_object()
         && !matches!(name, PropertyKey::Index(_))
-        && object.uses_ordinary_named_writes()
+        && object.can_cache_named_write(&ic.name)
         && !ic.megamorphic.get();
     let before = if cacheable {
         let object = object.borrow();

@@ -8148,12 +8148,13 @@ extern "C" fn write(
     // The fast path runs no JS and does not allocate on the GC heap.
     let activation = unsafe { &*activation };
     let watch = activation.const_watch();
+    let ic = unsafe { &(&*function).code().ic[index] };
     let cache = unsafe { &*cache };
     let (object_ref, value) = unsafe {
         let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
             return 0;
         };
-        if !object.uses_ordinary_named_writes() {
+        if !object.can_cache_named_write(&ic.name) {
             return 0;
         }
         let result = {
@@ -8217,10 +8218,10 @@ extern "C" fn write(
             if cache_full {
                 let is_shared = borrowed.shape().is_shared();
                 let (_, shape_identity) = borrowed.shape().jit_identity();
-                let res = (&*function).code().ic[index].write_data(&mut borrowed, value);
+                let res = ic.write_data(&mut borrowed, value);
                 match res {
                     Ok(()) => {
-                        let is_proto = (&*function).code().ic[index].name == PROTOTYPE;
+                        let is_proto = ic.name == PROTOTYPE;
                         if !is_shared || is_proto || watch.contains_shape(shape_identity) {
                             activation.bump_const_gen();
                             return 2;
@@ -8245,7 +8246,6 @@ extern "C" fn write(
     // Slow path: ordinary property update or shape-transitioning addition.
     // `OptimizingTier::run` keeps borrowed objects rooted; never hold a mutable
     // `GcRefCell` borrow across any GC allocation.
-    let ic = unsafe { &(&*function).code().ic[index] };
     let is_prototype = ic.name == PROTOTYPE;
     let key: PropertyKey = ic.name.clone().into();
     if matches!(key, PropertyKey::Index(_)) {

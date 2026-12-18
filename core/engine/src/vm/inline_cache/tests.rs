@@ -438,6 +438,54 @@ fn named_write_cache_adds_properties_on_the_shared_transition() -> JsResult<()> 
 }
 
 #[test]
+fn array_named_writes_cache_fields_and_preserve_length() -> JsResult<()> {
+    let context = &mut Context::default();
+    let function = context.eval(Source::from_bytes(
+        "(function (array, value) { array.field = value; })",
+    ))?;
+    let (function, code) = get_codeblock(&function, context).unwrap();
+    let first = context.eval(Source::from_bytes("[]"))?;
+    let second = context.eval(Source::from_bytes("[]"))?;
+    let array = second.as_object().expect("array");
+    function.call(&JsValue::undefined(), &[first, 1.into()], context)?;
+    let destination = code.ic[0]
+        .transition
+        .borrow()
+        .as_ref()
+        .and_then(|entry| entry.destination(&array.borrow()))
+        .expect("a named array field should seed a transition");
+    for value in [2, 3] {
+        function.call(
+            &JsValue::undefined(),
+            &[second.clone(), value.into()],
+            context,
+        )?;
+        assert_eq!(
+            array.borrow().shape().to_addr_usize(),
+            destination.to_addr_usize()
+        );
+        assert_eq!(array.get(js_string!("field"), context)?, value.into());
+        assert_eq!(array.get(js_string!("length"), context)?, 0.into());
+    }
+
+    for (name, cacheable) in [
+        ("length", false),
+        ("0", false),
+        ("4294967294", false),
+        ("01", true),
+        ("4294967295", true),
+        ("", true),
+    ] {
+        assert_eq!(
+            array.can_cache_named_write(&js_string!(name)),
+            cacheable,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn named_write_cache_falls_back_when_an_embedder_borrows_the_target() -> JsResult<()> {
     let context = &mut Context::default();
     let target = context
