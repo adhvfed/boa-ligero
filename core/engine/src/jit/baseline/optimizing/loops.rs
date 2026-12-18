@@ -4,7 +4,8 @@
 //! It can inline guarded calls but cannot re-enter JavaScript or trigger GC.
 //! Its entry can therefore read bindings, named properties and array lengths
 //! once, and borrow each array until the kernel returns. Writes to tracked
-//! numeric properties are reflected in subsequent reads within the kernel.
+//! numeric properties and captured bindings are visible to subsequent reads
+//! within the kernel and written back on every exit.
 //!
 //! A check that fails comes before any effect of its bytecode. The kernel
 //! then returns that bytecode, and the boxed code resumes there.
@@ -33,7 +34,7 @@ use crate::{
         function::{OrdinaryFunction, ThisMode},
         string::String as JsStringBuiltin,
     },
-    environments::Environment,
+    environments::{DeclarativeEnvironment, Environment},
     jit::{compile_clock::CompileClock, with_native_backend},
     native_function::NativeFunctionObject,
     object::shape::{Shape, slot::SlotAttributes},
@@ -78,7 +79,7 @@ const MAX_DEOPT_PLAN_OPERATIONS: usize = 104;
 const MAX_EXITS: usize = 8;
 const MAX_INPUTS: usize = 64;
 const MAX_ARRAYS: usize = 8;
-const MAX_MUTABLE_PROPS: usize = 8;
+const MAX_MUTABLE_SLOTS: usize = 8;
 const MAX_SITES: usize = 128;
 const MAX_CALL_ARGS: usize = 8;
 const MAX_LOOP_OPERANDS: usize = 12;
@@ -429,6 +430,9 @@ enum Step {
     Named(u8, u8, u32, bool),
     /// Write an own writable primitive property (`object.prop = value`).
     StoreNamed(u8, u8, u32),
+    /// A lexical assignment inside an inlined closure. `SetName` is emitted
+    /// only for a mutable binding, unlike a dynamic assignment by locator.
+    StoreBinding(u8, Source),
     Hoisted(u8, Source),
     Push(u8),
     Pop(Option<u8>),
@@ -575,7 +579,7 @@ impl Step {
             | Self::Load(dst, lhs, rhs, _) => (bit(lhs) | bit(rhs), bit(dst)),
             Self::Negate(value) | Self::Not(value) => (bit(value), bit(value)),
             Self::Compare(lhs, rhs, _) => (bit(lhs) | bit(rhs), 0),
-            Self::Test(src, _) | Self::Push(src) => (bit(src), 0),
+            Self::Test(src, _) | Self::Push(src) | Self::StoreBinding(src, _) => (bit(src), 0),
             Self::Store(object, key, value) => (bit(object) | bit(key) | bit(value), 0),
             Self::StoreNamed(object, value, _) => (bit(object) | bit(value), 0),
             Self::Pop(None) | Self::Call(_) | Self::Iteration | Self::Jump | Self::ColdDeopt => {
@@ -606,7 +610,7 @@ enum CalleeStep {
 }
 
 impl CalleeStep {
-    fn decode(instruction: &Instruction) -> Option<Self> {
+    fn decode(code: &CodeBlock, instruction: &Instruction) -> Option<Self> {
         use Instruction as I;
         let reg = |register: RegisterOperand| {
             u8::try_from(u32::from(register))
@@ -618,6 +622,17 @@ impl CalleeStep {
                 reg(dst)?,
                 u8::try_from(u32::from(index)).ok()?,
             )),
+            I::SetName { src, binding_index }
+                if matches!(
+                    code.bindings[usize::from(binding_index)].scope(),
+                    BindingLocatorScope::Stack(_)
+                ) =>
+            {
+                Some(Self::Loop(Step::StoreBinding(
+                    reg(src)?,
+                    Source::Binding(binding_index.into()),
+                )))
+            }
             I::SetAccumulator { src } => Some(Self::SetAccumulator(reg(src)?)),
             I::SetRegisterFromAccumulator { dst } => Some(Self::FromAccumulator(reg(dst)?)),
             I::CheckReturn => Some(Self::CheckReturn),
@@ -698,10 +713,12 @@ impl CalleePlan {
         let mut operations = Vec::with_capacity(baseline.operations.len());
         let mut has_return = false;
         for op in &baseline.operations {
-            let mut step = CalleeStep::decode(&op.instruction)?;
+            let mut step = CalleeStep::decode(code, &op.instruction)?;
             // Qualify hoisted inputs once. Closures sharing bytecode can still
             // refer to different environments within the same kernel.
-            if let CalleeStep::Loop(Step::Hoisted(_, source)) = &mut step {
+            if let CalleeStep::Loop(Step::Hoisted(_, source) | Step::StoreBinding(_, source)) =
+                &mut step
+            {
                 match source {
                     Source::Binding(binding) => {
                         *source = Source::CalleeBinding {
@@ -835,7 +852,7 @@ impl CalleePlan {
         let mut has_return = false;
         let mut has_calls = false;
         for op in &baseline.operations {
-            let Some(step) = CalleeStep::decode(&op.instruction) else {
+            let Some(step) = CalleeStep::decode(code, &op.instruction) else {
                 return false;
             };
             has_return |= matches!(step, CalleeStep::Return);
@@ -1409,12 +1426,24 @@ fn read_binding_optimized(
     callee: *const JsValue,
     index: u32,
 ) -> Option<JsValue> {
+    with_optimized_binding(code, realm, callee, index, DeclarativeEnvironment::get)
+}
+
+fn with_optimized_binding<T>(
+    code: &CodeBlock,
+    realm: &Realm,
+    callee: *const JsValue,
+    index: u32,
+    read: impl FnOnce(&DeclarativeEnvironment, u32) -> Option<T>,
+) -> Option<T> {
     if !super::graph::binding_env_unpoisoned_ref(callee, realm.environment()) {
         return None;
     }
     let locator = &code.bindings[index as usize];
     match locator.scope() {
-        BindingLocatorScope::GlobalDeclarative => realm.environment().get(locator.binding_index()),
+        BindingLocatorScope::GlobalDeclarative => {
+            read(realm.environment(), locator.binding_index())
+        }
         BindingLocatorScope::Stack(env_index) => {
             // SAFETY: callee owner remains live for the activation.
             let object = (unsafe { callee.as_ref() })?.as_object_borrowed()?;
@@ -1430,7 +1459,7 @@ fn read_binding_optimized(
             if environment.is_function() && environment.poisoned() {
                 return None;
             }
-            environment.get(locator.binding_index())
+            read(environment, locator.binding_index())
         }
         BindingLocatorScope::GlobalObject => None,
     }
@@ -1555,7 +1584,8 @@ pub(super) extern "C" fn read_fast_holey_i32(
     1
 }
 
-/// A value that stays the same for as long as a kernel runs.
+/// An input resolved at kernel entry. A captured slot that the kernel
+/// updates has a mutable variable in place of its initial value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Register(u8),
@@ -2170,6 +2200,7 @@ impl Site {
                     | Step::Test(..)
                     | Step::Named(..)
                     | Step::StoreNamed(..)
+                    | Step::StoreBinding(..)
                     | Step::Hoisted(..)
                     | Step::Push(..)
                     | Step::Pop(..)
@@ -3992,7 +4023,23 @@ extern "C" fn read_fast_binding(
 ) -> u8 {
     // SAFETY: activation, realm, code, and callee_owner remain live for this call.
     let (activation, realm, code) = unsafe { (&*activation_ptr, &*realm, &*code) };
-    let Some(value) = read_binding_optimized(code, realm, callee_owner, binding) else {
+    let Some((value, slot)) =
+        with_optimized_binding(code, realm, callee_owner, binding, |env, index| {
+            let value = env.get(index)?;
+            // Numeric inputs need no GC root. Keep the address in the second
+            // word for writeback and alias checks against other captures.
+            let slot = if value.is_number()
+                && matches!(
+                    code.bindings[binding as usize].scope(),
+                    BindingLocatorScope::Stack(_)
+                ) {
+                env.jit_slot(index).unwrap_or(ptr::null())
+            } else {
+                ptr::null()
+            };
+            Some((value, slot))
+        })
+    else {
         return 0;
     };
     let bits = value.jit_bits();
@@ -4003,7 +4050,7 @@ extern "C" fn read_fast_binding(
         }
         slot
     } else {
-        ptr::null()
+        slot
     };
     unsafe {
         out_bits.write(bits);

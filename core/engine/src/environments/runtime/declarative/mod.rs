@@ -161,10 +161,16 @@ impl CompactBindingsInner {
             return None;
         }
         // SAFETY: `self.len_and_tag != 0` and not inline.
-        unsafe { self.heap_ref() }
-            .get(idx)?
-            .as_ref()
-            .map(ptr::from_ref)
+        let values = unsafe { self.heap_ref() };
+        let value = values.get(idx)?.as_ref()?;
+        // The JIT also writes initialized captured slots. Keep the allocation's
+        // provenance instead of deriving the pointer from a shared reference.
+        Some(
+            values
+                .as_ptr()
+                .cast::<JsValue>()
+                .with_addr(ptr::from_ref(value).addr()),
+        )
     }
 
     #[cfg(all(

@@ -614,6 +614,124 @@ fn inlined_closures_recheck_captured_objects_before_reading_properties() {
 }
 
 #[test]
+fn inlined_closure_writes_are_visible_across_calls_and_exits() {
+    let stats = differential(
+        r#"
+        function make() {
+            let shift = 0;
+            return [
+                function(x) { shift = shift + 1; return x + shift; },
+                function() { return shift; },
+                function(v) { shift = v; }
+            ];
+        }
+        function sum(add) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += add(i);
+            return total;
+        }
+        const [add, read, set] = make();
+        const first = sum(add);
+        const second = sum(add);
+        const value = read();
+        set(0.5);
+        [first, second, value, sum(add), read()].join();
+        "#,
+        "16384,32768,256,16448,128.5",
+    );
+    assert!(stats.loop_iterations >= 240, "{stats:?}");
+}
+
+#[test]
+fn inlined_closure_writes_commit_once_before_a_callee_deopt() {
+    let stats = differential(
+        r#"
+        function make() {
+            let count = 0;
+            return [
+                function(x) {
+                    count = count + 1;
+                    return (x + 2147483600) - 2147483600;
+                },
+                function() { return count; }
+            ];
+        }
+        function sum(add) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += add(i);
+            return total;
+        }
+        const [add, read] = make();
+        [sum(add), read()].join();
+        "#,
+        "8128,128",
+    );
+    assert!(
+        stats.loop_iterations > 0 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn inlined_closure_writes_respect_shared_binding_aliases() {
+    let stats = differential(
+        r#"
+        function make() {
+            let value = 0;
+            return [
+                function() { value = value + 1; return value; },
+                function() { return value; }
+            ];
+        }
+        function sum(inc, read) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += inc() - read();
+            return total;
+        }
+        const [inc, read] = make();
+        const [other, peek] = make();
+        [sum(inc, peek), sum(inc, read), read(), peek()].join();
+        "#,
+        "8256,0,256,0",
+    );
+    assert!(stats.loop_iterations >= 120, "{stats:?}");
+}
+
+#[test]
+fn inlined_closure_writes_commit_with_properties_on_an_outer_exit() {
+    let stats = differential(
+        r#"
+        function make() {
+            let count = 0;
+            return [
+                function(box) {
+                    count = count + 1;
+                    box.total = box.total + count;
+                    return count;
+                },
+                function() { return count; }
+            ];
+        }
+        function run(add, box) {
+            let sum = 0;
+            for (let i = 0; i < 128; ++i) {
+                sum += (add(box) + 2147483600) - 2147483600;
+            }
+            return sum;
+        }
+        const [add, read] = make();
+        const box = { total: 1 };
+        [run(add, box), read(), box.total].join();
+        "#,
+        "8256,128,8257",
+    );
+    assert!(
+        stats.loop_iterations > 0 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
 fn inlined_helper_reloads_global_lexical_slots() {
     let stats = differential(
         r#"

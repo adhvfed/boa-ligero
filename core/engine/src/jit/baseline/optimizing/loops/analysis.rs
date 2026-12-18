@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
     Array, Binary, CalleeOperation, CalleePlan, CalleeStep, Input, Kind, LoopOperation, MAX_ARRAYS,
-    MAX_CALL_ARGS, MAX_INLINE_DEPTH, MAX_INPUTS, MAX_LOOP_OPERANDS, MAX_MUTABLE_PROPS,
+    MAX_CALL_ARGS, MAX_INLINE_DEPTH, MAX_INPUTS, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS,
     MAX_REGISTERS, MutableProp, OptimizedLoopEnv, Site, Source, Step, Target, bit,
     read_mutable_own_data_optimized,
 };
@@ -107,10 +107,13 @@ pub(super) struct Layout {
     /// Speculative `(alias_input, canonical_array_index)` pairs observed equal at specialization.
     pub(super) array_aliases: ArrayVec<(u8, u8), MAX_ARRAYS>,
     /// Scalarized mutable own-data properties (`object.prop`) written in the outer loop or callees.
-    pub(super) mutable_props: ArrayVec<MutableProp, MAX_MUTABLE_PROPS>,
+    pub(super) mutable_props: ArrayVec<MutableProp, MAX_MUTABLE_SLOTS>,
+    /// Numeric captured inputs written by inlined closures. They follow
+    /// the properties in the shared set of slots written back on exit.
+    pub(super) mutable_bindings: ArrayVec<u8, MAX_MUTABLE_SLOTS>,
     /// Maps `(object_input, code_index, ic)` to `mutable_props` index.
     named_to_mutable: FxHashMap<(u8, u16, u32), u8>,
-    mutable_prop_names: ArrayVec<JsString, MAX_MUTABLE_PROPS>,
+    mutable_prop_names: ArrayVec<JsString, MAX_MUTABLE_SLOTS>,
     pending_mutable_prop: Option<(u8, u16, u32, Kind)>,
     /// Number of unrolled object-identity phases (`1` normally, `2` for parity-unrolled swaps).
     pub(super) phase_count: u8,
@@ -195,7 +198,7 @@ impl Layout {
     fn build(site: &Site, reader: Reader<'_>) -> Option<Self> {
         const MAX_TWO_PHASE_OPS: usize = 64;
         let mut registers = ArrayVec::<u8, MAX_INPUTS>::new();
-        let mut mutable_targets = ArrayVec::<(JsObject, JsString, Kind), MAX_MUTABLE_PROPS>::new();
+        let mut mutable_targets = ArrayVec::<(JsObject, JsString, Kind), MAX_MUTABLE_SLOTS>::new();
         let mut phase_count: u8 = 1;
         loop {
             let total_nodes = site.operations.len() * usize::from(phase_count);
@@ -204,6 +207,7 @@ impl Layout {
                 arrays: ArrayVec::new(),
                 array_aliases: ArrayVec::new(),
                 mutable_props: ArrayVec::new(),
+                mutable_bindings: ArrayVec::new(),
                 named_to_mutable: FxHashMap::default(),
                 mutable_prop_names: ArrayVec::new(),
                 pending_mutable_prop: None,
@@ -236,7 +240,7 @@ impl Layout {
                     {
                         return None;
                     }
-                    return Some(layout);
+                    return (layout.mutable_slot_count() <= MAX_MUTABLE_SLOTS).then_some(layout);
                 }
                 Err(Rejection::Unsupported | Rejection::BudgetExceeded) => return None,
                 Err(Rejection::ObjectSwap) => {
@@ -1198,6 +1202,21 @@ impl Layout {
                             return Err(Rejection::MutableProp);
                         }
                     }
+                    Step::StoreBinding(value, source) => {
+                        let initial = self.input(reader, source)?;
+                        let stored = read(&state, value, true)?;
+                        if !matches!(initial, Kind::Int | Kind::Double)
+                            || join(initial, stored) != Some(initial)
+                        {
+                            return Err(Rejection::Unsupported);
+                        }
+                        let input = self.find(source) as u8;
+                        if !self.mutable_bindings.contains(&input) {
+                            self.mutable_bindings
+                                .try_push(input)
+                                .map_err(|_| Rejection::Unsupported)?;
+                        }
+                    }
                     Step::Hoisted(_, Source::This) => {
                         if let Some((register, kind)) =
                             self.result_step(step, cop.wide, code_index, Some(receiver), &state)?
@@ -1429,7 +1448,8 @@ impl Layout {
                     (dst, self.input_kind(self.find(source)))
                 }
             }
-            Step::Push(_)
+            Step::StoreBinding(..)
+            | Step::Push(_)
             | Step::Pop(_)
             | Step::Call(_)
             | Step::Iteration
@@ -1595,11 +1615,25 @@ impl Layout {
             })
     }
 
-    pub(super) fn callee_input(&self, source: Source) -> Option<usize> {
-        match source {
-            Source::Global { .. } | Source::CalleeBinding { .. } => Some(self.find(source)),
-            _ => None,
+    pub(super) fn mutable_slot_count(&self) -> usize {
+        self.mutable_props.len() + self.mutable_bindings.len()
+    }
+
+    pub(super) fn mutable_binding_slot(&self, input: usize) -> Option<usize> {
+        self.mutable_bindings
+            .iter()
+            .position(|&i| usize::from(i) == input)
+            .map(|idx| self.mutable_props.len() + idx)
+    }
+
+    /// Only invariant values can serve as bounds across iterations.
+    pub(super) fn invariant_input(&self, source: Source) -> Option<usize> {
+        // The receiver in an inlined call is not an input of its own.
+        if matches!(source, Source::This) {
+            return None;
         }
+        let input = self.find(source);
+        self.mutable_binding_slot(input).is_none().then_some(input)
     }
 
     pub(super) fn find(&self, source: Source) -> usize {

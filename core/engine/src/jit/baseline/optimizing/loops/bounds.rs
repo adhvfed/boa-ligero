@@ -778,12 +778,9 @@ impl Bounds {
                         }
                     })
                 }
-                (Step::Hoisted(_, source), Some((_, Kind::Int))) => {
-                    Some(Affine::of_base(Base::Input(layout.find(match source {
-                        Source::Global { binding, ic, .. } => Source::Global { code, binding, ic },
-                        _ => source,
-                    }) as u8)))
-                }
+                (Step::Hoisted(_, source), Some((_, Kind::Int))) => layout
+                    .invariant_input(source)
+                    .map(|index| Affine::of_base(Base::Input(index as u8))),
                 (Step::Named(_, object, ic, length), Some((_, Kind::Int))) => {
                     let Kind::Object(object) = state[usize::from(object)]?.kind else {
                         return None;

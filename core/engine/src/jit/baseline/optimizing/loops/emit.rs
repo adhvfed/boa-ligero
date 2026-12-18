@@ -37,7 +37,7 @@ use super::{
     },
     Activation, Binary, CalleeDeoptFrame, CalleePlan, CalleeStep, Entry, Exit, Failure,
     FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS,
-    MAX_INLINE_DEPTH, MAX_LOOP_OPERANDS, MAX_MUTABLE_PROPS, MAX_REGISTERS, MAX_WORK, Site, Source,
+    MAX_INLINE_DEPTH, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK, Site, Source,
     Step, Target, Tier, View,
     analysis::{CalleeCall, Held, InlinedCall, Layout, OperandState, State, write as write_state},
     append_fast_dense, bit,
@@ -174,7 +174,7 @@ enum Mode<'a> {
         deopt_callee_operands_slots: [Option<StackSlot>; MAX_INLINE_DEPTH],
         deopt_callee_frame_slots: [Option<StackSlot>; MAX_INLINE_DEPTH],
         out_view_slot: Option<StackSlot>,
-        mutable_prop_slots: Option<StackSlot>,
+        mutable_slot_ptrs: Option<StackSlot>,
         max_callee_regs: usize,
         input_pair_meta: Vec<Option<(i32, bool)>>,
         outer_iters: Option<Variable>,
@@ -226,7 +226,7 @@ struct CalleeEmitState<'a> {
     /// Scoped proven integer ranges for SSA values (inputs/mut-props) during a hoisted callee loop.
     loop_val_ranges: ArrayVec<(Value, IntRange), 4>,
     /// Scoped proven integer ranges for loop-invariant mutable properties during a hoisted callee loop.
-    loop_mut_prop_ranges: [Option<IntRange>; MAX_MUTABLE_PROPS],
+    loop_mut_prop_ranges: [Option<IntRange>; MAX_MUTABLE_SLOTS],
     /// Per-nested-call-site bitmask of `Bounds::spans` indices hoisted to a callee loop preheader.
     nested_proven_spans: FxHashMap<usize, u64>,
     /// Nested inlined call sites whose `trips >= 1` is proven by a callee loop guard.
@@ -250,8 +250,8 @@ struct Emitter<'a, 'b> {
     views: ArrayVec<(Value, Value), MAX_ARRAYS>,
     /// Mutable `(data, len)` variables for arrays with cold `index == len` dense append.
     view_vars: ArrayVec<Option<(Variable, Variable)>, MAX_ARRAYS>,
-    /// Scalarized mutable own-data property `(value_var, kind)` entries for outer `Step::StoreNamed`.
-    mutable_prop_vars: ArrayVec<(Variable, Kind), MAX_MUTABLE_PROPS>,
+    /// Scalarized numeric properties followed by mutable captured bindings.
+    mutable_vars: ArrayVec<(Variable, Kind), MAX_MUTABLE_SLOTS>,
     /// Bitmask of arrays eligible for cold `index == len` dense append in outer `Step::Store`.
     appendable_arrays: u64,
     blocks: Vec<Option<Block>>,
@@ -1044,7 +1044,7 @@ impl<'a> Emitter<'a, '_> {
                 (b_reg, i64::from(bits as i32))
             }
             CalleeStep::Loop(Step::Hoisted(b_reg, source)) => {
-                let idx = self.layout.callee_input(source)?;
+                let idx = self.layout.invariant_input(source)?;
                 let v = self.inputs[idx]?;
                 (b_reg, self.range_of(v).max)
             }
@@ -1240,7 +1240,9 @@ impl<'a> Emitter<'a, '_> {
                     live_in |= bit(lhs) | bit(rhs);
                 }
             }
-            Step::Store(_, _, value) | Step::StoreNamed(_, value, _) => {
+            Step::Store(_, _, value)
+            | Step::StoreNamed(_, value, _)
+            | Step::StoreBinding(value, _) => {
                 live_in |= bit(value);
             }
             Step::Binary(_, _, _, Binary::Div)
@@ -1927,19 +1929,44 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
-    fn write_back_mutable_props(&mut self) {
-        if self.mutable_prop_vars.is_empty() {
+    fn init_mutable_slot(&mut self, slots: StackSlot, address: Value, kind: Kind, value: Value) {
+        let offset = self.mutable_vars.len() * size_of::<usize>();
+        self.builder
+            .ins()
+            .stack_store(address, slots, offset as i32);
+        let var = self
+            .builder
+            .declare_var(self.builder.func.dfg.value_type(value));
+        self.builder.def_var(var, value);
+        self.mutable_vars.push((var, kind));
+    }
+
+    fn set_mutable_slot(&mut self, slot: usize, value: Operand) {
+        let (var, target_kind) = self.mutable_vars[slot];
+        let stored = match target_kind {
+            Kind::Int => {
+                debug_assert_eq!(value.0, Kind::Int);
+                value.1
+            }
+            Kind::Double => self.double(value),
+            _ => unreachable!("non-numeric mutable slot"),
+        };
+        self.builder.def_var(var, stored);
+    }
+
+    fn write_back_mutable_slots(&mut self) {
+        if self.mutable_vars.is_empty() {
             return;
         }
         let Mode::Fast {
-            mutable_prop_slots: Some(slots),
+            mutable_slot_ptrs: Some(slots),
             ..
         } = self.mode
         else {
-            unreachable!("mutable_prop_slots missing");
+            unreachable!("mutable_slot_ptrs missing");
         };
-        let props = self.mutable_prop_vars.clone();
-        for (idx, (var, kind)) in props.into_iter().enumerate() {
+        let variables = self.mutable_vars.clone();
+        for (idx, (var, kind)) in variables.into_iter().enumerate() {
             let val = self.builder.use_var(var);
             let (bits, _) = self.box_fast_value(kind, Some(val), false);
             let slot_ptr =
@@ -2244,7 +2271,7 @@ impl<'a> Emitter<'a, '_> {
                         || self.site.operations[index].depth > 0
             );
         self.write_back_outer_registers(state, live, !is_outer_deopt);
-        self.write_back_mutable_props();
+        self.write_back_mutable_slots();
 
         let opt_activation =
             self.builder
@@ -2690,7 +2717,7 @@ impl<'a> Emitter<'a, '_> {
 
         let outer_live = self.site.operations[outer_index].live;
         self.write_back_outer_registers(&outer_state, outer_live, false);
-        self.write_back_mutable_props();
+        self.write_back_mutable_slots();
 
         let opt_activation =
             self.builder
@@ -4157,7 +4184,7 @@ impl<'a> Emitter<'a, '_> {
                     Kind::Object(object) => {
                         if !length && let Some(prop) = self.layout.mutable_prop_of(object, code, ic)
                         {
-                            let (var, _) = self.mutable_prop_vars[usize::from(prop)];
+                            let (var, _) = self.mutable_vars[usize::from(prop)];
                             let raw = self.builder.use_var(var);
                             let val = self.builder.func.dfg.resolve_aliases(raw);
                             if let Some(range) = self
@@ -4200,17 +4227,17 @@ impl<'a> Emitter<'a, '_> {
                     .layout
                     .mutable_prop_of(object, code, ic)
                     .expect("analyzed mutable property");
-                let (var, target_kind) = self.mutable_prop_vars[usize::from(prop)];
                 let val = self.operand(state, value);
-                let stored = match target_kind {
-                    Kind::Int => {
-                        debug_assert_eq!(val.0, Kind::Int);
-                        val.1
-                    }
-                    Kind::Double => self.double(val),
-                    _ => unreachable!("non-numeric mutable property"),
-                };
-                self.builder.def_var(var, stored);
+                self.set_mutable_slot(usize::from(prop), val);
+                return None;
+            }
+            Step::StoreBinding(value, source) => {
+                let slot = self
+                    .layout
+                    .mutable_binding_slot(self.layout.find(source))
+                    .expect("mutable capture");
+                let val = self.operand(state, value);
+                self.set_mutable_slot(slot, val);
                 return None;
             }
             Step::Hoisted(_, source) => {
@@ -4218,7 +4245,12 @@ impl<'a> Emitter<'a, '_> {
                     match source {
                         Source::This => callee.receiver_val,
                         Source::Global { .. } | Source::CalleeBinding { .. } => {
-                            self.inputs[self.layout.find(source)]
+                            let input = self.layout.find(source);
+                            if let Some(slot) = self.layout.mutable_binding_slot(input) {
+                                Some(self.builder.use_var(self.mutable_vars[slot].0))
+                            } else {
+                                self.inputs[input]
+                            }
                         }
                         _ => unreachable!("unsupported callee hoisted source"),
                     }
@@ -4509,7 +4541,7 @@ impl<'a> Emitter<'a, '_> {
             guarded_dirty_loads,
             loop_reg_ranges: [None; MAX_REGISTERS],
             loop_val_ranges: ArrayVec::new(),
-            loop_mut_prop_ranges: [None; MAX_MUTABLE_PROPS],
+            loop_mut_prop_ranges: [None; MAX_MUTABLE_SLOTS],
             nested_proven_spans: FxHashMap::default(),
             nested_proven_positive: FxHashMap::default(),
             pending_carry_range: None,
@@ -5842,6 +5874,39 @@ impl<'a> Emitter<'a, '_> {
         self.enter_loop(&state, None);
     }
 
+    /// Check the sampled representation before using a numeric input or
+    /// borrowing a slot whose contents will be overwritten without a drop.
+    fn decode_number(&mut self, kind: Kind, bits: Value, miss: Block) -> Value {
+        let invalid_if = match kind {
+            Kind::Int => IntCC::NotEqual,
+            Kind::Double => IntCC::UnsignedGreaterThan,
+            _ => unreachable!("non-numeric slot"),
+        };
+        let tag = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_KIND_MASK as i64);
+        let invalid = self
+            .builder
+            .ins()
+            .icmp_imm(invalid_if, tag, JsValue::JIT_INT32_TAG as i64);
+        self.guard_fast(invalid, miss);
+        let low = self.builder.ins().ireduce(types::I32, bits);
+        if kind == Kind::Int {
+            return low;
+        }
+        let is_int = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, JsValue::JIT_INT32_TAG as i64);
+        let converted = self.builder.ins().fcvt_from_sint(types::F64, low);
+        let float = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlags::new(), bits);
+        self.builder.ins().select(is_int, converted, float)
+    }
+
     fn guard_fast(&mut self, failed: Value, miss: Block) {
         let passed = self.builder.create_block();
         self.builder.ins().brif(failed, miss, &[], passed, &[]);
@@ -6939,46 +7004,9 @@ impl<'a> Emitter<'a, '_> {
                         } else {
                             None
                         };
-                        if specialized.is_some() {
-                            specialized
-                        } else {
-                            let tag = self
-                                .builder
-                                .ins()
-                                .band_imm(bits, JsValue::JIT_KIND_MASK as i64);
-                            let invalid = self.builder.ins().icmp_imm(
-                                IntCC::NotEqual,
-                                tag,
-                                JsValue::JIT_INT32_TAG as i64,
-                            );
-                            self.guard_fast(invalid, miss);
-                            Some(self.builder.ins().ireduce(types::I32, bits))
-                        }
+                        specialized.or_else(|| Some(self.decode_number(input.kind, bits, miss)))
                     }
-                    Kind::Double => {
-                        let tag = self
-                            .builder
-                            .ins()
-                            .band_imm(bits, JsValue::JIT_KIND_MASK as i64);
-                        let invalid = self.builder.ins().icmp_imm(
-                            IntCC::UnsignedGreaterThan,
-                            tag,
-                            JsValue::JIT_INT32_TAG as i64,
-                        );
-                        self.guard_fast(invalid, miss);
-                        let is_int = self.builder.ins().icmp_imm(
-                            IntCC::Equal,
-                            tag,
-                            JsValue::JIT_INT32_TAG as i64,
-                        );
-                        let low = self.builder.ins().ireduce(types::I32, bits);
-                        let converted = self.builder.ins().fcvt_from_sint(types::F64, low);
-                        let float = self
-                            .builder
-                            .ins()
-                            .bitcast(types::F64, MemFlags::new(), bits);
-                        Some(self.builder.ins().select(is_int, converted, float))
-                    }
+                    Kind::Double => Some(self.decode_number(input.kind, bits, miss)),
                     Kind::Bool => {
                         let is_true = self.builder.ins().icmp_imm(
                             IntCC::Equal,
@@ -7129,10 +7157,10 @@ impl<'a> Emitter<'a, '_> {
 
         // Guard scalarized mutable own-data properties and verify their storage
         // slots do not alias any hoisted read-only slot or each other.
-        if !self.layout.mutable_props.is_empty() {
+        if self.layout.mutable_slot_count() != 0 {
             let slots = self.builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                (self.layout.mutable_props.len() * size_of::<usize>()) as u32,
+                (self.layout.mutable_slot_count() * size_of::<usize>()) as u32,
                 3,
             ));
             let mut ro_slots: Vec<(Value, RoSlotOrigin)> = Vec::new();
@@ -7150,9 +7178,9 @@ impl<'a> Emitter<'a, '_> {
                     ro_slots.push((owner_or_slot, origin));
                 }
             }
-            let mut mut_slots: ArrayVec<_, MAX_MUTABLE_PROPS> = ArrayVec::new();
+            let mut mut_slots: ArrayVec<_, MAX_MUTABLE_SLOTS> = ArrayVec::new();
             let mut write_receivers: FxHashMap<u8, WriteReceiver> = FxHashMap::default();
-            for (idx, mp) in self.layout.mutable_props.iter().enumerate() {
+            for mp in &self.layout.mutable_props {
                 let obj_bits = pairs[usize::from(mp.object)].0;
                 let wr = *write_receivers.entry(mp.object).or_insert_with(|| {
                     if let Some(&(_, prepared)) = prepared_receivers.get(&mp.object) {
@@ -7275,66 +7303,43 @@ impl<'a> Emitter<'a, '_> {
                     }
                 }
                 mut_slots.push((slot_ptr, mp_origin));
-                self.builder
-                    .ins()
-                    .stack_store(slot_ptr, slots, (idx * size_of::<usize>()) as i32);
                 let bits = self
                     .builder
                     .ins()
                     .load(types::I64, MemFlags::trusted(), slot_ptr, 0);
-                let (var, init_val) = match mp.kind {
-                    Kind::Int => {
-                        let tag = self
-                            .builder
-                            .ins()
-                            .band_imm(bits, JsValue::JIT_KIND_MASK as i64);
-                        let invalid = self.builder.ins().icmp_imm(
-                            IntCC::NotEqual,
-                            tag,
-                            JsValue::JIT_INT32_TAG as i64,
-                        );
-                        self.guard_fast(invalid, miss);
-                        let var = self.builder.declare_var(types::I32);
-                        let val = self.builder.ins().ireduce(types::I32, bits);
-                        (var, val)
+                let initial = self.decode_number(mp.kind, bits, miss);
+                self.init_mutable_slot(slots, slot_ptr, mp.kind, initial);
+            }
+            // Distinct closures or the caller can refer to the same slot.
+            // Stay boxed when a write could invalidate another input. A
+            // declarative binding cannot alias a named property.
+            for &binding in &self.layout.mutable_bindings {
+                let input = usize::from(binding);
+                let ptr = pairs[input].1;
+                let missing = self.builder.ins().icmp_imm(IntCC::Equal, ptr, 0);
+                self.guard_fast(missing, miss);
+                for (other, entry) in self.layout.inputs.iter().enumerate() {
+                    if other != input
+                        && matches!(
+                            entry.source,
+                            Source::Binding(_) | Source::CalleeBinding { .. }
+                        )
+                        && matches!(entry.kind, Kind::Int | Kind::Double)
+                    {
+                        let alias = self.builder.ins().icmp(IntCC::Equal, ptr, pairs[other].1);
+                        self.guard_fast(alias, miss);
                     }
-                    Kind::Double => {
-                        let tag = self
-                            .builder
-                            .ins()
-                            .band_imm(bits, JsValue::JIT_KIND_MASK as i64);
-                        let invalid = self.builder.ins().icmp_imm(
-                            IntCC::UnsignedGreaterThan,
-                            tag,
-                            JsValue::JIT_INT32_TAG as i64,
-                        );
-                        self.guard_fast(invalid, miss);
-                        let is_int = self.builder.ins().icmp_imm(
-                            IntCC::Equal,
-                            tag,
-                            JsValue::JIT_INT32_TAG as i64,
-                        );
-                        let low = self.builder.ins().ireduce(types::I32, bits);
-                        let converted = self.builder.ins().fcvt_from_sint(types::F64, low);
-                        let float = self
-                            .builder
-                            .ins()
-                            .bitcast(types::F64, MemFlags::new(), bits);
-                        let var = self.builder.declare_var(types::F64);
-                        let val = self.builder.ins().select(is_int, converted, float);
-                        (var, val)
-                    }
-                    _ => unreachable!("non-numeric mutable property"),
-                };
-                self.builder.def_var(var, init_val);
-                self.mutable_prop_vars.push((var, mp.kind));
+                }
+                let kind = self.layout.inputs[input].kind;
+                let initial = self.inputs[input].take().expect("numeric capture");
+                self.init_mutable_slot(slots, ptr, kind, initial);
             }
             if let Mode::Fast {
-                ref mut mutable_prop_slots,
+                ref mut mutable_slot_ptrs,
                 ..
             } = self.mode
             {
-                *mutable_prop_slots = Some(slots);
+                *mutable_slot_ptrs = Some(slots);
             }
         }
 
@@ -10571,34 +10576,33 @@ impl<'a> Emitter<'a, '_> {
             }
         }
 
-        let resolve_named_src = |st: &State,
-                                 obj: u8,
-                                 ic: u32,
-                                 length: bool|
-         -> Option<CalleeBoundSrc> {
-            let Held {
-                kind: Kind::Object(object),
-                ..
-            } = st[usize::from(obj)]?
-            else {
-                return None;
-            };
-            if !length && let Some(mp) = self.layout.mutable_prop_of(object, call.code_index, ic) {
-                let mp = usize::from(mp);
-                if (mutated_mps & (1_u64 << mp)) == 0 && self.mutable_prop_vars[mp].1 == Kind::Int {
-                    return Some(CalleeBoundSrc::MutProp(mp));
+        let resolve_named_src =
+            |st: &State, obj: u8, ic: u32, length: bool| -> Option<CalleeBoundSrc> {
+                let Held {
+                    kind: Kind::Object(object),
+                    ..
+                } = st[usize::from(obj)]?
+                else {
+                    return None;
+                };
+                if !length
+                    && let Some(mp) = self.layout.mutable_prop_of(object, call.code_index, ic)
+                {
+                    let mp = usize::from(mp);
+                    if (mutated_mps & (1_u64 << mp)) == 0 && self.mutable_vars[mp].1 == Kind::Int {
+                        return Some(CalleeBoundSrc::MutProp(mp));
+                    }
+                    return None;
                 }
-                return None;
-            }
-            let inp = self.layout.find(Source::Named {
-                object,
-                code: call.code_index,
-                ic,
-                length,
-            });
-            (self.layout.inputs[inp].kind == Kind::Int && self.inputs[inp].is_some())
-                .then_some(CalleeBoundSrc::Input(inp))
-        };
+                let inp = self.layout.find(Source::Named {
+                    object,
+                    code: call.code_index,
+                    ic,
+                    length,
+                });
+                (self.layout.inputs[inp].kind == Kind::Int && self.inputs[inp].is_some())
+                    .then_some(CalleeBoundSrc::Input(inp))
+            };
 
         let mut sym: [Option<BoundExpr>; MAX_REGISTERS] = [None; MAX_REGISTERS];
         let mut acc_sym: Option<BoundExpr> = None;
@@ -10655,7 +10659,7 @@ impl<'a> Emitter<'a, '_> {
                         resolve_named_src(&st, obj, ic, length).map(BoundExpr::Src);
                 }
                 CalleeStep::Loop(Step::Hoisted(dst, source)) => {
-                    let inp = self.layout.callee_input(source);
+                    let inp = self.layout.invariant_input(source);
                     sym[usize::from(dst)] = inp.and_then(|input_idx| {
                         (self.layout.inputs[input_idx].kind == Kind::Int
                             && self.inputs[input_idx].is_some())
@@ -10940,7 +10944,7 @@ impl<'a> Emitter<'a, '_> {
                             });
                     }
                     CalleeStep::Loop(Step::Hoisted(dst, source)) => {
-                        let inp = self.layout.callee_input(source);
+                        let inp = self.layout.invariant_input(source);
                         lregs[usize::from(dst)] = inp.and_then(|i| {
                             let src = CalleeBoundSrc::Input(i);
                             if src == bound_src {
@@ -11606,7 +11610,7 @@ impl<'a> Emitter<'a, '_> {
                 CalleeBoundSrc::Input(inp) => this.inputs[inp].expect("callee bound int input"),
                 CalleeBoundSrc::Reg(reg) => this.get(reg, Kind::Int).expect("callee bound int reg"),
                 CalleeBoundSrc::MutProp(mp) => {
-                    let (var, _) = this.mutable_prop_vars[mp];
+                    let (var, _) = this.mutable_vars[mp];
                     let raw = this.builder.use_var(var);
                     this.builder.func.dfg.resolve_aliases(raw)
                 }
@@ -11948,7 +11952,7 @@ impl<'a> Emitter<'a, '_> {
             let callee = self.callee_mut().expect("active callee");
             callee.loop_reg_ranges = [None; MAX_REGISTERS];
             callee.loop_val_ranges.clear();
-            callee.loop_mut_prop_ranges = [None; MAX_MUTABLE_PROPS];
+            callee.loop_mut_prop_ranges = [None; MAX_MUTABLE_SLOTS];
             callee.nested_proven_spans.clear();
             callee.nested_proven_positive.clear();
             callee.callee_blocks.clone_from_slice(callee_blocks);
@@ -12290,7 +12294,7 @@ impl<'a> Emitter<'a, '_> {
             Base::Register(register) => self.get(usize::from(register), Kind::Int),
             Base::Input(index) => self.inputs[usize::from(index)],
             Base::MutableProp(prop) => {
-                let (var, _) = self.mutable_prop_vars[usize::from(prop)];
+                let (var, _) = self.mutable_vars[usize::from(prop)];
                 let raw = self.builder.use_var(var);
                 Some(self.builder.func.dfg.resolve_aliases(raw))
             }
@@ -15882,7 +15886,7 @@ fn compile_fast(
             deopt_callee_operands_slots: [None; MAX_INLINE_DEPTH],
             deopt_callee_frame_slots: [None; MAX_INLINE_DEPTH],
             out_view_slot: None,
-            mutable_prop_slots: None,
+            mutable_slot_ptrs: None,
             max_callee_regs,
             input_pair_meta: Vec::new(),
             outer_iters,
@@ -15896,7 +15900,7 @@ fn compile_fast(
         strings: FxHashMap::default(),
         views: ArrayVec::new(),
         view_vars: ArrayVec::new(),
-        mutable_prop_vars: ArrayVec::new(),
+        mutable_vars: ArrayVec::new(),
         appendable_arrays,
         blocks,
         registers: [[None; 3]; MAX_REGISTERS],
@@ -16060,7 +16064,7 @@ pub(super) fn compile(
         strings: FxHashMap::default(),
         views: ArrayVec::new(),
         view_vars: ArrayVec::new(),
-        mutable_prop_vars: ArrayVec::new(),
+        mutable_vars: ArrayVec::new(),
         appendable_arrays: 0,
         blocks,
         registers: [[None; 3]; MAX_REGISTERS],
