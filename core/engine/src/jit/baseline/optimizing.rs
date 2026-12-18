@@ -5516,11 +5516,7 @@ impl PreparedEntry {
         let artifact = &self.artifact;
         let limits = ctx.runtime_limits();
         let caller_depth = ctx.vm.frames.len() - 1;
-        let depth = caller_depth.saturating_add(
-            ctx.vm
-                .host_call_depth
-                .saturating_mul(limits.host_frame_cost()),
-        );
+        let depth = limits.recursion_depth(caller_depth, ctx.vm.host_call_depth);
         let max_depth = limits.recursion_limit().saturating_sub(depth);
         let headroom = limits.stack_size_limit().saturating_sub(ctx.vm.stack.len());
         if max_depth == 0
@@ -5551,11 +5547,7 @@ impl PreparedEntry {
         debug_assert_eq!(MATERIALIZES, artifact.may_materialize());
         let limits = ctx.runtime_limits();
         let caller_depth = ctx.vm.frames.len() - 1 - usize::from(PREPARED);
-        let depth = caller_depth.saturating_add(
-            ctx.vm
-                .host_call_depth
-                .saturating_mul(limits.host_frame_cost()),
-        );
+        let depth = limits.recursion_depth(caller_depth, ctx.vm.host_call_depth);
         let recursion_budget = limits.recursion_limit().saturating_sub(depth);
         let headroom = limits.stack_size_limit().saturating_sub(ctx.vm.stack.len());
         let remaining_stack = headroom.saturating_sub(1);

@@ -3606,21 +3606,8 @@ impl Context {
         // errors: those exist to stop runaway work, not to mirror engine
         // behavior the web observes.
         //
-        // `host_call_depth` accounts for nested host calls that re-enter the VM by invoking
-        // `Context::run()` recursively (for example, accessor calls, or an
-        // embedder's `dispatchEvent` invoking a JS listener).
-        //
-        // Those re-entries are charged at `host_frame_cost` plain-JS-frame
-        // units apiece rather than 1:1, because they cost ~15-16x as much
-        // native stack as a plain JS call does -- a plain call pushes a heap
-        // `CallFrame` and stays in this same `run()` loop, while a host
-        // re-entry nests a fresh native frame chain. `frames.len()` already
-        // counts the callee's own frame, so the two together charge
-        // `host_frame_cost + 1`. See `RuntimeLimits::host_frame_cost` for the
-        // measurements and for why one weighted budget is needed rather than
-        // two independent limits (the costs are additive: a page can
-        // interleave both kinds of recursion freely).
-        //
+        // The interpreter and the optimizing JIT share the weighted depth
+        // calculation in `RuntimeLimits::recursion_depth`.
         if self.exceeds_runtime_limits() {
             return Err(JsNativeError::range()
                 .with_message("Maximum call stack size exceeded")
@@ -3658,7 +3645,7 @@ impl Context {
     /// the first one on a context, does not nest in anything, so it does not count.
     #[inline]
     pub(crate) fn run_counted(&mut self) -> CompletionRecord {
-        self.run_as_host_call(self.vm.shadow_stack.runs_native_function())
+        self.with_host_call(self.vm.shadow_stack.runs_native_function(), Self::run)
     }
 
     /// Runs the current frame like [`Context::run`], as one more nested host call.
@@ -3668,16 +3655,23 @@ impl Context {
     /// it changes any state.
     #[inline]
     pub(crate) fn run_nested(&mut self) -> CompletionRecord {
-        self.run_as_host_call(true)
+        self.with_host_call(true, Self::run)
     }
 
+    /// Charge a nested host call and make space for its native frames.
+    /// The depth budget determines when JavaScript sees a `RangeError`. It
+    /// cannot guarantee enough native stack on a small thread or in a debug
+    /// build. Keep the ordinary, non-recursive entry free of stack probes.
     #[inline]
-    fn run_as_host_call(&mut self, nested: bool) -> CompletionRecord {
-        let nested = usize::from(nested);
-        self.vm.host_call_depth += nested;
-        let record = self.run();
-        self.vm.host_call_depth = self.vm.host_call_depth.saturating_sub(nested);
-        record
+    pub(crate) fn with_host_call<R>(&mut self, nested: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        if !nested {
+            return f(self);
+        }
+        let depth = self.vm.host_call_depth;
+        self.vm.host_call_depth = depth + 1;
+        let result = boa_ast::stack::maybe_grow(|| f(self));
+        self.vm.host_call_depth = depth;
+        result
     }
 
     /// Runs `f` as one more level of a native algorithm that recurses over the
@@ -3703,11 +3697,9 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn host_recursion_depth(&self, frames: usize) -> usize {
-        frames.saturating_add(
-            self.vm
-                .host_call_depth
-                .saturating_mul(self.vm.runtime_limits.host_frame_cost()),
-        )
+        self.vm
+            .runtime_limits
+            .recursion_depth(frames, self.vm.host_call_depth)
     }
 
     /// Whether a new frame would exceed the call depth or the value stack limit.

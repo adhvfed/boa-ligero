@@ -459,11 +459,11 @@ impl JsObject {
         // function needs them on the stack.
         if is_native_function_without_leaf(self) {
             // The nested call counts like a host call, as it does when the arguments are staged.
-            let nested = usize::from(context.vm.shadow_stack.runs_native_function());
-            context.vm.host_call_depth += nested;
-            let result = run_native_function(self, this, args, NativeSourceInfo::caller(), context);
-            context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(nested);
-            return result;
+            let source = NativeSourceInfo::caller();
+            let nested = context.vm.shadow_stack.runs_native_function();
+            return context.with_host_call(nested, |context| {
+                run_native_function(self, this, args, source, context)
+            });
         }
 
         context.vm.stack.push(this.clone()); // this
@@ -514,7 +514,6 @@ impl JsObject {
         // for nested arrays, run into the call depth limit.
         let native =
             context.vm.shadow_stack.runs_native_function() && self.is::<NativeFunctionObject>();
-        context.vm.host_call_depth += usize::from(native);
         let leaf = if native {
             self.downcast_ref::<NativeFunctionObject>()
                 .and_then(|function| leaf_of(&function))
@@ -522,19 +521,17 @@ impl JsObject {
             None
         };
         let completed = if let Some(leaf) = leaf
-            && run_leaf(leaf, argument_count, context)
+            && context.with_host_call(true, |context| run_leaf(leaf, argument_count, context))
         {
-            Ok(true)
-        } else if self.enter_directly(argument_count, context) {
-            Ok(false)
+            true
+        } else if !native && self.enter_directly(argument_count, context) {
+            false
         } else {
-            self.__call__(argument_count).resolve(context)
+            // Capture the caller location outside the stack-growth closure.
+            let call = self.__call__(argument_count);
+            context.with_host_call(native, |context| call.resolve(context))?
         };
-        context.vm.host_call_depth = context
-            .vm
-            .host_call_depth
-            .saturating_sub(usize::from(native));
-        if completed? {
+        if completed {
             return Ok(context.vm.stack.pop());
         }
 
@@ -544,9 +541,7 @@ impl JsObject {
             context.vm.frames[frame_index + 1].set_exit_early(true);
         }
 
-        context.vm.host_call_depth += 1;
-        let result = context.run().consume();
-        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+        let result = context.run_nested().consume();
 
         context
             .vm
@@ -644,13 +639,8 @@ impl JsObject {
 
         let native =
             context.vm.shadow_stack.runs_native_function() && self.is::<NativeFunctionObject>();
-        context.vm.host_call_depth += usize::from(native);
-        let completed = self.__construct__(argument_count).resolve(context);
-        context.vm.host_call_depth = context
-            .vm
-            .host_call_depth
-            .saturating_sub(usize::from(native));
-        if completed? {
+        let call = self.__construct__(argument_count);
+        if context.with_host_call(native, |context| call.resolve(context))? {
             let result = context.vm.stack.pop();
             return Ok(result
                 .as_object()
@@ -664,9 +654,7 @@ impl JsObject {
             context.vm.frames[frame_index + 1].set_exit_early(true);
         }
 
-        context.vm.host_call_depth += 1;
-        let result = context.run().consume();
-        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+        let result = context.run_nested().consume();
 
         context
             .vm

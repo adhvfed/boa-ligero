@@ -212,6 +212,32 @@ fn a_native_function_stays_active_across_calls_of_itself() {
 }
 
 #[test]
+fn native_only_recursion_is_bounded_even_when_host_frames_have_zero_weight() {
+    let mut context = Context::default();
+    let realm = context.realm().clone();
+    register(
+        &mut context,
+        js_string!("reenter"),
+        1,
+        NativeFunction::from_fn_ptr(reenter),
+    );
+    context.runtime_limits_mut().set_recursion_limit(16);
+    context.runtime_limits_mut().set_host_frame_cost(0);
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+        let caught = false;
+        try { reenter(...Array(40).fill(reenter)); }
+        catch (e) { caught = e instanceof RangeError; }
+        caught && reenter(reenter, () => true)
+    "#,
+        ))
+        .unwrap();
+    assert_eq!(result, JsValue::from(true));
+    assert_no_native_runs(&context, &realm);
+}
+
+#[test]
 fn a_native_function_ends_its_call_when_the_script_runs_out_of_time() {
     let mut context = Context::default();
     let realm = context.realm().clone();

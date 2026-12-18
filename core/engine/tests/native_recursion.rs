@@ -79,6 +79,10 @@ const CASES: &[(&str, &str)] = &[
         "function f(n) { return n > 0 ? Reflect.apply(f, null, [n - 1]) : 0; } f(100000)",
     ),
     (
+        "Reflect.construct",
+        "function F(n) { if (n > 0) Reflect.construct(F, [n - 1]); } new F(100000)",
+    ),
+    (
         "getter",
         "var o = {}; for (var i = 0; i < 100000; i++) { var p = o; o = { get x() { return p.x; } }; } o.x",
     ),
@@ -141,19 +145,10 @@ fn run_on_stack(kib: usize, script: String) -> String {
         .expect("the thread should not panic")
 }
 
-/// The sizes of stack, in `KiB`, that the scripts are checked on. With the JIT, the frames that
-/// a call through native code uses are larger, so 4 `MiB` is not enough for the limits that the
-/// Ligero browser sets. `stack_margin_table` shows the sizes that each build needs.
-const CHECKED_KIB: &[usize] = if cfg!(feature = "jit") {
-    &[8 * 1024]
-} else {
-    &[4 * 1024, 8 * 1024]
-};
-
 #[test]
 fn recursion_through_native_code_is_a_catchable_range_error() {
     for (name, script) in CASES {
-        for &kib in CHECKED_KIB {
+        for kib in STACKS_KIB {
             let result = run_on_stack(kib, catching(script));
             assert_eq!(result, "RangeError", "{name} on {kib} KiB");
         }
@@ -212,10 +207,9 @@ fn deep_yield_star_and_eval_work_below_the_limit() {
         function f(n) { return n >= 300 ? 0 : eval('f(' + (n + 1) + ')'); }
         [...g(300)].length + ',' + f(0)
     ";
-    // With the JIT, each level uses more native stack: in a test build, 2 `MiB` fits about
-    // 280 levels of `yield*` or 230 of `eval`.
-    let kib = if cfg!(feature = "jit") { 4 } else { 2 } * 1024;
-    assert_eq!(run_on_stack(kib, script.to_owned()), "1,0");
+    for kib in STACKS_KIB {
+        assert_eq!(run_on_stack(kib, script.to_owned()), "1,0", "{kib} KiB");
+    }
 }
 
 #[test]
@@ -227,7 +221,7 @@ fn an_error_from_a_proxy_that_calls_itself_is_caught_at_the_top_level() {
         try { q(); r.push('no error'); } catch (e) { r.push(e.name); }
         r.join()
     ";
-    for &kib in CHECKED_KIB {
+    for kib in STACKS_KIB {
         assert_eq!(
             run_on_stack(kib, script.to_owned()),
             "RangeError,RangeError",

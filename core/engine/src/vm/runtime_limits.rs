@@ -110,33 +110,28 @@ impl RuntimeLimits {
     /// `dispatchEvent` invoking a JS listener) instead nests a whole new
     /// native `Context::run()` frame chain underneath itself.
     ///
-    /// Measured on `x86_64-unknown-linux-gnu`, release (`lto = "fat"`,
-    /// `codegen-units = 1`), by recursing each way with both engine guards
-    /// raised out of the way and bisecting the depth at which the process
-    /// takes a stack-overflow abort:
-    ///
-    /// | thread stack | plain JS frames | host re-entries |
-    /// |---|---|---|
-    /// | 8 `MiB` (OS-default main thread) | crashes between 25,000-30,000 | crashes between 1,700-1,800 |
-    /// | 2 `MiB` (`std::thread` default)  | crashes between  6,500-7,000  | crashes between   400-500   |
-    ///
-    /// Both profiles put one host re-entry at roughly **15-16 plain JS
-    /// frames**, which a direct stack-pointer probe agrees with (~318 bytes
-    /// per JS frame against ~4,924 bytes per host re-entry).
-    ///
-    /// Summing the two 1:1 -- the default, kept for compatibility -- therefore
-    /// calibrates for neither: a limit low enough to bound host recursion is
-    /// ~15x stricter than it needs to be for the JS-only recursion real pages
-    /// actually perform, and a limit high enough for JS recursion does not
-    /// bound host recursion at all. Because the two costs are *additive* (a
-    /// page can freely interleave them), two independent limits cannot fix
-    /// this either; only a single weighted budget bounds the real exposure.
+    /// Recursive VM entries can grow the native stack in segments. The
+    /// recursion limit still bounds the work and memory used by those
+    /// entries. For example, a cost of 16 charges 17 units for a host call
+    /// that also pushes one JS frame. At zero cost, host calls add no weight
+    /// to the JS frame count, but the number of nested host calls itself
+    /// still cannot exceed the recursion limit. This covers native functions
+    /// that call each other without ever pushing a JS frame.
     ///
     /// Default is 1, preserving the historical 1:1 accounting.
     #[inline]
     #[must_use]
     pub const fn host_frame_cost(&self) -> usize {
         self.host_frame_cost
+    }
+
+    /// Host calls can recurse without pushing a JS frame. Keep the depth
+    /// bound even when an embedder disables the extra weight for re-entry.
+    #[inline]
+    pub(crate) fn recursion_depth(&self, frames: usize, host_calls: usize) -> usize {
+        frames
+            .saturating_add(host_calls.saturating_mul(self.host_frame_cost))
+            .max(host_calls)
     }
 
     /// Set the native-stack cost charged per host re-entry.
