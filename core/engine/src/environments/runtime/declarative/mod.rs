@@ -529,19 +529,6 @@ impl CompactBindings {
         inner.jit_write_slot_heap(idx, value)
     }
 
-    #[cfg(not(feature = "trace"))]
-    #[cold]
-    #[inline(never)]
-    unsafe fn drop_binding_value_slow_in_sweep(value: &mut JsValue) {
-        if value.is_string() {
-            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-            unsafe { value.drop_string_in_place() };
-        } else {
-            // SAFETY: Non-object heap value dropped once before releasing lease.
-            unsafe { ptr::drop_in_place(value) };
-        }
-    }
-
     /// Finalizes and drops all bindings and releases backing storage using an active
     /// [`boa_gc::CascadeCursor`].
     ///
@@ -573,11 +560,7 @@ impl CompactBindings {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     // SAFETY: Bit `idx` was set in `init_mask`.
-                    let value = unsafe { &mut *base.add(idx) };
-                    if !unsafe { value.try_finalize_in_sweep_fast(cursor) } {
-                        // SAFETY: `try_finalize_in_sweep_fast` returned `false`.
-                        unsafe { Self::drop_binding_value_slow_in_sweep(value) };
-                    }
+                    unsafe { (*base.add(idx)).finalize_and_drop_in_sweep(cursor) };
                 }
             }
             #[cfg(feature = "trace")]
@@ -657,11 +640,7 @@ impl CompactBindings {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     // SAFETY: Bit `idx` was set in `init_mask`.
-                    let value = unsafe { &mut *base.add(idx) };
-                    if !unsafe { value.try_finalize_in_sweep_fast(cursor) } {
-                        // SAFETY: `try_finalize_in_sweep_fast` returned `false`.
-                        unsafe { Self::drop_binding_value_slow_in_sweep(value) };
-                    }
+                    unsafe { (*base.add(idx)).finalize_and_drop_in_sweep(cursor) };
                 }
             }
             #[cfg(feature = "trace")]
@@ -757,11 +736,7 @@ impl Drop for CompactBindings {
                         let idx = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
                         // SAFETY: Bit `idx` was set in `init_mask`.
-                        let slot = unsafe { base.add(idx) };
-                        let value = unsafe { &*slot };
-                        if value.has_pointer() && !value.is_object() {
-                            unsafe { ptr::drop_in_place(slot) };
-                        }
+                        unsafe { (*base.add(idx)).drop_in_sweep() };
                     }
                 }
             }

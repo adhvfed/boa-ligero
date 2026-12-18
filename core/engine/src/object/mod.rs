@@ -416,7 +416,7 @@ impl<T: ?Sized> Object<T> {
         // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
         // SAFETY: Forwarded to caller's contract.
         unsafe {
-            self.properties.indexed_properties.drop_in_sweep();
+            std::ptr::drop_in_place(&raw mut self.properties.indexed_properties);
             self.properties.storage.drop_in_sweep();
         }
         if self.private_elements.is_some() {

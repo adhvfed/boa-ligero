@@ -187,7 +187,8 @@ mod bits {
         assert!(MASK_BOOLEAN + MASK_BOOLEAN_VALUE < MASK_OTHER);
         assert!(MASK_OBJECT - MASK_OTHER > MASK_POINTER_VALUE);
         assert!(MASK_STRING - MASK_OBJECT == MASK_POINTER_VALUE + 1);
-        assert!(MASK_STRING < MASK_SYMBOL && MASK_SYMBOL < MASK_BIGINT);
+        assert!(MASK_SYMBOL - MASK_STRING == MASK_POINTER_VALUE + 1);
+        assert!(MASK_BIGINT - MASK_SYMBOL == MASK_POINTER_VALUE + 1);
         assert!(MASK_BIGINT + MASK_POINTER_VALUE == i64::MAX as u64);
     };
 
@@ -1031,23 +1032,22 @@ impl NanBoxedValue {
         }
     }
 
-    /// Attempts to drop a known-string `NanBoxedValue` without calling the slow deallocation path.
-    ///
-    /// Returns `true` if the string was static or had refcount `> 1` (in which case `self` must
-    /// not be accessed or dropped again). Returns `false` if refcount was `1`, leaving `self`
-    /// untouched for slow drop.
+    /// Skip finalized objects and immediates, and release shared or static strings.
     ///
     /// # Safety
     ///
-    /// `self.is_string()` must be `true`, and if this returns `true`, `self` must not be accessed
-    /// or dropped again.
+    /// Only during sweep, after object edges have been finalized. On success,
+    /// the caller must never use or drop this slot again. On failure, it is
+    /// untouched and holds a string, symbol or bigint.
     #[cfg(not(feature = "trace"))]
-    #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) unsafe fn try_drop_string_fast(&mut self) -> bool {
-        debug_assert!(self.is_string());
-        // SAFETY: Caller guarantees `self` is a live `JsString` and will not drop it again on `true`.
-        unsafe { self.as_string_unchecked().try_drop_fast() }
+    pub(crate) unsafe fn try_drop_in_sweep_fast(&mut self) -> bool {
+        if self.value().cast_signed() < bits::MASK_STRING.cast_signed() {
+            return true;
+        }
+        // SAFETY: The only pointer between the string and symbol tags is a
+        // string. The caller relinquishes ownership on success.
+        self.value() < bits::MASK_SYMBOL && unsafe { self.as_string_unchecked().try_drop_fast() }
     }
 
     /// Attempts to finalize/drop a `NanBoxedValue` inline during GC sweep without leaving the
@@ -1068,22 +1068,14 @@ impl NanBoxedValue {
         &mut self,
         cursor: &mut boa_gc::CascadeCursor<'_>,
     ) -> bool {
-        let raw = self.value();
-        if raw & bits::MASK_OBJECT != bits::MASK_OBJECT {
-            return true;
-        }
-        let subtype = raw & bits::POINTER_SUBTYPE;
-        if subtype == bits::OBJECT_SUBTYPE {
+        if self.is_object() {
             // SAFETY: Tag confirmed `JsObject`.
             let object = unsafe { self.as_object_unchecked() };
             object.finalize_with_cascade_cursor(cursor);
             return true;
         }
-        if subtype == bits::STRING_SUBTYPE {
-            // SAFETY: Tag confirmed `JsString`; on `true` caller will not drop `self` again.
-            return unsafe { self.as_string_unchecked().try_drop_fast() };
-        }
-        false
+        // SAFETY: No object edge remains to finalize.
+        unsafe { self.try_drop_in_sweep_fast() }
     }
 
     /// Drops a known-string `NanBoxedValue` directly without going through `drop_pointer`.

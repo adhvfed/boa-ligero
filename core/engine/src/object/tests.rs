@@ -145,6 +145,51 @@ fn dense_readonly_indexed_properties_preserve_descriptors_and_transitions() {
 }
 
 #[test]
+fn sweep_releases_mixed_named_and_indexed_slots_once() {
+    use crate::{Context, JsBigInt, JsString, JsSymbol, JsValue, js_string};
+
+    let context = &mut Context::default();
+    for cyclic in [false, true] {
+        let text = JsString::from("shared string owned by several slots");
+        let symbol = JsSymbol::new(Some(js_string!("owned symbol"))).unwrap();
+        let weak_symbol = symbol.downgrade();
+        let child = JsObject::with_null_proto();
+        let weak_child = child.downgrade();
+        let parent = JsObject::with_null_proto();
+        for (i, value) in [
+            JsValue::from(f64::NEG_INFINITY),
+            JsValue::from(child),
+            JsValue::from(text.clone()),
+            JsValue::from(symbol),
+            JsValue::from(JsBigInt::from(-123)),
+            JsValue::from(js_string!("length")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            parent.set(i, value.clone(), true, context).unwrap();
+            parent
+                .set(js_string!(format!("p{i}")), value, true, context)
+                .unwrap();
+        }
+        if cyclic {
+            // Keep the parent out of the zero-reference cascade.
+            parent.set(6, parent.clone(), true, context).unwrap();
+        }
+        boa_gc::force_collect();
+        assert!(weak_child.is_upgradable());
+        assert!(weak_symbol.upgrade().is_some());
+        // One local and one reference in each kind of slot.
+        assert_eq!(text.refcount(), Some(3));
+        drop(parent);
+        boa_gc::force_collect();
+        assert!(!weak_child.is_upgradable());
+        assert!(weak_symbol.upgrade().is_none());
+        assert_eq!(text.refcount(), Some(1));
+    }
+}
+
+#[test]
 fn weak_js_object_does_not_keep_object_alive() {
     let weak = {
         let object = JsObject::with_null_proto();

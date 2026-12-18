@@ -313,14 +313,6 @@ impl ObjectStorage {
         }
     }
 
-    #[cfg(not(feature = "trace"))]
-    #[cold]
-    #[inline(never)]
-    unsafe fn drop_non_object_slot(slot: *mut JsValue) {
-        // SAFETY: Non-object heap pointer is dropped once before deallocating.
-        unsafe { ptr::drop_in_place(slot) };
-    }
-
     /// Frees a block without dropping its values.
     ///
     /// # Safety
@@ -362,26 +354,9 @@ impl ObjectStorage {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(super) unsafe fn drop_in_sweep(&mut self) {
-        let len = self.length as usize;
-        if len > 0 {
-            let data = self.data.as_ptr();
-            for i in 0..len {
-                // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                let slot = unsafe { data.add(i) };
-                // SAFETY: Reading the value's tag bits only.
-                let value = unsafe { &mut *slot };
-                if value.has_pointer() && !value.is_object() {
-                    if value.is_string() {
-                        // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                        if unsafe { !value.try_drop_string_fast() } {
-                            unsafe { value.drop_string_in_place() };
-                        }
-                    } else {
-                        // SAFETY: Non-object, non-string heap pointer is dropped once before deallocating.
-                        unsafe { Self::drop_non_object_slot(slot) };
-                    }
-                }
-            }
+        for value in &mut **self {
+            // SAFETY: All slots are finalized and the caller relinquishes them.
+            unsafe { value.drop_in_sweep() };
         }
         // SAFETY: All initialized values that needed dropping have been dropped; free the block
         // once.
@@ -450,14 +425,7 @@ impl ObjectStorage {
     ) {
         // SAFETY: Caller guarantees `slot < end` and `*slot` holds a non-object heap pointer
         // or final-ref string.
-        let first = unsafe { &mut *slot };
-        if first.is_string() {
-            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-            unsafe { first.drop_string_in_place() };
-        } else {
-            // SAFETY: Non-object heap pointer is dropped once before deallocating.
-            unsafe { ptr::drop_in_place(first) };
-        }
+        unsafe { (*slot).finish_drop_in_sweep() };
         // SAFETY: `slot < end`, advancing within `slot..=end`.
         slot = unsafe { slot.add(1) };
         if slot == end {
@@ -466,16 +434,7 @@ impl ObjectStorage {
         let mut cursor = cascade.cursor();
         while slot < end {
             // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
-            let value = unsafe { &mut *slot };
-            if !unsafe { value.try_finalize_in_sweep_fast(&mut cursor) } {
-                if value.is_string() {
-                    // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-                    unsafe { value.drop_string_in_place() };
-                } else {
-                    // SAFETY: Non-object heap pointer is dropped once before deallocating.
-                    unsafe { ptr::drop_in_place(value) };
-                }
-            }
+            unsafe { (*slot).finalize_and_drop_in_sweep(&mut cursor) };
             // SAFETY: `slot < end`, advancing within `slot..=end`.
             slot = unsafe { slot.add(1) };
         }
@@ -673,35 +632,11 @@ impl ObjectStorage {
         let len = self.length as usize;
         if len > 0 {
             #[cfg(not(feature = "trace"))]
-            {
-                let data = self.data.as_ptr();
-                if boa_gc::finalizer_safe() {
-                    for i in 0..len {
-                        // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                        let slot = unsafe { data.add(i) };
-                        // SAFETY: Reading the value's tag bits only.
-                        if unsafe { (*slot).has_pointer() } {
-                            // SAFETY: Each initialized value is dropped once before deallocating.
-                            unsafe { ptr::drop_in_place(slot) };
-                        }
-                    }
-                } else {
-                    // During GC sweep, `Gc::drop` is a no-op because `Gc::finalize` already
-                    // decremented reference counts. Only non-object heap pointers (`JsString`,
-                    // `JsSymbol`, `JsBigInt`) need dropping.
-                    for i in 0..len {
-                        // SAFETY: `i < len`, so the slot holds an initialized `JsValue`.
-                        let slot = unsafe { data.add(i) };
-                        // SAFETY: Reading the value's tag bits only.
-                        let value = unsafe { &*slot };
-                        if value.has_pointer() && !value.is_object() {
-                            // SAFETY: Non-object heap pointer is dropped once before deallocating.
-                            unsafe { ptr::drop_in_place(slot) };
-                        }
-                    }
-                }
+            if !boa_gc::finalizer_safe() {
+                // SAFETY: Drop runs once and the collector already finalized the object edges.
+                unsafe { self.drop_in_sweep() };
+                return;
             }
-            #[cfg(feature = "trace")]
             // SAFETY: storage owns `length` initialized values in its block, and the block is
             // freed once, after them.
             unsafe {

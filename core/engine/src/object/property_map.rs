@@ -538,134 +538,20 @@ impl IndexedProperties {
         ptr::eq(self.raw.as_ptr(), DenseI32Vec::empty_header_ptr())
     }
 
-    /// Drops all non-GC-object resources owned by `self` during GC sweep
-    /// (`!boa_gc::finalizer_safe()`).
-    ///
-    /// # Safety
-    ///
-    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and `self`
-    /// must not be used or dropped afterwards.
-    #[cfg(not(feature = "trace"))]
-    #[inline]
-    pub(super) unsafe fn drop_in_sweep(&mut self) {
-        if self.is_empty_dense_i32() {
-            return;
-        }
-        // SAFETY: Forwarded to caller's contract.
-        unsafe { self.drop_in_sweep_non_empty() };
-    }
-
-    #[cfg(not(feature = "trace"))]
-    #[inline(never)]
-    unsafe fn drop_in_sweep_non_empty(&mut self) {
-        let untagged = self.untagged_ptr();
-        match self.tag() {
-            // SAFETY: The shared vector owns no GC references and is dropped once.
-            TAG_SHARED_I32 => unsafe { self.drop_shared_i32() },
-            TAG_DENSE_I32 => {
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
-            }
-            TAG_DENSE_F64 => {
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                drop(unsafe { std::mem::transmute::<NonNull<u8>, ThinVec<f64>>(untagged) });
-            }
-            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
-                #[allow(unused_mut, reason = "mutated when feature `trace` is disabled")]
-                let mut vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
-                let len = vec.len();
-                if len > 0 {
-                    let data = vec.as_mut_ptr();
-                    // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so drop frees it
-                    // without re-dropping elements. During GC sweep, `Gc::drop` is a no-op, so
-                    // only non-object heap pointers need dropping.
-                    unsafe { vec.set_len(0) };
-                    for i in 0..len {
-                        // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
-                        let slot = unsafe { data.add(i) };
-                        // SAFETY: Reading the value's tag bits only.
-                        let value = unsafe { &*slot };
-                        if value.has_pointer() && !value.is_object() {
-                            // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                            unsafe { ptr::drop_in_place(slot) };
-                        }
-                    }
-                }
-                drop(vec);
-            }
-            TAG_HOLEY_ELEMENT => {
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                drop(unsafe {
-                    Box::from_raw(untagged.cast::<AlignedBox<HoleyElements>>().as_ptr())
-                });
-            }
-            TAG_SPARSE_ELEMENT => {
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                drop(unsafe {
-                    Box::from_raw(
-                        untagged
-                            .cast::<AlignedBox<FxHashMap<u32, JsValue>>>()
-                            .as_ptr(),
-                    )
-                });
-            }
-            TAG_SPARSE_PROPERTY => {
-                // SAFETY: Caller guarantees `self` will not be dropped again.
-                drop(unsafe {
-                    Box::from_raw(
-                        untagged
-                            .cast::<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>()
-                            .as_ptr(),
-                    )
-                });
-            }
-            _ => unreachable!(),
-        }
-    }
-
     #[cfg(not(feature = "trace"))]
     #[inline(never)]
     unsafe fn finalize_and_drop_dense_elements(
-        mut vec: DenseElementVec,
+        vec: DenseElementVec,
         cascade: &boa_gc::CascadeSink,
     ) {
-        #[cold]
-        #[inline(never)]
-        unsafe fn drop_dense_element_slow(slot: *mut JsValue) {
-            // SAFETY: Caller guarantees `*slot` is a non-object heap pointer or final-ref string
-            // that will not be dropped again.
-            unsafe {
-                let value = &mut *slot;
-                if value.is_string() {
-                    value.drop_string_in_place();
-                } else {
-                    ptr::drop_in_place(value);
-                }
-            }
-        }
-
-        let len = vec.len();
-        if len > 0 {
-            let data = vec.as_mut_ptr();
-            // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so
-            // `DenseElementVec::drop` frees it without re-dropping elements.
-            unsafe { vec.set_len(0) };
+        if !vec.is_empty() {
             let mut cursor = cascade.cursor();
-            let mut slot = data;
-            // SAFETY: `data..end` spans all `len` initialized `JsValue` elements.
-            let end = unsafe { data.add(len) };
-            while slot < end {
-                // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
-                if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
-                    // SAFETY: `*slot` holds a non-object pointer or final-ref string.
-                    unsafe { drop_dense_element_slow(slot) };
-                }
-                // SAFETY: `slot < end`, advancing within `data..=end`.
-                slot = unsafe { slot.add(1) };
+            for value in vec {
+                // SAFETY: The iterator transfers each slot once. Sweep takes over its drop.
+                unsafe { ManuallyDrop::new(value).finalize_and_drop_in_sweep(&mut cursor) };
             }
             cursor.finish();
         }
-        drop(vec);
     }
 
     #[cfg(not(feature = "trace"))]
@@ -764,28 +650,15 @@ impl IndexedProperties {
                 drop(unsafe { std::mem::transmute::<NonNull<u8>, ThinVec<f64>>(untagged) });
             }
             TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
-                #[allow(unused_mut, reason = "mutated when feature `trace` is disabled")]
-                let mut vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
+                // SAFETY: The tag identifies a dense vector and ownership moves here.
+                let vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
                 #[cfg(not(feature = "trace"))]
-                {
-                    let len = vec.len();
-                    if len > 0 && !boa_gc::finalizer_safe() {
-                        let data = vec.as_mut_ptr();
-                        // SAFETY: Setting length to 0 keeps the buffer owned by `vec` so drop
-                        // frees it without re-dropping elements. During GC sweep, `Gc::drop` is
-                        // a no-op, so only non-object heap pointers need dropping.
-                        unsafe { vec.set_len(0) };
-                        for i in 0..len {
-                            // SAFETY: `i < len`, so the slot held an initialized `JsValue`.
-                            let slot = unsafe { data.add(i) };
-                            // SAFETY: Reading the value's tag bits only.
-                            let value = unsafe { &*slot };
-                            if value.has_pointer() && !value.is_object() {
-                                // SAFETY: Non-object heap pointer is dropped once before buffer free.
-                                unsafe { ptr::drop_in_place(slot) };
-                            }
-                        }
+                if !vec.is_empty() && !boa_gc::finalizer_safe() {
+                    for value in vec {
+                        // SAFETY: Object edges are finalized. The iterator transfers each slot once.
+                        unsafe { ManuallyDrop::new(value).drop_in_sweep() };
                     }
+                    return;
                 }
                 drop(vec);
             }

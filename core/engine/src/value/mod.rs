@@ -271,29 +271,42 @@ impl JsValue {
         }
     }
 
-    /// Attempts to release a known-string [`JsValue`] without invoking the slow deallocation path.
-    ///
-    /// Returns `true` if the string was static or had refcount `> 1` (in which case `self` must
-    /// not be accessed or dropped again). Returns `false` if refcount was `1`, leaving `self`
-    /// untouched for slow drop.
+    /// Release a value whose GC edges have already been finalized.
     ///
     /// # Safety
     ///
-    /// `self.is_string()` must be `true`, and if this returns `true`, `self` must not be accessed
-    /// or dropped again.
+    /// Only during sweep, once per live slot. The caller must not access
+    /// or drop the slot again.
     #[cfg(not(feature = "trace"))]
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(crate) unsafe fn try_drop_string_fast(&mut self) -> bool {
-        debug_assert!(self.is_string());
+    #[inline]
+    pub(crate) unsafe fn drop_in_sweep(&mut self) {
         #[cfg(not(feature = "jsvalue-enum"))]
-        // SAFETY: Caller guarantees `self` holds a live `JsString` and will not drop it again on `true`.
-        unsafe {
-            self.0.try_drop_string_fast()
-        }
+        // SAFETY: The caller relinquishes a finalized slot.
+        let done = unsafe { self.0.try_drop_in_sweep_fast() };
         #[cfg(feature = "jsvalue-enum")]
-        {
-            false
+        let done = !self.has_pointer() || self.is_object();
+        if !done {
+            // SAFETY: Only live strings, symbols and bigints remain.
+            unsafe { self.finish_drop_in_sweep() };
+        }
+    }
+
+    /// Finalize object edges and release any other owned resources.
+    ///
+    /// # Safety
+    ///
+    /// Only during sweep, once per live slot. The caller must not access
+    /// or drop the slot again.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) unsafe fn finalize_and_drop_in_sweep(
+        &mut self,
+        cursor: &mut boa_gc::CascadeCursor<'_>,
+    ) {
+        // SAFETY: The caller transfers a live slot during sweep.
+        if !unsafe { self.try_finalize_in_sweep_fast(cursor) } {
+            // SAFETY: The fast path left a live non-object pointer.
+            unsafe { self.finish_drop_in_sweep() };
         }
     }
 
@@ -330,25 +343,25 @@ impl JsValue {
         }
     }
 
-    /// Drops a known-string [`JsValue`] in place without dispatching through generic pointer drop.
+    /// Finish a failed fast sweep operation without repeating the object checks.
     ///
     /// # Safety
     ///
-    /// `self.is_string()` must be `true`, and `self` must not be accessed or dropped again.
+    /// The slot must still own a string, symbol or bigint and must never
+    /// be accessed or dropped again.
     #[cfg(not(feature = "trace"))]
-    #[inline]
-    pub(crate) unsafe fn drop_string_in_place(&mut self) {
-        debug_assert!(self.is_string());
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn finish_drop_in_sweep(&mut self) {
+        debug_assert!(self.is_string() || self.is_symbol() || self.is_bigint());
         #[cfg(not(feature = "jsvalue-enum"))]
-        // SAFETY: Caller guarantees `self` holds a live `JsString` and will not drop it again.
-        unsafe {
-            self.0.drop_string_in_place();
+        if self.is_string() {
+            // SAFETY: The slot owns a live string and will not be dropped again.
+            unsafe { self.0.drop_string_in_place() };
+            return;
         }
-        #[cfg(feature = "jsvalue-enum")]
-        // SAFETY: Caller guarantees `self` will not be dropped again.
-        unsafe {
-            std::ptr::drop_in_place(self);
-        }
+        // SAFETY: The caller relinquishes the value.
+        unsafe { std::ptr::drop_in_place(self) };
     }
 
     /// What `==` and `===` look at to tell the types of two values apart.

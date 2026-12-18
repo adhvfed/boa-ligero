@@ -166,20 +166,6 @@ impl DenseElementVec {
         unsafe { (*self.ptr.as_ptr()).cap }
     }
 
-    /// Sets the length without dropping or initializing elements.
-    ///
-    /// # Safety
-    /// `new_len <= self.capacity()`, and elements `0..new_len` must be initialized.
-    #[cfg(not(feature = "trace"))]
-    #[inline]
-    pub(crate) unsafe fn set_len(&mut self, new_len: usize) {
-        debug_assert!(new_len <= self.capacity());
-        if !self.is_empty_unallocated() {
-            // SAFETY: `self.ptr` points to a heap/arena-allocated mutable `Header`.
-            unsafe { (*self.ptr.as_ptr()).len = new_len };
-        }
-    }
-
     /// Returns a pointer to the element buffer.
     #[inline]
     #[must_use]

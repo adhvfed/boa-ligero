@@ -539,19 +539,6 @@ impl FunctionSlots {
         }
     }
 
-    #[cfg(not(feature = "trace"))]
-    #[cold]
-    #[inline(never)]
-    unsafe fn drop_non_object_this(val: &mut JsValue) {
-        if val.is_string() {
-            // SAFETY: Tag confirmed `JsString`; slot will not be dropped again.
-            unsafe { val.drop_string_in_place() };
-        } else {
-            // SAFETY: Non-object, non-string heap pointer (Symbol/BigInt) dropped once during sweep.
-            unsafe { ptr::drop_in_place(val) };
-        }
-    }
-
     /// Finalizes `this`, `function_object`, and `new_target` through a single register-resident
     /// [`boa_gc::CascadeCursor`].
     ///
@@ -569,10 +556,7 @@ impl FunctionSlots {
             #[cfg(not(feature = "trace"))]
             {
                 // SAFETY: Single sweep pass under `!finalizer_safe()`; `val` is not dropped again.
-                if !unsafe { val.try_finalize_in_sweep_fast(cursor) } {
-                    // SAFETY: `try_finalize_in_sweep_fast` returned `false`, so `val` needs slow drop.
-                    unsafe { Self::drop_non_object_this(val) };
-                }
+                unsafe { val.finalize_and_drop_in_sweep(cursor) };
             }
             #[cfg(feature = "trace")]
             {
