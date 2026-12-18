@@ -7839,3 +7839,56 @@ fn materialized_fields_preserve_order_and_identity_after_a_guard_exit() {
     );
     assert!(stats.constructor_calls > 64 && stats.exits > 0, "{stats:?}");
 }
+
+#[test]
+fn virtual_closure_host_virtualizes_when_inner_closure_compiles_first() {
+    // Inner closures execute more frequently than their recursive host (as in
+    // Earley's `deriv_trees` -> `loop1` -> `loop2` -> `loop3`), so `loop2`
+    // enters `compile()` first and compiles `host` as a dependency while
+    // `loop2` is in `compiling`. `host` must still virtualize all three levels.
+    const SOURCE: &str = r#"
+        function make() {
+            var host;
+            host = function (n) {
+                var loop1;
+                if (n <= 0) return 1;
+                loop1 = function (a, acc) {
+                    var loop2;
+                    while (true) {
+                        if (a <= 0) return acc;
+                        loop2 = function (b, acc2) {
+                            var loop3;
+                            while (true) {
+                                if (b <= 0) return loop1(a - 1, acc2);
+                                var sub = host(n - 1);
+                                loop3 = function (c, acc3) {
+                                    if (c <= 0) return loop2(b - 1, acc3);
+                                    return loop3(c - 1, acc3 + sub + a + b + c);
+                                };
+                                return loop3(2, acc2);
+                            }
+                        };
+                        return loop2(2, acc);
+                    }
+                };
+                return loop1(2, 0);
+            };
+            return host;
+        }
+        const run = make();
+        let total = 0;
+        for (let i = 0; i < 40; i++) {
+            total += run(2);
+        }
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1 && stats.entries >= 30, "{stats:?}");
+}

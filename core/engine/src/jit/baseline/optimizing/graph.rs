@@ -7363,8 +7363,12 @@ fn choose(
                         realm: function.key.realm,
                         arguments: cand.entry_argc,
                     };
+                    // A virtual closure is inlined directly from `candidate.function`
+                    // and never reads `child_key`'s standalone compiled artifact, so
+                    // `compiling.contains(&child_key)` must not block virtualization
+                    // when an inner closure compiles first and pulls its recursive
+                    // enclosing host into `compiling` as a dependency.
                     if child_key == root
-                        || compiling.contains(&child_key)
                         || ancestors.iter().any(|ancestor| {
                             ancestor.code == child_key.code && ancestor.realm == child_key.realm
                         })
