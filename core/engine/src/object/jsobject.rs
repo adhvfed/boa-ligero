@@ -69,6 +69,7 @@ pub struct JsObject<T: NativeObject = ErasedObjectData> {
 }
 
 impl<T: NativeObject> Clone for JsObject<T> {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),

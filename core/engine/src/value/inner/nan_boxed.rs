@@ -401,21 +401,18 @@ unsafe impl Trace for NanBoxedValue {
 impl Clone for NanBoxedValue {
     #[inline(always)]
     fn clone(&self) -> Self {
-        if self.has_pointer() {
-            match self.value() & bits::POINTER_SUBTYPE {
-                bits::OBJECT_SUBTYPE => unsafe {
-                    mem::forget((*self.as_object_unchecked()).clone());
-                },
-                bits::STRING_SUBTYPE => unsafe {
-                    mem::forget((*self.as_string_unchecked()).clone());
-                },
-                bits::SYMBOL_SUBTYPE => unsafe {
-                    mem::forget((*self.as_symbol_unchecked()).clone());
-                },
-                bits::BIGINT_SUBTYPE => unsafe {
-                    mem::forget((*self.as_bigint_unchecked()).clone());
-                },
-                _ => unreachable!("pointer subtype uses two bits"),
+        if let Some(copy) = self.clone_without_call() {
+            return copy;
+        }
+        // SAFETY: Only strings, symbols and bigints need a separate retain.
+        unsafe {
+            if self.is_string() {
+                mem::forget((*self.as_string_unchecked()).clone());
+            } else if self.is_symbol() {
+                mem::forget((*self.as_symbol_unchecked()).clone());
+            } else {
+                debug_assert!(self.is_bigint());
+                mem::forget((*self.as_bigint_unchecked()).clone());
             }
         }
 
@@ -448,11 +445,13 @@ impl NanBoxedValue {
     /// Clones a value when the copy needs no function call: a value without a heap reference,
     /// or an object, whose copy only counts one more reference. `None` for a string, a symbol
     /// and a bigint.
-    #[cfg(not(feature = "trace"))]
     #[inline(always)]
     pub(crate) fn clone_without_call(&self) -> Option<Self> {
-        if self.has_pointer() {
-            if self.value() & bits::POINTER_SUBTYPE != bits::OBJECT_SUBTYPE {
+        // Signed order puts negative numbers below every pointer. The
+        // object and string tags bound precisely the range of object words.
+        let raw = self.value();
+        if raw.cast_signed() >= bits::MASK_OBJECT.cast_signed() {
+            if raw >= bits::MASK_STRING {
                 return None;
             }
             // SAFETY: the tag says that this is an object. The handle is forgotten, so the
@@ -1257,6 +1256,51 @@ macro_rules! assert_type {
         assert_eq!(Some(&$scalar), $value.as_string().as_ref());
         assert_eq!($value.as_variant(), JsVariant::String($scalar));
     };
+}
+
+#[test]
+fn clone_preserves_words_and_retains_the_right_owners() {
+    for value in [
+        NanBoxedValue::null(),
+        NanBoxedValue::undefined(),
+        NanBoxedValue::boolean(true),
+        NanBoxedValue::integer32(i32::MIN),
+        NanBoxedValue::float64(-0.0),
+        NanBoxedValue::float64(f64::NEG_INFINITY),
+        NanBoxedValue::float64(f64::INFINITY),
+        NanBoxedValue::float64(f64::from_bits(u64::MAX)),
+        NanBoxedValue::object(JsObject::with_null_proto()),
+        NanBoxedValue::string(JsString::from("allocated text")),
+        NanBoxedValue::symbol(JsSymbol::new(Some(JsString::from("token"))).unwrap()),
+        NanBoxedValue::bigint(JsBigInt::from(-42)),
+    ] {
+        let bits = value.value();
+        let fast = value.clone_without_call();
+        assert_eq!(
+            fast.is_none(),
+            value.is_string() || value.is_symbol() || value.is_bigint()
+        );
+        if let Some(fast) = fast {
+            assert_eq!(fast.value(), bits);
+        }
+        let weak = value.as_object().map(|obj| obj.downgrade());
+        let copy = value.clone();
+        drop(value);
+        assert_eq!(copy.value(), bits);
+        if let Some(weak) = weak {
+            boa_gc::force_collect();
+            assert!(weak.upgrade().is_some());
+            drop(copy);
+            boa_gc::force_collect();
+            assert!(weak.upgrade().is_none());
+        } else if let Some(string) = copy.as_string() {
+            assert_eq!(string, JsString::from("allocated text"));
+        } else if let Some(symbol) = copy.as_symbol() {
+            assert_eq!(symbol.description(), Some(JsString::from("token")));
+        } else if let Some(bigint) = copy.as_bigint() {
+            assert_eq!(bigint, JsBigInt::from(-42));
+        }
+    }
 }
 
 #[test]
