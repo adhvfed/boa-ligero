@@ -247,6 +247,17 @@ pub(crate) fn prefetch_write<T: ?Sized>(ptr: *const T) {
     prefetch_read(ptr);
 }
 
+/// Full marking and cascade finalization buffer edges before updating the
+/// header and potentially visiting the payload. Fetch both while processing
+/// the parent. The second hint may point past a small box and is never dereferenced.
+#[inline]
+fn prefetch_header_and_payload(node: GcErasedPointer) {
+    let header = node.as_ptr().cast::<u8>();
+    prefetch_write(header);
+    #[cfg(target_arch = "x86_64")]
+    prefetch_read(header.wrapping_add(64));
+}
+
 // On Apple Silicon, track the sole active sweeper by its even `apple_thread_token()` so
 // `finalizer_safe()` avoids `_tlv_get_addr` both outside AND inside single-threaded sweep.
 // States:
@@ -794,7 +805,7 @@ impl CascadeSink {
     pub fn finalize_gc<T: Trace + ?Sized>(&self, gc: &Gc<T>) {
         let node: GcErasedPointer = gc.inner_ptr.cast();
         if self.try_enqueue(node) {
-            prefetch_cascade_target(node);
+            prefetch_header_and_payload(node);
         } else {
             // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
             unsafe { node.as_ref() }.header.dec_ref_count();
@@ -814,17 +825,6 @@ impl CascadeSink {
             end: self.end,
         }
     }
-}
-
-/// The drain updates the header and, for the last reference, immediately
-/// visits the payload. Fetch both while processing the parent. As in the
-/// tracer, the second hint may point past a small box and is never dereferenced.
-#[inline]
-fn prefetch_cascade_target(node: GcErasedPointer) {
-    let header = node.as_ptr().cast::<u8>();
-    prefetch_write(header);
-    #[cfg(target_arch = "x86_64")]
-    prefetch_read(header.wrapping_add(64));
 }
 
 /// Register-resident write cursor into [`CascadeSink`].
@@ -897,7 +897,7 @@ impl CascadeCursor<'_> {
     #[inline(always)]
     fn finalize_erased_ptr(&mut self, node: GcErasedPointer) {
         if self.cur < self.end {
-            prefetch_cascade_target(node);
+            prefetch_header_and_payload(node);
             // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer.
             unsafe {
                 self.cur.write(node);

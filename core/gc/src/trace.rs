@@ -65,7 +65,7 @@ impl MarkCursor<'_> {
             unsafe { self.enqueue_erased_ptr_unchecked(node) };
             return;
         }
-        crate::prefetch_write(node.as_ptr());
+        crate::prefetch_header_and_payload(node);
         let slot = self.tracer.next_pending;
         self.tracer.next_pending = (slot + 1) % self.tracer.pending.len();
         if let Some(ready) = self.tracer.pending[slot].replace(node) {
