@@ -1767,6 +1767,18 @@ impl<'a> Emitter<'a, '_> {
         });
     }
 
+    /// Typed buffers may contain arbitrary `NaN` payloads, including boxed value tags.
+    /// Use the same numeric `NaN` for loaded data and values leaving the kernel.
+    fn canonical_double_bits(&mut self, val: Value) -> Value {
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, val, val);
+        let raw = self.builder.ins().bitcast(types::I64, MemFlags::new(), val);
+        let canonical = self
+            .builder
+            .ins()
+            .iconst(types::I64, JsValue::nan().jit_bits() as i64);
+        self.builder.ins().select(nan, canonical, raw)
+    }
+
     fn box_fast_value(
         &mut self,
         kind: Kind,
@@ -1786,13 +1798,7 @@ impl<'a> Emitter<'a, '_> {
             }
             Kind::Double => {
                 let val = value.expect("double value");
-                let nan = self.builder.ins().fcmp(FloatCC::Unordered, val, val);
-                let raw = self.builder.ins().bitcast(types::I64, MemFlags::new(), val);
-                let canonical = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, JsValue::nan().jit_bits() as i64);
-                let bits = self.builder.ins().select(nan, canonical, raw);
+                let bits = self.canonical_double_bits(val);
                 (bits, zero)
             }
             Kind::Bool => {
@@ -3321,6 +3327,22 @@ impl<'a> Emitter<'a, '_> {
             }
             ArrayStorage::Typed(TypedArrayKind::Uint16) => {
                 self.builder.ins().uload16(types::I32, flags, address, 0)
+            }
+            ArrayStorage::Typed(TypedArrayKind::Uint32) => {
+                let value = self.builder.ins().load(types::I32, flags, address, 0);
+                self.builder.ins().fcvt_from_uint(types::F64, value)
+            }
+            ArrayStorage::Typed(kind @ (TypedArrayKind::Float32 | TypedArrayKind::Float64)) => {
+                let value = if kind == TypedArrayKind::Float32 {
+                    let value = self.builder.ins().load(types::F32, flags, address, 0);
+                    self.builder.ins().fpromote(types::F64, value)
+                } else {
+                    self.builder.ins().load(types::F64, flags, address, 0)
+                };
+                let bits = self.canonical_double_bits(value);
+                self.builder
+                    .ins()
+                    .bitcast(types::F64, MemFlags::new(), bits)
             }
             _ if array.has_native_lanes() => {
                 let ty = array.element().lane().expect("numeric element").1;

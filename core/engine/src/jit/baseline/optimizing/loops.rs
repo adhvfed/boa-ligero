@@ -1878,7 +1878,27 @@ impl Array {
     fn element(self) -> Kind {
         match self.storage {
             ArrayStorage::DenseF64 => Kind::Double,
-            ArrayStorage::DenseI32 | ArrayStorage::Boxed | ArrayStorage::Typed(_) => Kind::Int,
+            ArrayStorage::DenseI32 | ArrayStorage::Boxed => Kind::Int,
+            ArrayStorage::Typed(kind) => Self::typed_element(kind).expect("supported typed view"),
+        }
+    }
+
+    /// Numeric representation of a typed load. The entire unsigned 32-bit range
+    /// is exact as a double, including values above the signed integer limit.
+    fn typed_element(kind: TypedArrayKind) -> Option<Kind> {
+        match kind {
+            TypedArrayKind::Int8
+            | TypedArrayKind::Uint8
+            | TypedArrayKind::Uint8Clamped
+            | TypedArrayKind::Int16
+            | TypedArrayKind::Uint16
+            | TypedArrayKind::Int32 => Some(Kind::Int),
+            TypedArrayKind::Uint32 | TypedArrayKind::Float32 | TypedArrayKind::Float64 => {
+                Some(Kind::Double)
+            }
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => None,
+            #[cfg(feature = "float16")]
+            TypedArrayKind::Float16 => None,
         }
     }
 
@@ -4861,17 +4881,7 @@ impl View {
         object.try_borrow().ok()?;
         let array = object.downcast_ref::<TypedArray>()?;
         let kind = array.kind();
-        if !matches!(
-            kind,
-            TypedArrayKind::Int8
-                | TypedArrayKind::Uint8
-                | TypedArrayKind::Uint8Clamped
-                | TypedArrayKind::Int16
-                | TypedArrayKind::Uint16
-                | TypedArrayKind::Int32
-        ) {
-            return None;
-        }
+        Array::typed_element(kind)?;
         let BufferObject::Buffer(buffer) = array.viewed_array_buffer() else {
             return None;
         };

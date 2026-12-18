@@ -1119,6 +1119,87 @@ fn narrow_typed_views_convert_each_value_when_copying_to_dense_arrays() {
 }
 
 #[test]
+fn unsigned_word_views_keep_high_bits_until_explicit_truncation() {
+    let stats = differential(
+        r#"
+        const a = new Uint32Array(263).subarray(7).fill(0xffffffff);
+        a[127] = 0x80000000;
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < a.length; i++) total += a[i];
+            return total;
+        }
+        function wrap(a) {
+            let total = 0;
+            for (let i = 0; i < 256; i++) total = (total + a[i]) | 0;
+            return total;
+        }
+        const signed = new Int32Array(a.buffer, a.byteOffset);
+        [sum(a), wrap(a), sum(signed), wrap(signed)].join();
+        "#,
+        "1097364143873,2147483393,-2147483903,2147483393",
+    );
+    assert!(stats.loop_iterations >= 480, "{stats:?}");
+}
+
+#[test]
+fn float_views_preserve_special_values_in_dense_copies_and_exits() {
+    for kind in ["Float32", "Float64"] {
+        let stats = differential(
+            &format!(
+                r#"
+            function copy(src, dst, n) {{
+                let last = 0.5;
+                for (let i = 0; i < n; ++i) {{
+                    last = src[i];
+                    dst[i] = last;
+                }}
+                return last;
+            }}
+            const a = new {kind}Array(260).subarray(4).fill(1.25);
+            const out = new Array(256).fill(0.5);
+            a[97] = -0;
+            a[127] = Infinity;
+            a[128] = -Infinity;
+            // Set a NaN payload directly in the buffer, bypassing JS number conversion.
+            new Uint8Array(a.buffer).fill(255, a.byteOffset + 255 * a.BYTES_PER_ELEMENT);
+            const last = copy(a, out, 256);
+            const result = [Number.isNaN(last), Number.isNaN(out[255]), out[254],
+                            Object.is(out[97], -0), out[127], out[128]];
+            a[255] = -0;
+            result.push(Object.is(copy(a, out, 256), -0), Object.is(out[255], -0));
+            result.join();
+            "#
+            ),
+            "true,true,1.25,true,Infinity,-Infinity,true,true",
+        );
+        assert!(stats.loop_iterations >= 480, "{kind}: {stats:?}");
+    }
+}
+
+#[test]
+fn float_views_promote_fractional_values_and_recheck_the_width() {
+    let stats = differential(
+        r#"
+        function read(a, i) { return a[i]; }
+        function sum(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += read(a, i);
+            return total;
+        }
+        const a = new Float32Array(258).subarray(2).fill(0.125);
+        const b = new Float64Array(257).subarray(1).fill(-0.25);
+        const result = [sum(a, 256), sum(a, 256), sum(b, 256), sum(b, 257)];
+        a.buffer.transferToImmutable();
+        result.push(sum(a, 256));
+        result.join();
+        "#,
+        "32,32,-64,NaN,NaN",
+    );
+    assert!(stats.loop_iterations >= 480, "{stats:?}");
+}
+
+#[test]
 fn int32_views_recheck_offsets_lengths_and_detachment_at_entry() {
     let stats = differential_with(
         r#"
