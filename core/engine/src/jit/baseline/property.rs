@@ -12,7 +12,7 @@ use cranelift_module::Module;
 use crate::{
     JsObject, JsValue,
     object::{
-        ErasedObject, ObjectStorage, PropertyMap,
+        ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
         internal_methods::{
             InternalObjectMethods, ORDINARY_INTERNAL_METHODS, ordinary_define_own_property,
             ordinary_get_own_property, ordinary_get_prototype_of, ordinary_set,
@@ -784,6 +784,57 @@ pub(super) fn may_contain_pointer(builder: &mut FunctionBuilder<'_>, bits: Value
         kind,
         JsValue::JIT_FIRST_POINTER_TAG as i64,
     )
+}
+
+/// Resolve the header of a readable dense array. Shared integer arrays
+/// have one extra indirection. Never use this result for stores, including
+/// a loop view that an inlined callee or an alias can write through.
+pub(super) fn readable_dense_storage(
+    builder: &mut FunctionBuilder<'_>,
+    raw: Value,
+    max_tag: i64,
+    miss: Block,
+) -> (Value, Value) {
+    debug_assert!(
+        (IndexedProperties::JIT_DENSE_I32_TAG..=IndexedProperties::JIT_DENSE_ELEMENT_TAG)
+            .contains(&max_tag)
+    );
+    let tag = builder.ins().band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+    let hdr = builder.ins().band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+    let ordinary = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThanOrEqual, tag, max_tag);
+    let other = builder.create_block();
+    let shared = builder.create_block();
+    let ready = builder.create_block();
+    builder.append_block_param(ready, types::I64);
+    builder.append_block_param(ready, types::I64);
+    builder
+        .ins()
+        .brif(ordinary, ready, &[tag.into(), hdr.into()], other, &[]);
+    builder.seal_block(other);
+    builder.switch_to_block(other);
+    let supported =
+        builder
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_SHARED_I32_TAG);
+    builder.ins().brif(supported, shared, &[], miss, &[]);
+    builder.seal_block(shared);
+    builder.switch_to_block(shared);
+    let dense = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        hdr,
+        IndexedProperties::JIT_SHARED_I32_VALUES_OFFSET as i32,
+    );
+    let i32_tag = builder
+        .ins()
+        .iconst(types::I64, IndexedProperties::JIT_DENSE_I32_TAG);
+    builder.ins().jump(ready, &[i32_tag.into(), dense.into()]);
+    builder.seal_block(ready);
+    builder.switch_to_block(ready);
+    let params = builder.block_params(ready);
+    (params[0], params[1])
 }
 
 /// Unbox a receiver and check its borrow state before any access to

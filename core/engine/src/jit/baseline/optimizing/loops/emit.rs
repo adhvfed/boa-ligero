@@ -27,7 +27,10 @@ use super::{
     super::{
         super::{
             primitive::checked_integer_arithmetic,
-            property::{ReadReceiver, WriteReceiver, fixed_named_slot, inherited_slot},
+            property::{
+                ReadReceiver, WriteReceiver, fixed_named_slot, inherited_slot,
+                readable_dense_storage,
+            },
         },
         Activation as OptActivation, MAX_CODE_BYTES, MAX_ROOTS, RootSlots, Value as NativeValue,
         clone_root,
@@ -7481,24 +7484,33 @@ impl<'a> Emitter<'a, '_> {
                         obj_ptr,
                         INDEXED_OFFSET,
                     );
-                    let tag = self
-                        .builder
-                        .ins()
-                        .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
-                    let expected_tag = if array.element == Kind::Double {
-                        IndexedProperties::JIT_DENSE_F64_TAG
+                    let hdr = if array.read_only && array.element == Kind::Int {
+                        readable_dense_storage(
+                            self.builder,
+                            raw,
+                            IndexedProperties::JIT_DENSE_I32_TAG,
+                            miss,
+                        )
+                        .1
                     } else {
-                        IndexedProperties::JIT_DENSE_I32_TAG
+                        let tag = self
+                            .builder
+                            .ins()
+                            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+                        let expected_tag = if array.element == Kind::Double {
+                            IndexedProperties::JIT_DENSE_F64_TAG
+                        } else {
+                            IndexedProperties::JIT_DENSE_I32_TAG
+                        };
+                        let wrong_tag =
+                            self.builder
+                                .ins()
+                                .icmp_imm(IntCC::NotEqual, tag, expected_tag);
+                        self.guard_fast(wrong_tag, miss);
+                        self.builder
+                            .ins()
+                            .band_imm(raw, IndexedProperties::JIT_PTR_MASK)
                     };
-                    let wrong_tag = self
-                        .builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, tag, expected_tag);
-                    self.guard_fast(wrong_tag, miss);
-                    let hdr = self
-                        .builder
-                        .ins()
-                        .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
                     let len = self.builder.ins().load(
                         types::I64,
                         MemFlags::trusted(),

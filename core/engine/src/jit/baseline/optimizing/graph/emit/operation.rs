@@ -750,14 +750,12 @@ impl Emitter<'_, '_> {
                 }
             }
             S::NewI32Array(dst, array_index, (tmp, last_val)) => {
-                let slice = &frame.function.plan.i32_arrays[array_index];
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let values_ptr = self.word(slice.as_ptr() as usize);
-                let len = self.word(slice.len());
+                let index = self.word(array_index);
                 let owner = self.helper(
-                    self.signatures.read,
+                    self.signatures.construct_receiver,
                     new_i32_array as *const () as usize,
-                    &[self.activation, function, values_ptr, len],
+                    &[self.activation, function, index],
                 );
                 self.require_nonzero(owner, miss);
                 self.invalidate_slot_cache_gc();

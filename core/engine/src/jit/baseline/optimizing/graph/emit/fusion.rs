@@ -206,11 +206,9 @@ impl Emitter<'_, '_> {
         let second = self.eval_leaf_operand(frame, fusion.concat_b);
         let third = self.eval_leaf_operand(frame, fusion.concat_c);
         let keys = &frame.function.plan.literals[&op.pc];
-        let slice = &frame.function.plan.i32_arrays[fusion.array_index];
         let meta = Box::new(ObjectLiteralMeta::new_with_i32_array(
             keys.clone(),
-            slice.as_ptr(),
-            slice.len(),
+            fusion.array_index,
             fusion.array_slot,
         ));
         let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
@@ -280,14 +278,12 @@ impl Emitter<'_, '_> {
             .iadd_imm(data, i64::from(slot_index) * size_of::<u64>() as i64);
         match op.step {
             Step::NewI32Array(_, array_index, (tmp, last_val)) => {
-                let slice = &frame.function.plan.i32_arrays[array_index];
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let values_ptr = self.word(slice.as_ptr() as usize);
-                let len = self.word(slice.len());
+                let index = self.word(array_index);
                 self.invoke(
                     self.signatures.materialize_lazy_vm_env,
                     new_i32_array_into_slot as *const () as usize,
-                    &[function, slot_ptr, values_ptr, len],
+                    &[self.activation, function, slot_ptr, index],
                 );
                 self.invalidate_slot_cache_gc();
                 let last_bits = JsValue::new(last_val).jit_bits();

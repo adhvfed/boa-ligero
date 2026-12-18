@@ -1718,6 +1718,8 @@ struct Input {
 struct Array {
     input: u8,
     element: Kind,
+    /// All accesses to this view, including aliases and inlined calls, allow immutable storage.
+    read_only: bool,
     /// True for read-only `HoleyElement`/`DenseElement` integer arrays accessed via helper.
     read_only_holey: bool,
 }

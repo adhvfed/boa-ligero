@@ -1738,22 +1738,23 @@ impl Layout {
         reader: Reader<'_>,
         input: u8,
         allow_aliases: bool,
-        allow_read_only_holey: bool,
+        allow_read_only: bool,
     ) -> Result<(), Rejection> {
-        if let Some(pos) = self.arrays.iter().position(|array| array.input == input) {
-            if !allow_read_only_holey && self.arrays[pos].read_only_holey {
-                return Err(Rejection::Unsupported);
-            }
-            return Ok(());
-        }
-        if let Some(pos) = self
-            .array_aliases
+        let existing = self
+            .arrays
             .iter()
-            .find_map(|&(alias, canon)| (alias == input).then_some(usize::from(canon)))
-        {
-            if !allow_read_only_holey && self.arrays[pos].read_only_holey {
+            .position(|array| array.input == input)
+            .or_else(|| {
+                self.array_aliases
+                    .iter()
+                    .find_map(|&(alias, canon)| (alias == input).then_some(usize::from(canon)))
+            });
+        if let Some(pos) = existing {
+            let array = &mut self.arrays[pos];
+            if !allow_read_only && array.read_only_holey {
                 return Err(Rejection::Unsupported);
             }
+            array.read_only &= allow_read_only;
             return Ok(());
         }
         let obj = self.values[usize::from(input)]
@@ -1761,7 +1762,7 @@ impl Layout {
             .ok_or(Rejection::Unsupported)?;
         let (element, read_only_holey) = if let Some(element) = Array::element(&obj) {
             (element, false)
-        } else if allow_read_only_holey
+        } else if allow_read_only
             && matches!(reader, Reader::Optimized(_))
             && Array::is_read_only_holey(&obj)
         {
@@ -1780,6 +1781,7 @@ impl Layout {
                         .is_some_and(|existing_obj| JsObject::equals(&existing_obj, &obj))
             })
         {
+            self.arrays[canon].read_only &= allow_read_only;
             self.array_aliases
                 .try_push((input, canon as u8))
                 .map_err(|_| Rejection::Unsupported)?;
@@ -1789,6 +1791,7 @@ impl Layout {
             .try_push(Array {
                 input,
                 element,
+                read_only: allow_read_only,
                 read_only_holey,
             })
             .map_err(|_| Rejection::Unsupported)

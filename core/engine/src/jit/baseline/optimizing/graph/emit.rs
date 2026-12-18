@@ -44,8 +44,8 @@ use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic, is_owning},
     property::{
         ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, fixed_named_slot_cold,
-        guard_unborrowed_object, inherited_slot_cached, inherited_slot_cold, unique_own_slot,
-        verified_storage_data,
+        guard_unborrowed_object, inherited_slot_cached, inherited_slot_cold,
+        readable_dense_storage, unique_own_slot, verified_storage_data,
     },
 };
 use super::{

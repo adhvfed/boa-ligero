@@ -21,6 +21,7 @@ use std::{
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
+    rc::Rc,
     slice,
 };
 use thin_vec::ThinVec;
@@ -65,6 +66,43 @@ const TAG_DENSE_READONLY_ELEMENT: usize = 3;
 const TAG_HOLEY_ELEMENT: usize = 4;
 const TAG_SPARSE_ELEMENT: usize = 5;
 const TAG_SPARSE_PROPERTY: usize = 6;
+const TAG_SHARED_I32: usize = 7;
+
+/// A literal's immutable initial elements. Each array owns one reference
+/// until its first mutation, even after the creating code is retired.
+#[repr(C, align(8))]
+pub(crate) struct SharedI32 {
+    values: DenseI32Vec,
+    written: std::cell::Cell<bool>,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl SharedI32 {
+    pub(crate) fn new(values: &[i32]) -> Self {
+        Self {
+            values: DenseI32Vec::from_slice(values),
+            written: std::cell::Cell::new(false),
+        }
+    }
+
+    /// After the first mutation at this literal site, subsequent arrays
+    /// start with private storage so generated stores can update it directly.
+    #[inline]
+    pub(crate) fn instantiate(self: &Rc<Self>) -> (u32, IndexedProperties) {
+        let len = self.values.len() as u32;
+        let storage = if self.written.get() {
+            IndexedProperties::dense_i32(self.values.clone())
+        } else {
+            let ptr = NonNull::new(Rc::into_raw(self.clone()).cast_mut()).expect("Rc is non-null");
+            IndexedProperties::from_ptr_and_tag(ptr.cast(), TAG_SHARED_I32)
+        };
+        (len, storage)
+    }
+}
 
 const _: () = {
     assert!(size_of::<DenseI32Vec>() == size_of::<NonNull<u8>>());
@@ -151,7 +189,7 @@ impl IndexedPropertiesMut<'_> {
 
 /// Compact 8-byte pointer-tagged representation of all indexed properties of an object.
 ///
-/// Low 3 bits store the variant tag (`0..=6`); all backing allocations are at least 8-byte aligned:
+/// Low 3 bits store the variant tag (`0..=7`); all backing allocations are at least 8-byte aligned:
 /// - `0`: `DenseI32(DenseI32Vec)` (untagged; default empty sentinel needs zero heap allocation).
 /// - `1`: `DenseF64(ThinVec<f64>)`
 /// - `2`: `DenseElement(DenseElementVec)`
@@ -159,6 +197,7 @@ impl IndexedPropertiesMut<'_> {
 /// - `4`: `HoleyElement(Box<AlignedBox<HoleyElements>>)`
 /// - `5`: `SparseElement(Box<AlignedBox<FxHashMap<u32, JsValue>>>)`
 /// - `6`: `SparseProperty(Box<AlignedBox<FxHashMap<u32, PropertyDescriptor>>>)`
+/// - `7`: `Rc<SharedI32>`
 #[repr(transparent)]
 pub struct IndexedProperties {
     raw: NonNull<u8>,
@@ -168,10 +207,32 @@ impl IndexedProperties {
     #[inline]
     fn from_ptr_and_tag(ptr: NonNull<u8>, tag: usize) -> Self {
         debug_assert_eq!(ptr.addr().get() & TAG_MASK, 0);
-        debug_assert!(tag <= TAG_SPARSE_PROPERTY);
+        debug_assert!(tag <= TAG_SHARED_I32);
         // SAFETY: Tagging an aligned non-null pointer keeps it non-null and preserves provenance.
         let raw = unsafe { NonNull::new_unchecked(ptr.as_ptr().map_addr(|a| a | tag)) };
         Self { raw }
+    }
+
+    fn shared_values(&self) -> &SharedI32 {
+        assert_eq!(self.tag(), TAG_SHARED_I32);
+        // SAFETY: This tagged value owns an Rc and remains borrowed.
+        unsafe { self.untagged_ptr().cast::<SharedI32>().as_ref() }
+    }
+
+    #[cold]
+    fn detach_shared_i32(&mut self) {
+        let shared = self.shared_values();
+        shared.written.set(true);
+        *self = Self::dense_i32(shared.values.clone());
+    }
+
+    /// # Safety
+    /// The caller must own a shared integer array reference and must never
+    /// access or drop this storage again.
+    unsafe fn drop_shared_i32(&mut self) {
+        debug_assert_eq!(self.tag(), TAG_SHARED_I32);
+        // SAFETY: The caller releases exactly the reference from Rc::into_raw.
+        unsafe { Rc::decrement_strong_count(self.untagged_ptr().cast::<SharedI32>().as_ptr()) };
     }
 
     #[inline]
@@ -236,6 +297,7 @@ impl IndexedProperties {
     #[inline]
     pub(crate) fn as_ref(&self) -> IndexedPropertiesRef<'_> {
         match self.tag() {
+            TAG_SHARED_I32 => IndexedPropertiesRef::DenseI32(&self.shared_values().values),
             TAG_DENSE_I32 => {
                 // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec`.
                 IndexedPropertiesRef::DenseI32(unsafe {
@@ -297,6 +359,9 @@ impl IndexedProperties {
 
     #[inline]
     pub(crate) fn as_mut(&mut self) -> IndexedPropertiesMut<'_> {
+        if self.tag() == TAG_SHARED_I32 {
+            self.detach_shared_i32();
+        }
         let untagged = self.untagged_ptr();
         match self.tag() {
             TAG_DENSE_I32 => {
@@ -448,7 +513,7 @@ impl IndexedProperties {
     /// Whether this indexed property storage may contain GC-traced references.
     #[inline]
     pub(super) fn needs_trace(&self) -> bool {
-        self.tag() >= TAG_DENSE_ELEMENT
+        (TAG_DENSE_ELEMENT..TAG_SHARED_I32).contains(&self.tag())
     }
 
     /// Whether this indexed property storage is an unallocated empty `DenseI32` (the default for
@@ -480,6 +545,8 @@ impl IndexedProperties {
     unsafe fn drop_in_sweep_non_empty(&mut self) {
         let untagged = self.untagged_ptr();
         match self.tag() {
+            // SAFETY: The shared vector owns no GC references and is dropped once.
+            TAG_SHARED_I32 => unsafe { self.drop_shared_i32() },
             TAG_DENSE_I32 => {
                 // SAFETY: Caller guarantees `self` will not be dropped again.
                 drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
@@ -646,6 +713,8 @@ impl IndexedProperties {
     ) {
         let untagged = self.untagged_ptr();
         match self.tag() {
+            // SAFETY: The shared vector owns no GC references and is dropped once.
+            TAG_SHARED_I32 => unsafe { self.drop_shared_i32() },
             TAG_DENSE_I32 => {
                 // SAFETY: `DenseI32` holds no GC references; free buffer once.
                 drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
@@ -671,6 +740,8 @@ impl IndexedProperties {
     fn drop_non_empty(&mut self) {
         let untagged = self.untagged_ptr();
         match self.tag() {
+            // SAFETY: The shared vector owns no GC references and is dropped once.
+            TAG_SHARED_I32 => unsafe { self.drop_shared_i32() },
             TAG_DENSE_I32 => {
                 drop(unsafe { std::mem::transmute::<NonNull<u8>, DenseI32Vec>(untagged) });
             }
@@ -850,6 +921,8 @@ impl Default for IndexedProperties {
 impl IndexedProperties {
     pub(crate) const JIT_TAG_MASK: i64 = TAG_MASK as i64;
     pub(crate) const JIT_PTR_MASK: i64 = !(TAG_MASK as i64);
+    pub(crate) const JIT_SHARED_I32_TAG: i64 = TAG_SHARED_I32 as i64;
+    pub(crate) const JIT_SHARED_I32_VALUES_OFFSET: usize = std::mem::offset_of!(SharedI32, values);
     pub(crate) const JIT_DENSE_I32_TAG: i64 = TAG_DENSE_I32 as i64;
     #[allow(
         dead_code,
@@ -2916,6 +2989,48 @@ mod tests {
         );
         assert_eq!(properties.wrapping_sum_contiguous_i32(2, 4, 10), Some(15));
         assert_eq!(properties.wrapping_sum_contiguous_i32(3, 5, 0), None);
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[test]
+    fn shared_literal_detaches_on_write_and_releases_each_owner_once() {
+        use crate::{Context, builtins::Array};
+        use std::rc::Rc;
+        let context = Context::default();
+        let literal = Rc::new(super::SharedI32::new(&[3, 5, 7]));
+        let (_, mut a) = literal.instantiate();
+        let (len, b) = literal.instantiate();
+        assert_eq!(a.raw, b.raw);
+        assert_eq!(Rc::strong_count(&literal), 3);
+        assert_eq!(a.dense_len(), Some(3));
+        assert!(!a.needs_trace());
+        assert!(a.replace_dense(1, &11.into()));
+        assert_eq!(a.dense_value(1), Some(11.into()));
+        assert_eq!(b.dense_value(1), Some(5.into()));
+        assert_eq!(Rc::strong_count(&literal), 2);
+        let (_, c) = literal.instantiate();
+        assert_eq!(c.tag(), super::TAG_DENSE_I32);
+        assert_eq!(c.dense_value(1), Some(5.into()));
+        let weak = Rc::downgrade(&literal);
+        let array = context
+            .intrinsics()
+            .templates()
+            .array()
+            .create_with_indexed_properties(Array, [len.into()], b);
+        drop(literal);
+        boa_gc::force_collect();
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(
+            array.borrow().properties.indexed_properties.dense_value(2),
+            Some(7.into())
+        );
+        drop(array);
+        boa_gc::force_collect();
+        assert!(weak.upgrade().is_none());
     }
 
     #[cfg(all(

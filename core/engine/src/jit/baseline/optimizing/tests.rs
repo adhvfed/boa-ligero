@@ -3550,6 +3550,81 @@ fn non_materializing_constructors_compile_in_loops_and_respect_invalidation() {
 }
 
 #[test]
+fn shared_literal_reads_stay_in_optimized_loops() {
+    let stats = differential(
+        r#"
+        function make() { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; }
+        function sum(a) {
+            let s = 0;
+            for (let i = 0; i < 100; i++) s += a[i % 10];
+            return s;
+        }
+        function drive(a) { try { return sum(a); } finally {} }
+        let total = 0;
+        for (let i = 0; i < 128; i++) total += drive(make());
+        String(total);
+        "#,
+        "70400",
+    );
+    assert!(stats.loop_iterations > 8000, "{stats:?}");
+}
+
+#[test]
+fn shared_literal_mutations_are_isolated_across_aliases_and_nested_arrays() {
+    let stats = differential(
+        r#"
+        function make() { return [1, 2, 3, 4]; }
+        function field(n) { return { values: [1, 2, 3, 4], extra: n }; }
+        function leaf(s) { return { values: [1, 2, 3, 4], label: "[" + s + "]" }; }
+        function put(b, v) { b[0] = v; }
+        function change(a, b) { put(b, a[0] + 1); }
+        function inc(a, b) {
+            for (let i = 0; i < 128; ++i) b[0] = a[0] + 1;
+        }
+        function drive(a, b) { try { inc(a, b); } finally {} }
+        const arrays = [], fields = [], leaves = [];
+        for (let i = 0; i < 128; ++i) {
+            arrays.push(make());
+            fields.push(field(i).values);
+            leaves.push(leaf("x").values);
+            const warm = [1];
+            drive(warm, warm);
+            change(warm, warm);
+        }
+        for (const group of [arrays, fields, leaves]) {
+            const a = group[100], b = group[101];
+            if (a === b) throw Error("literal identity");
+            drive(a, a);
+            drive(a, b);
+            if (a[0] !== 129 || b[0] !== 130) throw Error("aliased write");
+            change(group[112], group[112]);
+            if (group[112][0] !== 2) throw Error("inlined write");
+            group[102].push(5);
+            group[103].pop();
+            group[104][1] = 1.5;
+            group[105][2] = { value: 1 };
+            delete group[106][1];
+            group[107].length = 1;
+            group[108].reverse();
+            Object.defineProperty(group[109], 1, { value: 0, writable: false });
+            Object.freeze(group[110]);
+            if (group[102][4] !== 5 || group[103].length !== 3 || group[104][1] !== 1.5 ||
+                group[105][2].value !== 1 || 1 in group[106] || 2 in group[107] ||
+                group[108][0] !== 4 || group[109][1] !== 0 ||
+                Reflect.set(group[110], 1, 0) || group[111].join() !== "1,2,3,4")
+                throw Error("shared elements");
+        }
+        [make(), field(1).values, leaf("x").values].join(";");
+        "#,
+        "1,2,3,4;1,2,3,4;1,2,3,4",
+    );
+    assert!(
+        stats.entries > 100 && stats.loop_iterations > 100 && stats.inlined > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
 fn fused_i32_array_literals_intrinsics_and_holey_writes_under_gc() {
     const SOURCE: &str = r#"
         function generateTree(depth, tag) {

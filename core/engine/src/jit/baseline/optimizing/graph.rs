@@ -26,7 +26,7 @@ use crate::{
     js_string,
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
-        ErasedObject, IndexedProperties, JitInlineTemplate, ObjectStorage, PROTOTYPE,
+        ErasedObject, IndexedProperties, JitInlineTemplate, ObjectStorage, PROTOTYPE, SharedI32,
         internal_methods::{
             ordinary_get_prototype_of,
             prototype::{has_fixed_builtin, ordinary_chain_contains},
@@ -904,7 +904,7 @@ pub(super) struct Plan {
     pub(super) pure_constructor: bool,
     pub(super) pure_constructor_with_construct: bool,
     pub(super) final_shape_init: Option<FinalShapeInit>,
-    i32_arrays: Vec<Box<[i32]>>,
+    i32_arrays: Vec<Rc<SharedI32>>,
     methods: FxHashMap<u32, MethodLoad>,
     /// The keys of each object literal that starts in its final shape, by
     /// the pc of its `EmptyObject`.
@@ -1942,7 +1942,7 @@ impl Plan {
                 }
                 if let (Some(tmp), Some(&last_val)) = (elem_tmp, values.last()) {
                     let array_index = self.i32_arrays.len();
-                    self.i32_arrays.push(values.into_boxed_slice());
+                    self.i32_arrays.push(Rc::new(SharedI32::new(&values)));
                     let start = &self.operations[i];
                     let end = &self.operations[j - 1];
                     let writes = (1_u64 << u32::from(arr)) | (1_u64 << u32::from(tmp));
@@ -8442,14 +8442,13 @@ extern "C" fn new_empty_object(
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
-    array_values: *const i32,
-    array_len: usize,
+    array_index: usize,
     array_slot: u8,
 }
 
 impl Finalize for ObjectLiteralMeta {}
 
-// SAFETY: `keys`, `array_values`, and `JitInlineTemplate` contain no owned GC handles
+// SAFETY: `keys` and `JitInlineTemplate` contain no owned GC handles
 // beyond `cached.0` (`Shape`), which is traced when initialized.
 unsafe impl Trace for ObjectLiteralMeta {
     boa_gc::custom_trace!(this, mark, {
@@ -8464,23 +8463,20 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
-            array_values: ptr::null(),
-            array_len: 0,
+            array_index: 0,
             array_slot: 0,
         }
     }
 
     pub(super) fn new_with_i32_array(
         keys: Box<[PropertyKey]>,
-        array_values: *const i32,
-        array_len: usize,
+        array_index: usize,
         array_slot: u8,
     ) -> Self {
         Self {
             keys,
             cached: OnceCell::new(),
-            array_values,
-            array_len,
+            array_index,
             array_slot,
         }
     }
@@ -8585,10 +8581,6 @@ extern "C" fn new_object_literal(
     activation_ref.push_object(object)
 }
 
-/// Creates a 2-property object literal in its final shape with one constant
-/// `i32` array property and one 3-part string concatenation property in a
-/// single helper call.
-#[allow(clippy::too_many_arguments)]
 /// Fast-path allocation of a 1-slot (`length`) `Array` with `DenseI32` indexed storage using
 /// the activation's `fast_gc` pointer and `Function.array_alloc`.
 ///
@@ -8601,9 +8593,9 @@ unsafe fn try_alloc_array_fast_raw(
     activation: &Activation,
     tpl: &JitInlineTemplate<Array>,
     len_u32: u32,
-    dense: crate::object::DenseI32Vec,
+    dense: IndexedProperties,
     rooted: bool,
-) -> Result<ptr::NonNull<u8>, crate::object::DenseI32Vec> {
+) -> Result<ptr::NonNull<u8>, IndexedProperties> {
     // SAFETY: The metadata pins the shape. The activation supplies this thread's
     // collector and we initialize the payload immediately, without a GC point.
     let Some((slot, payload)) = (unsafe { tpl.try_allocate(activation.fast_gc) }) else {
@@ -8622,11 +8614,34 @@ unsafe fn try_alloc_array_fast_raw(
         slot.as_ptr()
             .add(JsObject::JIT_INDEXED_PROPERTIES_OFFSET)
             .cast::<IndexedProperties>()
-            .write(IndexedProperties::dense_i32(dense));
+            .write(dense);
     }
     Ok(slot)
 }
 
+/// Allocate a nested array literal whose enclosing object will own its reference.
+fn nested_i32_array(activation: &Activation, func: &Function, index: usize) -> JsObject {
+    let (len, dense) = func.plan.i32_arrays[index].instantiate();
+    let dense = if let Some(tpl) = &func.array_alloc {
+        // SAFETY: The live function pins the template and the allocation is rooted.
+        match unsafe { try_alloc_array_fast_raw(activation, tpl, len, dense, true) } {
+            // SAFETY: The array is fully initialized with one owning reference.
+            Ok(slot) => return unsafe { JsObject::from_raw(slot.cast()) },
+            Err(dense) => dense,
+        }
+    } else {
+        dense
+    };
+    func.realm
+        .intrinsics()
+        .templates()
+        .array()
+        .create_with_indexed_properties(Array, [JsValue::new(len)], dense)
+}
+
+/// Creates a 2-property object literal with one constant integer array
+/// and one 3-part string concatenation in a single helper call.
+#[allow(clippy::too_many_arguments)]
 extern "C" fn new_object_literal_i32_array_concat3(
     activation: *mut Activation,
     function: *const Function,
@@ -8638,9 +8653,8 @@ extern "C" fn new_object_literal_i32_array_concat3(
     c_bits: u64,
     c_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: activation, function metadata, boxed literal metadata (whose
-    // static i32 slice lives inside `function.plan.i32_arrays`), and non-null
-    // owners stay live for the native call.
+    // SAFETY: activation, function metadata, boxed literal metadata and
+    // non-null owners stay live for the native call.
     let activation_ref = unsafe { &*activation };
     if activation_ref.objects_is_full() {
         return ptr::null();
@@ -8657,36 +8671,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
     let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
         return ptr::null();
     };
-    let slice = unsafe { std::slice::from_raw_parts(meta.array_values, meta.array_len) };
-    let dense = crate::object::DenseI32Vec::from_slice(slice);
-    let array = if let Some(ref arr_tpl) = func.array_alloc {
-        match unsafe {
-            try_alloc_array_fast_raw(activation_ref, arr_tpl, slice.len() as u32, dense, true)
-        } {
-            // SAFETY: `slot` is a freshly initialized `VTableObject<Array>` with `ref_count == 1`.
-            Ok(slot) => unsafe { JsObject::from_raw(slot.cast()) },
-            Err(dense) => func
-                .realm
-                .intrinsics()
-                .templates()
-                .array()
-                .create_with_indexed_properties(
-                    Array,
-                    [JsValue::new(slice.len() as u32)],
-                    IndexedProperties::dense_i32(dense),
-                ),
-        }
-    } else {
-        func.realm
-            .intrinsics()
-            .templates()
-            .array()
-            .create_with_indexed_properties(
-                Array,
-                [JsValue::new(slice.len() as u32)],
-                IndexedProperties::dense_i32(dense),
-            )
-    };
+    let array = nested_i32_array(activation_ref, func, meta.array_index);
     let (v0, v1) = if meta.array_slot == 0 {
         (JsValue::from(array), JsValue::from(string))
     } else {
@@ -8822,7 +8807,7 @@ extern "C" fn new_array(activation: *mut Activation, function: *const Function) 
                 activation_ref,
                 arr_tpl,
                 0,
-                crate::object::DenseI32Vec::new(),
+                IndexedProperties::default(),
                 false,
             )
         }
@@ -8842,21 +8827,17 @@ extern "C" fn new_array(activation: *mut Activation, function: *const Function) 
 extern "C" fn new_i32_array(
     activation: *mut Activation,
     function: *const Function,
-    values: *const i32,
-    len: usize,
+    index: usize,
 ) -> *const JsValue {
-    // SAFETY: activation, function metadata, and static i32 slice stay live.
+    // SAFETY: activation and function metadata stay live.
     let activation_ref = unsafe { &*activation };
     if activation_ref.objects_is_full() {
         return ptr::null();
     }
     let func = unsafe { &*function };
-    let slice = unsafe { std::slice::from_raw_parts(values, len) };
-    let dense = crate::object::DenseI32Vec::from_slice(slice);
+    let (len, dense) = func.plan.i32_arrays[index].instantiate();
     let dense = if let Some(ref arr_tpl) = func.array_alloc {
-        match unsafe {
-            try_alloc_array_fast_raw(activation_ref, arr_tpl, slice.len() as u32, dense, false)
-        } {
+        match unsafe { try_alloc_array_fast_raw(activation_ref, arr_tpl, len, dense, false) } {
             Ok(slot) => {
                 let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
                 return unsafe { activation_ref.push_object_bits_unrooted(obj_bits) };
@@ -8871,35 +8852,19 @@ extern "C" fn new_i32_array(
         .intrinsics()
         .templates()
         .array()
-        .create_with_indexed_properties(
-            Array,
-            [JsValue::new(slice.len() as u32)],
-            IndexedProperties::dense_i32(dense),
-        );
+        .create_with_indexed_properties(Array, [JsValue::new(len)], dense);
     activation_ref.push_object(array)
 }
 
 extern "C" fn new_i32_array_into_slot(
+    activation: *const Activation,
     function: *const Function,
     slot: *mut JsValue,
-    values: *const i32,
-    len: usize,
+    index: usize,
 ) {
-    // SAFETY: function metadata and static i32 slice stay live; `slot` points
-    // into an unescaped object literal rooted by the activation whose storage
-    // is never reallocated and currently holds `undefined`.
-    let slice = unsafe { std::slice::from_raw_parts(values, len) };
-    let dense = crate::object::DenseI32Vec::from_slice(slice);
-    let array = unsafe { &*function }
-        .realm
-        .intrinsics()
-        .templates()
-        .array()
-        .create_with_indexed_properties(
-            Array,
-            [JsValue::new(slice.len() as u32)],
-            IndexedProperties::dense_i32(dense),
-        );
+    // SAFETY: The activation and function stay live. The slot holds undefined
+    // in an unescaped, rooted literal whose storage cannot be reallocated.
+    let array = unsafe { nested_i32_array(&*activation, &*function, index) };
     unsafe {
         debug_assert!((*slot).is_undefined());
         ptr::write(slot, JsValue::from(array));

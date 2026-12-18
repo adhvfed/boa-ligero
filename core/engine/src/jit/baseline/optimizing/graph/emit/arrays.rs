@@ -768,7 +768,7 @@ impl Emitter<'_, '_> {
     }
 
     /// Check an indexed read or overwrite without changing the array layout.
-    pub(super) fn dense_index(
+    pub(super) fn dense_index<const READ: bool>(
         &mut self,
         object: Value,
         known_object: bool,
@@ -786,20 +786,30 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
-        let tag = self
-            .builder
-            .ins()
-            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
-        let not_dense = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThan,
-            tag,
-            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-        );
-        self.check(not_dense, fallback);
-        let hdr = self
-            .builder
-            .ins()
-            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+        let (tag, hdr) = if READ {
+            readable_dense_storage(
+                self.builder,
+                raw,
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                fallback,
+            )
+        } else {
+            let tag = self
+                .builder
+                .ins()
+                .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+            let not_dense = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                tag,
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+            );
+            let hdr = self
+                .builder
+                .ins()
+                .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+            self.check(not_dense, fallback);
+            (tag, hdr)
+        };
         let len = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -836,7 +846,7 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
 
-        let (tag, hdr, idx64) = self.dense_index(
+        let (tag, hdr, idx64) = self.dense_index::<true>(
             object.bits,
             known_object,
             known_array,
@@ -949,7 +959,7 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
 
-        let (tag, hdr, idx64) = self.dense_index(
+        let (tag, hdr, idx64) = self.dense_index::<false>(
             object.bits,
             known_object,
             known_array,
