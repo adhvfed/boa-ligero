@@ -805,12 +805,9 @@ impl ResultPlace {
 }
 
 impl Opcode {
-    pub(crate) fn encode(self) -> u8 {
+    #[inline]
+    pub(crate) const fn encode(self) -> u8 {
         self as u8
-    }
-
-    pub(crate) fn decode(instruction: u8) -> Self {
-        Self::from(instruction)
     }
 
     /// Dispatch an interpreter opcode. Only a stopped opcode writes a completion record.
@@ -877,20 +874,20 @@ macro_rules! generate_opcodes {
             ),*
         }
 
-        impl From<u8> for Opcode {
+        impl Opcode {
+            // Every byte names a variant, including the interpreter's reserved
+            // opcodes. Keep the exhaustive conversion in the dispatch loop.
             #[inline]
             #[allow(non_upper_case_globals)]
-            fn from(value: u8) -> Self {
+            pub(crate) const fn decode(value: u8) -> Self {
                 $(
-                    const $Variant: u8 = Opcode::$Variant as u8;
+                    const $Variant: u8 = Opcode::$Variant.encode();
                 )*
                 match value {
                     $($Variant => Self::$Variant),*
                 }
             }
-        }
 
-        impl Opcode {
             pub(crate) fn as_str(&self) -> &'static str {
                 match self {
                     $(Self::$Variant => $Variant::NAME),*

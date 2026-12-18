@@ -1,7 +1,7 @@
 use crate::error::{EngineError, RuntimeLimitError};
-use crate::vm::CallFrame;
 use crate::vm::call_frame::CallFrameLocation;
 use crate::vm::source_info::SourcePath;
+use crate::vm::{CallFrame, Opcode};
 use crate::{
     Context, JsNativeErrorKind, JsValue, NativeFunction, TestAction,
     builtins::function::OrdinaryFunction, js_string, property::Attribute, run_test_actions,
@@ -11,6 +11,13 @@ use boa_ast::Position;
 use boa_macros::js_str;
 use boa_parser::Source;
 use indoc::indoc;
+
+#[test]
+fn every_opcode_byte_round_trips_including_reserved_handlers() {
+    for byte in u8::MIN..=u8::MAX {
+        assert_eq!(Opcode::decode(byte).encode(), byte);
+    }
+}
 
 const EMOTION_HASH_SOURCE: &str = r#"function emotionHash(e){for(var t,r=0,n=0,i=e.length;i>=4;++n,i-=4)t=(65535&(t=255&e.charCodeAt(n)|(255&e.charCodeAt(++n))<<8|(255&e.charCodeAt(++n))<<16|(255&e.charCodeAt(++n))<<24))*1540483477+((t>>>16)*59797<<16),t^=t>>>24,r=(65535&t)*1540483477+((t>>>16)*59797<<16)^(65535&r)*1540483477+((r>>>16)*59797<<16);switch(i){case 3:r^=(255&e.charCodeAt(n+2))<<16;case 2:r^=(255&e.charCodeAt(n+1))<<8;case 1:r^=255&e.charCodeAt(n),r=(65535&r)*1540483477+((r>>>16)*59797<<16)}return r^=r>>>13,r=(65535&r)*1540483477+((r>>>16)*59797<<16),((r^r>>>15)>>>0).toString(36)}"#;
 

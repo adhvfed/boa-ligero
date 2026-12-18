@@ -1045,6 +1045,7 @@ impl Context {
     /// Execution deadlines and interrupt handles without an instruction budget
     /// use lightweight countdown preemption inside fast JIT code instead of
     /// disabling JIT optimizations.
+    #[cfg(any(feature = "jit", not(feature = "trace")))]
     #[inline]
     #[must_use]
     pub(crate) const fn requires_exact_instruction_budget(&self) -> bool {
