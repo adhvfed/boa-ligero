@@ -38,14 +38,14 @@ use super::{
     Activation, ArrayStorage, Binary, CalleeDeoptFrame, CalleePlan, CalleeStep, Entry, Exit,
     Failure, FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS,
     MAX_INLINE_DEPTH, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK, Site, Source,
-    Step, Target, Tier, View,
+    Step, Target, Tier, TypedArrayKind, View,
     analysis::{CalleeCall, Held, InlinedCall, Layout, OperandState, State, write as write_state},
     append_fast_dense, bit,
     bounds::{Affine, Base, Bounds, CopyLoop, Fill, GuardedIv, WideMac},
     copy_fast_dense, fast_binding_env_poison_flag, fill_fast_dense, fill_fast_dense_view,
     finish_fast_deopt_callee, finish_fast_deopt_outer, finish_fast_failure, read_fast_array_length,
-    read_fast_binding, read_fast_global_fallback, read_fast_holey_i32, read_fast_i32_view,
-    read_fast_string, refill_fast_preemption,
+    read_fast_binding, read_fast_global_fallback, read_fast_holey_i32, read_fast_string,
+    read_fast_typed_view, refill_fast_preemption,
 };
 
 const MAX_IR: usize = 12_288;
@@ -144,7 +144,7 @@ struct FastSigs {
     refill_preemption: SigRef,
     read_string: SigRef,
     read_holey_i32: SigRef,
-    read_i32_view: SigRef,
+    read_typed_view: SigRef,
 }
 
 const EXIT_CTX_OPT_ACTIVATION: i32 = 0;
@@ -3292,7 +3292,10 @@ impl<'a> Emitter<'a, '_> {
             max: i64::from(i32::MAX) - 1,
         });
         self.block_ranges.insert(key, refined);
-        let size = element.lane().expect("numeric element").1.bytes();
+        let size = match self.layout.arrays[array].storage {
+            ArrayStorage::Typed(kind) => kind.element_size() as u32,
+            _ => element.lane().expect("numeric element").1.bytes(),
+        };
         let offset = self
             .builder
             .ins()
@@ -3300,6 +3303,31 @@ impl<'a> Emitter<'a, '_> {
         let address = self.builder.ins().iadd(data, offset);
         self.checked_addr.insert((array, key), address);
         (element, address, key)
+    }
+
+    /// Read a bounds-checked element and extend it to the kernel's numeric representation.
+    fn load_element(&mut self, array: usize, address: Value) -> Value {
+        let array = self.layout.arrays[array];
+        let flags = MemFlags::trusted();
+        match array.storage {
+            ArrayStorage::Typed(TypedArrayKind::Int8) => {
+                self.builder.ins().sload8(types::I32, flags, address, 0)
+            }
+            ArrayStorage::Typed(TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped) => {
+                self.builder.ins().uload8(types::I32, flags, address, 0)
+            }
+            ArrayStorage::Typed(TypedArrayKind::Int16) => {
+                self.builder.ins().sload16(types::I32, flags, address, 0)
+            }
+            ArrayStorage::Typed(TypedArrayKind::Uint16) => {
+                self.builder.ins().uload16(types::I32, flags, address, 0)
+            }
+            _ if array.has_native_lanes() => {
+                let ty = array.element().lane().expect("numeric element").1;
+                self.builder.ins().load(ty, flags, address, 0)
+            }
+            _ => unreachable!("unsupported storage for a direct load"),
+        }
     }
 
     fn truth(&mut self, Operand(kind, value): Operand) -> Value {
@@ -3904,8 +3932,7 @@ impl<'a> Emitter<'a, '_> {
                 } else {
                     let (kind, address, key_i32) =
                         self.element(index, state, operands, object, key);
-                    let ty = kind.lane().expect("numeric element").1;
-                    let val = self.builder.ins().load(ty, MemFlags::trusted(), address, 0);
+                    let val = self.load_element(array, address);
                     if kind == Kind::Int
                         && let Some(wm) = self.wide_mac_dirty
                     {
@@ -6146,7 +6173,7 @@ impl<'a> Emitter<'a, '_> {
         let sig_binding = sigs.binding;
         let sig_poison_flag = sigs.poison_flag;
         let sig_read_string = sigs.read_string;
-        let sig_read_i32_view = sigs.read_i32_view;
+        let sig_read_typed_view = sigs.read_typed_view;
 
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.dirty, zero);
@@ -7407,7 +7434,7 @@ impl<'a> Emitter<'a, '_> {
 
             // Layout assigns a single view per input, including repeated loads.
             for array in &self.layout.arrays {
-                if array.storage == ArrayStorage::Int32Array {
+                if let ArrayStorage::Typed(kind) = array.storage {
                     let owner = pairs[usize::from(array.input)].1;
                     let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
@@ -7415,16 +7442,20 @@ impl<'a> Emitter<'a, '_> {
                         3,
                     ));
                     let out = self.builder.ins().stack_addr(types::I64, slot, 0);
-                    let helper = self
+                    let helper = self.builder.ins().iconst(
+                        types::I64,
+                        read_fast_typed_view as *const () as usize as i64,
+                    );
+                    let call = self.builder.ins().call_indirect(
+                        sig_read_typed_view,
+                        helper,
+                        &[owner, out],
+                    );
+                    let actual = self.builder.inst_results(call)[0];
+                    let failed = self
                         .builder
                         .ins()
-                        .iconst(types::I64, read_fast_i32_view as *const () as usize as i64);
-                    let call =
-                        self.builder
-                            .ins()
-                            .call_indirect(sig_read_i32_view, helper, &[owner, out]);
-                    let ok = self.builder.inst_results(call)[0];
-                    let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
+                        .icmp_imm(IntCC::NotEqual, actual, kind as i64);
                     self.guard_fast(failed, miss);
                     let data = self.builder.ins().stack_load(
                         types::I64,
@@ -12218,7 +12249,7 @@ impl<'a> Emitter<'a, '_> {
             {
                 let (arr_idx, kind) = self.layout.element_of(&state, object);
                 if kind == Kind::Int
-                    && !self.layout.arrays[arr_idx].is_boxed()
+                    && self.layout.arrays[arr_idx].has_native_lanes()
                     && (self.non_aliased_ro & (1_u64 << arr_idx)) != 0
                     && !ro_mac_arrays.contains(&arr_idx)
                 {
@@ -15789,7 +15820,7 @@ fn compile_fast(
             Some(types::I64),
         ),
         read_string: make_sig(&[types::I64, types::I64, types::I64], Some(types::I32)),
-        read_i32_view: make_sig(&[types::I64, types::I64], Some(types::I8)),
+        read_typed_view: make_sig(&[types::I64, types::I64], Some(types::I32)),
         read_holey_i32: make_sig(&[types::I64, types::I32, types::I64], Some(types::I32)),
     };
 

@@ -1344,12 +1344,12 @@ impl OptimizedLoopEnv<'_> {
 /// A typed array has no own length slot. Check the actual inherited getter on
 /// each entry, since even replacing it in place can leave the shape unchanged.
 /// No JavaScript runs while the kernel holds the unshared view.
-fn read_int32_length(object: &JsObject, context: Option<&Context>) -> Option<JsValue> {
+fn read_typed_array_length(object: &JsObject, context: Option<&Context>) -> Option<JsValue> {
     // Layout inference only inspects the value. Every execution checks the call limit.
     if context.is_some_and(Context::exceeds_runtime_limits) {
         return None;
     }
-    let view = View::int32_array(object)?;
+    let (_, view) = View::typed_array(object)?;
     let key = PropertyKey::from(StaticJsStrings::LENGTH);
     let receiver = object.try_borrow().ok()?;
     if receiver.shape().lookup(&key).is_some() {
@@ -1394,7 +1394,7 @@ fn read_named_in_code(
     }
     if !object.uses_ordinary_named_reads() {
         return if length {
-            read_int32_length(object, context)
+            read_typed_array_length(object, context)
         } else {
             None
         };
@@ -1695,7 +1695,7 @@ impl Source {
                 let object = &inputs[usize::from(object)];
                 if length {
                     try_read_by_name_or_chain::<true>(object, context, ic.into()).or_else(|| {
-                        read_int32_length(&*object.as_object_borrowed()?, Some(context))
+                        read_typed_array_length(&*object.as_object_borrowed()?, Some(context))
                     })
                 } else {
                     try_read_by_name_or_chain::<false>(object, context, ic.into())
@@ -1853,7 +1853,7 @@ enum ArrayStorage {
     /// Boxed or holey values checked one load at a time.
     Boxed,
     /// A read-only view of an unshared, engine-owned buffer.
-    Int32Array,
+    Typed(TypedArrayKind),
 }
 
 #[derive(Clone, Copy)]
@@ -1878,8 +1878,18 @@ impl Array {
     fn element(self) -> Kind {
         match self.storage {
             ArrayStorage::DenseF64 => Kind::Double,
-            ArrayStorage::DenseI32 | ArrayStorage::Boxed | ArrayStorage::Int32Array => Kind::Int,
+            ArrayStorage::DenseI32 | ArrayStorage::Boxed | ArrayStorage::Typed(_) => Kind::Int,
         }
+    }
+
+    /// Raw copies and scans use the full machine lane without an element conversion.
+    fn has_native_lanes(self) -> bool {
+        matches!(
+            self.storage,
+            ArrayStorage::DenseI32
+                | ArrayStorage::DenseF64
+                | ArrayStorage::Typed(TypedArrayKind::Int32)
+        )
     }
 
     fn is_boxed(self) -> bool {
@@ -1891,7 +1901,7 @@ impl ArrayStorage {
     fn classify(object: &JsObject) -> Option<Self> {
         use crate::object::IndexedPropertiesRef;
         if !object.is_array() {
-            return View::int32_array(object).map(|_| Self::Int32Array);
+            return View::typed_array(object).map(|(kind, _)| Self::Typed(kind));
         }
         match object
             .try_borrow()
@@ -4073,7 +4083,7 @@ extern "C" fn read_fast_array_length(
     } else {
         // SAFETY: the activation and its context are live for the prologue.
         let context = unsafe { &*(*activation).context };
-        let Some(length) = read_int32_length(&object, Some(context)) else {
+        let Some(length) = read_typed_array_length(&object, Some(context)) else {
             return 0;
         };
         length.jit_bits()
@@ -4847,10 +4857,19 @@ impl View {
     /// Borrow the current native-endian range. The input keeps the view and
     /// its buffer alive, and kernels cannot call JS, resize, detach, or
     /// write typed arrays. Never cache the address across kernel entries.
-    fn int32_array(object: &JsObject) -> Option<Self> {
+    fn typed_array(object: &JsObject) -> Option<(TypedArrayKind, Self)> {
         object.try_borrow().ok()?;
         let array = object.downcast_ref::<TypedArray>()?;
-        if array.kind() != TypedArrayKind::Int32 {
+        let kind = array.kind();
+        if !matches!(
+            kind,
+            TypedArrayKind::Int8
+                | TypedArrayKind::Uint8
+                | TypedArrayKind::Uint8Clamped
+                | TypedArrayKind::Int16
+                | TypedArrayKind::Uint16
+                | TypedArrayKind::Int32
+        ) {
             return None;
         }
         let BufferObject::Buffer(buffer) = array.viewed_array_buffer() else {
@@ -4870,26 +4889,31 @@ impl View {
             return None;
         }
         let start = array.byte_offset() as usize;
-        let range = bytes.get(start..)?.get(..len as usize * size_of::<i32>())?;
-        let values = bytemuck::try_cast_slice::<u8, i32>(range).ok()?;
-        Some(Self {
-            data: values.as_ptr().cast(),
-            len,
-        })
+        let width = kind.element_size() as usize;
+        let data = bytes
+            .get(start..)?
+            .get(..(len as usize).checked_mul(width)?)?
+            .as_ptr();
+        // The kernel emits naturally aligned loads with trusted memory flags.
+        if !data.addr().is_multiple_of(width) {
+            return None;
+        }
+        Some((kind, Self { data, len }))
     }
 }
 
-extern "C" fn read_fast_i32_view(owner: *const JsValue, out: *mut View) -> u8 {
+/// Returns the element kind the prologue must compare before using the view, or -1 on a miss.
+extern "C" fn read_fast_typed_view(owner: *const JsValue, out: *mut View) -> i32 {
     // SAFETY: the input owner is live until the kernel returns.
-    let Some(view) = (unsafe { owner.as_ref() })
+    let Some((kind, view)) = (unsafe { owner.as_ref() })
         .and_then(JsValue::as_object_borrowed)
-        .and_then(|object| View::int32_array(&object))
+        .and_then(|object| View::typed_array(&object))
     else {
-        return 0;
+        return -1;
     };
     // SAFETY: the prologue supplies a stack slot for one view.
     unsafe { out.write(view) };
-    1
+    kind as i32
 }
 
 /// The state that a kernel shares with its caller. The caller initializes
@@ -4960,8 +4984,12 @@ impl Kernel {
                 activation.views[index] = activation.views[same];
                 continue;
             }
-            if array.storage == ArrayStorage::Int32Array {
-                activation.views[index].write(View::int32_array(&objects[index])?);
+            if let ArrayStorage::Typed(expected) = array.storage {
+                let (kind, view) = View::typed_array(&objects[index])?;
+                if kind != expected {
+                    return None;
+                }
+                activation.views[index].write(view);
                 continue;
             }
             if !objects[index].is_array() || array.is_boxed() {

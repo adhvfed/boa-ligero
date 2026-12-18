@@ -509,11 +509,17 @@ mod external {
             let buffer = external_buffer(ptr, 64, JsObject::with_null_proto(), &key, context);
             eval(context, "var view = new Uint8Array(external);");
 
-            for call in [
-                "external.transfer()",
-                "external.transferToFixedLength()",
-                "external.resize(8)",
+            for (method, args) in [
+                #[cfg(feature = "experimental")]
+                ("transfer", ""),
+                #[cfg(feature = "experimental")]
+                ("transferToFixedLength", ""),
+                ("transferToImmutable", ""),
+                ("resize", "8"),
             ] {
+                let method = format!("external.{method}");
+                assert!(eval(context, &method).is_callable(), "{method}");
+                let call = format!("{method}({args})");
                 let name = eval(
                     context,
                     &format!("try {{ {call}; 'no error' }} catch (e) {{ e.name }}"),

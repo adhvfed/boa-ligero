@@ -1036,11 +1036,86 @@ fn typed_array_length_respects_the_getter_call_limit() {
         .as_object()
         .unwrap();
     assert_eq!(
-        super::read_int32_length(&view, Some(&context)),
+        super::read_typed_array_length(&view, Some(&context)),
         Some(16.into())
     );
     context.runtime_limits_mut().set_recursion_limit(0);
-    assert!(super::read_int32_length(&view, Some(&context)).is_none());
+    assert!(super::read_typed_array_length(&view, Some(&context)).is_none());
+}
+
+#[test]
+fn narrow_typed_views_extend_at_the_source_width() {
+    for (kind, value, expected) in [
+        ("Int8", -128, -128),
+        ("Uint8", -1, 255),
+        ("Uint8Clamped", 300, 255),
+        ("Int16", -32768, -32768),
+        ("Uint16", -1, 65535),
+    ] {
+        let stats = differential(
+            &format!(
+                r#"
+                const a = new {kind}Array(260).fill(1);
+                const view = a.subarray(3, 259);
+                view.fill({value});
+                function sum() {{
+                    let total = 0;
+                    for (let i = 0; i < 256; ++i) total += view[i];
+                    return total;
+                }}
+                String(sum());
+            "#
+            ),
+            &(expected * 256).to_string(),
+        );
+        assert!(stats.loop_iterations >= 240, "{kind}: {stats:?}");
+    }
+}
+
+#[test]
+fn narrow_typed_views_guard_kind_after_inlining_and_resizing() {
+    let stats = differential(
+        r#"
+        function read(a, i) { return a[i]; }
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < a.length; i++) total += read(a, i);
+            return total;
+        }
+        const buffer = new ArrayBuffer(258, {maxByteLength: 520});
+        const signed = new Int8Array(buffer, 2).fill(-1);
+        const unsigned = new Uint8Array(buffer, 2);
+        const wider = new Int16Array(buffer, 2);
+        const out = [sum(signed), sum(signed), sum(unsigned), sum(wider)];
+        buffer.resize(132);
+        out.push(sum(signed), sum(unsigned), sum(wider));
+        buffer.transferToImmutable();
+        out.push(sum(signed));
+        out.join();
+        "#,
+        "-256,-256,65280,-128,-130,33150,-65,0",
+    );
+    assert!(stats.loop_iterations >= 480, "{stats:?}");
+}
+
+#[test]
+fn narrow_typed_views_convert_each_value_when_copying_to_dense_arrays() {
+    let stats = differential(
+        r#"
+        function copy(input, output) {
+            for (let i = 0; i < 256; ++i) output[i] = input[i];
+        }
+        const input = new Int16Array(257).subarray(1).fill(-2);
+        input[0] = -32768;
+        input[255] = 32767;
+        const output = new Array(256).fill(0);
+        copy(input, output);
+        copy(input, output);
+        [output[0], output[127], output[255]].join();
+        "#,
+        "-32768,-2,32767",
+    );
+    assert!(stats.loop_iterations >= 480, "{stats:?}");
 }
 
 #[test]

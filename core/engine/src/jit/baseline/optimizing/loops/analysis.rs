@@ -36,7 +36,7 @@ impl ArrayAccess {
         match storage {
             ArrayStorage::DenseI32 | ArrayStorage::DenseF64 => true,
             ArrayStorage::Boxed => matches!(self, Self::Read { allow_boxed: true }),
-            ArrayStorage::Int32Array => matches!(self, Self::Read { .. }),
+            ArrayStorage::Typed(_) => matches!(self, Self::Read { .. }),
         }
     }
 }

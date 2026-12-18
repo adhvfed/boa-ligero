@@ -839,7 +839,7 @@ impl Bounds {
                     }
                     Step::Load(dst, object, key, _) if copy_load.is_none() && fill.is_none() => {
                         let array = layout.element_of(&state, object).0;
-                        if !layout.arrays[array].is_boxed()
+                        if layout.arrays[array].has_native_lanes()
                             && let Some(key) = read(key)
                         {
                             copy_load = Some((dst, array, key));
@@ -888,7 +888,7 @@ impl Bounds {
                     }
                     Step::Load(_, object, key, _) => {
                         let (array, elem) = layout.element_of(&state, object);
-                        if layout.arrays[array].is_boxed()
+                        if !layout.arrays[array].has_native_lanes()
                             || elem != Kind::Int
                             || written.is_none_or(|(_, k)| k != Kind::Int)
                         {
