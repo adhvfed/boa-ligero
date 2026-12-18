@@ -12,7 +12,10 @@ use super::*;
 /// second guard on the same object tests one that always holds.
 ///
 /// `nonzero` lists values besides constants that are never zero.
-pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, nonzero: &[Value]) {
+pub(super) fn fold_known_branches(
+    func: &mut cranelift_codegen::ir::Function,
+    nonzero: &[Value],
+) -> bool {
     use cranelift_codegen::ir::{BlockArg, InstructionData, Opcode};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +23,7 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
         Top,
         Const(i64),
         NonZero,
+        BoxedFloat,
         Bottom,
     }
 
@@ -59,7 +63,6 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
     fn join(a: Lattice, b: Lattice, bits: u32) -> Lattice {
         match (a, b) {
             (Lattice::Top, x) | (x, Lattice::Top) => x,
-            (Lattice::Bottom, _) | (_, Lattice::Bottom) => Lattice::Bottom,
             (Lattice::Const(x), Lattice::Const(y)) => {
                 let mx = mask_u64(x, bits);
                 let my = mask_u64(y, bits);
@@ -79,6 +82,14 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
                 }
             }
             (Lattice::NonZero, Lattice::NonZero) => Lattice::NonZero,
+            (Lattice::BoxedFloat, Lattice::BoxedFloat) => Lattice::BoxedFloat,
+            (Lattice::BoxedFloat, Lattice::Const(c)) | (Lattice::Const(c), Lattice::BoxedFloat)
+                if bits == 64 && c < JsValue::JIT_INT32_TAG as i64 =>
+            {
+                Lattice::BoxedFloat
+            }
+            (Lattice::Bottom | Lattice::BoxedFloat, _)
+            | (_, Lattice::Bottom | Lattice::BoxedFloat) => Lattice::Bottom,
         }
     }
 
@@ -93,16 +104,17 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
                 }
             }
             Lattice::NonZero => [false, true],
-            Lattice::Bottom => [true, true],
+            Lattice::BoxedFloat | Lattice::Bottom => [true, true],
         }
     }
 
     let Some(entry) = func.layout.entry_block() else {
-        return;
+        return false;
     };
 
     let num_values = func.dfg.num_values();
     let num_blocks = func.dfg.num_blocks();
+    let mut found_boxed_float = false;
 
     let mut roots = vec![false; num_values];
     for &value in nonzero {
@@ -190,10 +202,10 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
         }
     };
 
-    let eval_inst = |func: &cranelift_codegen::ir::Function,
-                     inst: cranelift_codegen::ir::Inst,
-                     vals: &mut [Lattice],
-                     ssa_worklist: &mut Vec<Value>| {
+    let mut eval_inst = |func: &cranelift_codegen::ir::Function,
+                         inst: cranelift_codegen::ir::Inst,
+                         vals: &mut [Lattice],
+                         ssa_worklist: &mut Vec<Value>| {
         let results = func.dfg.inst_results(inst);
         if results.is_empty() {
             return;
@@ -221,7 +233,9 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
                             Lattice::Const(c) => {
                                 Lattice::Const((mask_u64(c, bits) & mask_u64(imm_val, bits)) as i64)
                             }
-                            Lattice::NonZero | Lattice::Bottom => Lattice::Bottom,
+                            Lattice::NonZero | Lattice::BoxedFloat | Lattice::Bottom => {
+                                Lattice::Bottom
+                            }
                         }
                     }
                 }
@@ -260,6 +274,17 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
                         Lattice::Const(c) => {
                             Lattice::Const(i64::from(eval_intcc(cond, c, imm_val, arg_bits)))
                         }
+                        Lattice::BoxedFloat if arg_bits == 64 => match cond {
+                            IntCC::SignedLessThan if imm_val >= JsValue::JIT_INT32_TAG as i64 => {
+                                Lattice::Const(1)
+                            }
+                            IntCC::SignedGreaterThanOrEqual
+                                if imm_val >= JsValue::JIT_INT32_TAG as i64 =>
+                            {
+                                Lattice::Const(0)
+                            }
+                            _ => Lattice::Bottom,
+                        },
                         _ => Lattice::Bottom,
                     }
                 }
@@ -283,17 +308,22 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
                     opcode: Opcode::Select,
                     args: [cond, t, f],
                 } => {
-                    let cond_v = func.dfg.resolve_aliases(cond);
-                    let cond_bits = func.dfg.value_type(cond_v).bits();
-                    let tv = func.dfg.resolve_aliases(t);
-                    let fv = func.dfg.resolve_aliases(f);
-                    match truthy(get_val(vals, cond_v), cond_bits) {
-                        [false, false] => Lattice::Top,
-                        [true, false] => get_val(vals, fv),
-                        [false, true] => get_val(vals, tv),
-                        [true, true] => {
-                            let bits = if res_ty.is_int() { res_ty.bits() } else { 64 };
-                            join(get_val(vals, tv), get_val(vals, fv), bits)
+                    if canonical_f64_source(func, inst).is_some() {
+                        found_boxed_float = true;
+                        Lattice::BoxedFloat
+                    } else {
+                        let cond_v = func.dfg.resolve_aliases(cond);
+                        let cond_bits = func.dfg.value_type(cond_v).bits();
+                        let tv = func.dfg.resolve_aliases(t);
+                        let fv = func.dfg.resolve_aliases(f);
+                        match truthy(get_val(vals, cond_v), cond_bits) {
+                            [false, false] => Lattice::Top,
+                            [true, false] => get_val(vals, fv),
+                            [false, true] => get_val(vals, tv),
+                            [true, true] => {
+                                let bits = if res_ty.is_int() { res_ty.bits() } else { 64 };
+                                join(get_val(vals, tv), get_val(vals, fv), bits)
+                            }
                         }
                     }
                 }
@@ -506,5 +536,179 @@ pub(super) fn fold_known_branches(func: &mut cranelift_codegen::ir::Function, no
             }
             func.layout.remove_block(block);
         }
+    }
+    found_boxed_float
+}
+
+/// Returns the originating unboxed `F64` SSA value if `inst` is a canonical
+/// NaN-boxing `select(fcmp uno x, x, CANONICAL_NAN, bitcast.i64(x))`.
+fn canonical_f64_source(
+    func: &cranelift_codegen::ir::Function,
+    inst: cranelift_codegen::ir::Inst,
+) -> Option<Value> {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+
+    let InstructionData::Ternary {
+        opcode: Opcode::Select,
+        args: [cond, when_true, when_false],
+    } = func.dfg.insts[inst]
+    else {
+        return None;
+    };
+    let when_true = func.dfg.resolve_aliases(when_true);
+    let ValueDef::Result(nan_inst, 0) = func.dfg.value_def(when_true) else {
+        return None;
+    };
+    let InstructionData::UnaryImm {
+        opcode: Opcode::Iconst,
+        imm,
+    } = func.dfg.insts[nan_inst]
+    else {
+        return None;
+    };
+    if imm.bits() != JsValue::nan().jit_bits() as i64 {
+        return None;
+    }
+    let when_false = func.dfg.resolve_aliases(when_false);
+    let ValueDef::Result(raw_inst, 0) = func.dfg.value_def(when_false) else {
+        return None;
+    };
+    let InstructionData::LoadNoOffset {
+        opcode: Opcode::Bitcast,
+        arg: raw_f64,
+        ..
+    } = func.dfg.insts[raw_inst]
+    else {
+        return None;
+    };
+    let raw_f64 = func.dfg.resolve_aliases(raw_f64);
+    if func.dfg.value_type(raw_f64) != types::F64 {
+        return None;
+    }
+    let cond = func.dfg.resolve_aliases(cond);
+    let ValueDef::Result(cmp_inst, 0) = func.dfg.value_def(cond) else {
+        return None;
+    };
+    let InstructionData::FloatCompare {
+        opcode: Opcode::Fcmp,
+        cond: FloatCC::Unordered,
+        args: [lhs, rhs],
+    } = func.dfg.insts[cmp_inst]
+    else {
+        return None;
+    };
+    (func.dfg.resolve_aliases(lhs) == raw_f64 && func.dfg.resolve_aliases(rhs) == raw_f64)
+        .then_some(raw_f64)
+}
+
+/// Elides redundant `f64 -> NaN-canonicalized WORD -> bitcast.f64` round-trips
+/// in finalized SSA IR so Cranelift's DCE eliminates dead `vmovq + vucomisd +
+/// cmovp + vmovq` sequences between back-to-back floating-point operations.
+pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::ir::{BlockArg, BlockCall, InstructionData, Opcode};
+
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let num_values = func.dfg.num_values();
+    let num_blocks = func.dfg.num_blocks();
+
+    let mut boxed_to_f64: Vec<Option<Value>> = vec![None; num_values];
+    let mut incoming: Vec<Vec<BlockCall>> = vec![Vec::new(); num_blocks];
+    let mut found_any = false;
+
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if let Some(raw_f64) = canonical_f64_source(func, inst) {
+                let res = func.dfg.first_result(inst);
+                boxed_to_f64[res.as_u32() as usize] = Some(raw_f64);
+                found_any = true;
+            }
+        }
+        if let Some(last) = func.layout.last_inst(block) {
+            for call in func.dfg.insts[last]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let target = call.block(&func.dfg.value_lists);
+                if target != entry {
+                    incoming[target.as_u32() as usize].push(*call);
+                }
+            }
+        }
+    }
+    if !found_any {
+        return;
+    }
+
+    // Propagate through block parameters whose incoming edges all supply the
+    // exact same originating `F64` SSA value (guaranteeing dominance).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b_idx, calls) in incoming.iter().enumerate() {
+            if calls.is_empty() {
+                continue;
+            }
+            let block = Block::from_u32(b_idx as u32);
+            let params = func.dfg.block_params(block);
+            for (p_idx, &param) in params.iter().enumerate() {
+                let p_val = param.as_u32() as usize;
+                if boxed_to_f64[p_val].is_some() || func.dfg.value_type(param) != WORD {
+                    continue;
+                }
+                let mut common: Option<Value> = None;
+                let mut ok = true;
+                for &call in calls {
+                    let Some(BlockArg::Value(arg_v)) = call.args(&func.dfg.value_lists).nth(p_idx)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let arg_v = func.dfg.resolve_aliases(arg_v);
+                    let Some(src_f64) = boxed_to_f64[arg_v.as_u32() as usize] else {
+                        ok = false;
+                        break;
+                    };
+                    match common {
+                        None => common = Some(src_f64),
+                        Some(prev) if prev == src_f64 => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && let Some(src_f64) = common {
+                    boxed_to_f64[p_val] = Some(src_f64);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut to_rewrite: Vec<(cranelift_codegen::ir::Inst, Value, Value)> = Vec::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            if let InstructionData::LoadNoOffset {
+                opcode: Opcode::Bitcast,
+                arg,
+                ..
+            } = func.dfg.insts[inst]
+            {
+                let res = func.dfg.first_result(inst);
+                let arg_v = func.dfg.resolve_aliases(arg);
+                if func.dfg.value_type(res) == types::F64
+                    && func.dfg.value_type(arg_v) == WORD
+                    && let Some(orig_f64) = boxed_to_f64[arg_v.as_u32() as usize]
+                {
+                    to_rewrite.push((inst, res, orig_f64));
+                }
+            }
+        }
+    }
+    for (inst, res, orig_f64) in to_rewrite {
+        func.dfg.detach_inst_results(inst);
+        func.dfg.change_to_alias(res, orig_f64);
+        func.layout.remove_inst(inst);
     }
 }

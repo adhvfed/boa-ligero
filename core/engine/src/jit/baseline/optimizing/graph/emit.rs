@@ -720,7 +720,9 @@ pub(in super::super) fn compile(
     builder.ins().return_(&[done]);
     builder.seal_all_blocks();
     builder.finalize();
-    fold_known_branches(&mut context.func, &nonzero);
+    if fold_known_branches(&mut context.func, &nonzero) {
+        elide_f64_boxing_roundtrips(&mut context.func);
+    }
 
     let work: usize = context
         .func
