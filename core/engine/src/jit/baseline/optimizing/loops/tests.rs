@@ -2741,7 +2741,42 @@ fn integer_sum_preserves_ordinary_addition_across_overflow_and_cancellation() {
 }
 
 #[test]
-fn widened_integer_sum_guards_non_int32_seeds() {
+fn integer_sum_carries_wide_totals_across_preemption_checks() {
+    for (array, value) in [
+        ("Uint32Array", i64::from(u32::MAX)),
+        ("Int32Array", i64::from(i32::MIN)),
+    ] {
+        let source = format!(
+            r#"
+            function sum(a, n, seed) {{
+                let total = seed;
+                for (let i = 0; i < n; ++i) total += a[i];
+                return total;
+            }}
+            const a = new {array}(32768).fill({value});
+            for (let i = 0; i < 12; ++i) sum(a, 128, 0);
+            [sum(a, 32768, 0), sum(a, 32768, -(2**39))].join()
+            "#
+        );
+        let total = value * 32768;
+        SUMMED_LANES.set(0);
+        let stats = differential_opt_with(
+            &source,
+            &format!("{total},{}", total - (1_i64 << 39)),
+            |context| drop(context.interrupt_handle()),
+        );
+        // The warmup accounts for at most 12 * 128 lanes. Both long
+        // reductions must still use the helper after the first refill.
+        assert!(
+            SUMMED_LANES.get() >= 2 * 32_752,
+            "{array} {} {stats:?}",
+            SUMMED_LANES.get()
+        );
+    }
+}
+
+#[test]
+fn widened_integer_sum_guards_inexact_seeds() {
     let source = r#"
         function sum(a, n, seed) {
             let total = seed;
@@ -2753,14 +2788,26 @@ fn widened_integer_sum_guards_non_int32_seeds() {
             if (sum(a, 128, 0) !== 274877906816) throw Error('wide total');
         }
         a.fill(1);
-        [0.5, -0, Infinity, -Infinity, NaN, 2**53, -(2**54), 2147483648]
-            .map(s => sum(a, 128, s)).join()
+        const results = [0.5, -0, Infinity, -Infinity, NaN, 2**53, -(2**54),
+                         2147483648, -(2**63), 2**63].map(s => sum(a, 128, s));
+        // A prefix can round even when the exact final sum equals the seed.
+        a.fill(0);
+        a[0] = 2;
+        a[1] = -2;
+        results.push(sum(a, 128, 2**53 - 1));
+        a[0] = -2;
+        a[1] = 2;
+        results.push(sum(a, 128, 1 - 2**53));
+        results.join()
     "#;
     for run in [differential, differential_opt] {
         SUMMED_LANES.set(0);
         let stats = run(
             source,
-            "128.5,128,Infinity,-Infinity,NaN,9007199254740992,-18014398509481984,2147483776",
+            concat!(
+                "128.5,128,Infinity,-Infinity,NaN,9007199254740992,-18014398509481984,2147483776,",
+                "-9223372036854776000,9223372036854776000,9007199254740990,-9007199254740990"
+            ),
         );
         assert!(
             SUMMED_LANES.get() >= 12 * 127,

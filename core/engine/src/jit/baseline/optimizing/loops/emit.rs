@@ -14441,32 +14441,39 @@ impl<'a> Emitter<'a, '_> {
             .ins()
             .icmp_imm(IntCC::UnsignedLessThan, trips, 16);
         self.guard_fast(short, checked);
-        if sum.mode != SumMode::Wrapping {
-            // Bound the signed seed and every lane so that no partial sum
-            // exceeds 2^53 in magnitude. Uint32 needs one more value bit.
-            let limit = match self.layout.arrays[sum.array].storage {
-                ArrayStorage::Typed(TypedArrayKind::Uint32) => 1 << 21,
-                _ => 1 << 22,
-            };
-            let too_many = self
-                .builder
-                .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThan, trips, limit);
-            self.guard_fast(too_many, checked);
-        }
         let count = self.builder.ins().iadd_imm(trips, -1);
         let kind = sum.mode.accumulator_kind();
-        let mut initial = self
+        let initial = self
             .get(usize::from(sum.accumulator), kind)
             .expect("numeric accumulator");
-        if kind == Kind::Double {
-            // A widened loop may start with a fractional or large seed.
-            // Require the same bound used in the integer proof above.
-            let seed = self.builder.ins().fcvt_to_sint_sat(types::I32, initial);
+        let initial = if kind == Kind::Double {
+            // The accumulator can exceed int32 after a previous chunk, but
+            // reassociation still requires an integral, finite seed.
+            let seed = self.builder.ins().fcvt_to_sint_sat(types::I64, initial);
             let exact = self.builder.ins().fcvt_from_sint(types::F64, seed);
             let inexact = self.builder.ins().fcmp(FloatCC::NotEqual, initial, exact);
             self.guard_fast(inexact, checked);
-            initial = seed;
+            seed
+        } else {
+            self.builder.ins().sextend(types::I64, initial)
+        };
+        if sum.mode != SumMode::Wrapping {
+            // Every prefix must stay in [-2^53, 2^53], even if later lanes
+            // cancel. The guarded index is nonnegative and the exclusive
+            // limit is an int32, so count < 2^31. Adding at most 2^63 for
+            // the seed (including i64::MIN) cannot overflow an unsigned word.
+            let shift = match self.layout.arrays[sum.array].storage {
+                ArrayStorage::Typed(TypedArrayKind::Uint32) => 32,
+                _ => 31,
+            };
+            let lanes = self.builder.ins().ishl_imm(count, shift);
+            let magnitude = self.builder.ins().iabs(initial);
+            let bound = self.builder.ins().iadd(magnitude, lanes);
+            let unsafe_sum =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedGreaterThan, bound, 1_i64 << 53);
+            self.guard_fast(unsafe_sum, checked);
         }
         let index = self
             .get(usize::from(sum.index), Kind::Int)
@@ -14475,8 +14482,7 @@ impl<'a> Emitter<'a, '_> {
         let offset = self.builder.ins().uextend(types::I64, index);
         let start = self.element_address(sum.array, data, offset);
         let mut sig = cranelift_codegen::ir::Signature::new(self.builder.func.signature.call_conv);
-        sig.params
-            .extend([types::I64, types::I64, types::I32].map(AbiParam::new));
+        sig.params.extend([types::I64; 3].map(AbiParam::new));
         sig.returns.push(AbiParam::new(types::I64));
         let sig = self.builder.import_signature(sig);
         let helper = self

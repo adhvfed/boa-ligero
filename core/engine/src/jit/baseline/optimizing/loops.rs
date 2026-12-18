@@ -4950,7 +4950,7 @@ impl View {
     }
 }
 
-type SumRange = unsafe extern "C" fn(*const u8, usize, i32) -> i64;
+type SumRange = unsafe extern "C" fn(*const u8, usize, i64) -> i64;
 
 /// Select the vector width when compiling a kernel, outside the hot path.
 fn sum_range_helper<T: Copy + Into<i64>, const WRAPPING: bool>() -> SumRange {
@@ -4960,7 +4960,7 @@ fn sum_range_helper<T: Copy + Into<i64>, const WRAPPING: bool>() -> SumRange {
         unsafe extern "C" fn avx2<T: Copy + Into<i64>, const WRAPPING: bool>(
             start: *const u8,
             count: usize,
-            initial: i32,
+            initial: i64,
         ) -> i64 {
             // SAFETY: Same range contract as the portable entry point.
             unsafe { sum_integer_range::<T, WRAPPING>(start, count, initial) }
@@ -4973,7 +4973,9 @@ fn sum_range_helper<T: Copy + Into<i64>, const WRAPPING: bool>() -> SumRange {
 /// # Safety
 /// The entry guards prove that the view is contiguous, aligned, and backed
 /// by dense i32 or unshared typed storage matching `T`. The bounds guard covers
-/// the entire span. The caller keeps the owner live and cannot reenter JS.
+/// the entire span. For ordinary addition the caller bounds the seed and
+/// all partial sums to the exact integer range of a Number. The caller keeps
+/// the owner live and cannot reenter JS.
 #[allow(
     clippy::inline_always,
     reason = "vectorize the reduction using the selected CPU features"
@@ -4982,16 +4984,16 @@ fn sum_range_helper<T: Copy + Into<i64>, const WRAPPING: bool>() -> SumRange {
 unsafe extern "C" fn sum_integer_range<T: Copy + Into<i64>, const WRAPPING: bool>(
     start: *const u8,
     count: usize,
-    initial: i32,
+    initial: i64,
 ) -> i64 {
     #[cfg(all(test, not(feature = "trace")))]
     tests::SUMMED_LANES.set(tests::SUMMED_LANES.get() + count);
     // SAFETY: The caller proves the nonempty prefix is inside the live view.
     let values = unsafe { std::slice::from_raw_parts(start.cast::<T>(), count) };
     if WRAPPING {
-        i64::from(crate::object::wrapping_sum_i32(values, initial))
+        i64::from(crate::object::wrapping_sum_i32(values, initial as i32))
     } else {
-        let mut total = i64::from(initial);
+        let mut total = initial;
         for &value in values {
             total += value.into();
         }
