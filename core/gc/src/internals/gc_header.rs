@@ -235,16 +235,6 @@ impl GcHeader {
         self.ref_count.set(self.ref_count.get() - 1);
     }
 
-    /// Decrements the reference count and returns `true` iff the resulting raw word is `0`
-    /// (i.e. `ref_count == 0 && !can_resurrect()`).
-    #[inline]
-    pub(crate) fn dec_ref_count_is_zero(&self) -> bool {
-        debug_assert_ne!(self.ref_count.get() & REF_COUNT_MASK, 0);
-        let next = self.ref_count.get() - 1;
-        self.ref_count.set(next);
-        next == 0
-    }
-
     /// Decrements the reference count when `raw_ref_count > 1` (shared or resurrecting) and
     /// returns `true`. Returns `false` without modifying `ref_count` when `raw_ref_count == 1`
     /// (last reference to a non-resurrecting box), allowing callers to defer the final decrement.

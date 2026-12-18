@@ -697,8 +697,8 @@ impl Drop for DropGuard {
 /// Zero-RC cascade sink passed directly in a register through `finalize_and_drop_*_in_sweep`.
 ///
 /// Using [`Cell`] fields lets both direct callers ([`Self::finalize_gc`]) and fallback
-/// `Trace::run_finalizer` -> `Gc::finalize` -> `on_finalize_zero_rc` calls push onto the same
-/// LIFO buffer through a shared `&CascadeSink` without aliasing UB.
+/// `Trace::run_finalizer` -> `Gc::finalize` -> `try_defer_final_decrement` calls push onto the same
+/// FIFO buffer through a shared `&CascadeSink` without aliasing UB.
 #[doc(hidden)]
 #[derive(Debug)]
 #[repr(C)]
@@ -717,11 +717,6 @@ impl CascadeSink {
     /// refcount decrement without allocation or spilling on the hot drop path.
     const MIN_CAPACITY: usize = 4096;
 
-    /// Low-bit pointer tag distinguishing entries pushed via `on_finalize_zero_rc` (whose
-    /// reference count was already decremented to `0` by `Gc::finalize`) from deferred-decrement
-    /// entries pushed directly by `CascadeCursor`/`CascadeSink::finalize_gc`.
-    const ALREADY_DEC_TAG: usize = 1;
-
     #[inline]
     pub(crate) const fn disabled() -> Self {
         Self {
@@ -735,7 +730,6 @@ impl CascadeSink {
 
     #[inline]
     pub(crate) fn from_vec(mut vec: Vec<GcErasedPointer>, mark_bit: u32) -> Self {
-        const { assert!(align_of::<GcBox<NonTraceable>>() >= 2) };
         debug_assert_eq!(vec.len(), 0);
         debug_assert_ne!(mark_bit, 0);
         if vec.capacity() < Self::MIN_CAPACITY {
@@ -776,36 +770,21 @@ impl CascadeSink {
         self.cur.get() == self.base
     }
 
-    /// Enqueues an already-zero-RC `node` (from fallback `Gc::finalize` -> `on_finalize_zero_rc`)
-    /// for immediate Phase 0.5 drop if cascading is active, `node` is unmarked, and buffer space
-    /// remains.
-    ///
-    /// # Safety
-    ///
-    /// `node` must be a valid `GcBox` whose raw `ref_count` just transitioned from `1` to `0`.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    unsafe fn enqueue_if_unmarked(&self, node: GcErasedPointer) {
+    /// Each entry holds one live reference until the drain consumes it.
+    /// Return false when the caller must decrement it immediately.
+    #[inline]
+    fn try_enqueue(&self, node: GcErasedPointer) -> bool {
         let cur = self.cur.get();
-        if cur < self.end {
-            // Disabled sinks have `cur == end == null`, so reaching here implies `mark_bit != 0`.
-            // SAFETY: `node` is a valid `GcBox` that has not been released.
-            if unsafe { node.as_ref() }.header.raw_non_root_count() != self.mark_bit {
-                // Tag bit 0 so the FIFO drain knows `ref_count` was already decremented to 0.
-                // SAFETY: `node` is aligned to at least 2 bytes, so OR-ing `ALREADY_DEC_TAG`
-                // keeps it non-null and preserves provenance.
-                let tagged = unsafe {
-                    NonNull::new_unchecked(
-                        node.as_ptr().map_addr(|addr| addr | Self::ALREADY_DEC_TAG),
-                    )
-                };
-                // SAFETY: `cur < end` means `*cur` is within the allocated buffer.
-                unsafe {
-                    cur.write(tagged);
-                    self.cur.set(cur.add(1));
-                }
-            }
+        if cur >= self.end {
+            return false;
         }
+        // SAFETY: Disabled sinks have cur == end. Otherwise cur points to
+        // the first free slot of the preallocated queue.
+        unsafe {
+            cur.write(node);
+            self.cur.set(cur.add(1));
+        }
+        true
     }
 
     /// Queues a deferred reference-count decrement (with write prefetch) during Phase 0.5, or
@@ -814,14 +793,8 @@ impl CascadeSink {
     #[inline(always)]
     pub fn finalize_gc<T: Trace + ?Sized>(&self, gc: &Gc<T>) {
         let node: GcErasedPointer = gc.inner_ptr.cast();
-        let cur = self.cur.get();
-        if cur < self.end {
+        if self.try_enqueue(node) {
             prefetch_cascade_target(node);
-            // SAFETY: `cur < end` means `*cur` is within the allocated buffer.
-            unsafe {
-                cur.write(node);
-                self.cur.set(cur.add(1));
-            }
         } else {
             // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
             unsafe { node.as_ref() }.header.dec_ref_count();
@@ -1059,37 +1032,34 @@ impl Drop for CascadeGuard {
     }
 }
 
-/// Called by [`Gc::finalize`] when decrementing a `GcBox` reference count brings its raw word
-/// to `0` (`ref_count == 0 && !can_resurrect()`).
+/// Transfer the last reference of a non-resurrecting box to the active
+/// cascade. Outside pre-sweep, or if the queue is full, the caller releases
+/// the reference directly.
 ///
-/// During Phase 0.5 zero-RC pre-sweep, enqueues unmarked targets onto the active LIFO cascade
-/// stack so dead subtrees collapse immediately in L1 cache without extra heap passes.
-/// Outside Phase 0.5, returns immediately.
+/// # Safety
+/// `node` must hold the live reference being finalized.
 #[inline(never)]
-pub(crate) unsafe fn on_finalize_zero_rc(node: GcErasedPointer) {
+pub(crate) unsafe fn try_defer_final_decrement(node: GcErasedPointer) -> bool {
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64", not(miri)))]
     {
         use std::sync::atomic::Ordering;
         let owner = CASCADE_OWNER.load(Ordering::Relaxed);
         if owner == 0 {
-            return;
+            return false;
         }
         if owner == apple_thread_token() {
             let sink = CASCADE_CTX.load(Ordering::Relaxed);
             // SAFETY: `owner == token` guarantees this thread owns `CascadeSink` on its stack.
-            unsafe { (*sink).enqueue_if_unmarked(node) };
-            return;
+            return unsafe { (*sink).try_enqueue(node) };
         }
         if owner & 1 == 0 {
             // Another single thread is cascading; this thread is not.
-            return;
+            return false;
         }
     }
     let sink = CASCADE_TLS.with(Cell::get);
-    if !sink.is_null() {
-        // SAFETY: `CASCADE_TLS` points to this thread's live stack-allocated `CascadeSink`.
-        unsafe { (*sink).enqueue_if_unmarked(node) };
-    }
+    // SAFETY: A non-null `CASCADE_TLS` points to the active sink on this thread.
+    !sink.is_null() && unsafe { (*sink).try_enqueue(node) }
 }
 
 /// A snapshot of this thread's collector state.
@@ -1709,9 +1679,9 @@ impl Collector {
         // Phase 0.5: Partition Phase-0 marked boxes out of `old_strongs` (full GC, when Phase 0
         // marked a significant fraction of `old_strongs`) and `strongs` (all GCs), reclaiming
         // every acyclic unmarked zero-RC non-resurrecting subgraph in a single backward pass via
-        // immediate LIFO cascade (`CascadeSink` + `drain_cascade`).
+        // immediate FIFO cascade (`CascadeSink` + `pre_sweep_drain_cascade`).
         //
-        // Arena slots of cascaded boxes are released immediately in `drain_cascade` while hot in
+        // Arena slots of cascaded boxes are released immediately in `pre_sweep_drain_cascade` while hot in
         // L1 cache; `defer_chunk_free` keeps retired chunks mapped until Phase 0.5 ends so later
         // vector scans safely read `GcHeader` (which is disjoint from `LINK_OFFSET`).
         let old_partitioned = !young_only
@@ -1788,7 +1758,7 @@ impl Collector {
 
                 // Remove tracking entries for boxes that were visited and kept before a later
                 // cascade dropped them. Arena slots were already released (or lease-deferred)
-                // inline in `drain_cascade`, so when every remaining entry across `gc.strongs`
+                // inline in `pre_sweep_drain_cascade`, so when every remaining entry across `gc.strongs`
                 // and `unmarked_old` is a non-boxed cascade (true for all acyclic heaps), both
                 // vectors clear in O(1) without touching a single header.
                 let mut remaining = stats.total_cascades - stats.reclaimed_cascades;
@@ -2206,16 +2176,20 @@ impl Collector {
         unsafe { dealloc(node) };
     }
 
-    /// Drains the FIFO deferred-decrement cascade queue populated by dropping a root box in Phase 0.5.
+    /// Consume queued references in FIFO order, including those queued by
+    /// dropping a node. Thread teardown keeps arena slots until the heap is
+    /// unmapped, so it passes no release batch.
     ///
-    /// Outlined from `pre_sweep_drop_and_drain` so leaf zero-RC roots execute with minimal
-    /// callee-saved register pressure.
-    #[inline(never)]
-    unsafe fn pre_sweep_drain_cascade(
-        ctx: &mut PreSweepCtx<'_>,
-        root_freed: usize,
+    /// # Safety
+    /// The sink and drop guard must be active. The arena must keep chunks
+    /// mapped until the caller has removed all dropped tracking entries.
+    #[inline]
+    unsafe fn drain_cascade(
+        cascade: &CascadeSink,
+        arena: &mut Arena,
+        mut batch: Option<&mut ReleaseBatch>,
+        stats: &mut PreSweepStats,
     ) -> (usize, bool) {
-        let cascade = ctx.cascade;
         let base = cascade.base;
         debug_assert!(cascade.cap >= CascadeSink::MIN_CAPACITY);
         // SAFETY: `cascade.cap >= MIN_CAPACITY (4096)`, so `end - 512` and `base + cap / 2` are in bounds.
@@ -2225,64 +2199,47 @@ impl Collector {
 
         let mut head = base;
         let mut cur = cascade.cur.get();
-        let mut freed = root_freed;
         let mut count = 0usize;
         let mut boxed = 0usize;
+        let mut freed = 0usize;
 
         while head < cur {
             // SAFETY: `head < cur <= end` is initialized.
-            let raw = unsafe { *head };
+            let node = unsafe { *head };
             head = unsafe { head.add(1) };
+            // SAFETY: Every queue entry holds one reference until this point.
+            let (is_zero, nrc) = unsafe { node.as_ref() }
+                .header
+                .dec_ref_count_with_non_root_count();
+            if !is_zero || nrc == mark_bit {
+                continue;
+            }
 
-            let node = if raw.as_ptr().addr() & CascadeSink::ALREADY_DEC_TAG == 0 {
-                // SAFETY: Untagged entries are valid `GcBox` pointers with `ref_count >= 1`.
-                let (is_zero, nrc) = unsafe { raw.as_ref() }
-                    .header
-                    .dec_ref_count_with_non_root_count();
-                if !is_zero || nrc == mark_bit {
-                    continue;
-                }
-                raw
-            } else {
-                // SAFETY: Clearing `ALREADY_DEC_TAG` restores the aligned non-null `GcBox` pointer
-                // whose refcount was already decremented to 0 by `Gc::finalize`.
-                unsafe {
-                    NonNull::new_unchecked(
-                        raw.as_ptr()
-                            .map_addr(|addr| addr & !CascadeSink::ALREADY_DEC_TAG),
-                    )
-                }
-            };
-
-            let (finalize_and_drop_fn, size) = {
-                // SAFETY: `node` is an unmarked, non-resurrecting, zero-RC box not yet dropped.
-                let node_ref = unsafe { node.as_ref() };
-                let vtable = node_ref.vtable;
-                debug_assert!(!vtable.can_resurrect());
-                debug_assert!(node_ref.header.dropped_boxed().is_none());
-                (vtable.finalize_and_drop_fn(), vtable.size())
-            };
-            // SAFETY: `node` has zero live handles; dropping its value queues deferred child
-            // decrements onto `cascade`.
-            let storage = unsafe { finalize_and_drop_fn(node, cascade) };
-            freed += size;
-            if storage == DropStorage::Release {
-                // SAFETY: `node`'s chunk stays mapped while `defer_chunk_free` is active, and
-                // `header` (offset 0) is disjoint from `LINK_OFFSET` (offset 8).
-                unsafe {
-                    node.as_ref().header.set_dropped(false);
-                    if !ctx.batch.try_release_fast(node) {
-                        ctx.batch.release_miss(ctx.arena, node);
+            // SAFETY: Only unmarked, non-resurrecting boxes with no live
+            // references reach this point. Dropping one can queue more edges.
+            let vtable = unsafe { node.as_ref() }.vtable;
+            debug_assert!(!vtable.can_resurrect());
+            debug_assert!(unsafe { node.as_ref() }.header.dropped_boxed().is_none());
+            let storage = unsafe { (vtable.finalize_and_drop_fn())(node, cascade) };
+            freed += vtable.size();
+            // SAFETY: The header stays readable until the tracking vector is
+            // compacted. Arena free links do not overlap the header.
+            unsafe { node.as_ref() }
+                .header
+                .set_dropped(storage == DropStorage::Boxed);
+            match storage {
+                DropStorage::Release => {
+                    if let Some(batch) = batch.as_deref_mut() {
+                        // SAFETY: This arena slot has just been dropped.
+                        unsafe {
+                            if !batch.try_release_fast(node) {
+                                batch.release_miss(arena, node);
+                            }
+                        }
                     }
                 }
-            } else if storage == DropStorage::Leased {
-                // SAFETY: Trailing storage owns deferred slot release; account for it once here.
-                unsafe { node.as_ref() }.header.set_dropped(false);
-                ctx.arena.defer_box_release();
-            } else {
-                // SAFETY: Heap-boxed allocation stays alive until its vector entry frees it.
-                unsafe { node.as_ref() }.header.set_dropped(true);
-                boxed += 1;
+                DropStorage::Leased => arena.defer_box_release(),
+                DropStorage::Boxed => boxed += 1,
             }
             count += 1;
 
@@ -2300,15 +2257,24 @@ impl Collector {
         }
 
         cascade.cur.set(base);
+        if count != 0 {
+            stats.total_cascades += count;
+            stats.unreclaimed_boxed += boxed;
+        }
+        (freed, count != 0)
+    }
 
-        if count == 0 {
-            return (freed, false);
-        }
-        ctx.stats.total_cascades += count;
-        if boxed != 0 {
-            ctx.stats.unreclaimed_boxed += boxed;
-        }
-        (freed, true)
+    /// Outline the drain so dropping leaf boxes needs fewer registers.
+    #[inline(never)]
+    unsafe fn pre_sweep_drain_cascade(
+        ctx: &mut PreSweepCtx<'_>,
+        root_freed: usize,
+    ) -> (usize, bool) {
+        // SAFETY: Pre-sweep holds the drop guard and defers chunk release.
+        let (freed, cascaded) = unsafe {
+            Self::drain_cascade(ctx.cascade, ctx.arena, Some(&mut ctx.batch), &mut ctx.stats)
+        };
+        (root_freed + freed, cascaded)
     }
 
     /// Drops and releases one unmarked zero-RC non-resurrecting box in Phase 0.5, then drains
@@ -2699,7 +2665,7 @@ impl Collector {
                 let node = unsafe { *ptr.add(read) };
                 if let Some(is_boxed) = unsafe { node.as_ref() }.header.dropped_boxed() {
                     if is_boxed {
-                        // SAFETY: `node` was finalized and dropped by `drain_cascade`.
+                        // SAFETY: `node` was finalized and dropped by `pre_sweep_drain_cascade`.
                         unsafe { Self::dealloc_already_dropped_boxed(node) };
                         rem_boxed -= 1;
                     }
@@ -3490,89 +3456,11 @@ impl Collector {
             }
         }
 
-        let base = cascade.base;
-        let mut cur = cascade.cur.get();
-        if cur == base {
+        if cascade.is_empty() {
             return;
         }
-        debug_assert!(cascade.cap >= CascadeSink::MIN_CAPACITY);
-        // SAFETY: `cascade.cap >= MIN_CAPACITY (4096)`, so `end - 512` and `base + cap / 2` are in bounds.
-        let compact_limit = unsafe { cascade.end.sub(512) };
-        let half = unsafe { base.add(cascade.cap / 2) };
-        let mark_bit = cascade.mark_bit;
-
-        let mut head = base;
-        let mut count = 0usize;
-        let mut boxed = 0usize;
-        while head < cur {
-            // SAFETY: `head < cur <= end` is initialized.
-            let raw = unsafe { *head };
-            head = unsafe { head.add(1) };
-
-            let node = if raw.as_ptr().addr() & CascadeSink::ALREADY_DEC_TAG == 0 {
-                // SAFETY: Untagged entries are valid `GcBox` pointers with `ref_count >= 1`.
-                let (is_zero, nrc) = unsafe { raw.as_ref() }
-                    .header
-                    .dec_ref_count_with_non_root_count();
-                if !is_zero || nrc == mark_bit {
-                    continue;
-                }
-                raw
-            } else {
-                // SAFETY: Clearing `ALREADY_DEC_TAG` restores the aligned non-null `GcBox` pointer.
-                unsafe {
-                    NonNull::new_unchecked(
-                        raw.as_ptr()
-                            .map_addr(|addr| addr & !CascadeSink::ALREADY_DEC_TAG),
-                    )
-                }
-            };
-
-            let finalize_and_drop_fn = {
-                // SAFETY: `node` is a non-resurrecting, zero-RC box not yet dropped.
-                let node_ref = unsafe { node.as_ref() };
-                let vtable = node_ref.vtable;
-                debug_assert!(!vtable.can_resurrect());
-                debug_assert!(node_ref.header.dropped_boxed().is_none());
-                vtable.finalize_and_drop_fn()
-            };
-            // SAFETY: `node` has zero live handles; dropping its value queues deferred child
-            // decrements onto `cascade`.
-            let storage = unsafe { finalize_and_drop_fn(node, cascade) };
-            match storage {
-                DropStorage::Release => {
-                    // SAFETY: Arena chunks stay mapped throughout `dump_pre_drop_zero_rc`.
-                    unsafe { node.as_ref() }.header.set_dropped(false);
-                }
-                DropStorage::Leased => {
-                    // SAFETY: Trailing storage owns deferred slot release; account for it once here.
-                    unsafe { node.as_ref() }.header.set_dropped(false);
-                    arena.defer_box_release();
-                }
-                DropStorage::Boxed => {
-                    // SAFETY: Heap-boxed allocation stays alive until its vector entry frees it.
-                    unsafe { node.as_ref() }.header.set_dropped(true);
-                    boxed += 1;
-                }
-            }
-            count += 1;
-
-            cur = cascade.cur.get();
-            if cur >= compact_limit && head >= half {
-                // SAFETY: `base <= half <= head <= cur <= end`; shift active tail back to `base`.
-                let remaining = unsafe { cur.offset_from(head).cast_unsigned() };
-                unsafe {
-                    std::ptr::copy(head, base, remaining);
-                }
-                head = base;
-                cur = unsafe { base.add(remaining) };
-                cascade.cur.set(cur);
-            }
-        }
-
-        cascade.cur.set(base);
-        stats.total_cascades += count;
-        stats.unreclaimed_boxed += boxed;
+        // SAFETY: Teardown holds the drop guard and keeps the arena mapped.
+        unsafe { Self::drain_cascade(cascade, arena, None, stats) };
     }
 
     /// Single-pass backward zero-RC cascade pre-drop over one heap vector during

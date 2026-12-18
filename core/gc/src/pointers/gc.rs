@@ -664,8 +664,11 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
         // SAFETY: inner_ptr should be alive when calling finalize.
         // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
         unsafe {
-            if self.inner_ptr.as_ref().header.dec_ref_count_is_zero() {
-                crate::on_finalize_zero_rc(self.as_erased_pointer());
+            let header = &self.inner_ptr.as_ref().header;
+            if !header.try_dec_shared_ref_count()
+                && !crate::try_defer_final_decrement(self.as_erased_pointer())
+            {
+                header.dec_ref_count();
             }
         }
     }

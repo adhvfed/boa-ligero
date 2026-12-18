@@ -504,3 +504,30 @@ fn weak_map_registration_does_not_keep_the_thread_heap_alive() {
         assert_eq!(Arc::strong_count(&witness), 1, "promote = {promote}");
     }
 }
+
+#[test]
+fn final_references_survive_a_full_cascade_queue_until_consumed() {
+    use super::{Harness, run_test, without_stress};
+    use crate::{CascadeSink, Gc, GcBox, force_collect};
+
+    run_test(|| {
+        // Keep the entire fan-out young until the parent's single finalizer
+        // fills the initial queue. Extra edges must still be released once.
+        without_stress();
+        let survivor = Gc::new(17_usize);
+        let mut edges = vec![survivor.clone()];
+        for i in 0..=CascadeSink::MIN_CAPACITY {
+            let child = Gc::new(i);
+            edges.push(child.clone());
+            edges.push(child);
+        }
+        edges.push(survivor.clone());
+        drop(Gc::new(edges));
+        force_collect();
+        assert_eq!(*survivor, 17);
+        Harness::assert_exact_bytes_allocated(size_of::<GcBox<usize>>());
+        drop(survivor);
+        force_collect();
+        Harness::assert_empty_gc();
+    });
+}
