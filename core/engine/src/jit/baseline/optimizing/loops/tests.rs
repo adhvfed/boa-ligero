@@ -2605,6 +2605,8 @@ fn wrapping_sum_nested_loop_reloads_lexical_inputs() {
 
 #[test]
 fn wrapping_sum_charges_iterations_and_honors_preemption() {
+    use crate::{error::EngineError, vm::clock_probe};
+
     let mut context = Context::builder().jit(true).build().expect("JIT context");
     let mut tier = super::Tier::new(4, true).expect("host optimizer");
     tier.loops.threshold = 2;
@@ -2624,7 +2626,10 @@ fn wrapping_sum_charges_iterations_and_honors_preemption() {
             for (let i = 0; i < n; ++i) total = (total + a[i]) | 0;
             return total;
         }
-        const values = new Int32Array(256).fill(3);
+        const values = new Int32Array(32768).fill(3);
+        values[4095] = 11;
+        values[16384] = -5;
+        values[32767] = 13;
         for (let r = 0; r < 16; ++r) sum(values, 256);
     "#,
         ))
@@ -2644,6 +2649,56 @@ fn wrapping_sum_charges_iterations_and_honors_preemption() {
     assert_eq!(SUMMED_LANES.get(), 0);
     interrupt.clear();
     assert_eq!(run(&mut context).expect("resume").as_number(), Some(768.0));
+
+    // An interrupt handle forces several refills in one invocation. Each
+    // prefix and the scalar tail must be charged exactly once.
+    let long = |ctx: &mut Context| ctx.eval(Source::from_bytes("sum(values,32768)"));
+    SUMMED_LANES.set(0);
+    let before = context.jit_stats().expect("stats").optimizing;
+    assert_eq!(long(&mut context), Ok(98_314.into()));
+    let after = context.jit_stats().expect("stats").optimizing;
+    assert_eq!(after.loop_iterations - before.loop_iterations, 32_768);
+    assert!(SUMMED_LANES.get() >= 32_752, "{}", SUMMED_LANES.get());
+
+    // Expire after at least one successful chunk and verify recovery.
+    SUMMED_LANES.set(0);
+    clock_probe::start(Some(4));
+    let result = long(&mut context);
+    clock_probe::finish();
+    let err = result.expect_err("deadline inside a bulk sum");
+    assert_eq!(
+        err.as_engine(),
+        Some(&EngineError::ExecutionDeadlineExceeded)
+    );
+    assert!(
+        (1..32_752).contains(&SUMMED_LANES.get()),
+        "{}",
+        SUMMED_LANES.get()
+    );
+    assert_eq!(long(&mut context), Ok(98_314.into()));
+}
+
+#[test]
+fn integer_sum_widens_after_a_completed_chunk() {
+    SUMMED_LANES.set(0);
+    let stats = differential_opt_with(
+        r#"
+        function sum(a, n) {
+            let total = 3;
+            for (let i = 0; i < n; ++i) total += a[i];
+            return total;
+        }
+        const a = new Uint16Array(40000).fill(1);
+        for (let k = 0; k < 12; ++k) sum(a, 128);
+        a.fill(65535, 5000);
+        [sum(a, 40000), sum(a, 40000), sum(a, 40001)].join()
+        "#,
+        "2293730003,2293730003,NaN",
+        |context| {
+            drop(context.interrupt_handle());
+        },
+    );
+    assert!(SUMMED_LANES.get() >= 32_768, "{stats:?}");
 }
 
 #[test]

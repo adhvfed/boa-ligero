@@ -12529,13 +12529,19 @@ impl<'a> Emitter<'a, '_> {
                 let new_limit = self
                     .emit_fast_preemption_refill(remaining, on_preempt)
                     .expect("fast mode refill");
-                let still_too_big =
+                if bounds.integer_sum.is_some() {
+                    // Sums check the complete span here but poll between chunks.
+                    self.builder.ins().jump(after_preempt, &[]);
+                } else {
+                    let still_too_big = self.builder.ins().icmp(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        trips,
+                        new_limit,
+                    );
                     self.builder
                         .ins()
-                        .icmp(IntCC::UnsignedGreaterThanOrEqual, trips, new_limit);
-                self.builder
-                    .ins()
-                    .brif(still_too_big, fail_target, &[], after_preempt, &[]);
+                        .brif(still_too_big, fail_target, &[], after_preempt, &[]);
+                }
 
                 self.builder.seal_block(after_preempt);
                 self.builder.switch_to_block(after_preempt);
@@ -14415,6 +14421,21 @@ impl<'a> Emitter<'a, '_> {
     /// Reduce a guarded prefix. Leave at least one scalar iteration to
     /// materialize all bytecode temporaries and take the ordinary exit.
     fn emit_integer_sum(&mut self, sum: &IntegerSum, trips: Value, checked: Block) {
+        // Keep one iteration for the ordinary exit or the next preemption
+        // check. Only fast entries can refill without leaving the kernel.
+        let chunks = matches!(self.mode, Mode::Fast { .. }).then(|| {
+            let block = self.builder.create_block();
+            let left = self.builder.append_block_param(block, types::I64);
+            self.builder.ins().jump(block, &[trips.into()]);
+            self.builder.switch_to_block(block);
+            (block, left)
+        });
+        let trips = if let Some((_, left)) = chunks {
+            let remaining = self.builder.use_var(self.remaining);
+            self.builder.ins().umin(left, remaining)
+        } else {
+            trips
+        };
         let short = self
             .builder
             .ins()
@@ -14484,10 +14505,32 @@ impl<'a> Emitter<'a, '_> {
         let processed = self.builder.ins().ireduce(types::I32, count);
         let next = self.builder.ins().iadd(index, processed);
         self.set(usize::from(sum.index), Kind::Int, Some(next));
+        if let Mode::Fast {
+            outer_iters: Some(iters),
+            ..
+        } = self.mode
+        {
+            // Sites containing calls track outer iterations separately.
+            let previous = self.builder.use_var(iters);
+            let updated = self.builder.ins().iadd(previous, count);
+            self.builder.def_var(iters, updated);
+        }
         let remaining = self.builder.use_var(self.remaining);
         let remaining = self.builder.ins().isub(remaining, count);
         self.builder.def_var(self.remaining, remaining);
-        self.builder.ins().jump(checked, &[]);
+        if let Some((block, left)) = chunks {
+            let done = self.builder.ins().icmp(IntCC::Equal, trips, left);
+            self.guard_fast(done, checked);
+            // Publish index and accumulator before polling. A failed refill
+            // resumes at the scalar header with one iteration of budget left.
+            self.emit_fast_preemption_refill(remaining, checked)
+                .expect("fast sum refill");
+            let next = self.builder.ins().isub(left, count);
+            self.builder.ins().jump(block, &[next.into()]);
+            self.builder.seal_block(block);
+        } else {
+            self.builder.ins().jump(checked, &[]);
+        }
     }
 
     fn enter_loop(&mut self, state: &State, miss: Option<Block>) {
