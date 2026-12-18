@@ -2,6 +2,18 @@
 
 use super::*;
 
+pub(super) const TAG_SHIFT: u32 = {
+    const SHIFT: u32 = JsValue::JIT_KIND_MASK.trailing_zeros();
+    assert!(SHIFT == 48);
+    assert!(JsValue::JIT_KIND_MASK == (0x7FFF_u64 << SHIFT));
+    SHIFT
+};
+
+#[inline]
+pub(super) const fn jit_tag(tag_mask: u64) -> i64 {
+    (tag_mask >> TAG_SHIFT) as i64
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn borrow_object(&mut self, bits: Value, miss: Block) {
         self.roots_emitted = self.roots_emitted.wrapping_add(1);
@@ -24,10 +36,14 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn kind(&mut self, bits: Value) -> Value {
-        self.builder
-            .ins()
-            .band_imm(bits, JsValue::JIT_KIND_MASK as i64)
+    /// Extracts the signed 16-bit NaN-boxing tag via arithmetic right shift by 48.
+    ///
+    /// Negative floats yield `-32768..-16`, positive floats and canonical `NaN`
+    /// yield `0..=0x7FF8`, and tagged kinds yield `0x7FF9..=0x7FFF` (`Int32`, `Bool`,
+    /// `Nullish`, `Object`, `String`, `Symbol`, `BigInt`). Every tag test then uses a
+    /// compact immediate instead of 64-bit `movabs` masks and constants.
+    pub(super) fn tag(&mut self, bits: Value) -> Value {
+        self.builder.ins().sshr_imm(bits, i64::from(TAG_SHIFT))
     }
 
     pub(super) fn read_i32(&mut self, slot: RegSlot, ty: KnownType, miss: Block) -> Value {
@@ -192,23 +208,22 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn integer(&mut self, value: Pair, miss: Block) -> Value {
-        // Integer tags have a clear sign bit. Compare the high word with an
-        // immediate so neither the kind mask nor the full tag needs a load.
-        const SHIFT: u32 = JsValue::JIT_KIND_MASK.trailing_zeros();
-        const TAG: i64 = (JsValue::JIT_INT32_TAG >> SHIFT) as i64;
-        let tag = self.builder.ins().ushr_imm(value.bits, i64::from(SHIFT));
-        let failed = self.builder.ins().icmp_imm(IntCC::NotEqual, tag, TAG);
+        let tag = self.tag(value.bits);
+        let failed =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, jit_tag(JsValue::JIT_INT32_TAG));
         self.check(failed, miss);
         self.builder.ins().ireduce(types::I32, value.bits)
     }
 
     pub(super) fn exact_index(&mut self, value: Pair, miss: Block) -> Value {
-        let kind = self.kind(value.bits);
+        let tag = self.tag(value.bits);
         let integer = self.builder.ins().ireduce(types::I32, value.bits);
         let is_integer =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_INT32_TAG as i64);
+                .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_INT32_TAG));
         let double = self.builder.create_block();
         self.builder.set_cold_block(double);
         let joined = self.builder.create_block();
@@ -220,9 +235,9 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(double);
         let prev_cold = std::mem::replace(&mut self.cold, true);
         let non_number = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThan,
-            kind,
-            JsValue::JIT_INT32_TAG as i64,
+            IntCC::SignedGreaterThan,
+            tag,
+            jit_tag(JsValue::JIT_INT32_TAG),
         );
         self.check(non_number, miss);
         let number = self
@@ -247,12 +262,12 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn numeric_int32(&mut self, value: Pair, miss: Block) -> Value {
-        let kind = self.kind(value.bits);
+        let tag = self.tag(value.bits);
         let integer = self.builder.ins().ireduce(types::I32, value.bits);
         let is_integer =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_INT32_TAG as i64);
+                .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_INT32_TAG));
         let double = self.builder.create_block();
         self.builder.set_cold_block(double);
         let joined = self.builder.create_block();
@@ -263,9 +278,9 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(double);
         let prev_cold = std::mem::replace(&mut self.cold, true);
         let non_number = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThan,
-            kind,
-            JsValue::JIT_INT32_TAG as i64,
+            IntCC::SignedGreaterThan,
+            tag,
+            jit_tag(JsValue::JIT_INT32_TAG),
         );
         self.check(non_number, miss);
         let number = self
@@ -463,7 +478,7 @@ impl Emitter<'_, '_> {
                 dda
             };
         }
-        let kind = self.kind(pair.bits);
+        let tag = self.tag(pair.bits);
         let nullish_cc = if invert {
             IntCC::NotEqual
         } else {
@@ -472,14 +487,14 @@ impl Emitter<'_, '_> {
         let is_nullish =
             self.builder
                 .ins()
-                .icmp_imm(nullish_cc, kind, JsValue::JIT_NULLISH_TAG as i64);
+                .icmp_imm(nullish_cc, tag, jit_tag(JsValue::JIT_NULLISH_TAG));
         if !cfg!(feature = "annex-b") {
             return is_nullish;
         }
         let is_obj =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
+                .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_FIRST_POINTER_TAG));
         let obj_block = self.builder.create_block();
         let done = self.builder.create_block();
         self.builder.append_block_param(done, types::I8);
@@ -499,7 +514,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn truth(&mut self, value: Pair) -> Value {
-        let kind = self.kind(value.bits);
+        let tag = self.tag(value.bits);
         let null = JsValue::JIT_NULLISH_TAG;
         let object = JsValue::JIT_FIRST_POINTER_TAG;
         let last = if cfg!(feature = "annex-b") {
@@ -507,19 +522,19 @@ impl Emitter<'_, '_> {
         } else {
             object
         };
-        let fast = self.kind_range(kind, JsValue::JIT_INT32_TAG, last);
+        let fast = self.tag_range(tag, JsValue::JIT_INT32_TAG, last);
         let payload = self.builder.ins().ireduce(types::I32, value.bits);
         let nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, payload, 0);
         let nonnull = self
             .builder
             .ins()
-            .icmp_imm(IntCC::NotEqual, kind, null as i64);
+            .icmp_imm(IntCC::NotEqual, tag, jit_tag(null));
         let mut truth = self.builder.ins().band(nonzero, nonnull);
         if !cfg!(feature = "annex-b") {
             let is_object = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, object as i64);
+                .icmp_imm(IntCC::Equal, tag, jit_tag(object));
             truth = self.builder.ins().bor(truth, is_object);
         }
         let fallback = self.builder.create_block();
@@ -533,7 +548,7 @@ impl Emitter<'_, '_> {
             let is_object = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, object as i64);
+                .icmp_imm(IntCC::Equal, tag, jit_tag(object));
             let obj_block = self.builder.create_block();
             let non_obj = self.builder.create_block();
             self.builder
@@ -546,9 +561,9 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(non_obj);
         }
         let is_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThan,
-            kind,
-            JsValue::JIT_INT32_TAG as i64,
+            IntCC::SignedLessThan,
+            tag,
+            jit_tag(JsValue::JIT_INT32_TAG),
         );
         let float_block = self.builder.create_block();
         let slow = self.builder.create_block();
@@ -576,12 +591,12 @@ impl Emitter<'_, '_> {
         self.builder.block_params(joined)[0]
     }
 
-    pub(super) fn kind_range(&mut self, kind: Value, first: u64, last: u64) -> Value {
-        let offset = self.builder.ins().iadd_imm(kind, -(first as i64));
-        self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            offset,
-            (last - first) as i64,
-        )
+    pub(super) fn tag_range(&mut self, tag: Value, first: u64, last: u64) -> Value {
+        let first_tag = jit_tag(first);
+        let last_tag = jit_tag(last);
+        let offset = self.builder.ins().iadd_imm(tag, -first_tag);
+        self.builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, last_tag - first_tag)
     }
 }

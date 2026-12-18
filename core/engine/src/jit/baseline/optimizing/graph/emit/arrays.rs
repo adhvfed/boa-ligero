@@ -328,11 +328,11 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), storage_data, 0);
-        let len_kind = self.kind(len_bits);
+        let len_tag = self.tag(len_bits);
         let len_not_i32 =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::NotEqual, len_kind, JsValue::JIT_INT32_TAG as i64);
+                .icmp_imm(IntCC::NotEqual, len_tag, jit_tag(JsValue::JIT_INT32_TAG));
         self.check(len_not_i32, fallback);
         let len32 = self.builder.ins().ireduce(types::I32, len_bits);
         let len_invalid = self.builder.ins().icmp_imm(
@@ -447,11 +447,11 @@ impl Emitter<'_, '_> {
 
         self.builder.switch_to_block(dense_i32);
         if arg_ty != KnownType::Int32 {
-            let arg_kind = self.kind(argument.bits);
+            let arg_tag = self.tag(argument.bits);
             let arg_not_i32 = self.builder.ins().icmp_imm(
                 IntCC::NotEqual,
-                arg_kind,
-                JsValue::JIT_INT32_TAG as i64,
+                arg_tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
             );
             self.check(arg_not_i32, dense_grow);
         }
@@ -562,11 +562,11 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), storage_data, 0);
-        let len_kind = self.kind(len_bits);
+        let len_tag = self.tag(len_bits);
         let len_not_i32 =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::NotEqual, len_kind, JsValue::JIT_INT32_TAG as i64);
+                .icmp_imm(IntCC::NotEqual, len_tag, jit_tag(JsValue::JIT_INT32_TAG));
         self.check(len_not_i32, fallback);
         let len32 = self.builder.ins().ireduce(types::I32, len_bits);
         let len_negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, len32, 0);

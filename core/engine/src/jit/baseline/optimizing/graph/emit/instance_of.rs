@@ -81,11 +81,11 @@ impl Emitter<'_, '_> {
                     .brif(is_valid, fast_lhs, &[], verify_rhs, &[]);
 
                 self.builder.switch_to_block(fast_lhs);
-                let lhs_kind_fast = self.kind(lhs.bits);
+                let lhs_tag_fast = self.tag(lhs.bits);
                 let lhs_is_obj_fast = self.builder.ins().icmp_imm(
                     IntCC::Equal,
-                    lhs_kind_fast,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                    lhs_tag_fast,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                 );
                 let zero_fast = self.builder.ins().iconst(types::I8, 0);
                 self.builder.ins().brif(
@@ -184,11 +184,11 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(rhs_shape_ok);
 
         if !lhs_known_object {
-            let lhs_kind = self.kind(lhs.bits);
+            let lhs_tag = self.tag(lhs.bits);
             let lhs_is_obj = self.builder.ins().icmp_imm(
                 IntCC::Equal,
-                lhs_kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
+                lhs_tag,
+                jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
             );
             let check_proto = self.builder.create_block();
             if bit_entry.is_some() {

@@ -127,6 +127,7 @@ use frames::*;
 use operands::ScratchSlot;
 use registers::*;
 use transient_loads::*;
+use values::{TAG_SHIFT, jit_tag};
 use virtual_objects::*;
 use virtual_states::*;
 

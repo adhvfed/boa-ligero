@@ -257,11 +257,11 @@ impl Emitter<'_, '_> {
             .flatten();
         let has_string_proto = string_proto.is_some();
         if let Some((proto_slot, snapshot)) = string_proto {
-            let kind = self.kind(receiver.bits);
+            let tag = self.tag(receiver.bits);
             let is_string =
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, kind, JsValue::JIT_STRING_TAG as i64);
+                    .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_STRING_TAG));
             let string_hit = self.create_block();
             let string_cold = has_ic_snapshot;
             if string_cold {

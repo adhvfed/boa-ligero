@@ -735,7 +735,7 @@ impl Emitter<'_, '_> {
         backward_targets: &FxHashSet<u32>,
         opaque: &FxHashSet<u32>,
         loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
-    ) -> Option<(u32, bool)> {
+    ) -> Option<(u32, bool, Option<bool>, Option<bool>)> {
         let ops = &frame.function.plan.operations;
         let op = &ops[op_index];
         if !frame.can_return[op_index] || op.target.is_some() {
@@ -777,12 +777,17 @@ impl Emitter<'_, '_> {
             return None;
         }
         let dst_bit = 1_u64 << u32::from(dst);
-        if (frame.function.plan.live_registers(target_pc) & dst_bit) != 0
-            || (frame.function.plan.live_registers(branch_op.next) & dst_bit) != 0
-        {
+        let live_target = (frame.function.plan.live_registers(target_pc) & dst_bit) != 0;
+        let live_next = (frame.function.plan.live_registers(branch_op.next) & dst_bit) != 0;
+        if live_target && live_next {
             return None;
         }
-        Some((target_pc, invert ^ !sense))
+        Some((
+            target_pc,
+            invert ^ !sense,
+            live_target.then_some(sense),
+            live_next.then_some(!sense),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -792,6 +797,8 @@ impl Emitter<'_, '_> {
         op_index: usize,
         target_pc: u32,
         jump_on_neq: bool,
+        target_const: Option<bool>,
+        fallthrough_const: Option<bool>,
         callers: &[&Snapshot],
         check_preemption: bool,
         loop_site: Option<&runtime::loops::Site>,
@@ -808,11 +815,21 @@ impl Emitter<'_, '_> {
             self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
-        let Step::Equal(_, left, right, mode, _) = op.step else {
+        let Step::Equal(dst, left, right, mode, _) = op.step else {
             unreachable!("equal branch fusion starts with Step::Equal");
         };
-        let target_block = frame.blocks[&target_pc];
-        let fallthrough_block = frame.blocks[&branch_op.next];
+        let target_dest = frame.blocks[&target_pc];
+        let fallthrough_dest = frame.blocks[&branch_op.next];
+        let target_block = if target_const.is_some() {
+            self.create_block()
+        } else {
+            target_dest
+        };
+        let fallthrough_block = if fallthrough_const.is_some() {
+            self.create_block()
+        } else {
+            fallthrough_dest
+        };
         let (eq_block, neq_block) = if jump_on_neq {
             (fallthrough_block, target_block)
         } else {
@@ -830,5 +847,17 @@ impl Emitter<'_, '_> {
             neq_block,
             miss,
         );
+        if let Some(value) = target_const {
+            self.builder.switch_to_block(target_block);
+            let constant = self.builder.ins().iconst(types::I8, i64::from(value));
+            frame.registers[usize::from(dst)].set_bool(self.builder, constant);
+            self.builder.ins().jump(target_dest, &[]);
+        }
+        if let Some(value) = fallthrough_const {
+            self.builder.switch_to_block(fallthrough_block);
+            let constant = self.builder.ins().iconst(types::I8, i64::from(value));
+            frame.registers[usize::from(dst)].set_bool(self.builder, constant);
+            self.builder.ins().jump(fallthrough_dest, &[]);
+        }
     }
 }

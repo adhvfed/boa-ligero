@@ -864,11 +864,11 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(ctor_returned);
         let returned = Pair::block_params(self.builder, ctor_returned);
         let constructed = if returns_result {
-            let kind = self.kind(returned.bits);
+            let tag = self.tag(returned.bits);
             let is_object = self.builder.ins().icmp_imm(
                 IntCC::Equal,
-                kind,
-                JsValue::JIT_FIRST_POINTER_TAG as i64,
+                tag,
+                jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
             );
             Pair {
                 bits: self

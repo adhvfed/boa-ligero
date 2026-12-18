@@ -89,11 +89,11 @@ impl Emitter<'_, '_> {
                 (right_slot, right_ty, left_slot)
             };
             let other = other_slot.get_pair(self.builder);
-            let other_kind = self.kind(other.bits);
+            let other_tag = self.tag(other.bits);
             let is_float = self.builder.ins().icmp_imm(
-                IntCC::UnsignedLessThan,
-                other_kind,
-                JsValue::JIT_INT32_TAG as i64,
+                IntCC::SignedLessThan,
+                other_tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
             );
             let int_block = self.create_block();
             let float_block = self.builder.create_block();
@@ -137,11 +137,13 @@ impl Emitter<'_, '_> {
             && ((left_ty.is_int32() && !right_ty.is_number())
                 || (right_ty.is_int32() && !left_ty.is_number()))
         {
-            const MASK: u64 = {
-                let difference = JsValue::JIT_INT32_TAG ^ JsValue::JIT_NULLISH_TAG;
-                assert!(difference.is_power_of_two());
-                JsValue::JIT_KIND_MASK & !difference
+            const DIFF_TAG: i64 =
+                ((JsValue::JIT_INT32_TAG ^ JsValue::JIT_NULLISH_TAG) >> TAG_SHIFT) as i64;
+            const TAG_MASK: i64 = {
+                assert!((DIFF_TAG as u64).is_power_of_two());
+                !DIFF_TAG
             };
+            const MATCH_TAG: i64 = jit_tag(JsValue::JIT_INT32_TAG) & TAG_MASK;
             let int_pair = |builder: &mut FunctionBuilder<'_>, slot: RegSlot, ty: KnownType| {
                 if let Some(value) = ty.as_const_i32() {
                     Pair {
@@ -162,12 +164,12 @@ impl Emitter<'_, '_> {
                 let right = int_pair(self.builder, right_slot, right_ty);
                 (left, right, right_slot, right_ty, left)
             };
-            let tag = self.builder.ins().band_imm(other.bits, MASK as i64);
-            let fast = self.builder.ins().icmp_imm(
-                IntCC::Equal,
-                tag,
-                (JsValue::JIT_INT32_TAG & MASK) as i64,
-            );
+            let other_tag = self.tag(other.bits);
+            let masked_tag = self.builder.ins().band_imm(other_tag, TAG_MASK);
+            let fast = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, masked_tag, MATCH_TAG);
             let fast_block = self.create_block();
             let check_float = self.builder.create_block();
             self.builder.set_cold_block(check_float);
@@ -180,17 +182,29 @@ impl Emitter<'_, '_> {
                 .brif(fast, fast_block, &[], check_float, &[]);
 
             self.builder.switch_to_block(fast_block);
-            let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+            // Inside `fast_block`, `other` is Int32, Null (low32 == 0), or
+            // Undefined (low32 == 1). Any other const i32 can compare low 32
+            // bits directly without loading a 64-bit NaN-boxed immediate.
+            let same_word = if let Some(value) = known_ty.as_const_i32()
+                && value != 0
+                && value != 1
+            {
+                let low = self.builder.ins().ireduce(types::I32, other.bits);
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, low, i64::from(value))
+            } else {
+                self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits)
+            };
             self.builder
                 .ins()
                 .brif(same_word, eq_block, &[], neq_block, &[]);
 
             self.builder.switch_to_block(check_float);
-            let other_kind = self.kind(other.bits);
             let is_float = self.builder.ins().icmp_imm(
-                IntCC::UnsignedLessThan,
-                other_kind,
-                JsValue::JIT_INT32_TAG as i64,
+                IntCC::SignedLessThan,
+                other_tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
             );
             self.builder
                 .ins()
@@ -250,15 +264,15 @@ impl Emitter<'_, '_> {
                 (right_slot, right_ty, left_slot)
             };
             let other = other_slot.get_pair(self.builder);
-            let other_kind = self.kind(other.bits);
+            let other_tag = self.tag(other.bits);
             if known_ty.is_int32() {
-                // Non-float values have kind >= JIT_INT32_TAG; since `known` has
+                // Non-float values have tag >= JIT_INT32_TAG; since `known` has
                 // tag JIT_INT32_TAG, word equality returns true iff `other` is
                 // the same Int32 and false for every non-number kind.
                 let is_float = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThan,
-                    other_kind,
-                    JsValue::JIT_INT32_TAG as i64,
+                    IntCC::SignedLessThan,
+                    other_tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
                 );
                 let int_block = self.create_block();
                 let float_block = self.builder.create_block();
@@ -290,9 +304,9 @@ impl Emitter<'_, '_> {
                 return self.builder.block_params(joined)[0];
             }
             let is_num = self.builder.ins().icmp_imm(
-                IntCC::UnsignedLessThanOrEqual,
-                other_kind,
-                JsValue::JIT_INT32_TAG as i64,
+                IntCC::SignedLessThanOrEqual,
+                other_tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
             );
             let num_block = self.builder.create_block();
             let joined = self.builder.create_block();
@@ -315,11 +329,13 @@ impl Emitter<'_, '_> {
                 // that bit admits exactly those two kinds. Word equality
                 // handles both because null and undefined never equal an
                 // integer. Booleans and other coercions still use the helper.
-                const MASK: u64 = {
-                    let difference = JsValue::JIT_INT32_TAG ^ JsValue::JIT_NULLISH_TAG;
-                    assert!(difference.is_power_of_two());
-                    JsValue::JIT_KIND_MASK & !difference
+                const DIFF_TAG: i64 =
+                    ((JsValue::JIT_INT32_TAG ^ JsValue::JIT_NULLISH_TAG) >> TAG_SHIFT) as i64;
+                const TAG_MASK: i64 = {
+                    assert!((DIFF_TAG as u64).is_power_of_two());
+                    !DIFF_TAG
                 };
+                const MATCH_TAG: i64 = jit_tag(JsValue::JIT_INT32_TAG) & TAG_MASK;
                 let int_pair =
                     |builder: &mut FunctionBuilder<'_>, slot: RegSlot, ty: KnownType| -> Pair {
                         if let Some(value) = ty.as_const_i32() {
@@ -341,12 +357,12 @@ impl Emitter<'_, '_> {
                     let right = int_pair(self.builder, right_slot, right_ty);
                     (left, right, right_slot, right_ty, left)
                 };
-                let tag = self.builder.ins().band_imm(other.bits, MASK as i64);
-                let fast = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    tag,
-                    (JsValue::JIT_INT32_TAG & MASK) as i64,
-                );
+                let other_tag = self.tag(other.bits);
+                let masked_tag = self.builder.ins().band_imm(other_tag, TAG_MASK);
+                let fast = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, masked_tag, MATCH_TAG);
                 let fast_block = self.create_block();
                 let check_float = self.builder.create_block();
                 self.builder.set_cold_block(check_float);
@@ -360,14 +376,21 @@ impl Emitter<'_, '_> {
                     .ins()
                     .brif(fast, fast_block, &[], check_float, &[]);
                 self.builder.switch_to_block(fast_block);
-                let result = self.builder.ins().icmp(int_cc, left.bits, right.bits);
+                let result = if let Some(value) = known_ty.as_const_i32()
+                    && value != 0
+                    && value != 1
+                {
+                    let low = self.builder.ins().ireduce(types::I32, other.bits);
+                    self.builder.ins().icmp_imm(int_cc, low, i64::from(value))
+                } else {
+                    self.builder.ins().icmp(int_cc, left.bits, right.bits)
+                };
                 self.builder.ins().jump(joined, &[result.into()]);
                 self.builder.switch_to_block(check_float);
-                let other_kind = self.kind(other.bits);
                 let is_float = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThan,
-                    other_kind,
-                    JsValue::JIT_INT32_TAG as i64,
+                    IntCC::SignedLessThan,
+                    other_tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
                 );
                 self.builder
                     .ins()
@@ -399,16 +422,16 @@ impl Emitter<'_, '_> {
                 } else {
                     (right, left)
                 };
-                let other_kind = self.kind(other.bits);
+                let other_tag = self.tag(other.bits);
                 let is_obj = self.builder.ins().icmp_imm(
                     IntCC::Equal,
-                    other_kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                    other_tag,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                 );
                 let is_nullish = self.builder.ins().icmp_imm(
                     IntCC::Equal,
-                    other_kind,
-                    JsValue::JIT_NULLISH_TAG as i64,
+                    other_tag,
+                    jit_tag(JsValue::JIT_NULLISH_TAG),
                 );
                 let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
                 if !cfg!(feature = "annex-b") {
@@ -480,31 +503,31 @@ impl Emitter<'_, '_> {
         if !matches!(mode, Equality::Loose) {
             return self.non_coercing_equality(left, right, mode, miss);
         }
-        let left_kind = self.kind(left.bits);
-        let right_kind = self.kind(right.bits);
-        let null_tag = JsValue::JIT_NULLISH_TAG as i64;
-        let obj_tag = JsValue::JIT_FIRST_POINTER_TAG as i64;
+        let left_tag = self.tag(left.bits);
+        let right_tag = self.tag(right.bits);
+        let null_tag = jit_tag(JsValue::JIT_NULLISH_TAG);
+        let obj_tag = jit_tag(JsValue::JIT_FIRST_POINTER_TAG);
         let left_nullish = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, left_kind, null_tag);
+            .icmp_imm(IntCC::Equal, left_tag, null_tag);
         let right_nullish = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, right_kind, null_tag);
+            .icmp_imm(IntCC::Equal, right_tag, null_tag);
         let both_nullish = self.builder.ins().band(left_nullish, right_nullish);
-        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_kind, right_kind);
-        let word_kind = self.kind_range(
-            left_kind,
+        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_tag, right_tag);
+        let word_kind = self.tag_range(
+            left_tag,
             JsValue::JIT_INT32_TAG,
             JsValue::JIT_FIRST_POINTER_TAG,
         );
         let mut fast = self.builder.ins().band(same_kind, word_kind);
         let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
         let non_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            left_kind,
-            JsValue::JIT_INT32_TAG as i64,
+            IntCC::SignedGreaterThanOrEqual,
+            left_tag,
+            jit_tag(JsValue::JIT_INT32_TAG),
         );
         let identical_non_float = self.builder.ins().band(same_word, non_float);
         fast = self.builder.ins().bor(fast, identical_non_float);
@@ -514,22 +537,19 @@ impl Emitter<'_, '_> {
             fast = self.builder.ins().bor(fast, nullish);
             return self.guarded_loose_equality(left, right, miss, fast, result);
         }
-        let left_obj = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::Equal, left_kind, obj_tag);
+        let left_obj = self.builder.ins().icmp_imm(IntCC::Equal, left_tag, obj_tag);
         let right_obj = self
             .builder
             .ins()
-            .icmp_imm(IntCC::Equal, right_kind, obj_tag);
+            .icmp_imm(IntCC::Equal, right_tag, obj_tag);
         let left_non_obj = self
             .builder
             .ins()
-            .icmp_imm(IntCC::NotEqual, left_kind, obj_tag);
+            .icmp_imm(IntCC::NotEqual, left_tag, obj_tag);
         let right_non_obj = self
             .builder
             .ins()
-            .icmp_imm(IntCC::NotEqual, right_kind, obj_tag);
+            .icmp_imm(IntCC::NotEqual, right_tag, obj_tag);
         let left_null_non_obj = self.builder.ins().band(left_nullish, right_non_obj);
         let right_null_non_obj = self.builder.ins().band(right_nullish, left_non_obj);
         let null_non_obj = self
@@ -599,9 +619,9 @@ impl Emitter<'_, '_> {
         miss: Block,
     ) -> Value {
         let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-        let left_kind = self.kind(left.bits);
-        let right_kind = self.kind(right.bits);
-        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_kind, right_kind);
+        let left_tag = self.tag(left.bits);
+        let right_tag = self.tag(right.bits);
+        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_tag, right_tag);
         let numbers = self.both_numbers(left, right);
         let numeric = self.builder.create_block();
         let other = self.builder.create_block();
@@ -616,9 +636,9 @@ impl Emitter<'_, '_> {
         // kind need a helper to decide whether their values are equal.
         self.builder.switch_to_block(other);
         let reference = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            left_kind,
-            JsValue::JIT_STRING_TAG as i64,
+            IntCC::SignedGreaterThanOrEqual,
+            left_tag,
+            jit_tag(JsValue::JIT_STRING_TAG),
         );
         let same_reference_kind = self.builder.ins().band(reference, same_kind);
         let distinct = self
@@ -637,7 +657,7 @@ impl Emitter<'_, '_> {
         let integer =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, left_kind, JsValue::JIT_INT32_TAG as i64);
+                .icmp_imm(IntCC::Equal, left_tag, jit_tag(JsValue::JIT_INT32_TAG));
         let both_int = self.builder.ins().band(integer, same_kind);
         if matches!(mode, Equality::Strict) {
             let floats = self.builder.create_block();
@@ -906,12 +926,12 @@ impl Emitter<'_, '_> {
                 }
                 let value = reg(src).get_pair(self.builder);
                 if include_null {
-                    let kind = self.kind(value.bits);
+                    let tag = self.tag(value.bits);
                     return Some((
                         self.builder.ins().icmp_imm(
                             IntCC::Equal,
-                            kind,
-                            JsValue::null().jit_bits() as i64,
+                            tag,
+                            jit_tag(JsValue::JIT_NULLISH_TAG),
                         ),
                         true,
                     ));

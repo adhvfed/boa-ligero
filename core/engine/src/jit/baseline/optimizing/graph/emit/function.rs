@@ -677,24 +677,12 @@ impl Emitter<'_, '_> {
             let out_slots_slot = self.stack(count.max(1) * size_of::<*const JsValue>());
             if !function.code().strict() && !has_vclosure_tail {
                 let this_bits = inputs[0].bits;
-                let kind = self.kind(this_bits);
-                let is_obj = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    kind,
-                    JsValue::JIT_FIRST_POINTER_TAG as i64,
+                let tag = self.tag(this_bits);
+                let ok = self.tag_range(
+                    tag,
+                    JsValue::JIT_NULLISH_TAG,
+                    JsValue::JIT_FIRST_POINTER_TAG,
                 );
-                let is_undef = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    this_bits,
-                    JsValue::undefined().jit_bits() as i64,
-                );
-                let is_null = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    this_bits,
-                    JsValue::null().jit_bits() as i64,
-                );
-                let ok = self.builder.ins().bor(is_obj, is_undef);
-                let ok = self.builder.ins().bor(ok, is_null);
                 self.require_nonzero(ok, misses[&0]);
             }
             let values_ptr = self.builder.ins().stack_addr(WORD, values_slot, 0);
@@ -1285,24 +1273,12 @@ impl Emitter<'_, '_> {
                         this_val.store(self.builder, args_ptr, 0);
                         if !function.code().strict() {
                             let this_bits = this_val.bits;
-                            let kind = self.kind(this_bits);
-                            let is_obj = self.builder.ins().icmp_imm(
-                                IntCC::Equal,
-                                kind,
-                                JsValue::JIT_FIRST_POINTER_TAG as i64,
+                            let tag = self.tag(this_bits);
+                            let ok = self.tag_range(
+                                tag,
+                                JsValue::JIT_NULLISH_TAG,
+                                JsValue::JIT_FIRST_POINTER_TAG,
                             );
-                            let is_undef = self.builder.ins().icmp_imm(
-                                IntCC::Equal,
-                                this_bits,
-                                JsValue::undefined().jit_bits() as i64,
-                            );
-                            let is_null = self.builder.ins().icmp_imm(
-                                IntCC::Equal,
-                                this_bits,
-                                JsValue::null().jit_bits() as i64,
-                            );
-                            let ok = self.builder.ins().bor(is_obj, is_undef);
-                            let ok = self.builder.ins().bor(ok, is_null);
                             self.require_nonzero(ok, frame.misses[&0]);
                         }
                     }
@@ -1628,13 +1604,17 @@ impl Emitter<'_, '_> {
                     loop_site,
                 );
                 (call_index, &ops[call_index], false, fell)
-            } else if let Some((target_pc, jump_on_neq)) = equal_branch_fusion {
+            } else if let Some((target_pc, jump_on_neq, target_const, fallthrough_const)) =
+                equal_branch_fusion
+            {
                 skip_until = op_index + 2;
                 self.emit_equal_branch_fusion(
                     &frame,
                     op_index,
                     target_pc,
                     jump_on_neq,
+                    target_const,
+                    fallthrough_const,
                     callers,
                     check_preemption,
                     loop_site,

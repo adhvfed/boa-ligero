@@ -73,11 +73,11 @@ impl Emitter<'_, '_> {
                         self.builder.set_cold_block(verify);
                         self.builder.ins().brif(checked, ok, &[], verify, &[]);
                         self.builder.switch_to_block(verify);
-                        let kind = self.kind(this.bits);
+                        let tag = self.tag(this.bits);
                         let invalid = self.builder.ins().icmp_imm(
                             IntCC::NotEqual,
-                            kind,
-                            JsValue::JIT_FIRST_POINTER_TAG as i64,
+                            tag,
+                            jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                         );
                         let pass = self.builder.create_block();
                         self.builder.set_cold_block(pass);
@@ -88,11 +88,11 @@ impl Emitter<'_, '_> {
                         self.builder.ins().jump(ok, &[]);
                         self.builder.switch_to_block(ok);
                     } else {
-                        let kind = self.kind(this.bits);
+                        let tag = self.tag(this.bits);
                         let invalid = self.builder.ins().icmp_imm(
                             IntCC::NotEqual,
-                            kind,
-                            JsValue::JIT_FIRST_POINTER_TAG as i64,
+                            tag,
+                            jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                         );
                         self.check(invalid, miss);
                     }
@@ -1194,11 +1194,11 @@ impl Emitter<'_, '_> {
                     reg(dst).set_pair(self.builder, value);
                 } else {
                     let value = reg(dst).get_pair(self.builder);
-                    let kind = self.kind(value.bits);
+                    let tag = self.tag(value.bits);
                     let is_object = self.builder.ins().icmp_imm(
                         IntCC::Equal,
-                        kind,
-                        JsValue::JIT_FIRST_POINTER_TAG as i64,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                     );
                     let obj_block = self.builder.create_block();
                     let non_obj_block = self.builder.create_block();
@@ -1209,37 +1209,28 @@ impl Emitter<'_, '_> {
                         .brif(is_object, obj_block, &[], non_obj_block, &[]);
 
                     self.builder.switch_to_block(non_obj_block);
-                    let tag_step = JsValue::JIT_STRING_TAG - JsValue::JIT_FIRST_POINTER_TAG;
-                    let symbol_tag = JsValue::JIT_STRING_TAG + tag_step;
-                    let bigint_tag = JsValue::JIT_STRING_TAG + tag_step * 2;
-                    let is_str = self.builder.ins().icmp_imm(
-                        IntCC::Equal,
-                        kind,
-                        JsValue::JIT_STRING_TAG as i64,
-                    );
+                    let string_tag = jit_tag(JsValue::JIT_STRING_TAG);
+                    let tag_step = string_tag - jit_tag(JsValue::JIT_FIRST_POINTER_TAG);
+                    let symbol_tag = string_tag + tag_step;
+                    let bigint_tag = string_tag + tag_step * 2;
+                    let is_str = self.builder.ins().icmp_imm(IntCC::Equal, tag, string_tag);
                     let is_bool = self.builder.ins().icmp_imm(
                         IntCC::Equal,
-                        kind,
-                        JsValue::from(false).jit_bits() as i64,
+                        tag,
+                        jit_tag(JsValue::from(false).jit_bits()),
                     );
                     let is_nullish = self.builder.ins().icmp_imm(
                         IntCC::Equal,
-                        kind,
-                        JsValue::null().jit_bits() as i64,
+                        tag,
+                        jit_tag(JsValue::JIT_NULLISH_TAG),
                     );
                     let is_undef = self.builder.ins().icmp_imm(
                         IntCC::Equal,
                         value.bits,
                         JsValue::undefined().jit_bits() as i64,
                     );
-                    let is_sym = self
-                        .builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, kind, symbol_tag as i64);
-                    let is_bigint =
-                        self.builder
-                            .ins()
-                            .icmp_imm(IntCC::Equal, kind, bigint_tag as i64);
+                    let is_sym = self.builder.ins().icmp_imm(IntCC::Equal, tag, symbol_tag);
+                    let is_bigint = self.builder.ins().icmp_imm(IntCC::Equal, tag, bigint_tag);
                     let idx_undef = self.word(0);
                     let idx_null = self.word(1);
                     let idx_bool = self.word(2);
@@ -1475,11 +1466,11 @@ impl Emitter<'_, '_> {
                     && frame.return_virtual.is_none()
                     && !frame.types.return_type().is_non_owning()
                 {
-                    let kind = self.kind(value.bits);
+                    let tag = self.tag(value.bits);
                     let is_obj = self.builder.ins().icmp_imm(
                         IntCC::Equal,
-                        kind,
-                        JsValue::JIT_FIRST_POINTER_TAG as i64,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                     );
                     let root_blk = self.builder.create_block();
                     let done = self.builder.create_block();

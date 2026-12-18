@@ -24,6 +24,7 @@ pub(super) fn fold_known_branches(
         Const(i64),
         NonZero,
         BoxedFloat,
+        FloatTag,
         Bottom,
     }
 
@@ -88,8 +89,14 @@ pub(super) fn fold_known_branches(
             {
                 Lattice::BoxedFloat
             }
-            (Lattice::Bottom | Lattice::BoxedFloat, _)
-            | (_, Lattice::Bottom | Lattice::BoxedFloat) => Lattice::Bottom,
+            (Lattice::FloatTag, Lattice::FloatTag) => Lattice::FloatTag,
+            (Lattice::FloatTag, Lattice::Const(c)) | (Lattice::Const(c), Lattice::FloatTag)
+                if bits == 64 && c < jit_tag(JsValue::JIT_INT32_TAG) =>
+            {
+                Lattice::FloatTag
+            }
+            (Lattice::Bottom | Lattice::BoxedFloat | Lattice::FloatTag, _)
+            | (_, Lattice::Bottom | Lattice::BoxedFloat | Lattice::FloatTag) => Lattice::Bottom,
         }
     }
 
@@ -104,7 +111,7 @@ pub(super) fn fold_known_branches(
                 }
             }
             Lattice::NonZero => [false, true],
-            Lattice::BoxedFloat | Lattice::Bottom => [true, true],
+            Lattice::BoxedFloat | Lattice::FloatTag | Lattice::Bottom => [true, true],
         }
     }
 
@@ -135,7 +142,7 @@ pub(super) fn fold_known_branches(
                 || matches!(
                     func.dfg.insts[inst],
                     InstructionData::BinaryImm64 {
-                        opcode: Opcode::BandImm | Opcode::BorImm,
+                        opcode: Opcode::BandImm | Opcode::BorImm | Opcode::SshrImm,
                         ..
                     } | InstructionData::IntCompareImm {
                         opcode: Opcode::IcmpImm,
@@ -233,9 +240,10 @@ pub(super) fn fold_known_branches(
                             Lattice::Const(c) => {
                                 Lattice::Const((mask_u64(c, bits) & mask_u64(imm_val, bits)) as i64)
                             }
-                            Lattice::NonZero | Lattice::BoxedFloat | Lattice::Bottom => {
-                                Lattice::Bottom
-                            }
+                            Lattice::NonZero
+                            | Lattice::BoxedFloat
+                            | Lattice::FloatTag
+                            | Lattice::Bottom => Lattice::Bottom,
                         }
                     }
                 }
@@ -258,6 +266,25 @@ pub(super) fn fold_known_branches(
                                 other
                             }
                         }
+                    }
+                }
+                InstructionData::BinaryImm64 {
+                    opcode: Opcode::SshrImm,
+                    arg,
+                    imm,
+                } if res_ty.is_int() => {
+                    let bits = res_ty.bits();
+                    let shift = (imm.bits() as u32) & (bits - 1);
+                    match get_val(vals, func.dfg.resolve_aliases(arg)) {
+                        Lattice::Top => Lattice::Top,
+                        Lattice::Const(c) => Lattice::Const(sext_i64(c, bits) >> shift),
+                        Lattice::BoxedFloat if bits == 64 && shift == TAG_SHIFT => {
+                            Lattice::FloatTag
+                        }
+                        Lattice::NonZero
+                        | Lattice::BoxedFloat
+                        | Lattice::FloatTag
+                        | Lattice::Bottom => Lattice::Bottom,
                     }
                 }
                 InstructionData::IntCompareImm {
@@ -285,6 +312,26 @@ pub(super) fn fold_known_branches(
                             }
                             _ => Lattice::Bottom,
                         },
+                        Lattice::FloatTag if arg_bits == 64 => {
+                            let int_tag = jit_tag(JsValue::JIT_INT32_TAG);
+                            match cond {
+                                IntCC::SignedLessThan | IntCC::NotEqual if imm_val >= int_tag => {
+                                    Lattice::Const(1)
+                                }
+                                IntCC::SignedGreaterThanOrEqual | IntCC::Equal
+                                    if imm_val >= int_tag =>
+                                {
+                                    Lattice::Const(0)
+                                }
+                                IntCC::SignedLessThanOrEqual if imm_val >= int_tag - 1 => {
+                                    Lattice::Const(1)
+                                }
+                                IntCC::SignedGreaterThan if imm_val >= int_tag - 1 => {
+                                    Lattice::Const(0)
+                                }
+                                _ => Lattice::Bottom,
+                            }
+                        }
                         _ => Lattice::Bottom,
                     }
                 }
