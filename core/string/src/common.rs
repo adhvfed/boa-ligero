@@ -331,8 +331,16 @@ fn may_be_static_str(string: &JsStr<'_>) -> bool {
 static RAW_STATICS_CACHE: LazyLock<FxHashMap<JsStr<'static>, &'static StaticString>> =
     LazyLock::new(|| RAW_STATICS.iter().map(|s| (s.str, s)).collect());
 
-/// Array of raw static strings that aren't reference counted.
-const RAW_STATICS: &[StaticString] = &[
+// Store the array itself in a single static allocation. A promoted slice can
+// be duplicated across codegen units, breaking pointer identity between the
+// well-known constants and strings returned by the lookup table.
+macro_rules! static_strings {
+    ($($entry:expr),* $(,)?) => {
+        static RAW_STATICS: [StaticString; [$($entry),*].len()] = [$($entry),*];
+    };
+}
+
+static_strings![
     StaticString::new(JsStr::latin1("".as_bytes())),
     // Well known symbols
     StaticString::new(JsStr::latin1("Symbol.asyncIterator".as_bytes())),
