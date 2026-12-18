@@ -1601,12 +1601,32 @@ struct PreSweepCtx<'a> {
 struct Collector;
 
 impl Collector {
+    /// Even an empty heap can still have spare chunks from a large collection.
+    fn force_collect(gc: &mut BoaGc) {
+        if gc.runtime.bytes_allocated > 0 {
+            Self::collect(gc, false, true);
+        } else {
+            gc.arena.set_reuse_budget(NURSERY_CAPACITY);
+        }
+    }
+
     /// Collect the young generation or the full heap.
     #[allow(clippy::too_many_lines)]
-    fn collect(gc: &mut BoaGc, young_only: bool, tight_raw_trim: bool) {
+    fn collect(gc: &mut BoaGc, young_only: bool, tight_trim: bool) {
         gc.runtime.collections += 1;
         GC_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
         let young_count_before = gc.strongs.len();
+        if !young_only {
+            // After high survival, the allocator can consume several nurseries
+            // before the next full collection. Avoid unmapping and faulting in
+            // that working set on every cycle. Bound idle memory per thread.
+            let budget = if tight_trim {
+                NURSERY_CAPACITY
+            } else {
+                gc.config.nursery_step.min(2 * INITIAL_MAJOR_THRESHOLD)
+            };
+            gc.arena.set_reuse_budget(budget);
+        }
 
         if young_only {
             // I4. Visiting an ephemeron traces its value for non-roots, which counts each edge
@@ -1865,7 +1885,7 @@ impl Collector {
                     saw_resurrecting_old_marked | saw_resurrecting_young_marked;
             }
             gc.has_resurrecting_young = false;
-            raw::trim_after_collection(&mut gc.arena, tight_raw_trim);
+            raw::trim_after_collection(&mut gc.arena, tight_trim);
             gc.mark_stack = tracer.into_vec();
             gc.dead_scratch = unmarked_old;
             gc.resurrecting_dead = resurrecting_dead;
@@ -1982,7 +2002,7 @@ impl Collector {
                     (!young_only).then_some(&mut gc.old_weaks),
                     &mut gc.runtime.bytes_allocated,
                     &mut gc.arena,
-                    tight_raw_trim,
+                    tight_trim,
                 )
             });
         if young_only {
@@ -3125,7 +3145,7 @@ impl Collector {
         old_weak: Option<&mut Vec<EphemeronPointer>>,
         total_allocated: &mut usize,
         arena: &mut Arena,
-        tight_raw_trim: bool,
+        tight_trim: bool,
     ) -> (bool, usize) {
         let _guard = DropGuard::new();
 
@@ -3435,7 +3455,7 @@ impl Collector {
         *total_allocated -= freed_bytes;
 
         // A10: return trimmed raw slots from the cache to the arena so empty chunks can unmap.
-        raw::trim_after_collection(arena, tight_raw_trim);
+        raw::trim_after_collection(arena, tight_trim);
 
         (surviving_resurrecting, young_promoted)
     }
@@ -3867,9 +3887,7 @@ pub fn force_collect() {
     with_gc(|current| {
         let mut gc = current.borrow_mut();
 
-        if gc.runtime.bytes_allocated > 0 {
-            Collector::collect(&mut gc, false, true);
-        }
+        Collector::force_collect(&mut gc);
     });
 }
 
@@ -3899,9 +3917,7 @@ pub struct ReleasedMemory {
 pub fn release_free_memory() -> ReleasedMemory {
     let arena_bytes = with_gc(|current| {
         let mut gc = current.borrow_mut();
-        if gc.runtime.bytes_allocated > 0 {
-            Collector::collect(&mut gc, false, true);
-        }
+        Collector::force_collect(&mut gc);
         gc.old_strongs.shrink_to_fit();
         gc.old_weaks.shrink_to_fit();
         gc.mark_stack.shrink_to_fit();

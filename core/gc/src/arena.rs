@@ -89,10 +89,8 @@ const MAX_BOX_SIZE: usize = 512;
 pub(crate) const CLASSES: usize = MAX_BOX_SIZE / BOX_ALIGNMENT + 1;
 const CHUNK_SIZE: usize = 512 * 1024;
 const CHUNK_PAGES: usize = CHUNK_SIZE / PAGE_SIZE;
-/// Free pages kept for reuse. One nursery fits in them, so a program that frees what it
-/// allocates between two collections takes no memory from the allocator. A chunk whose pages
-/// are all free goes back to the allocator when the other chunks keep this many free pages, so
-/// a heap that shrinks gives its memory back.
+/// Default number of free pages kept for reuse. A program that frees a nursery
+/// between collections can allocate the next one without mapping more chunks.
 const POOL_PAGES: usize = NURSERY_CAPACITY / PAGE_SIZE;
 const CHUNK_LAYOUT: Layout = match Layout::from_size_align(CHUNK_SIZE, CHUNK_SIZE) {
     Ok(layout) => layout,
@@ -530,6 +528,8 @@ pub(crate) struct Arena {
     deferred_chunks: Option<NonNull<Chunk>>,
     /// The free pages of all chunks.
     free_pages: usize,
+    /// Free pages to keep between full collections, in whole chunks.
+    pool_pages: usize,
     /// Chunks taken from the allocator and not given back.
     chunks: usize,
     /// The clean pages of those chunks (A8).
@@ -554,6 +554,7 @@ impl Default for Arena {
             all_chunks: None,
             deferred_chunks: None,
             free_pages: 0,
+            pool_pages: POOL_PAGES,
             chunks: 0,
             clean_pages: 0,
             defer_chunk_free: false,
@@ -973,21 +974,53 @@ impl Arena {
         if free_count == 1 {
             self.link_chunk(chunk);
         }
-        if free_count == Chunk::PAGES && self.free_pages - Chunk::PAGES >= POOL_PAGES {
-            self.unlink_chunk(chunk);
-            self.unlink_all_chunk(chunk);
-            self.free_pages -= Chunk::PAGES;
-            self.clean_pages -= chunk_ref.clean.get().count_ones() as usize;
-            self.chunks -= 1;
-            if self.defer_chunk_free {
-                // Keep the chunk mapped until Phase 0.5 finishes so vector scans can safely read
-                // already-dropped `GcHeader`s. `all_next` is unused once unlinked from `all_chunks`.
-                chunk_ref.all_next.set(self.deferred_chunks);
-                self.deferred_chunks = Some(chunk);
-            } else {
-                // SAFETY: All pages of the chunk are free (A7), and it left the list.
-                unsafe { Chunk::free(chunk) };
+        if free_count == Chunk::PAGES && self.free_pages - Chunk::PAGES >= self.pool_pages {
+            self.retire_chunk(chunk);
+        }
+    }
+
+    /// Before a full collection, reserve at most the previous allocation
+    /// budget in reusable pages, bounded by the actual arena working set.
+    /// Shrinking the budget must also evict chunks left idle since the last
+    /// collection. They will never pass through `retire` again without reuse.
+    pub(crate) fn set_reuse_budget(&mut self, bytes: usize) {
+        let used = self.chunks * Chunk::PAGES - self.free_pages;
+        let pages = (bytes / PAGE_SIZE).min(used).max(POOL_PAGES);
+        let previous = std::mem::replace(&mut self.pool_pages, pages);
+        if pages >= previous {
+            return;
+        }
+        let mut cursor = self.chunks_with_free;
+        while self.free_pages >= pages + Chunk::PAGES {
+            let Some(chunk) = cursor else { break };
+            // SAFETY: The arena owns every linked chunk. Save the next link
+            // before the current chunk can be unmapped.
+            let chunk_ref = unsafe { chunk.as_ref() };
+            cursor = chunk_ref.next.get();
+            if chunk_ref.free_count.get() == Chunk::PAGES {
+                self.retire_chunk(chunk);
             }
+        }
+    }
+
+    /// Unlink a completely empty chunk before returning it to the system (A7).
+    fn retire_chunk(&mut self, chunk: NonNull<Chunk>) {
+        // SAFETY: Both callers supply a linked chunk owned by this arena.
+        let chunk_ref = unsafe { chunk.as_ref() };
+        debug_assert_eq!(chunk_ref.free_count.get(), Chunk::PAGES);
+        self.unlink_chunk(chunk);
+        self.unlink_all_chunk(chunk);
+        self.free_pages -= Chunk::PAGES;
+        self.clean_pages -= chunk_ref.clean.get().count_ones() as usize;
+        self.chunks -= 1;
+        if self.defer_chunk_free {
+            // Keep the chunk mapped until Phase 0.5 finishes so vector scans can safely read
+            // already-dropped `GcHeader`s. `all_next` is unused once unlinked from `all_chunks`.
+            chunk_ref.all_next.set(self.deferred_chunks);
+            self.deferred_chunks = Some(chunk);
+        } else {
+            // SAFETY: All pages of the chunk are free (A7), and it left the list.
+            unsafe { Chunk::free(chunk) };
         }
     }
 
@@ -1631,6 +1664,50 @@ mod tests {
                 .collect();
             assert!(chunks() <= nursery_chunks + 2);
             assert!(again.iter().enumerate().all(|(i, gc)| **gc == i as u64));
+        });
+    }
+
+    #[test]
+    fn high_survival_reuses_chunks_until_the_heap_shrinks_or_is_forced() {
+        run_test(|| {
+            crate::test::without_stress();
+            let count = 2 * POOL_PAGES * boxes_per_page::<[u64; 50]>();
+            let allocate = || {
+                (0..count)
+                    .map(|i| Gc::new([i as u64; 50]))
+                    .collect::<Vec<_>>()
+            };
+            let automatic = || {
+                BOA_GC.with(|gc| {
+                    let mut gc = gc.borrow_mut();
+                    crate::Collector::collect(&mut gc, false, false);
+                    gc.arena.check_free_pages();
+                });
+            };
+            let boxes = allocate();
+            let peak = chunks();
+            drop(boxes);
+            automatic();
+            assert_eq!(chunks(), peak);
+            assert!(pages().1 > POOL_PAGES);
+
+            let again = allocate();
+            assert_eq!(chunks(), peak);
+            assert!(again.iter().enumerate().all(|(i, gc)| gc[0] == i as u64));
+            drop(again);
+            automatic();
+            assert_eq!(chunks(), peak);
+            // No new boxes need to die to evict idle chunks.
+            automatic();
+            let small = chunks();
+            assert!(small <= POOL_PAGES.div_ceil(CHUNK_PAGES - 1) + 2);
+
+            drop(allocate());
+            automatic();
+            assert!(chunks() > small);
+            force_collect();
+            assert!(chunks() <= POOL_PAGES.div_ceil(CHUNK_PAGES - 1) + 2);
+            BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
         });
     }
 
