@@ -31,6 +31,43 @@ fn named_cache_excludes_accessor_slots() {
 }
 
 #[test]
+fn named_data_probe_respects_exclusive_borrows_and_returns_owned_values() -> JsResult<()> {
+    let context = &mut Context::default();
+    let object = context
+        .eval(Source::from_bytes("({ item: { value: 17 } })"))?
+        .as_object()
+        .expect("receiver");
+    let name = js_string!("item");
+    let cache = super::InlineCache::new(name.clone());
+    let shape = object.borrow().shape().clone();
+    let slot = shape.lookup(&name.clone().into()).expect("own property");
+    cache.set(&shape, slot);
+
+    {
+        let _exclusive = object.borrow_mut();
+        assert!(cache.read_named_data::<false>(&object).is_none());
+        assert!(cache.read_named_data::<true>(&object).is_none());
+    }
+    let retained = cache
+        .read_named_data::<false>(&object)
+        .expect("cached object");
+    object.set(name, 42, true, context)?;
+    boa_gc::force_collect();
+    assert_eq!(
+        cache.read_named_data::<true>(&object),
+        Some(JsValue::new(42))
+    );
+    assert_eq!(
+        retained
+            .as_object()
+            .expect("original object")
+            .get(js_string!("value"), context)?,
+        JsValue::new(17)
+    );
+    Ok(())
+}
+
+#[test]
 fn get_own_property_internal_method() {
     let context = &mut Context::default();
 

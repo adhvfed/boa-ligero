@@ -150,21 +150,7 @@ fn read_binding(context: &Context, index: u32) -> Option<JsValue> {
 #[inline(never)]
 fn read_named(source: &JsValue, code: &CodeBlock, ic_index: u32) -> Option<JsValue> {
     let object = source.as_object_borrowed()?;
-    if !object.uses_ordinary_named_reads() {
-        return None;
-    }
-    #[cfg(not(feature = "trace"))]
-    {
-        // SAFETY: `source` strongly holds the object for the duration of this call,
-        // and `read_data_deep_unguarded` runs no user code, native code, or GC
-        // allocation while its unguarded references are live.
-        unsafe {
-            let erased = object.try_borrow_unguarded()?;
-            code.ic[ic_index as usize].read_data_deep_unguarded(erased)
-        }
-    }
-    #[cfg(feature = "trace")]
-    code.ic[ic_index as usize].read_data_deep(&object.borrow())
+    code.ic[ic_index as usize].read_named_data::<true>(&object)
 }
 
 /// Continue at `pc` after a run of operands.

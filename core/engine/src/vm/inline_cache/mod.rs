@@ -903,12 +903,36 @@ impl InlineCache {
         })
     }
 
-    /// Load a cached own, depth-1 inherited, or megamorphic data property
-    /// without recording `GcRefCell` borrows.
-    ///
-    /// The caller must already have verified that the receiver uses ordinary
-    /// reads for the key being loaded (for example `uses_ordinary_named_reads`
-    /// or `uses_ordinary_property_reads`).
+    /// Probe a non-index name without invoking user code. Operand runs can
+    /// also use cached data slots farther up the prototype chain.
+    #[inline(always)]
+    #[allow(
+        clippy::inline_always,
+        reason = "keep the monomorphic cache probe in the opcode handler"
+    )]
+    pub(crate) fn read_named_data<const DEEP: bool>(&self, object: &JsObject) -> Option<JsValue> {
+        if !object.uses_ordinary_named_reads() {
+            return None;
+        }
+        #[cfg(not(feature = "trace"))]
+        {
+            // SAFETY: The caller holds the object alive. The probe only checks
+            // existing cache entries and clones the result. It cannot execute
+            // user code or collect, and all borrows end before a miss returns.
+            unsafe { self.read_data_unguarded::<DEEP>(object.try_borrow_unguarded()?) }
+        }
+        #[cfg(feature = "trace")]
+        {
+            let object = object.try_borrow().ok()?;
+            if DEEP {
+                self.read_data_deep(&object)
+            } else {
+                self.read_data(&object)
+            }
+        }
+    }
+
+    /// Load a cached own, inherited, or megamorphic data slot.
     ///
     /// # Safety
     ///
@@ -919,38 +943,10 @@ impl InlineCache {
     #[inline(always)]
     #[allow(
         clippy::inline_always,
-        reason = "keeps the monomorphic unguarded probe inline in hot readers"
-    )]
-    #[cfg(not(feature = "trace"))]
-    pub(crate) unsafe fn read_data_unguarded(&self, object: &ErasedObject) -> Option<JsValue> {
-        // SAFETY: Forwarded from caller.
-        unsafe { self.read_data_unguarded_inner::<false>(object) }
-    }
-
-    /// Like [`Self::read_data_unguarded`], and also serves data properties
-    /// cached in chain entries (depth 2+ prototypes).
-    ///
-    /// # Safety
-    ///
-    /// Same as [`Self::read_data_unguarded`].
-    #[inline(always)]
-    #[allow(
-        clippy::inline_always,
-        reason = "keeps the unguarded probe inline in call_operands"
-    )]
-    #[cfg(not(feature = "trace"))]
-    pub(crate) unsafe fn read_data_deep_unguarded(&self, object: &ErasedObject) -> Option<JsValue> {
-        // SAFETY: Forwarded from caller.
-        unsafe { self.read_data_unguarded_inner::<true>(object) }
-    }
-
-    #[inline(always)]
-    #[allow(
-        clippy::inline_always,
         reason = "monomorphic fast path stays in the caller without spilling callee-saved registers"
     )]
     #[cfg(not(feature = "trace"))]
-    unsafe fn read_data_unguarded_inner<const DEEP: bool>(
+    unsafe fn read_data_unguarded<const DEEP: bool>(
         &self,
         object: &ErasedObject,
     ) -> Option<JsValue> {
@@ -1032,11 +1028,7 @@ impl InlineCache {
     /// Same as [`Self::read_data_unguarded`]: `shape` is live (keeping its
     /// prototype strongly referenced), and nothing mutably borrows the
     /// prototype while the unguarded reference is live.
-    #[inline(always)]
-    #[allow(
-        clippy::inline_always,
-        reason = "depth-1 inherited reads stay inline without spills or unwind guards"
-    )]
+    #[inline(never)]
     #[cfg(not(feature = "trace"))]
     unsafe fn read_inherited_slot_unguarded(
         shape: &Shape,
@@ -1050,9 +1042,10 @@ impl InlineCache {
         // SAFETY: `shape` keeps `prototype` alive, and only shape comparison
         // and `JsValue::clone` run while the reference is live.
         let prototype = unsafe { prototype.try_borrow_unguarded() }?;
-        prototype_shape
-            .points_to(prototype.shape())
-            .then(|| prototype.properties().storage[index].clone())
+        if !prototype_shape.points_to(prototype.shape()) {
+            return None;
+        }
+        Some(prototype.properties().storage[index].clone())
     }
 
     /// Probe the megamorphic table without recording `GcRefCell` borrows.
@@ -1302,9 +1295,8 @@ pub(crate) enum CachedRead {
     Getter(JsValue),
 }
 
-/// Like [`read_data_through_chain`], and it also finds the getter of an accessor, and answers for
-/// a property that no object on the chain has. The getter is not called here, because the call
-/// can run JavaScript.
+/// Continue a named read after the first-level data cache missed. Return
+/// accessors to the caller so the receiver borrow ends before JavaScript runs.
 pub(crate) fn read_cached_through_chain(
     object: &JsObject,
     cache: &InlineCache,
@@ -1316,9 +1308,6 @@ pub(crate) fn read_cached_through_chain(
     // The fast path of the caller has already tried the first-level entries.
     if let Some(read) = cache.read_chain(&object, true) {
         return Some(read);
-    }
-    if let Some(value) = cache.read_data(&object) {
-        return Some(CachedRead::Value(value));
     }
     if let Some(getter) = cache.read_getter(&object) {
         return Some(CachedRead::Getter(getter));

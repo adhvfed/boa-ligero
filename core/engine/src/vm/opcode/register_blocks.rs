@@ -168,10 +168,7 @@ impl Step {
             Action::Update(src, delta) => registers[src].as_integer32()?.checked_add(delta)?.into(),
             Action::ReadNamed(object, ic_index) => {
                 let object = registers[object].as_object_borrowed()?;
-                if !object.uses_ordinary_named_reads() {
-                    return None;
-                }
-                code.ic[ic_index].read_data(&object.borrow())?
+                code.ic[ic_index].read_named_data::<false>(&object)?
             }
             Action::ReadIndexed(object, key) => {
                 let index = u32::try_from(registers[key].as_integer32()?).ok()?;
