@@ -3731,6 +3731,12 @@ impl Context {
     /// Whether a new frame would exceed the call depth or the value stack limit.
     #[inline]
     pub(crate) fn exceeds_runtime_limits(&self) -> bool {
+        self.exceeds_runtime_limits_after_push(0)
+    }
+
+    /// Check a call before materializing its operands on the value stack.
+    #[inline]
+    fn exceeds_runtime_limits_after_push(&self, operands: usize) -> bool {
         // Subtract 1 to exclude the dummy frame at index 0.
         let frames = self.vm.frames.len() - 1;
         // Most calls run no host call, which charges nothing.
@@ -3740,7 +3746,8 @@ impl Context {
             self.host_recursion_depth(frames)
         };
         self.vm.runtime_limits.recursion_limit() <= recursion_depth
-            || self.vm.runtime_limits.stack_size_limit() <= self.vm.stack.stack.len()
+            || self.vm.runtime_limits.stack_size_limit()
+                <= self.vm.stack.stack.len().saturating_add(operands)
     }
 
     /// Whether a call to code that [enters directly](CodeBlock::enters_directly)

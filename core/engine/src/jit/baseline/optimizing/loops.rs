@@ -421,13 +421,6 @@ fn successors(op: &Operation) -> impl Iterator<Item = u32> + '_ {
     next.into_iter().chain(op.targets.iter().copied())
 }
 
-/// The VM can fold a global call loop into a single range update. Preserve
-/// that path once observed. Otherwise optimize its ordinary bytecode body.
-pub(super) fn is_unobserved_global_affine(code: &CodeBlock, instruction: &Instruction) -> bool {
-    matches!(instruction, Instruction::PureGlobalAffineLoopIteration)
-        && !code.pure_range_loop_observed()
-}
-
 /// A bytecode that a kernel can run. Register operands are below 64.
 #[derive(Clone, Copy)]
 enum Step {
@@ -2118,7 +2111,9 @@ impl Site {
                 Some(step) => step,
                 // A failed VM summary leaves the original call and update
                 // in place. Only the call-aware kernel can run that body.
-                None if allow_calls && is_unobserved_global_affine(code, &op.instruction) => {
+                None if allow_calls
+                    && super::super::optimizable_iteration(code, &op.instruction) =>
+                {
                     Step::Iteration
                 }
                 None if allow_calls && op.targets.len() <= 1 => {

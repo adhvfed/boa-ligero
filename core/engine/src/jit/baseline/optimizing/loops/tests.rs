@@ -2748,6 +2748,48 @@ fn inlined_global_lexical_writes_recheck_aliases_and_commit_before_deopt() {
 }
 
 #[test]
+fn global_affine_guard_misses_keep_recording_loop_heat() {
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = super::Tier::new(256, true).expect("host optimizer");
+    tier.loops.threshold = 4;
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let source = r#"
+        var count = 0;
+        function run() {
+            for (let i = 0; i < 8192; ++i) set();
+            if (count !== 1) throw Error("store");
+            return count;
+        }
+        function set() { count = 1; }
+        run()
+    "#;
+    let script =
+        crate::Script::parse(Source::from_bytes(source), None, &mut context).expect("parse");
+    let code = script.codeblock(&mut context).expect("code block");
+    let function = code.constant_function(code.global_fns[0].function_index as usize);
+    assert_eq!(
+        script.evaluate(&mut context).expect("store"),
+        crate::JsValue::new(1)
+    );
+    assert!(!function.pure_range_loop_observed());
+    assert!(
+        context
+            .with_jit_backend(|backend| backend
+                .optimizing
+                .as_ref()
+                .expect("tier")
+                .has_hot_loop(function.debug_id))
+            .expect("baseline")
+    );
+}
+
+#[test]
 fn discarded_global_calls_guard_target_and_binding_writes() {
     let source = r#"
         let a = 0, b = 0;

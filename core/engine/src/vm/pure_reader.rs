@@ -59,6 +59,7 @@ pub(crate) const PURE_GLOBAL_AFFINE_GUARD_MISS: u8 = 1 << 2;
 pub(crate) const PURE_INDEXED_READER_GUARD_MISS: u8 = 1 << 3;
 pub(crate) const PURE_CLOSURE_AFFINE_GUARD_MISS: u8 = 1 << 4;
 pub(crate) const PURE_NUMERIC_GUARD_MISS: u8 = 1 << 5;
+const PURE_GLOBAL_AFFINE_COLD_MISS: u8 = 1 << 6;
 
 #[derive(Clone, Copy, Debug)]
 enum PureReaderNode {
@@ -101,13 +102,18 @@ pub(crate) struct PureReceiverAffineStepPlan {
     argument_scale: i32,
 }
 
-/// A no-argument ordinary function that advances one own global-object data
-/// property by a constant i32 offset and returns no observable value.
+/// A no-argument ordinary function that advances one global integer
+/// binding by a constant offset and returns no observable value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PureGlobalAffineStepPlan {
-    read_ic_index: u32,
-    write_ic_index: u32,
+    target: GlobalAffineTarget,
     delta: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GlobalAffineTarget {
+    Property { ic: u32 },
+    Lexical { slot: u32 },
 }
 
 /// A one-argument closure that advances one captured i32 binding by a
@@ -209,13 +215,14 @@ pub(crate) struct PureMethodLoopPlan {
     accumulator: usize,
 }
 
-/// A canonical loop whose no-argument callee advances one own global-object
-/// i32 data slot by a constant amount and whose return value is discarded.
+/// A loop whose no-argument callee advances one global integer binding
+/// by a constant amount and whose return value is discarded.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PureGlobalAffineLoopPlan {
     loop_iteration_pc: u32,
     loop_iteration_next_pc: u32,
     exit_pc: u32,
+    function_register: usize,
     function_binding_index: u32,
     function_ic_index: Option<u32>,
     index: usize,
@@ -876,92 +883,70 @@ impl PureFunctionPlan {
         }
 
         let mut instructions = InstructionIterator::new(&code.bytecode);
-        let (
-            _,
-            _,
+        let (state, binding, caches) = match instructions.next()?.2 {
             Instruction::GetLocatorGlobal {
-                binding_index: write_binding_index,
-                ic_index: write_ic_index,
-            },
-        ) = instructions.next()?
-        else {
-            return None;
-        };
-        let (
-            _,
-            _,
-            Instruction::GetNameGlobal {
-                dst: state,
-                binding_index: read_binding_index,
-                ic_index: read_ic_index,
-            },
-        ) = instructions.next()?
-        else {
-            return None;
-        };
-        let write_binding_index = u32::from(write_binding_index);
-        let read_binding_index = u32::from(read_binding_index);
-        if write_binding_index != read_binding_index {
-            return None;
-        }
-        let binding_index = write_binding_index as usize;
-        code.bindings
-            .get(binding_index)
-            .filter(|binding| binding.scope() == BindingLocatorScope::GlobalObject)?;
-
-        let (_, _, constant_instruction) = instructions.next()?;
-        let (constant, constant_register) = match constant_instruction {
-            Instruction::StoreZero { dst } => (0, usize::from(dst)),
-            Instruction::StoreOne { dst } => (1, usize::from(dst)),
-            Instruction::StoreInt8 { value, dst } => (i32::from(value), usize::from(dst)),
-            Instruction::StoreInt16 { value, dst } => (i32::from(value), usize::from(dst)),
-            Instruction::StoreInt32 { value, dst } => (value, usize::from(dst)),
+                binding_index,
+                ic_index: write,
+            } => {
+                let Instruction::GetNameGlobal {
+                    dst,
+                    binding_index: read_binding,
+                    ic_index: read,
+                } = instructions.next()?.2
+                else {
+                    return None;
+                };
+                if u32::from(read_binding) != u32::from(binding_index) {
+                    return None;
+                }
+                (dst, binding_index, Some((read, write)))
+            }
+            Instruction::GetNameGlobalAndLocator {
+                dst,
+                binding_index,
+                ic_index,
+            } => (dst, binding_index, Some((ic_index, ic_index))),
+            Instruction::GetName { dst, binding_index } => (dst, binding_index, None),
             _ => return None,
         };
-        let state = usize::from(state);
-        if constant_register == state {
-            return None;
-        }
-
-        let (_, _, arithmetic) = instructions.next()?;
-        let (result, delta) = match arithmetic {
-            Instruction::Add { lhs, rhs, dst }
-                if (usize::from(lhs) == state && usize::from(rhs) == constant_register)
-                    || (usize::from(rhs) == state && usize::from(lhs) == constant_register) =>
-            {
-                (usize::from(dst), constant)
+        let locator = code.bindings.get(usize::from(binding))?;
+        let (result, delta) = parse_integer_update(&mut instructions, usize::from(state))?;
+        let target = match (locator.scope(), caches, instructions.next()?.2) {
+            (
+                BindingLocatorScope::GlobalObject,
+                Some((read, write)),
+                Instruction::SetNameByLocator { src },
+            ) if usize::from(src) == result => {
+                // Both operations address the same property. One current
+                // own writable data descriptor proves both accesses.
+                if &code.ic.get(usize::from(read))?.name != locator.name()
+                    || &code.ic.get(usize::from(write))?.name != locator.name()
+                {
+                    return None;
+                }
+                GlobalAffineTarget::Property { ic: read.into() }
             }
-            Instruction::Sub { lhs, rhs, dst }
-                if usize::from(lhs) == state && usize::from(rhs) == constant_register =>
-            {
-                (usize::from(dst), constant.checked_neg()?)
+            (
+                BindingLocatorScope::GlobalDeclarative,
+                None,
+                Instruction::SetName { src, binding_index },
+            ) if usize::from(src) == result && u32::from(binding_index) == u32::from(binding) => {
+                GlobalAffineTarget::Lexical {
+                    slot: locator.binding_index(),
+                }
             }
             _ => return None,
         };
-        if !matches!(
-            instructions.next()?.2,
-            Instruction::SetNameByLocator { src } if usize::from(src) == result
-        ) || !matches!(instructions.next()?.2, Instruction::CheckReturn)
+        if !matches!(instructions.next()?.2, Instruction::CheckReturn)
             || !matches!(instructions.next()?.2, Instruction::Return)
             || instructions.next().is_some()
         {
             return None;
         }
-
-        let read_ic_index = u32::from(read_ic_index);
-        let write_ic_index = u32::from(write_ic_index);
-        if code.ic.get(read_ic_index as usize)?.name != code.ic.get(write_ic_index as usize)?.name {
-            return None;
-        }
-
         Some(Self {
             nodes: Box::default(),
             root: 0,
-            kind: PureFunctionKind::GlobalAffineStep(PureGlobalAffineStepPlan {
-                read_ic_index,
-                write_ic_index,
-                delta,
-            }),
+            kind: PureFunctionKind::GlobalAffineStep(PureGlobalAffineStepPlan { target, delta }),
         })
     }
 
@@ -1020,31 +1005,7 @@ impl PureFunctionPlan {
         let state_before = usize::from(state_before);
         let state_binding_index = u32::from(state_binding_index);
 
-        let (_, _, constant_instruction) = instructions.next()?;
-        let (constant, constant_register) = match constant_instruction {
-            Instruction::StoreZero { dst } => (0, usize::from(dst)),
-            Instruction::StoreOne { dst } => (1, usize::from(dst)),
-            Instruction::StoreInt8 { value, dst } => (i32::from(value), usize::from(dst)),
-            Instruction::StoreInt16 { value, dst } => (i32::from(value), usize::from(dst)),
-            Instruction::StoreInt32 { value, dst } => (value, usize::from(dst)),
-            _ => return None,
-        };
-        let (_, _, state_arithmetic) = instructions.next()?;
-        let (state_after, delta) = match state_arithmetic {
-            Instruction::Add { lhs, rhs, dst }
-                if (usize::from(lhs) == state_before && usize::from(rhs) == constant_register)
-                    || (usize::from(rhs) == state_before
-                        && usize::from(lhs) == constant_register) =>
-            {
-                (usize::from(dst), constant)
-            }
-            Instruction::Sub { lhs, rhs, dst }
-                if usize::from(lhs) == state_before && usize::from(rhs) == constant_register =>
-            {
-                (usize::from(dst), constant.checked_neg()?)
-            }
-            _ => return None,
-        };
+        let (state_after, delta) = parse_integer_update(&mut instructions, state_before)?;
         let (
             _,
             _,
@@ -3633,6 +3594,94 @@ impl PureMethodLoopPlan {
     }
 }
 
+/// Decode the signed step and the register holding the new value.
+fn parse_integer_update(
+    instructions: &mut InstructionIterator<'_>,
+    state: usize,
+) -> Option<(usize, i32)> {
+    let (constant, reg) = match instructions.next()?.2 {
+        Instruction::Inc { dst, src } if usize::from(src) == state => {
+            return Some((usize::from(dst), 1));
+        }
+        Instruction::Dec { dst, src } if usize::from(src) == state => {
+            return Some((usize::from(dst), -1));
+        }
+        Instruction::StoreZero { dst } => (0, dst),
+        Instruction::StoreOne { dst } => (1, dst),
+        Instruction::StoreInt8 { value, dst } => (i32::from(value), dst),
+        Instruction::StoreInt16 { value, dst } => (i32::from(value), dst),
+        Instruction::StoreInt32 { value, dst } => (value, dst),
+        _ => return None,
+    };
+    let reg = usize::from(reg);
+    if reg == state {
+        return None;
+    }
+    match instructions.next()?.2 {
+        Instruction::Add { lhs, rhs, dst }
+            if (usize::from(lhs), usize::from(rhs)) == (state, reg)
+                || (usize::from(lhs), usize::from(rhs)) == (reg, state) =>
+        {
+            Some((usize::from(dst), constant))
+        }
+        Instruction::Sub { lhs, rhs, dst }
+            if (usize::from(lhs), usize::from(rhs)) == (state, reg) =>
+        {
+            Some((usize::from(dst), constant.checked_neg()?))
+        }
+        _ => None,
+    }
+}
+
+impl PureGlobalAffineStepPlan {
+    fn apply(
+        self,
+        code: &CodeBlock,
+        realm: &crate::realm::Realm,
+        count: u64,
+        context: &mut Context,
+    ) -> Option<()> {
+        let mut update = |value: &mut JsValue| {
+            let initial = value.as_i32()?;
+            // The sequence is monotone. If both endpoints fit, every
+            // intermediate addition is exact and stays within int32.
+            let result = i128::from(initial) + i128::from(self.delta) * i128::from(count);
+            let result = i32::try_from(result).ok()?;
+            context.consume_loop_iterations(count).ok()?;
+            *value = result.into();
+            Some(())
+        };
+        match self.target {
+            GlobalAffineTarget::Property { ic } => {
+                let global = realm.global_object();
+                let cache = code.ic.get(ic as usize)?;
+                if !global.is_ordinary() || realm.is_global_lex_shadowed(&cache.name) {
+                    return None;
+                }
+                let mut object = global.try_borrow_mut().ok()?;
+                let slot = cache.get(object.shape())?;
+                if slot.attributes.is_accessor_descriptor()
+                    || slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                    || !slot.attributes.contains(SlotAttributes::WRITABLE)
+                {
+                    return None;
+                }
+                update(
+                    object
+                        .properties_mut()
+                        .storage
+                        .get_mut(slot.index as usize)?,
+                )
+            }
+            GlobalAffineTarget::Lexical { slot } => {
+                let global = realm.environment().kind().as_global()?;
+                let mut bindings = global.bindings().try_borrow_mut().ok()?;
+                update(bindings.get_mut(slot as usize)?.as_mut()?)
+            }
+        }
+    }
+}
+
 impl PureGlobalAffineLoopPlan {
     fn parse_at(
         code: &CodeBlock,
@@ -3769,8 +3818,7 @@ impl PureGlobalAffineLoopPlan {
         if index == limit || function_register == index || function_register == limit {
             return None;
         }
-        let live_at_exit = continuation_live_registers(code, exit_pc)?;
-        if live_at_exit.get(function_register).copied().unwrap_or(true) {
+        if function_register >= code.register_count as usize {
             return None;
         }
 
@@ -3778,6 +3826,7 @@ impl PureGlobalAffineLoopPlan {
             loop_iteration_pc: u32::try_from(loop_iteration.pc).ok()?,
             loop_iteration_next_pc: u32::try_from(loop_iteration.next_pc).ok()?,
             exit_pc: u32::try_from(exit_pc).ok()?,
+            function_register,
             function_binding_index,
             function_ic_index,
             index,
@@ -3792,6 +3841,8 @@ impl PureGlobalAffineLoopPlan {
         if context.instruction_budget_remaining().is_some()
             || context.has_execution_deadline()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX
+            // Call(0) would check the limits with this and the function pushed.
+            || context.exceeds_runtime_limits_after_push(2)
         {
             return None;
         }
@@ -3807,7 +3858,7 @@ impl PureGlobalAffineLoopPlan {
         let index = context.vm.get_register(self.index).as_i32()?;
         let limit = context.vm.get_register(self.limit).as_i32()?;
         let remaining = i64::from(limit).checked_sub(i64::from(index))?;
-        if index <= 0 || remaining <= 0 {
+        if remaining <= 0 {
             return None;
         }
 
@@ -3853,56 +3904,20 @@ impl PureGlobalAffineLoopPlan {
             return self.suppress_for_frame(context);
         };
 
-        let target = ordinary.realm().global_object().clone();
-        if !target.is_ordinary() {
+        let total_iterations = u64::try_from(remaining).ok()?;
+        if step
+            .apply(step_code, ordinary.realm(), total_iterations, context)
+            .is_none()
+        {
             return self.suppress_for_frame(context);
         }
-        let (slot_index, state) = {
-            let target = target.borrow();
-            let shape = target.shape();
-            let Some(read_slot) = step_code
-                .ic
-                .get(step.read_ic_index as usize)
-                .and_then(|ic| ic.get(shape))
-            else {
-                return self.suppress_for_frame(context);
-            };
-            let Some(write_slot) = step_code
-                .ic
-                .get(step.write_ic_index as usize)
-                .and_then(|ic| ic.get(shape))
-            else {
-                return self.suppress_for_frame(context);
-            };
-            if read_slot.index != write_slot.index
-                || read_slot.attributes.is_accessor_descriptor()
-                || write_slot.attributes.is_accessor_descriptor()
-                || read_slot.attributes.contains(SlotAttributes::PROTOTYPE)
-                || write_slot.attributes.contains(SlotAttributes::PROTOTYPE)
-                || !write_slot.attributes.contains(SlotAttributes::WRITABLE)
-            {
-                return self.suppress_for_frame(context);
-            }
-            let slot_index = read_slot.index as usize;
-            let Some(state) = target
-                .properties()
-                .storage
-                .get(slot_index)
-                .and_then(JsValue::as_i32)
-            else {
-                return self.suppress_for_frame(context);
-            };
-            (slot_index, state)
-        };
-
-        let reduced = i128::from(state) + i128::from(step.delta) * i128::from(remaining);
-        let Ok(reduced) = i32::try_from(reduced) else {
-            return self.suppress_for_frame(context);
-        };
-        let total_iterations = u64::try_from(remaining).ok()?;
-
-        context.consume_loop_iterations(total_iterations).ok()?;
-        target.borrow_mut().properties_mut().storage[slot_index] = reduced.into();
+        // The only loop writes are the counter, the index and the callee
+        // register. Restore all three so the continuation may use any of
+        // them, without restricting the bytecodes after the loop.
+        drop(ordinary);
+        context
+            .vm
+            .set_register(self.function_register, function.into());
         context.vm.set_register(self.index, limit.into());
         context.vm.frame_mut().pc = self.exit_pc;
         caller_code.mark_pure_range_loop_observed();
@@ -3922,7 +3937,15 @@ impl PureGlobalAffineLoopPlan {
 
     fn suppress_for_frame(self, context: &mut Context) -> Option<()> {
         debug_assert!(self.loop_iteration_next_pc > self.loop_iteration_pc);
-        context.vm.frame_mut().pure_loop_guard_misses |= PURE_GLOBAL_AFFINE_GUARD_MISS;
+        // The first miss may just mean the callee or its property caches
+        // are cold. Retry once after executing the ordinary body, regardless
+        // of the starting index or other loops in this frame.
+        let misses = &mut context.vm.frame_mut().pure_loop_guard_misses;
+        if *misses & PURE_GLOBAL_AFFINE_COLD_MISS == 0 {
+            *misses |= PURE_GLOBAL_AFFINE_COLD_MISS;
+        } else {
+            *misses |= PURE_GLOBAL_AFFINE_GUARD_MISS;
+        }
         None
     }
 
@@ -5234,6 +5257,178 @@ mod tests {
             checked_periodic_sum_i32(0, &[5, -2, 7, -1], 0, 11),
             Some(28)
         );
+    }
+
+    #[test]
+    fn global_affine_updates_cover_both_global_binding_kinds() {
+        for declaration in ["var", "let"] {
+            for (update, delta) in [
+                ("count++", 1),
+                ("--count", -1),
+                ("count -= 2", -2),
+                ("count += 3", 3),
+                ("count = count + 4", 4),
+            ] {
+                let mut context = Context::default();
+                let source = format!(
+                    r#"
+                    {declaration} count = 0;
+                    function bump() {{ {update}; }}
+                    function run(start, end) {{
+                        for (let k = 0; k < 2; ++k) {{}}
+                        let i = start;
+                        for (; i < end; ++i) bump();
+                        if (i !== end) throw Error("index");
+                        return count;
+                    }}
+                    run(-5, 59)
+                "#
+                );
+                let result = context.eval(Source::from_bytes(&source)).expect("run");
+                assert_eq!(result, JsValue::new(64 * delta), "{source}");
+                assert_eq!(context.vm.pure_global_affine_loop_reductions, 1, "{source}");
+                assert_eq!(
+                    context.vm.pure_global_affine_loop_calls_elided, 63,
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn global_affine_lexical_updates_preserve_conversion_and_errors() {
+        let mut context = Context::default();
+        let result = context
+            .eval(Source::from_bytes(
+                r#"
+            function bump() { count++; }
+            function run(n) { for (let i = 0; i < n; ++i) bump(); }
+            const out = [];
+            try { run(4); } catch (e) { out.push(e.name); }
+            let count = { valueOf() { out.push("convert"); return 2147483646; } };
+            run(4);
+            out.push(count);
+            const fixed = 10;
+            bump = function () { fixed++; };
+            try { run(4); } catch (e) { out.push(e.name); }
+            out.push(fixed);
+            out.join()
+        "#,
+            ))
+            .expect("observable updates");
+        assert_eq!(
+            result
+                .as_string()
+                .expect("observations")
+                .to_std_string_escaped(),
+            "ReferenceError,convert,2147483650,TypeError,10"
+        );
+        assert_eq!(context.vm.pure_global_affine_loop_reductions, 0);
+    }
+
+    #[test]
+    fn global_affine_warm_calls_respect_recursion_limits() {
+        let builder = Context::builder();
+        #[cfg(feature = "jit")]
+        let builder = builder.jit(false);
+        let mut context = builder.build().expect("interpreter");
+        let warm = context
+            .eval(Source::from_bytes(
+                r#"
+            let count = 0;
+            function bump() { count++; }
+            function run() { for (let i = 0; i < 16; ++i) bump(); }
+            run();
+            count
+        "#,
+            ))
+            .expect("warm up");
+        assert_eq!(warm, JsValue::new(16));
+        assert_eq!(context.vm.pure_global_affine_loop_reductions, 1);
+        context.runtime_limits_mut().set_recursion_limit(2);
+        let result = context
+            .eval(Source::from_bytes(
+                r#"
+            let caught = false;
+            try { run(); } catch (e) { caught = e instanceof RangeError; }
+            caught && count
+        "#,
+            ))
+            .expect("catch the call limit");
+        assert_eq!(result, JsValue::new(16));
+        assert_eq!(context.vm.pure_global_affine_loop_reductions, 1);
+    }
+
+    #[test]
+    fn global_affine_rechecks_the_step_binding_after_a_later_script() {
+        let builder = Context::builder();
+        #[cfg(feature = "jit")]
+        let builder = builder.jit(false);
+        let mut context = builder.build().expect("interpreter");
+        let first = context
+            .eval(Source::from_bytes(
+                r#"
+            globalThis.count = 0;
+            function bump() { count = count + 1; }
+            function run(n, start) {
+                for (let k = 0; k < 2; ++k) {}
+                for (let i = start; i < n; ++i) bump();
+                return count;
+            }
+            run(32, 0)
+        "#,
+            ))
+            .expect("seed the global property caches");
+        assert_eq!(first, JsValue::new(32));
+        assert_eq!(context.vm.pure_global_affine_loop_reductions, 1);
+        let second = context
+            .eval(Source::from_bytes(
+                r#"
+            let count = 100;
+            [run(33, 1), count, globalThis.count].join()
+        "#,
+            ))
+            .expect("shadow the property without changing its shape");
+        assert_eq!(
+            second
+                .as_string()
+                .expect("observations")
+                .to_std_string_escaped(),
+            "132,132,32"
+        );
+        assert_eq!(context.vm.pure_global_affine_loop_reductions, 1);
+    }
+
+    #[test]
+    fn global_affine_range_resumes_at_branches_calls_and_throws() {
+        let mut context = Context::default();
+        let result = context
+            .eval(Source::from_bytes(
+                r#"
+            var count = 0;
+            function bump() { count = count + 1; }
+            function check(n) { return n * 2; }
+            function run(n, fail) {
+                let i = 3;
+                for (; i < n; ++i) bump();
+                if (fail) throw Error(i + "/" + count);
+                return check(i) + count;
+            }
+            const out = [run(3, false), run(67, false)];
+            try { run(35, true); } catch (e) { out.push(e.message); }
+            out.push(count);
+            out.join()
+        "#,
+            ))
+            .expect("side effects after the loop");
+        assert_eq!(
+            result
+                .as_string()
+                .expect("observations")
+                .to_std_string_escaped(),
+            "6,198,35/96,96"
+        );
+        assert_eq!(context.vm.pure_global_affine_loop_reductions, 2);
     }
 
     #[test]

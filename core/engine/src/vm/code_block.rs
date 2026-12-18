@@ -844,8 +844,8 @@ impl CodeBlock {
         self.pure_function_plan()?.receiver_affine_step()
     }
 
-    /// Return a cached proof that this no-argument function advances one own
-    /// global-object data slot by a constant i32 offset.
+    /// Return a cached proof that this no-argument function advances one
+    /// global integer binding by a constant i32 offset.
     pub(crate) fn pure_global_affine_step(&self) -> Option<PureGlobalAffineStepPlan> {
         self.pure_function_plan()?.global_affine_step()
     }

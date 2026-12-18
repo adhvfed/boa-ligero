@@ -632,10 +632,7 @@ impl Step {
                 value, condition, ..
             } => Self::CaseBranch(value, condition),
             I::Jump { .. } => Self::Jump,
-            I::IncrementLoopIteration => Self::LoopIteration,
-            _ if super::loops::is_unobserved_global_affine(code, instruction) => {
-                Self::LoopIteration
-            }
+            _ if super::super::optimizable_iteration(code, instruction) => Self::LoopIteration,
             I::Call { argument_count } | I::CallTail { argument_count }
                 if usize::from(argument_count) <= MAX_ARGUMENTS =>
             {

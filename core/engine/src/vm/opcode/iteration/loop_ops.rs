@@ -158,7 +158,7 @@ impl Operation for PureMethodLoopIteration {
 }
 
 /// Loop-maintenance opcode installed on a canonical no-argument call whose
-/// callee advances one own global-object data slot by a constant i32 offset.
+/// callee advances one global integer binding by a constant i32 offset.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PureGlobalAffineLoopIteration;
 

@@ -53,6 +53,14 @@ pub(super) struct Plan {
     pub(super) profile: NativeStaticProfile,
 }
 
+/// Preserve successful VM range reductions. When a global call loop
+/// misses its guards, the original body is still available for tier-up.
+fn optimizable_iteration(code: &CodeBlock, instruction: &Instruction) -> bool {
+    matches!(instruction, Instruction::IncrementLoopIteration)
+        || (matches!(instruction, Instruction::PureGlobalAffineLoopIteration)
+            && !code.pure_range_loop_observed())
+}
+
 impl Plan {
     pub(super) fn loop_instruction_count(&self, header_pc: u32, backedge_pc: u32) -> Option<u32> {
         let header = self
@@ -216,9 +224,10 @@ impl Plan {
             builder.ins().iconst(ptr, 0)
         };
         let observe_hot_loop = backend.optimizing_calls()
-            && self.operations.iter().any(|operation| {
-                matches!(operation.instruction, Instruction::IncrementLoopIteration)
-            });
+            && self
+                .operations
+                .iter()
+                .any(|operation| optimizable_iteration(code, &operation.instruction));
         let linear = inline.then(|| {
             linear::LinearHelpers::new(
                 &mut builder,
