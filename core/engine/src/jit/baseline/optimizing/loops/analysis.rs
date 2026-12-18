@@ -13,16 +13,32 @@ use crate::{
 };
 
 use super::{
-    Array, Binary, CalleeOperation, CalleePlan, CalleeStep, Input, Kind, LoopOperation, MAX_ARRAYS,
-    MAX_CALL_ARGS, MAX_INLINE_DEPTH, MAX_INPUTS, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS,
-    MAX_REGISTERS, MutableProp, OptimizedLoopEnv, Site, Source, Step, Target, bit,
-    read_mutable_own_data_optimized,
+    Array, ArrayStorage, Binary, CalleeOperation, CalleePlan, CalleeStep, Input, Kind,
+    LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS, MAX_INLINE_DEPTH, MAX_INPUTS, MAX_LOOP_OPERANDS,
+    MAX_MUTABLE_SLOTS, MAX_REGISTERS, MutableProp, OptimizedLoopEnv, Site, Source, Step, Target,
+    bit, read_mutable_own_data_optimized,
 };
 
 #[derive(Clone, Copy)]
 enum Reader<'a> {
     Baseline(&'a Context),
     Optimized(&'a OptimizedLoopEnv<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum ArrayAccess {
+    Read { allow_boxed: bool },
+    Write,
+}
+
+impl ArrayAccess {
+    fn supports(self, storage: ArrayStorage) -> bool {
+        match storage {
+            ArrayStorage::DenseI32 | ArrayStorage::DenseF64 => true,
+            ArrayStorage::Boxed => matches!(self, Self::Read { allow_boxed: true }),
+            ArrayStorage::Int32Array => matches!(self, Self::Read { .. }),
+        }
+    }
 }
 
 /// A register that the kernel holds in place of the VM frame.
@@ -698,12 +714,12 @@ impl Layout {
                     }
                     return Err(Rejection::Unsupported);
                 };
-                let allow_holey = site.use_deopt && matches!(reader, Reader::Optimized(_));
+                let allow_boxed = site.use_deopt && matches!(reader, Reader::Optimized(_));
                 match self.array(
                     reader,
                     object,
                     site.has_calls || site.use_deopt,
-                    allow_holey,
+                    ArrayAccess::Read { allow_boxed },
                 ) {
                     Ok(()) => {}
                     Err(Rejection::Unsupported)
@@ -723,7 +739,12 @@ impl Layout {
                     }
                     return Err(Rejection::Unsupported);
                 };
-                self.array(reader, object, site.has_calls || site.use_deopt, false)?;
+                self.array(
+                    reader,
+                    object,
+                    site.has_calls || site.use_deopt,
+                    ArrayAccess::Write,
+                )?;
             }
             _ => {}
         }
@@ -1240,7 +1261,12 @@ impl Layout {
                         let Kind::Object(object) = read(&state, object, true)? else {
                             return Err(Rejection::Unsupported);
                         };
-                        self.array(reader, object, true, true)?;
+                        self.array(
+                            reader,
+                            object,
+                            true,
+                            ArrayAccess::Read { allow_boxed: true },
+                        )?;
                         if let Some((register, kind)) =
                             self.result_step(step, cop.wide, code_index, Some(receiver), &state)?
                         {
@@ -1251,7 +1277,7 @@ impl Layout {
                         let Kind::Object(object) = read(&state, object, true)? else {
                             return Err(Rejection::Unsupported);
                         };
-                        self.array(reader, object, true, false)?;
+                        self.array(reader, object, true, ArrayAccess::Write)?;
                         if let Some((register, kind)) =
                             self.result_step(step, cop.wide, code_index, Some(receiver), &state)?
                         {
@@ -1539,7 +1565,7 @@ impl Layout {
                     .find_map(|&(alias, canon)| (alias == input).then_some(usize::from(canon)))
             })
             .ok_or(Rejection::Unsupported)?;
-        Ok((position, self.arrays[position].element))
+        Ok((position, self.arrays[position].element()))
     }
 
     pub(super) fn mutable_prop_of(&self, object: u8, code: u16, ic: u32) -> Option<u8> {
@@ -1731,8 +1757,9 @@ impl Layout {
         reader: Reader<'_>,
         input: u8,
         allow_aliases: bool,
-        allow_read_only: bool,
+        access: ArrayAccess,
     ) -> Result<(), Rejection> {
+        let read_only = matches!(access, ArrayAccess::Read { .. });
         let existing = self
             .arrays
             .iter()
@@ -1744,37 +1771,29 @@ impl Layout {
             });
         if let Some(pos) = existing {
             let array = &mut self.arrays[pos];
-            if !allow_read_only && array.read_only_holey {
+            if !access.supports(array.storage) {
                 return Err(Rejection::Unsupported);
             }
-            array.read_only &= allow_read_only;
+            array.read_only &= read_only;
             return Ok(());
         }
         let obj = self.values[usize::from(input)]
             .as_object_borrowed()
             .ok_or(Rejection::Unsupported)?;
-        let (element, read_only_holey) = if let Some(element) = Array::element(&obj) {
-            (element, false)
-        } else if allow_read_only
-            && matches!(reader, Reader::Optimized(_))
-            && Array::is_read_only_holey(&obj)
-        {
-            (Kind::Int, true)
-        } else {
-            return Err(Rejection::Unsupported);
-        };
-        if !read_only_holey
+        let storage = ArrayStorage::classify(&obj)
+            .filter(|&storage| access.supports(storage))
+            .ok_or(Rejection::Unsupported)?;
+        if storage != ArrayStorage::Boxed
             && allow_aliases
             && matches!(reader, Reader::Optimized(_))
             && let Some(canon) = self.arrays.iter().position(|existing| {
-                !existing.read_only_holey
-                    && existing.element == element
+                existing.storage == storage
                     && self.values[usize::from(existing.input)]
                         .as_object_borrowed()
                         .is_some_and(|existing_obj| JsObject::equals(&existing_obj, &obj))
             })
         {
-            self.arrays[canon].read_only &= allow_read_only;
+            self.arrays[canon].read_only &= read_only;
             self.array_aliases
                 .try_push((input, canon as u8))
                 .map_err(|_| Rejection::Unsupported)?;
@@ -1783,9 +1802,8 @@ impl Layout {
         self.arrays
             .try_push(Array {
                 input,
-                element,
-                read_only: allow_read_only,
-                read_only_holey,
+                storage,
+                read_only,
             })
             .map_err(|_| Rejection::Unsupported)
     }

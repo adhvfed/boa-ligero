@@ -953,6 +953,113 @@ fn int32_truncation_preserves_live_results_and_number_rounding() {
 }
 
 #[test]
+fn int32_views_recheck_offsets_lengths_and_detachment_at_entry() {
+    let stats = differential_with(
+        r#"
+        function sum(values, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total += values[i];
+            return total;
+        }
+        const bytes = new ArrayBuffer(520, { maxByteLength: 2048 });
+        const fixed = new Int32Array(bytes, 4, 128);
+        const tracking = new Int32Array(bytes, 8);
+        fixed.fill(-3);
+        tracking[127] = 9;
+        const first = [sum(fixed, 128), sum(tracking, 128), sum(fixed, 128)];
+        bytes.resize(1032);
+        tracking.fill(4);
+        first.push(sum(fixed, 128), sum(tracking, 256), sum(fixed, 129));
+        bytes.resize(264);
+        first.push(sum(fixed, 128), sum(tracking, 64));
+        bytes.resize(1032);
+        tracking.fill(6);
+        first.push(sum(fixed, 128), sum(tracking, 256));
+        const sealed = bytes.transferToImmutable();
+        first.push(sum(fixed, 128), sum(tracking, 128), sum(new Int32Array(sealed, 8), 256));
+        first.join();
+        "#,
+        "-384,-372,-384,505,1024,NaN,NaN,256,759,1536,NaN,NaN,1536",
+        |context| {
+            if context.jit_enabled() {
+                // Exercise loop entry across calls before whole-function compilation.
+                context.set_jit_thresholds(JitThresholds {
+                    function_entries: u32::MAX,
+                    loop_backedges: 1,
+                });
+            }
+        },
+    );
+    assert!(
+        stats.loop_iterations >= 850 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn int32_views_track_lexical_inputs_in_standard_kernels() {
+    let stats = differential(
+        r#"
+        const values = new Int32Array(512).fill(-7);
+        values[0] = -2147483648;
+        function scan() {
+            let total = 0;
+            for (let i = 0; i < 512; ++i) total = (total + values[i]) | 0;
+            return total;
+        }
+        String(scan());
+        "#,
+        "2147480071",
+    );
+    assert!(stats.loop_iterations >= 500, "{stats:?}");
+}
+
+#[test]
+fn inlined_int32_reads_recheck_the_view_and_use_its_actual_bounds() {
+    let stats = differential(
+        r#"
+        function read(a, i) { return a[i]; }
+        function sum(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total += read(a, i);
+            return total;
+        }
+        const a = new Int32Array(130).fill(3);
+        const view = a.subarray(1, 129);
+        Object.defineProperty(view, "length", { value: 130 });
+        const values = [sum(view, 128), sum(view, 129)];
+        a.fill(-2);
+        values.push(sum(view, 128), sum(new Float32Array(128).fill(0.5), 128));
+        const shared = new Int32Array(new SharedArrayBuffer(512)).fill(7);
+        values.push(sum(shared, 128), sum(new Array(128).fill(9), 128));
+        values.join();
+        "#,
+        "384,NaN,-256,64,896,1152",
+    );
+    assert!(
+        stats.loop_iterations >= 240 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn int32_views_keep_overlapping_writes_in_program_order() {
+    let stats = differential(
+        r#"
+        function propagate(src, dst) {
+            for (let i = 0; i < 128; ++i) dst[i] = src[i] + 1;
+        }
+        const a = new Int32Array(129);
+        a[0] = 2147483647;
+        propagate(a, a.subarray(1));
+        [a[1], a[128]].join();
+        "#,
+        "-2147483648,-2147483521",
+    );
+    assert_eq!(stats.loop_iterations, 0, "{stats:?}");
+}
+
+#[test]
 fn int32_kernels_keep_negative_zero_and_overflow() {
     // The operands are int32 values from `| 0`, in a plain array and in an
     // `Int32Array`. A negative literal can be a double instead.

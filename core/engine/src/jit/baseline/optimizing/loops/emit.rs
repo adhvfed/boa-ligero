@@ -35,8 +35,8 @@ use super::{
         Activation as OptActivation, MAX_CODE_BYTES, MAX_ROOTS, RootSlots, Value as NativeValue,
         clone_root,
     },
-    Activation, Binary, CalleeDeoptFrame, CalleePlan, CalleeStep, Entry, Exit, Failure,
-    FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS,
+    Activation, ArrayStorage, Binary, CalleeDeoptFrame, CalleePlan, CalleeStep, Entry, Exit,
+    Failure, FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS,
     MAX_INLINE_DEPTH, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK, Site, Source,
     Step, Target, Tier, View,
     analysis::{CalleeCall, Held, InlinedCall, Layout, OperandState, State, write as write_state},
@@ -44,8 +44,8 @@ use super::{
     bounds::{Affine, Base, Bounds, CopyLoop, Fill, GuardedIv, WideMac},
     copy_fast_dense, fast_binding_env_poison_flag, fill_fast_dense, fill_fast_dense_view,
     finish_fast_deopt_callee, finish_fast_deopt_outer, finish_fast_failure, read_fast_array_length,
-    read_fast_binding, read_fast_global_fallback, read_fast_holey_i32, read_fast_string,
-    refill_fast_preemption,
+    read_fast_binding, read_fast_global_fallback, read_fast_holey_i32, read_fast_i32_view,
+    read_fast_string, refill_fast_preemption,
 };
 
 const MAX_IR: usize = 12_288;
@@ -144,6 +144,7 @@ struct FastSigs {
     refill_preemption: SigRef,
     read_string: SigRef,
     read_holey_i32: SigRef,
+    read_i32_view: SigRef,
 }
 
 const EXIT_CTX_OPT_ACTIVATION: i32 = 0;
@@ -3854,7 +3855,7 @@ impl<'a> Emitter<'a, '_> {
                     && let Some(&cached) = self.loaded_elems.get(&(array, key_op.1))
                 {
                     Some(cached)
-                } else if self.layout.arrays[array].read_only_holey {
+                } else if self.layout.arrays[array].is_boxed() {
                     let Operand(key_kind, mut key_val) = key_op;
                     if key_kind == Kind::Double {
                         let integer = self.builder.ins().fcvt_to_sint_sat(types::I32, key_val);
@@ -3872,11 +3873,11 @@ impl<'a> Emitter<'a, '_> {
                     }
                     let owner = self
                         .load_array_owner(array)
-                        .expect("spilled owner for read_only_holey array");
+                        .expect("spilled owner for boxed integer array");
                     let sig_read_holey = match self.mode {
                         Mode::Fast { ref sigs, .. } => sigs.read_holey_i32,
                         Mode::Standard { .. } => {
-                            unreachable!("read_only_holey requires fast mode")
+                            unreachable!("boxed integer requires fast mode")
                         }
                     };
                     let out_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
@@ -4644,8 +4645,8 @@ impl<'a> Emitter<'a, '_> {
                     let can_bulk_copy = bounds.wide_mac.is_none()
                         && !can_bulk_fill
                         && bounds.copy.as_ref().is_some_and(|copy| {
-                            let src_kind = self.layout.arrays[copy.src_array].element;
-                            let dst_kind = self.layout.arrays[copy.dst_array].element;
+                            let src_kind = self.layout.arrays[copy.src_array].element();
+                            let dst_kind = self.layout.arrays[copy.dst_array].element();
                             let dirty_ok = self.wide_mac_dirty.is_none_or(|wm| {
                                 (wm.arrays_mask & (1_u64 << copy.dst_array)) == 0
                                     || (wm.arrays_mask & (1_u64 << copy.src_array)) != 0
@@ -6145,6 +6146,7 @@ impl<'a> Emitter<'a, '_> {
         let sig_binding = sigs.binding;
         let sig_poison_flag = sigs.poison_flag;
         let sig_read_string = sigs.read_string;
+        let sig_read_i32_view = sigs.read_i32_view;
 
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.dirty, zero);
@@ -7403,141 +7405,130 @@ impl<'a> Emitter<'a, '_> {
                 + offset_of!(PropertyMap, indexed_properties))
                 as i32;
 
-            let mut extracted = ArrayVec::<(u8, Kind, Value, Value), MAX_ARRAYS>::new();
+            // Layout assigns a single view per input, including repeated loads.
             for array in &self.layout.arrays {
-                if array.read_only_holey {
-                    let (_, vtable) =
-                        if let Some(&(obj_ptr, prepared)) = prepared_receivers.get(&array.input) {
-                            (obj_ptr, prepared.vtable)
-                        } else {
-                            let obj_bits = pairs[usize::from(array.input)].0;
-                            let obj_ptr = self
-                                .builder
-                                .ins()
-                                .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
-                            let borrow = self.builder.ins().load(
-                                types::I64,
-                                MemFlags::trusted(),
-                                obj_ptr,
-                                JsObject::JIT_BORROW_OFFSET as i32,
-                            );
-                            let borrowed = self.builder.ins().icmp_imm(
-                                IntCC::NotEqual,
-                                borrow,
-                                GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                            );
-                            self.guard_fast(borrowed, miss);
-                            let vtable = self.builder.ins().load(
-                                types::I64,
-                                MemFlags::trusted(),
-                                obj_ptr,
-                                JsObject::JIT_VTABLE_OFFSET as i32,
-                            );
-                            (obj_ptr, vtable)
-                        };
-                    let not_array = self.builder.ins().icmp_imm(
-                        IntCC::NotEqual,
-                        vtable,
-                        JsObject::jit_array_vtable() as usize as i64,
+                if array.storage == ArrayStorage::Int32Array {
+                    let owner = pairs[usize::from(array.input)].1;
+                    let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        size_of::<View>() as u32,
+                        3,
+                    ));
+                    let out = self.builder.ins().stack_addr(types::I64, slot, 0);
+                    let helper = self
+                        .builder
+                        .ins()
+                        .iconst(types::I64, read_fast_i32_view as *const () as usize as i64);
+                    let call =
+                        self.builder
+                            .ins()
+                            .call_indirect(sig_read_i32_view, helper, &[owner, out]);
+                    let ok = self.builder.inst_results(call)[0];
+                    let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
+                    self.guard_fast(failed, miss);
+                    let data = self.builder.ins().stack_load(
+                        types::I64,
+                        slot,
+                        offset_of!(View, data) as i32,
                     );
-                    self.guard_fast(not_array, miss);
+                    let len = self.builder.ins().stack_load(
+                        types::I64,
+                        slot,
+                        offset_of!(View, len) as i32,
+                    );
+                    self.views.push((data, len));
+                    self.view_vars.push(None);
+                    continue;
+                }
+                let (obj_ptr, vtable) =
+                    if let Some(&(obj_ptr, prepared)) = prepared_receivers.get(&array.input) {
+                        (obj_ptr, prepared.vtable)
+                    } else {
+                        let obj_bits = pairs[usize::from(array.input)].0;
+                        let obj_ptr = self
+                            .builder
+                            .ins()
+                            .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
+                        let borrow = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_BORROW_OFFSET as i32,
+                        );
+                        let borrowed = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            borrow,
+                            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+                        );
+                        self.guard_fast(borrowed, miss);
+                        let vtable = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_VTABLE_OFFSET as i32,
+                        );
+                        (obj_ptr, vtable)
+                    };
+                let not_array = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    vtable,
+                    JsObject::jit_array_vtable() as usize as i64,
+                );
+                self.guard_fast(not_array, miss);
+                if array.is_boxed() {
                     self.views.push((zero, zero));
                     self.view_vars.push(None);
                     continue;
                 }
-                let (data, len) = if let Some(&(_, _, data, len)) = extracted
-                    .iter()
-                    .find(|&&(inp, elem, _, _)| inp == array.input && elem == array.element)
-                {
-                    (data, len)
+                let raw = self.builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    obj_ptr,
+                    INDEXED_OFFSET,
+                );
+                let hdr = if array.read_only && array.storage == ArrayStorage::DenseI32 {
+                    readable_dense_storage(
+                        self.builder,
+                        raw,
+                        IndexedProperties::JIT_DENSE_I32_TAG,
+                        miss,
+                    )
+                    .1
                 } else {
-                    let (obj_ptr, vtable) =
-                        if let Some(&(obj_ptr, prepared)) = prepared_receivers.get(&array.input) {
-                            (obj_ptr, prepared.vtable)
-                        } else {
-                            let obj_bits = pairs[usize::from(array.input)].0;
-                            let obj_ptr = self
-                                .builder
-                                .ins()
-                                .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
-                            let borrow = self.builder.ins().load(
-                                types::I64,
-                                MemFlags::trusted(),
-                                obj_ptr,
-                                JsObject::JIT_BORROW_OFFSET as i32,
-                            );
-                            let borrowed = self.builder.ins().icmp_imm(
-                                IntCC::NotEqual,
-                                borrow,
-                                GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                            );
-                            self.guard_fast(borrowed, miss);
-                            let vtable = self.builder.ins().load(
-                                types::I64,
-                                MemFlags::trusted(),
-                                obj_ptr,
-                                JsObject::JIT_VTABLE_OFFSET as i32,
-                            );
-                            (obj_ptr, vtable)
-                        };
-                    let not_array = self.builder.ins().icmp_imm(
-                        IntCC::NotEqual,
-                        vtable,
-                        JsObject::jit_array_vtable() as usize as i64,
-                    );
-                    self.guard_fast(not_array, miss);
-                    let raw = self.builder.ins().load(
-                        types::I64,
-                        MemFlags::trusted(),
-                        obj_ptr,
-                        INDEXED_OFFSET,
-                    );
-                    let hdr = if array.read_only && array.element == Kind::Int {
-                        readable_dense_storage(
-                            self.builder,
-                            raw,
-                            IndexedProperties::JIT_DENSE_I32_TAG,
-                            miss,
-                        )
-                        .1
-                    } else {
-                        let tag = self
-                            .builder
-                            .ins()
-                            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
-                        let expected_tag = if array.element == Kind::Double {
-                            IndexedProperties::JIT_DENSE_F64_TAG
-                        } else {
-                            IndexedProperties::JIT_DENSE_I32_TAG
-                        };
-                        let wrong_tag =
-                            self.builder
-                                .ins()
-                                .icmp_imm(IntCC::NotEqual, tag, expected_tag);
-                        self.guard_fast(wrong_tag, miss);
-                        self.builder
-                            .ins()
-                            .band_imm(raw, IndexedProperties::JIT_PTR_MASK)
-                    };
-                    let len = self.builder.ins().load(
-                        types::I64,
-                        MemFlags::trusted(),
-                        hdr,
-                        IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
-                    );
-                    let too_long = self.builder.ins().icmp_imm(
-                        IntCC::UnsignedGreaterThan,
-                        len,
-                        i64::from(i32::MAX),
-                    );
-                    self.guard_fast(too_long, miss);
-                    let data = self
+                    let tag = self
                         .builder
                         .ins()
-                        .iadd_imm(hdr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
-                    extracted.push((array.input, array.element, data, len));
-                    (data, len)
+                        .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+                    let expected_tag = if array.storage == ArrayStorage::DenseF64 {
+                        IndexedProperties::JIT_DENSE_F64_TAG
+                    } else {
+                        IndexedProperties::JIT_DENSE_I32_TAG
+                    };
+                    let wrong_tag = self
+                        .builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, tag, expected_tag);
+                    self.guard_fast(wrong_tag, miss);
+                    self.builder
+                        .ins()
+                        .band_imm(raw, IndexedProperties::JIT_PTR_MASK)
                 };
+                let len = self.builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    hdr,
+                    IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+                );
+                let too_long = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThan,
+                    len,
+                    i64::from(i32::MAX),
+                );
+                self.guard_fast(too_long, miss);
+                let data = self
+                    .builder
+                    .ins()
+                    .iadd_imm(hdr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
                 self.views.push((data, len));
                 if self.appendable_arrays != 0 {
                     let data_var = self.builder.declare_var(types::I64);
@@ -8335,7 +8326,7 @@ impl<'a> Emitter<'a, '_> {
                 continue;
             }
             let (arr, _) = self.layout.element_of(&st, obj);
-            if self.layout.arrays[arr].read_only_holey || no_hoist_arrays & (1_u64 << arr) != 0 {
+            if self.layout.arrays[arr].is_boxed() || no_hoist_arrays & (1_u64 << arr) != 0 {
                 continue;
             }
             let Some(expr) = lregs[usize::from(key)] else {
@@ -8899,8 +8890,7 @@ impl<'a> Emitter<'a, '_> {
                 && inner_bound_arr.is_none()
             {
                 let arr = self.appendable_arrays.trailing_zeros() as usize;
-                let arr_is_dense_int = self.layout.arrays[arr].element == Kind::Int
-                    && !self.layout.arrays[arr].read_only_holey;
+                let arr_is_dense_int = self.layout.arrays[arr].storage == ArrayStorage::DenseI32;
                 let header_safe = (0..cmp_idx).all(|idx| {
                     !self.layout.is_outer_deopt(idx)
                         && match ops[idx].step {
@@ -9108,7 +9098,7 @@ impl<'a> Emitter<'a, '_> {
                                         break;
                                     }
                                     let (load_arr, load_kind) = self.layout.element_of(&st, obj);
-                                    if self.layout.arrays[load_arr].read_only_holey {
+                                    if self.layout.arrays[load_arr].is_boxed() {
                                         pregrow_ok = false;
                                         break;
                                     }
@@ -9870,9 +9860,7 @@ impl<'a> Emitter<'a, '_> {
                 continue;
             };
             let (arr, _) = self.layout.element_of(&st, obj);
-            if self.layout.arrays[arr].read_only_holey
-                || self.appendable_arrays & (1_u64 << arr) != 0
-            {
+            if self.layout.arrays[arr].is_boxed() || self.appendable_arrays & (1_u64 << arr) != 0 {
                 continue;
             }
             if !inner_arrays.contains(&arr) {
@@ -10277,7 +10265,7 @@ impl<'a> Emitter<'a, '_> {
                     && let Some(st) = call.states[i]
                 {
                     let (arr, _) = self.layout.element_of(&st, obj);
-                    if !self.layout.arrays[arr].read_only_holey
+                    if !self.layout.arrays[arr].is_boxed()
                         && (append_in_loop & (1_u64 << arr)) == 0
                         && !inner_arrays.contains(&arr)
                     {
@@ -11111,7 +11099,7 @@ impl<'a> Emitter<'a, '_> {
                 continue;
             }
             let (arr, _) = self.layout.element_of(&st, obj);
-            if self.layout.arrays[arr].read_only_holey {
+            if self.layout.arrays[arr].is_boxed() {
                 continue;
             }
             let Some(expr) = lregs[usize::from(key)] else {
@@ -11372,7 +11360,7 @@ impl<'a> Emitter<'a, '_> {
                 let Some(arr) = span.array else {
                     continue;
                 };
-                if self.layout.arrays[arr].read_only_holey {
+                if self.layout.arrays[arr].is_boxed() {
                     continue;
                 }
                 let Some(base_expr) = eval_sum(span.base, span.shift, span.shift_sign) else {
@@ -12230,7 +12218,7 @@ impl<'a> Emitter<'a, '_> {
             {
                 let (arr_idx, kind) = self.layout.element_of(&state, object);
                 if kind == Kind::Int
-                    && !self.layout.arrays[arr_idx].read_only_holey
+                    && !self.layout.arrays[arr_idx].is_boxed()
                     && (self.non_aliased_ro & (1_u64 << arr_idx)) != 0
                     && !ro_mac_arrays.contains(&arr_idx)
                 {
@@ -12828,7 +12816,7 @@ impl<'a> Emitter<'a, '_> {
 
         self.builder.seal_block(fast_fill);
         self.builder.switch_to_block(fast_fill);
-        let elem_kind = self.layout.arrays[fill.array].element;
+        let elem_kind = self.layout.arrays[fill.array].element();
         let (_, elem_ty) = elem_kind.lane().expect("numeric element");
         let elem_size = elem_ty.bytes();
         let start_off = self
@@ -13021,7 +13009,7 @@ impl<'a> Emitter<'a, '_> {
 
         self.builder.seal_block(fast_fill);
         self.builder.switch_to_block(fast_fill);
-        let elem_kind = self.layout.arrays[fill.array].element;
+        let elem_kind = self.layout.arrays[fill.array].element();
         let (_, elem_ty) = elem_kind.lane().expect("numeric element");
         let elem_size = elem_ty.bytes();
         let start_off = self
@@ -13291,7 +13279,7 @@ impl<'a> Emitter<'a, '_> {
         let oob = self.builder.ins().bor(bad_src, bad_dst);
         self.guard_fast(oob, fail_block);
 
-        let elem_kind = self.layout.arrays[copy.src_array].element;
+        let elem_kind = self.layout.arrays[copy.src_array].element();
         let (_, elem_ty) = elem_kind.lane().expect("numeric element");
         let elem_size = elem_ty.bytes();
         let shift = i64::from(elem_size.trailing_zeros());
@@ -13529,8 +13517,8 @@ impl<'a> Emitter<'a, '_> {
             (src_first, dst_first)
         };
 
-        let src_kind = self.layout.arrays[copy.src_array].element;
-        let dst_kind = self.layout.arrays[copy.dst_array].element;
+        let src_kind = self.layout.arrays[copy.src_array].element();
+        let dst_kind = self.layout.arrays[copy.dst_array].element();
         let copy_done = self.builder.create_block();
         if src_kind == dst_kind {
             let (src_data, src_len) = self.view(copy.src_array);
@@ -14606,7 +14594,7 @@ impl<'a> Emitter<'a, '_> {
                     non_deopt_load[idx] = true;
                 } else if op.state[usize::from(key)].is_some_and(|h| h.kind == Kind::Int) {
                     let (arr, _) = self.layout.element_of(&op.state, obj);
-                    if !self.layout.arrays[arr].read_only_holey {
+                    if !self.layout.arrays[arr].is_boxed() {
                         if loaded.contains(&(arr, key)) {
                             non_deopt_load[idx] = true;
                         } else if !loaded.is_full() {
@@ -15801,6 +15789,7 @@ fn compile_fast(
             Some(types::I64),
         ),
         read_string: make_sig(&[types::I64, types::I64, types::I64], Some(types::I32)),
+        read_i32_view: make_sig(&[types::I64, types::I64], Some(types::I8)),
         read_holey_i32: make_sig(&[types::I64, types::I32, types::I64], Some(types::I32)),
     };
 
@@ -16013,7 +16002,7 @@ pub(super) fn compile(
         || layout.phase_count > 1
         || !layout.mutable_props.is_empty()
         || !layout.array_aliases.is_empty()
-        || layout.arrays.iter().any(|array| array.read_only_holey)
+        || layout.arrays.iter().any(|array| array.is_boxed())
         || (!has_binding_inputs && function.is_some())
     {
         let function = function?;

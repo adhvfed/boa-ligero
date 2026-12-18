@@ -31,8 +31,10 @@ use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::{
         Math,
+        array_buffer::BufferObject,
         function::{OrdinaryFunction, ThisMode},
         string::String as JsStringBuiltin,
+        typed_array::{TypedArray, TypedArrayKind},
     },
     environments::{DeclarativeEnvironment, Environment},
     jit::{compile_clock::CompileClock, with_native_backend},
@@ -41,6 +43,7 @@ use crate::{
     property::PropertyKey,
     realm::Realm,
     string::{JsStrVariant, StaticJsStrings},
+    value::JsObjectBorrow,
     vm::{
         CodeBlock, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSnapshot,
         opcode::{
@@ -1792,15 +1795,23 @@ struct Input {
     guard_callee: bool,
 }
 
-/// The element representation of a borrowed array.
+/// The representation a kernel must verify on each entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayStorage {
+    DenseI32,
+    DenseF64,
+    /// Boxed or holey values checked one load at a time.
+    Boxed,
+    /// A read-only view of an unshared, engine-owned buffer.
+    Int32Array,
+}
+
 #[derive(Clone, Copy)]
 struct Array {
     input: u8,
-    element: Kind,
+    storage: ArrayStorage,
     /// All accesses to this view, including aliases and inlined calls, allow immutable storage.
     read_only: bool,
-    /// True for read-only `HoleyElement`/`DenseElement` integer arrays accessed via helper.
-    read_only_holey: bool,
 }
 
 /// A scalarized mutable own-data property held in a loop variable and written back on exit.
@@ -1814,9 +1825,23 @@ struct MutableProp {
 }
 
 impl Array {
-    fn element(object: &JsObject) -> Option<Kind> {
+    fn element(self) -> Kind {
+        match self.storage {
+            ArrayStorage::DenseF64 => Kind::Double,
+            ArrayStorage::DenseI32 | ArrayStorage::Boxed | ArrayStorage::Int32Array => Kind::Int,
+        }
+    }
+
+    fn is_boxed(self) -> bool {
+        self.storage == ArrayStorage::Boxed
+    }
+}
+
+impl ArrayStorage {
+    fn classify(object: &JsObject) -> Option<Self> {
+        use crate::object::IndexedPropertiesRef;
         if !object.is_array() {
-            return None;
+            return View::int32_array(object).map(|_| Self::Int32Array);
         }
         match object
             .try_borrow()
@@ -1825,24 +1850,13 @@ impl Array {
             .indexed_properties
             .as_ref()
         {
-            crate::object::IndexedPropertiesRef::DenseI32(_) => Some(Kind::Int),
-            crate::object::IndexedPropertiesRef::DenseF64(_) => Some(Kind::Double),
+            IndexedPropertiesRef::DenseI32(_) => Some(Self::DenseI32),
+            IndexedPropertiesRef::DenseF64(_) => Some(Self::DenseF64),
+            IndexedPropertiesRef::HoleyElement(_) | IndexedPropertiesRef::DenseElement(_) => {
+                Some(Self::Boxed)
+            }
             _ => None,
         }
-    }
-
-    fn is_read_only_holey(object: &JsObject) -> bool {
-        if !object.is_array() {
-            return false;
-        }
-        let Ok(borrowed) = object.try_borrow() else {
-            return false;
-        };
-        matches!(
-            borrowed.properties().indexed_properties.as_ref(),
-            crate::object::IndexedPropertiesRef::HoleyElement(_)
-                | crate::object::IndexedPropertiesRef::DenseElement(_)
-        )
     }
 }
 
@@ -4765,8 +4779,57 @@ struct Exit {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct View {
-    data: *mut u8,
+    data: *const u8,
     len: u64,
+}
+
+impl View {
+    /// Borrow the current native-endian range. The input keeps the view and
+    /// its buffer alive, and kernels cannot call JS, resize, detach, or
+    /// write typed arrays. Never cache the address across kernel entries.
+    fn int32_array(object: &JsObject) -> Option<Self> {
+        object.try_borrow().ok()?;
+        let array = object.downcast_ref::<TypedArray>()?;
+        if array.kind() != TypedArrayKind::Int32 {
+            return None;
+        }
+        let BufferObject::Buffer(buffer) = array.viewed_array_buffer() else {
+            return None;
+        };
+        let buffer = buffer.try_borrow().ok()?;
+        let buffer = buffer.data();
+        if buffer.is_external() {
+            return None;
+        }
+        let bytes = buffer.bytes()?;
+        if array.is_out_of_bounds(bytes.len()) {
+            return None;
+        }
+        let len = array.array_length(bytes.len());
+        if len > i32::MAX as u64 {
+            return None;
+        }
+        let start = array.byte_offset() as usize;
+        let range = bytes.get(start..)?.get(..len as usize * size_of::<i32>())?;
+        let values = bytemuck::try_cast_slice::<u8, i32>(range).ok()?;
+        Some(Self {
+            data: values.as_ptr().cast(),
+            len,
+        })
+    }
+}
+
+extern "C" fn read_fast_i32_view(owner: *const JsValue, out: *mut View) -> u8 {
+    // SAFETY: the input owner is live until the kernel returns.
+    let Some(view) = (unsafe { owner.as_ref() })
+        .and_then(JsValue::as_object_borrowed)
+        .and_then(|object| View::int32_array(&object))
+    else {
+        return 0;
+    };
+    // SAFETY: the prologue supplies a stack slot for one view.
+    unsafe { out.write(view) };
+    1
 }
 
 /// The state that a kernel shares with its caller. The caller initializes
@@ -4812,6 +4875,68 @@ struct Completed {
 }
 
 impl Kernel {
+    /// Standard kernels share view validation for VM and optimized callers.
+    fn run_with_views<'a>(
+        &self,
+        entry: Entry,
+        activation: &mut Activation,
+        owner: impl Fn(u8) -> Option<JsObjectBorrow<'a>>,
+    ) -> Option<u32> {
+        let mut objects = ArrayVec::<_, MAX_ARRAYS>::new();
+        for array in &self.arrays {
+            objects.push(owner(array.input)?);
+        }
+        let mut borrows = ArrayVec::<_, MAX_ARRAYS>::new();
+        for (index, array) in self.arrays.iter().enumerate() {
+            // Two inputs can hold the same array. They share its borrow,
+            // and generated code keeps their accesses in program order.
+            if let Some(same) = objects[..index]
+                .iter()
+                .position(|object| JsObject::equals(object, &objects[index]))
+            {
+                if self.arrays[same].storage != array.storage {
+                    return None;
+                }
+                activation.views[index] = activation.views[same];
+                continue;
+            }
+            if array.storage == ArrayStorage::Int32Array {
+                activation.views[index].write(View::int32_array(&objects[index])?);
+                continue;
+            }
+            if !objects[index].is_array() || array.is_boxed() {
+                return None;
+            }
+            let mut object = objects[index].try_borrow_mut().ok()?;
+            let view = match (
+                object.properties_mut().indexed_properties.as_mut(),
+                array.storage,
+            ) {
+                (crate::object::IndexedPropertiesMut::DenseI32(values), ArrayStorage::DenseI32) => {
+                    View {
+                        data: values.as_mut_ptr().cast(),
+                        len: values.len() as u64,
+                    }
+                }
+                (
+                    crate::object::IndexedPropertiesMut::DenseF64(mut values),
+                    ArrayStorage::DenseF64,
+                ) => View {
+                    data: values.as_mut_ptr().cast(),
+                    len: values.len() as u64,
+                },
+                _ => return None,
+            };
+            // Generated code relies on this to reject negative indices.
+            if view.len > i32::MAX as u64 {
+                return None;
+            }
+            activation.views[index].write(view);
+            borrows.push(object);
+        }
+        Some(entry(ptr::from_mut(activation)))
+    }
+
     /// Run the kernel if the frame matches its input types.
     fn run(&self, context: &mut Context) -> Option<Completed> {
         let entry = self.entry?;
@@ -4831,58 +4956,9 @@ impl Kernel {
             inputs.push(value);
         }
 
-        let exit = {
-            let mut objects = ArrayVec::<_, MAX_ARRAYS>::new();
-            for array in &self.arrays {
-                if array.read_only_holey {
-                    return None;
-                }
-                let object = inputs[usize::from(array.input)].as_object_borrowed()?;
-                if !object.is_array() {
-                    return None;
-                }
-                objects.push(object);
-            }
-            let mut borrows = ArrayVec::<_, MAX_ARRAYS>::new();
-            for (index, array) in self.arrays.iter().enumerate() {
-                // Two inputs can hold the same array. They share its borrow,
-                // and generated code keeps their accesses in program order.
-                if let Some(same) = objects[..index]
-                    .iter()
-                    .position(|object| JsObject::equals(object, &objects[index]))
-                {
-                    if self.arrays[same].element != array.element {
-                        return None;
-                    }
-                    activation.views[index] = activation.views[same];
-                    continue;
-                }
-                let mut object = objects[index].try_borrow_mut().ok()?;
-                let view = match (
-                    object.properties_mut().indexed_properties.as_mut(),
-                    array.element,
-                ) {
-                    (crate::object::IndexedPropertiesMut::DenseI32(values), Kind::Int) => View {
-                        data: values.as_mut_ptr().cast(),
-                        len: values.len() as u64,
-                    },
-                    (crate::object::IndexedPropertiesMut::DenseF64(mut values), Kind::Double) => {
-                        View {
-                            data: values.as_mut_ptr().cast(),
-                            len: values.len() as u64,
-                        }
-                    }
-                    _ => return None,
-                };
-                // Generated code relies on this to reject negative indices.
-                if view.len > i32::MAX as u64 {
-                    return None;
-                }
-                activation.views[index].write(view);
-                borrows.push(object);
-            }
-            entry(&raw mut activation)
-        };
+        let exit = self.run_with_views(entry, &mut activation, |input| {
+            inputs[usize::from(input)].as_object_borrowed()
+        })?;
 
         // SAFETY: every exit initializes the dirty bits, the iteration count,
         // and the primitive registers that it writes.
@@ -4963,57 +5039,11 @@ impl Kernel {
             std::slice::from_raw_parts(inputs.as_ptr().cast::<NativeValue>(), self.inputs.len())
         };
 
-        let exit = {
-            let mut objects = ArrayVec::<_, MAX_ARRAYS>::new();
-            for array in &self.arrays {
-                if array.read_only_holey {
-                    return None;
-                }
-                let owner = inputs[usize::from(array.input)].owner;
-                // SAFETY: input owners stay live for the entire optimizing activation.
-                let object = (unsafe { owner.as_ref() })?.as_object_borrowed()?;
-                if !object.is_array() {
-                    return None;
-                }
-                objects.push(object);
-            }
-            let mut borrows = ArrayVec::<_, MAX_ARRAYS>::new();
-            for (index, array) in self.arrays.iter().enumerate() {
-                if let Some(same) = objects[..index]
-                    .iter()
-                    .position(|existing| JsObject::equals(existing, &objects[index]))
-                {
-                    if self.arrays[same].element != array.element {
-                        return None;
-                    }
-                    activation.views[index] = activation.views[same];
-                    continue;
-                }
-                let mut borrowed = objects[index].try_borrow_mut().ok()?;
-                let view = match (
-                    borrowed.properties_mut().indexed_properties.as_mut(),
-                    array.element,
-                ) {
-                    (crate::object::IndexedPropertiesMut::DenseI32(values), Kind::Int) => View {
-                        data: values.as_mut_ptr().cast(),
-                        len: values.len() as u64,
-                    },
-                    (crate::object::IndexedPropertiesMut::DenseF64(mut values), Kind::Double) => {
-                        View {
-                            data: values.as_mut_ptr().cast(),
-                            len: values.len() as u64,
-                        }
-                    }
-                    _ => return None,
-                };
-                if view.len > i32::MAX as u64 {
-                    return None;
-                }
-                activation.views[index].write(view);
-                borrows.push(borrowed);
-            }
-            entry(&raw mut activation)
-        };
+        let exit = self.run_with_views(entry, &mut activation, |input| {
+            let owner = inputs[usize::from(input)].owner;
+            // SAFETY: input owners stay live for the entire optimizing activation.
+            unsafe { owner.as_ref() }?.as_object_borrowed()
+        })?;
 
         // SAFETY: every exit initializes the dirty bits, the iteration count,
         // and the primitive registers that it writes.
