@@ -1044,6 +1044,84 @@ fn native_predicates_keep_number_and_reference_semantics() {
 }
 
 #[test]
+fn repeated_calls_keep_a_working_bulk_search_until_its_guards_fail() {
+    use crate::vm::JitAdmissionState;
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    let backend_id = context
+        .with_jit_backend_mut(|backend| {
+            backend.optimizing = Tier::for_backend(backend.id(), 8, true);
+            backend.id()
+        })
+        .expect("baseline");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 2,
+        loop_backedges: 1,
+    });
+    let source = r#"
+        function find(a, needle) {
+            let found = -1;
+            for (let i = 0; i < a.length; ++i) {
+                if (a[i] === needle) { found = i; break; }
+            }
+            return found;
+        }
+        function repeat(a, needle) {
+            let sum = 0;
+            for (let k = 0; k < 10; ++k) sum += find(a, needle);
+            return sum;
+        }
+        const values = new Array(1024).fill(0);
+        values[1019] = 7;
+        function drive() { return repeat(values, 7); }
+        drive
+    "#;
+    let script =
+        crate::Script::parse(Source::from_bytes(source), None, &mut context).expect("parse");
+    let code = script.codeblock(&mut context).expect("code block");
+    let find = code.constant_function(code.global_fns[0].function_index as usize);
+    let drive = script
+        .evaluate(&mut context)
+        .expect("program")
+        .as_object()
+        .expect("driver");
+    for _ in 0..80 {
+        assert_eq!(
+            drive.call(&JsValue::undefined(), &[], &mut context),
+            Ok(JsValue::new(10_190))
+        );
+    }
+    assert_eq!(
+        find.jit_admission(backend_id),
+        JitAdmissionState::ActiveIndexedScan
+    );
+    assert_eq!(
+        find.jit_admission(backend_id + 1),
+        JitAdmissionState::Unknown
+    );
+    // The caller can optimize, but neither its graph nor its loop kernel
+    // should inline hundreds of thousands of scalar iterations.
+    let stats = context.jit_stats().expect("stats").optimizing;
+    assert!(
+        stats.compiled > 0 && stats.loop_iterations < 10_000,
+        "{stats:?}"
+    );
+
+    let change = r#"
+        let reads = 0;
+        Object.defineProperty(values, 9, { get() { ++reads; return 7; } });
+        drive() + reads
+    "#;
+    assert_eq!(
+        context.eval(Source::from_bytes(change)),
+        Ok(JsValue::new(100))
+    );
+    assert_eq!(
+        find.jit_admission(backend_id),
+        JitAdmissionState::AllowedIndexedLoop
+    );
+}
+
+#[test]
 fn dynamic_strict_equality_compares_numbers_and_references_by_value() {
     let stats = differential(
         r#"

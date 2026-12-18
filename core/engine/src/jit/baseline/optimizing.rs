@@ -749,6 +749,12 @@ impl Function {
         &self.code
     }
 
+    fn prefers_indexed_scan(&self, backend_id: u64) -> bool {
+        self.plan.has_loop_count
+            && self.code().jit_admission(backend_id)
+                == crate::vm::JitAdmissionState::ActiveIndexedScan
+    }
+
     fn is_constant_namespace_object(&self, obj: &JsObject, depth: u8) -> bool {
         if depth == 0 || !obj.uses_ordinary_property_reads() || !obj.is_ordinary() {
             return false;
@@ -3391,6 +3397,7 @@ fn lookup_ordinary_data_property(object: &JsObject, name: &JsString) -> Option<J
 }
 
 pub(in crate::jit) struct Tier {
+    backend_id: u64,
     module: ManuallyDrop<JitModule>,
     functions: FxHashMap<Key, Option<Candidate>>,
     sites: FxHashMap<(u64, u32), Feedback>,
@@ -3492,21 +3499,29 @@ impl Tier {
         self.const_watch.record(shapes, global_slots);
     }
 
-    pub(in crate::jit) fn from_env() -> Option<Box<Self>> {
+    pub(in crate::jit) fn from_env(backend_id: u64) -> Option<Box<Self>> {
         if cfg!(feature = "trace") {
             return None;
         }
         match std::env::var("BOA_JIT_OPTIMIZING").as_deref() {
-            Ok("1") | Err(std::env::VarError::NotPresent) => Self::new(256, false),
-            Ok("force") => Self::new(2, false),
-            Ok("profile") => Self::new(256, true),
+            Ok("1") | Err(std::env::VarError::NotPresent) => {
+                Self::for_backend(backend_id, 256, false)
+            }
+            Ok("force") => Self::for_backend(backend_id, 2, false),
+            Ok("profile") => Self::for_backend(backend_id, 256, true),
             _ => None,
         }
     }
 
+    #[cfg(test)]
     pub(in crate::jit) fn new(threshold: u32, profile: bool) -> Option<Box<Self>> {
+        Self::for_backend(0, threshold, profile)
+    }
+
+    fn for_backend(backend_id: u64, threshold: u32, profile: bool) -> Option<Box<Self>> {
         let module = JitBackend::make_module(cranelift_native::builder())?;
         Some(Box::new(Self {
+            backend_id,
             module: ManuallyDrop::new(module),
             functions: FxHashMap::default(),
             sites: FxHashMap::default(),
@@ -4529,6 +4544,9 @@ impl Tier {
             {
                 self.boundary_calls.insert((caller_code, pc));
             }
+            if candidate.function.prefers_indexed_scan(self.backend_id) {
+                return None;
+            }
             if let Some(artifact) = &candidate.artifact
                 && artifact.enabled.get() != 0
             {
@@ -4679,6 +4697,9 @@ impl Tier {
                 && self.boundary_calls.len() < MAX_SITES
             {
                 self.boundary_calls.insert((caller_code, pc));
+            }
+            if candidate.function.prefers_indexed_scan(self.backend_id) {
+                return None;
             }
             if let Some(artifact) = &candidate.artifact
                 && artifact.enabled.get() != 0
@@ -4866,7 +4887,8 @@ impl Tier {
         {
             return Some(Gc::clone(artifact));
         }
-        if candidate.versions >= candidate.version_limit() + u8::from(from_loop)
+        if function.prefers_indexed_scan(self.backend_id)
+            || candidate.versions >= candidate.version_limit() + u8::from(from_loop)
             || ancestors.contains(&key)
             || self.work >= MAX_WORK
             || self.code_bytes >= MAX_CODE_BYTES
@@ -5240,6 +5262,7 @@ impl Tier {
             Gc::clone(&candidate.function)
         };
         if !function.plan.has_loop_count
+            || function.prefers_indexed_scan(self.backend_id)
             || function.plan.needs_vm_frame
             || !function.same_frame_origin(frame)
         {
@@ -5923,8 +5946,11 @@ pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
     // A boxed continuation has not tried the specialized entry yet. Give
     // its guarded range operation priority over compiling a scalar loop.
     if frame.jit_osr_closed()
-        && frame.code_block().jit_admission(ctx.active_jit_backend_id)
-            == crate::vm::JitAdmissionState::AllowedIndexedLoop
+        && matches!(
+            frame.code_block().jit_admission(ctx.active_jit_backend_id),
+            crate::vm::JitAdmissionState::AllowedIndexedLoop
+                | crate::vm::JitAdmissionState::ActiveIndexedScan
+        )
     {
         return;
     }

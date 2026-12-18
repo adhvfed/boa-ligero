@@ -887,7 +887,9 @@ impl Layout {
             {
                 return Err(Rejection::Unsupported);
             }
-            if active_codes.contains(&code.debug_id) {
+            if code.jit_admission(env.backend_id) == crate::vm::JitAdmissionState::ActiveIndexedScan
+                || active_codes.contains(&code.debug_id)
+            {
                 return Err(Rejection::Unsupported);
             }
             (code, ordinary.environments.len() != 0)

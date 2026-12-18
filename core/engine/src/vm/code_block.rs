@@ -46,13 +46,18 @@ pub(crate) enum JitAdmissionState {
     AllowedIndexedLoop,
     /// A boxed loop header can specialize calls or indexed reads inside the loop.
     AllowedKernelLoop,
+    /// The specialized entry completed a bulk search. Keep it while its guards hold.
+    ActiveIndexedScan,
 }
 
 #[cfg(feature = "jit")]
 impl JitAdmissionState {
     pub(crate) const fn allows_specialization(self) -> bool {
         match self {
-            Self::Allowed | Self::AllowedIndexedLoop | Self::AllowedKernelLoop => true,
+            Self::Allowed
+            | Self::AllowedIndexedLoop
+            | Self::AllowedKernelLoop
+            | Self::ActiveIndexedScan => true,
             Self::Unknown
             | Self::AllowedBoxed
             | Self::Denied
@@ -126,6 +131,7 @@ impl JitTieringCache {
             7 => JitAdmissionState::Suppressed,
             8 => JitAdmissionState::AllowedIndexedLoop,
             9 => JitAdmissionState::AllowedKernelLoop,
+            10 => JitAdmissionState::ActiveIndexedScan,
             _ => JitAdmissionState::Unknown,
         }
     }
@@ -734,6 +740,18 @@ impl CodeBlock {
     #[cfg(feature = "jit")]
     pub(crate) fn jit_admission(&self, backend_id: u64) -> JitAdmissionState {
         self.jit_tiering.get().state(backend_id)
+    }
+
+    /// Prefer an observed bulk search only within its backend generation.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn record_indexed_scan(&self, backend_id: u64, bulk: bool) {
+        use JitAdmissionState::{ActiveIndexedScan, AllowedIndexedLoop};
+        match (self.jit_admission(backend_id), bulk) {
+            (AllowedIndexedLoop, true) => self.set_jit_admission(backend_id, ActiveIndexedScan),
+            (ActiveIndexedScan, false) => self.set_jit_admission(backend_id, AllowedIndexedLoop),
+            _ => {}
+        }
     }
 
     /// Cache an admission decision for one backend generation.

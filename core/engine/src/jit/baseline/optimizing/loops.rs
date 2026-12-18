@@ -1325,6 +1325,7 @@ impl<'a> FastFunction<'a> {
 }
 
 pub(super) struct OptimizedLoopEnv<'a> {
+    backend_id: u64,
     activation: &'a super::Activation,
     function: &'a FastFunction<'a>,
     registers: &'a mut [NativeValue],
@@ -3334,6 +3335,7 @@ impl Site {
                     )
                 };
                 let env = OptimizedLoopEnv {
+                    backend_id: context.active_jit_backend_id,
                     activation,
                     function: &fast_fn,
                     registers: reg_slice,
@@ -4717,6 +4719,7 @@ pub(super) extern "C" fn enter_optimized_loop(
         };
         let fast_fn = FastFunction::from_opt(function);
         let mut env = OptimizedLoopEnv {
+            backend_id: context.active_jit_backend_id,
             // SAFETY: shared reference ends before any mutable write to `activation_ptr`.
             activation: unsafe { &*activation_ptr },
             function: &fast_fn,

@@ -2070,8 +2070,9 @@ impl JitBackend {
         isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
     ) -> Option<Self> {
         let module = Self::make_module(isa_builder)?;
+        let id = NEXT_BACKEND_ID.fetch_add(1, Ordering::Relaxed);
         Some(Self {
-            id: NEXT_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             health: JitBackendHealth::Active,
             module: ManuallyDrop::new(module),
             next_fn_id: 0,
@@ -2082,7 +2083,7 @@ impl JitBackend {
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             ssa_prototype: baseline::Prototype::from_env(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
-            optimizing: baseline::OptimizingTier::from_env(),
+            optimizing: baseline::OptimizingTier::from_env(id),
             loop_regions: FxHashMap::default(),
             loop_cache: FxHashMap::default(),
             loop_plans: FxHashMap::default(),
@@ -3471,7 +3472,9 @@ impl JitBackend {
             || (self.thresholds.function_entries != u32::MAX
                 && backedges >= self.thresholds.loop_backedges
                 && match code.jit_admission(self.id) {
-                    JitAdmissionState::AllowedIndexedLoop | JitAdmissionState::AllowedBoxed => true,
+                    JitAdmissionState::AllowedIndexedLoop
+                    | JitAdmissionState::ActiveIndexedScan
+                    | JitAdmissionState::AllowedBoxed => true,
                     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
                     JitAdmissionState::AllowedKernelLoop => self
                         .optimizing

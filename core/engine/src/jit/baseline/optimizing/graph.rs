@@ -7468,7 +7468,9 @@ fn choose(
                         continue;
                     };
                     let callee = &candidate.function;
-                    if callee.plan.needs_vm_frame && !callee.plan.lazy_vm_env {
+                    if callee.prefers_indexed_scan(tier.backend_id)
+                        || (callee.plan.needs_vm_frame && !callee.plan.lazy_vm_env)
+                    {
                         selected.materializes = true;
                         may_allocate_gc = true;
                         preserves_shapes = false;

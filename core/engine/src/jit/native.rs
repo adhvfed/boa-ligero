@@ -7095,6 +7095,48 @@ extern "C" fn jit_indexed_scan_step_i32_guarded(
 ) -> u64 {
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
+    let result = indexed_scan_step(
+        context,
+        register,
+        index,
+        length_ic_index,
+        property_ic_index,
+        other,
+        other_binding_index,
+        property_object_dst,
+        property_key_dst,
+    );
+    if result & JIT_BREAK_BIT == 0 {
+        // A multi-element search replaces work the optimizer would do one
+        // element at a time. A guard miss reopens tier-up.
+        let scanned = (result >> JIT_SCAN_COUNT_SHIFT) & JIT_SCAN_COUNT_MASK;
+        let completed = result & (JIT_GUARD_FAIL_BIT | JIT_SCAN_DENSE_FAIL_BIT) == 0;
+        context
+            .vm
+            .frame()
+            .code_block()
+            .record_indexed_scan(context.active_jit_backend_id, completed && scanned > 1);
+    }
+    result
+}
+
+#[allow(
+    clippy::inline_always,
+    clippy::too_many_arguments,
+    reason = "keep the native helper ABI and avoid a second call on every short search"
+)]
+#[inline(always)]
+fn indexed_scan_step(
+    context: &mut Context,
+    register: u32,
+    index: i32,
+    length_ic_index: u32,
+    property_ic_index: u32,
+    other: u32,
+    other_binding_index: u32,
+    property_object_dst: u32,
+    property_key_dst: u32,
+) -> u64 {
     let global_other = if other_binding_index == u32::MAX {
         None
     } else {
