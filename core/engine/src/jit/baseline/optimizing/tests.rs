@@ -1816,7 +1816,11 @@ fn global_lexical_reads_follow_growth_and_keep_old_values_alive() {
             let current = { n: 0 };
             const factor = 2;
             function read() { return current; }
-            function total() { return current.n * factor; }
+            function total() {
+                let sum = 0;
+                for (let i = 0; i < factor; ++i) sum += current.n;
+                return sum;
+            }
             function replace(next) {
                 const old = current;
                 current = next;
@@ -1838,7 +1842,13 @@ fn global_lexical_reads_follow_growth_and_keep_old_values_alive() {
 fn global_lexical_reads_respect_initialization_and_eval_shadowing() {
     let stats = differential(
         r#"
-        function read(early) { return early ? x : 0; }
+        function read(early) {
+            let value = 0;
+            for (let i = 0; i < 4; ++i) {
+                if (early) value = x;
+            }
+            return value;
+        }
         for (let i = 0; i < 100; ++i) read(false);
         let failures = 0;
         try { read(true); } catch (e) { if (e instanceof ReferenceError) ++failures; }
@@ -1860,6 +1870,30 @@ fn global_lexical_reads_respect_initialization_and_eval_shadowing() {
         "1|12|1231|12",
     );
     assert!(stats.global_loads > 0 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn global_lexical_reads_in_loops_observe_compound_writes_in_callees() {
+    let stats = differential(
+        r"
+        let value = 0;
+        function advance() { ++value; }
+        function sum() {
+            let total = 0;
+            for (let i = 0; i < 32; ++i) {
+                total += value;
+                advance();
+                total += value;
+            }
+            return total;
+        }
+        for (let i = 0; i < 64; ++i) sum();
+        value = 0;
+        [sum(), value].join('|');
+        ",
+        "1024|32",
+    );
+    assert!(stats.global_loads >= 64 && stats.inlined > 0, "{stats:?}");
 }
 
 #[test]

@@ -160,30 +160,60 @@ impl Emitter<'_, '_> {
         self.check(poisoned, miss);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn global_lexical_slot(&mut self, function: &Function, index: u32) -> Value {
+        let env = self.word(std::ptr::from_ref(&**function.realm.environment()) as usize);
+        let index = self.word(index as usize);
+        self.helper(
+            self.signatures.env_poison_flag,
+            global_declarative_slot as *const () as usize,
+            &[env, index],
+        )
+    }
+
+    /// Resolve slots once per invocation when the frame cannot re-enter the
+    /// interpreter or change the bindings. Check for an uninitialized slot
+    /// only at its actual read, which might be on an untaken branch.
+    pub(super) fn predeclare_global_lexical_slots(&mut self, frame: &mut Frame<'_>) {
+        for op in &frame.function.plan.operations {
+            if let Step::Global(_, binding, None) = op.step
+                && frame
+                    .loop_max_pc
+                    .iter()
+                    .any(|(&start, &end)| (start..=end).contains(&op.pc))
+            {
+                let index = frame.function.code().bindings[binding].binding_index();
+                frame
+                    .global_lexical_slots
+                    .entry(index)
+                    .or_insert_with(|| self.global_lexical_slot(frame.function, index));
+            }
+        }
+    }
+
     pub(super) fn load_global(
         &mut self,
-        function: &Gc<Function>,
+        frame: &Frame<'_>,
         pc: u32,
-        callee: Pair,
-        poison_flag: Option<Value>,
         binding: usize,
         cache: Option<usize>,
-        transient: bool,
-        no_gc_object: bool,
         miss: Block,
     ) -> (Pair, Option<JsObject>) {
+        let function = frame.function;
+        let callee = frame.captured_callee;
+        let poison_flag = frame.poison_flag;
+        let transient = function.plan.transient_loads.contains(&pc)
+            || frame.transient_shared_loads.contains(&pc);
+        let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&pc);
         let Some(cache) = cache else {
             if let Some(poison_flag) = poison_flag {
                 self.guard_binding_env(poison_flag, miss);
             }
-            let env = self.word(std::ptr::from_ref(&**function.realm.environment()) as usize);
-            let index = self.word(function.code().bindings[binding].binding_index() as usize);
-            let slot = self.helper(
-                self.signatures.env_poison_flag,
-                global_declarative_slot as *const () as usize,
-                &[env, index],
-            );
+            let index = function.code().bindings[binding].binding_index();
+            let slot = frame
+                .global_lexical_slots
+                .get(&index)
+                .copied()
+                .unwrap_or_else(|| self.global_lexical_slot(function, index));
             self.require_nonzero(slot, miss);
             self.event(8);
             return (

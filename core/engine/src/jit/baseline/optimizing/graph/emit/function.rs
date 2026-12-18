@@ -1036,6 +1036,7 @@ impl Emitter<'_, '_> {
             is_construct,
             caller_exit,
             this_checked,
+            global_lexical_slots: FxHashMap::default(),
             captured_slots,
             captured_batch,
             transient_shared_loads,
@@ -1191,6 +1192,9 @@ impl Emitter<'_, '_> {
             && selected.written_globals.is_empty()
             && !has_vclosure_tail
             && construct_miss.is_none();
+        if frame_loop_stable && frame.poison_flag.is_none() {
+            self.predeclare_global_lexical_slots(&mut frame);
+        }
         let frame_clobbered = if frame_loop_stable {
             self.clobbered_masks_for_written(
                 &selected.written_globals,

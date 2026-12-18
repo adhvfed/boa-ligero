@@ -346,6 +346,8 @@ pub(super) struct Frame<'a> {
     pub(super) caller_exit: Option<&'a CallerExit>,
     /// Tracks whether sloppy-mode `this` has already been verified as an object.
     pub(super) this_checked: Option<Variable>,
+    /// Global lexical slots resolved once on entry to a stable loop frame.
+    pub(super) global_lexical_slots: FxHashMap<u32, Value>,
     /// Cached declarative environment slot pointers by binding index, cleared on clobber.
     pub(super) captured_slots: FxHashMap<usize, Variable>,
     /// Lazy single-pointer batch cache for outer captured declarative bindings.

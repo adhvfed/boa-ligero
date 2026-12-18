@@ -6382,7 +6382,8 @@ pub(super) fn estimate_shape_target(
                         *written_captured = WrittenProperties::All;
                     }
                 }
-                Step::StoreGlobal(_, _, None) => {
+                Step::StoreGlobal(_, _, None)
+                | Step::StoreCapturedGlobal(_, BindingRef::Declarative { .. }) => {
                     *written = WrittenGlobals::All;
                     *written_captured = WrittenProperties::All;
                 }
@@ -7894,7 +7895,8 @@ fn choose(
                     written_captured = WrittenProperties::All;
                 }
             }
-            Step::StoreGlobal(_, _, None) => {
+            Step::StoreGlobal(_, _, None)
+            | Step::StoreCapturedGlobal(_, BindingRef::Declarative { .. }) => {
                 written_globals = WrittenGlobals::All;
                 written_captured = WrittenProperties::All;
             }

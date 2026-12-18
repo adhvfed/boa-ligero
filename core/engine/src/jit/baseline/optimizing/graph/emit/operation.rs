@@ -904,21 +904,8 @@ impl Emitter<'_, '_> {
                     entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
                 });
             }
-            S::Global(dst, binding, cache) => {
-                let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                    || frame.transient_shared_loads.contains(&op.pc);
-                let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
-                let (value, const_obj) = self.load_global(
-                    frame.function,
-                    op.pc,
-                    frame.captured_callee,
-                    frame.poison_flag,
-                    binding,
-                    cache,
-                    transient,
-                    no_gc_object,
-                    miss,
-                );
+            S::Global(dst, binding, cache) | S::CaptureGlobalLocator(Some(dst), binding, cache) => {
+                let (value, const_obj) = self.load_global(frame, op.pc, binding, cache, miss);
                 reg(dst).set_pair(self.builder, value);
                 if let Some(obj) = const_obj {
                     let dst_class = frame.classes.result(op_index, 0);
@@ -971,30 +958,8 @@ impl Emitter<'_, '_> {
                     self.invalidate_slot_cache_all();
                 }
             }
-            S::CaptureGlobalLocator(dst, binding, cache) => {
-                if let Some(dst) = dst {
-                    let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                        || frame.transient_shared_loads.contains(&op.pc);
-                    let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
-                    let (value, const_obj) = self.load_global(
-                        frame.function,
-                        op.pc,
-                        frame.captured_callee,
-                        frame.poison_flag,
-                        binding,
-                        cache,
-                        transient,
-                        no_gc_object,
-                        miss,
-                    );
-                    reg(dst).set_pair(self.builder, value);
-                    if let Some(obj) = const_obj {
-                        let dst_class = frame.classes.result(op_index, 0);
-                        if dst_class != 0 {
-                            frame.const_objects.borrow_mut().insert(dst_class, obj);
-                        }
-                    }
-                } else if let Some(poison_flag) = frame.poison_flag {
+            S::CaptureGlobalLocator(None, _, _) => {
+                if let Some(poison_flag) = frame.poison_flag {
                     self.guard_binding_env(poison_flag, miss);
                 }
             }
