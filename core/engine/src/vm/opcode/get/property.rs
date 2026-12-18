@@ -140,6 +140,9 @@ fn get_by_name<const LENGTH: bool>(
     let object = source.base_class(context)?;
 
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    if !source.is_object() || !object.has_ordinary_internal_methods() {
+        ic.observe_non_ordinary();
+    }
 
     let key: PropertyKey = ic.name.clone().into();
     // A getter can change the layouts that the cache entry depends on.

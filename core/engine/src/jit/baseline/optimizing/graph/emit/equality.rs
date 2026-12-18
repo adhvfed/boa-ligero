@@ -3,7 +3,64 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn equality_typed(
+        &mut self,
+        left_slot: RegSlot,
+        left_ty: KnownType,
+        right_slot: RegSlot,
+        right_ty: KnownType,
+        mode: Equality,
+        invert: bool,
+        miss: Block,
+    ) -> Value {
+        let int_cc = if invert {
+            IntCC::NotEqual
+        } else {
+            IntCC::Equal
+        };
+        if left_ty.is_int32() && right_ty.is_int32() {
+            let left = self.read_i32(left_slot, left_ty, miss);
+            let right = self.read_i32(right_slot, right_ty, miss);
+            return self.builder.ins().icmp(int_cc, left, right);
+        }
+        if left_ty.is_bool() && right_ty.is_bool() {
+            let left = self.read_bool_truth(left_slot, left_ty);
+            let right = self.read_bool_truth(right_slot, right_ty);
+            return self.builder.ins().icmp(int_cc, left, right);
+        }
+        if left_ty == KnownType::TypeName && right_ty == KnownType::TypeName {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            return self.builder.ins().icmp(int_cc, left.bits, right.bits);
+        }
+        if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
+            let left = self.read_f64(left_slot, left_ty, miss);
+            let right = self.read_f64(right_slot, right_ty, miss);
+            let float_cc = if invert {
+                FloatCC::NotEqual
+            } else {
+                FloatCC::Equal
+            };
+            return self.builder.ins().fcmp(float_cc, left, right);
+        }
+        if matches!(mode, Equality::Strict | Equality::Value)
+            && (left_ty.is_word_eq() || right_ty.is_word_eq())
+        {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            return self.builder.ins().icmp(int_cc, left.bits, right.bits);
+        }
+        let result =
+            self.equality_typed_positive(left_slot, left_ty, right_slot, right_ty, mode, miss);
+        if invert {
+            self.builder.ins().bxor_imm(result, 1)
+        } else {
+            result
+        }
+    }
+
+    fn equality_typed_positive(
         &mut self,
         left_slot: RegSlot,
         left_ty: KnownType,
@@ -12,33 +69,6 @@ impl Emitter<'_, '_> {
         mode: Equality,
         miss: Block,
     ) -> Value {
-        if left_ty.is_int32() && right_ty.is_int32() {
-            let left = self.read_i32(left_slot, left_ty, miss);
-            let right = self.read_i32(right_slot, right_ty, miss);
-            return self.builder.ins().icmp(IntCC::Equal, left, right);
-        }
-        if left_ty.is_bool() && right_ty.is_bool() {
-            let left = self.read_bool_truth(left_slot, left_ty);
-            let right = self.read_bool_truth(right_slot, right_ty);
-            return self.builder.ins().icmp(IntCC::Equal, left, right);
-        }
-        if left_ty == KnownType::TypeName && right_ty == KnownType::TypeName {
-            let left = left_slot.get_pair(self.builder);
-            let right = right_slot.get_pair(self.builder);
-            return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-        }
-        if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
-            let left = self.read_f64(left_slot, left_ty, miss);
-            let right = self.read_f64(right_slot, right_ty, miss);
-            return self.builder.ins().fcmp(FloatCC::Equal, left, right);
-        }
-        if matches!(mode, Equality::Strict | Equality::Value)
-            && (left_ty.is_word_eq() || right_ty.is_word_eq())
-        {
-            let left = left_slot.get_pair(self.builder);
-            let right = right_slot.get_pair(self.builder);
-            return self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-        }
         if matches!(mode, Equality::Strict) && (left_ty.is_number() || right_ty.is_number()) {
             let (known_slot, known_ty, other_slot) = if left_ty.is_number() {
                 (left_slot, left_ty, right_slot)
@@ -618,6 +648,7 @@ impl Emitter<'_, '_> {
                         reg(rhs),
                         reg_ty(rhs),
                         Equality::Value,
+                        false,
                         miss,
                     );
                     return Some((equal, false));

@@ -758,10 +758,16 @@ impl Emitter<'_, '_> {
         let mask_var = self
             .inherited_valid_mask
             .expect("direct method dispatch requires inherited_valid_mask");
-        let ordinary_writes = direct.facts.is_some_and(|f| f.require_ordinary_writes);
+        let ordinary_writes = direct.facts.is_some_and(|f| f.require_ordinary_writes)
+            || (self.allow_speculate_ic
+                && !ic.observed_non_ordinary()
+                && !self
+                    .ic_fallback_sites
+                    .contains(&(frame.function.code().debug_id, direct.load_pc)));
         let needs_data = direct.facts.is_some()
-            && (ordinary_writes
-                || direct.facts.is_some_and(|f| f.write_shape.is_some())
+            && (direct
+                .facts
+                .is_some_and(|f| f.require_ordinary_writes || f.write_shape.is_some())
                 || method.targets.iter().any(|target| {
                     matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                 }));

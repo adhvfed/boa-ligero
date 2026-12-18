@@ -1214,6 +1214,51 @@ fn strict_integer_equality_handles_floats_and_non_numbers() {
 }
 
 #[test]
+fn ordinary_vtable_speculation_recovers_on_exotic_receivers_and_proxies() {
+    let stats = differential(
+        r#"
+        function Box(v) { this.v = v; }
+        Box.prototype.getV = function () { return this.v; };
+        function readProp(o) { return o.v; }
+        function callMethod(o) { return o.getV(); }
+        function maskCheck(s) {
+            let x = s | 0;
+            return ((x & 4) != 0 ? 1 : 0) + ((x & 2) !== 0 ? 2 : 0);
+        }
+        function drive(o, s) {
+            try { return readProp(o) + callMethod(o) + maskCheck(s); } finally {}
+        }
+        const b = new Box(10);
+        let warm = 0;
+        for (let i = 0; i < 80; ++i) warm = drive(b, i);
+        // Now pass an exotic Array, a Function, and a Proxy through the same sites.
+        const arr = [1, 2];
+        arr.v = 20;
+        arr.getV = function () { return this.v + this.length; };
+        const fn = function () {};
+        fn.v = 30;
+        fn.getV = function () { return this.v + 1; };
+        const proxy = new Proxy(b, {
+            get(target, prop, recv) {
+                if (prop === "v") return 40;
+                if (prop === "getV") return () => 41;
+                return Reflect.get(target, prop, recv);
+            }
+        });
+        let arrSum = 0, fnSum = 0, proxySum = 0;
+        for (let i = 0; i < 40; ++i) {
+            arrSum += drive(arr, 4);
+            fnSum += drive(fn, 2);
+            proxySum += drive(proxy, 6);
+        }
+        [warm, arrSum, fnSum, proxySum].join("|");
+        "#,
+        "23|1720|2520|3360",
+    );
+    assert!(stats.entries > 80, "{stats:?}");
+}
+
+#[test]
 fn loose_word_equality_leaves_coercions_to_the_interpreter() {
     let stats = differential(
         r#"

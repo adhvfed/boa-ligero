@@ -374,6 +374,11 @@ pub(crate) struct InlineCache {
     ))]
     #[unsafe_ignore_trace]
     pub(super) has_native_inherited: Cell<bool>,
+
+    /// Whether this site has ever observed a receiver whose internal methods
+    /// are not `&ORDINARY_INTERNAL_METHODS` (e.g. Array, Function, Proxy, primitive).
+    #[unsafe_ignore_trace]
+    observed_non_ordinary: Cell<bool>,
 }
 
 impl fmt::Display for InlineCache {
@@ -427,7 +432,28 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             has_native_inherited: Cell::new(false),
+            observed_non_ordinary: Cell::new(false),
         }
+    }
+
+    /// Record that this site observed a receiver without `&ORDINARY_INTERNAL_METHODS`.
+    #[inline]
+    pub(crate) fn observe_non_ordinary(&self) {
+        self.observed_non_ordinary.set(true);
+    }
+
+    /// Whether this site has observed any receiver without `&ORDINARY_INTERNAL_METHODS`.
+    #[inline]
+    #[cfg_attr(
+        not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )),
+        allow(dead_code, reason = "only the native JIT reads it")
+    )]
+    pub(crate) fn observed_non_ordinary(&self) -> bool {
+        self.observed_non_ordinary.get()
     }
 
     /// Cache a `(shape, slot)` pair for a data property. If the cache is full, the site becomes
@@ -1275,6 +1301,9 @@ impl InlineCache {
     )
 ))]
 pub(crate) fn read_data_through_chain(object: &JsObject, cache: &InlineCache) -> Option<JsValue> {
+    if !object.has_ordinary_internal_methods() {
+        cache.observe_non_ordinary();
+    }
     if !object.uses_ordinary_named_reads() {
         return None;
     }
@@ -1301,6 +1330,9 @@ pub(crate) fn read_cached_through_chain(
     object: &JsObject,
     cache: &InlineCache,
 ) -> Option<CachedRead> {
+    if !object.has_ordinary_internal_methods() {
+        cache.observe_non_ordinary();
+    }
     if !object.uses_ordinary_property_reads() {
         return None;
     }
@@ -1323,6 +1355,7 @@ pub(crate) fn read_cached_through_chain(
 /// its indices and for `length`, so those names are not read here. Any other name works as it
 /// does for an ordinary object.
 pub(crate) fn read_data_of_primitive(prototype: &JsObject, cache: &InlineCache) -> Option<JsValue> {
+    cache.observe_non_ordinary();
     let object = prototype.try_borrow().ok()?;
     if let Some(value) = cache.read_data(&object) {
         return Some(value);

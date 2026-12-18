@@ -1367,6 +1367,13 @@ impl JsObject {
         self.vtable().property_reads & READS_NAMED != 0
     }
 
+    /// Whether this object uses the exact [`ORDINARY_INTERNAL_METHODS`] vtable.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_ordinary_internal_methods(&self) -> bool {
+        std::ptr::eq(self.vtable(), &raw const ORDINARY_INTERNAL_METHODS)
+    }
+
     /// Like [`Self::uses_ordinary_named_reads`], and the answer cannot change later. A cache that
     /// looks at the object only when it fills must use this one.
     #[inline]

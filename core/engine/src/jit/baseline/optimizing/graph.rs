@@ -8103,6 +8103,9 @@ extern "C" fn read(
             return ptr::null();
         };
         if let Some(object) = value.as_object_borrowed() {
+            if !object.has_ordinary_internal_methods() {
+                (&*function).code().ic[index].observe_non_ordinary();
+            }
             if !object.uses_ordinary_named_reads() {
                 return ptr::null();
             }

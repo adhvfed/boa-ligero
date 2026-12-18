@@ -343,8 +343,10 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
-        let ordinary_writes =
-            facts.is_some_and(|f| f.require_ordinary_writes) && speculate_ic && !has_string_proto;
+        let ordinary_writes = speculate_ic
+            && !has_string_proto
+            && (facts.is_some_and(|f| f.require_ordinary_writes)
+                || (!ic.observed_non_ordinary() && (!own.is_empty() || !inherited.is_empty())));
         let use_inherited_cache = !speculate_ic
             && (!inherited.is_empty() || ic.has_observed_inherited() || method.is_some());
         let try_inherited_cache = use_inherited_cache.then(|| {
@@ -365,8 +367,7 @@ impl Emitter<'_, '_> {
         let receiver_miss = unique_cache.map_or(fallback, |(_, _, block)| block);
         let inherited_only = own.is_empty() && !inherited.is_empty();
         let needs_data = facts.is_some()
-            && (ordinary_writes
-                || facts.is_some_and(|f| f.write_shape.is_some())
+            && (facts.is_some_and(|f| f.require_ordinary_writes || f.write_shape.is_some())
                 || method.is_some_and(|m| {
                     m.targets.iter().any(|target| {
                         matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)

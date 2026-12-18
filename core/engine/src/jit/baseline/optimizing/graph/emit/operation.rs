@@ -1361,13 +1361,9 @@ impl Emitter<'_, '_> {
                     reg(right),
                     reg_ty(right),
                     mode,
+                    invert,
                     miss,
                 );
-                let result = if invert {
-                    self.builder.ins().bxor_imm(result, 1)
-                } else {
-                    result
-                };
                 reg(dst).set_bool(self.builder, result);
             }
             S::CaseBranch(value, condition) => {
@@ -1377,6 +1373,7 @@ impl Emitter<'_, '_> {
                     reg(condition),
                     reg_ty(condition),
                     Equality::Strict,
+                    false,
                     miss,
                 );
                 self.emit_branch_with_edges(

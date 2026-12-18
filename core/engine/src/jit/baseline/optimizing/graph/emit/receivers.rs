@@ -102,8 +102,19 @@ impl Emitter<'_, '_> {
         }
         let known = self.builder.use_var(facts.shape);
         let ready = self.reuse_storage(known, facts.data, bits);
-        let fresh = ReadReceiver::emit_checked(self.builder, miss, bits, known_object, check_tag);
-        self.define_read_facts(facts, fresh);
+        let fresh = if ordinary_writes {
+            ReadReceiver::emit_ordinary_writes(self.builder, miss, bits, known_object, check_tag)
+        } else {
+            ReadReceiver::emit_checked(self.builder, miss, bits, known_object, check_tag)
+        };
+        if ordinary_writes {
+            self.nonzero.push(fresh.shape);
+            self.nonzero.push(fresh.data);
+            self.builder.def_var(facts.shape, fresh.shape);
+            self.builder.def_var(facts.data, fresh.data);
+        } else {
+            self.define_read_facts(facts, fresh);
+        }
         self.builder
             .ins()
             .jump(ready, &[fresh.shape.into(), fresh.data.into()]);
@@ -176,14 +187,26 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(known, ready, &[known.into()], verify, &[]);
         self.builder.switch_to_block(verify);
-        let (shape, vtable) =
-            ReadReceiver::emit_shape_only(self.builder, miss, bits, known_object, check_tag);
-        if let Some(variable) = facts.write_shape {
-            let ordinary = ReadReceiver::known(shape, shape, vtable).ordinary_writes(self.builder);
-            let zero = self.word(0);
-            let write_shape = self.builder.ins().select(ordinary, shape, zero);
-            self.builder.def_var(variable, write_shape);
-        }
+        let shape = if ordinary_writes {
+            ReadReceiver::emit_shape_only_ordinary_writes(
+                self.builder,
+                miss,
+                bits,
+                known_object,
+                check_tag,
+            )
+        } else {
+            let (shape, vtable) =
+                ReadReceiver::emit_shape_only(self.builder, miss, bits, known_object, check_tag);
+            if let Some(variable) = facts.write_shape {
+                let ordinary =
+                    ReadReceiver::known(shape, shape, vtable).ordinary_writes(self.builder);
+                let zero = self.word(0);
+                let write_shape = self.builder.ins().select(ordinary, shape, zero);
+                self.builder.def_var(variable, write_shape);
+            }
+            shape
+        };
         self.nonzero.push(shape);
         self.builder.def_var(facts.shape, shape);
         self.builder.ins().jump(ready, &[shape.into()]);
