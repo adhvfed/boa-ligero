@@ -113,6 +113,7 @@ impl<T: NativeObject + ?Sized> Drop for VTableObject<T> {
         unsafe fn drop_normal<T: NativeObject + ?Sized>(
             object: &mut ManuallyDrop<GcRefCell<Object<T>>>,
         ) {
+            object.get_mut().drop_private_elements_if_any();
             // SAFETY: `VTableObject::drop` runs once and `object` is not used afterwards.
             unsafe { ManuallyDrop::drop(object) };
         }
@@ -988,7 +989,6 @@ impl JsObject {
             Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
-                private_elements: None,
             },
             internal_methods,
         );
@@ -2163,7 +2163,6 @@ impl<T: NativeObject> JsObject<T> {
                     root_shape.shape_for_vtable(internal_methods),
                     prototype.into(),
                 ),
-                private_elements: None,
             },
             internal_methods,
         );
@@ -2194,7 +2193,6 @@ impl<T: NativeObject> JsObject<T> {
             Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
-                private_elements: None,
             },
             internal_methods,
         );

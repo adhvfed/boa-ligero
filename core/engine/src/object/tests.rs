@@ -538,7 +538,7 @@ fn compact_object_layout_and_non_extensible_transitions() {
         assert_eq!(size_of::<Shape>(), 8);
         assert_eq!(size_of::<IndexedProperties>(), 8);
         assert_eq!(size_of::<PropertyMap>(), 32);
-        assert_eq!(size_of::<Object<OrdinaryObject>>(), 40);
+        assert_eq!(size_of::<Object<OrdinaryObject>>(), 32);
     }
 
     // Verify `extensible` bit packed in `ObjectStorage::capacity` survives empty drop,
@@ -587,4 +587,83 @@ fn compact_object_layout_and_non_extensible_transitions() {
         ))
         .expect("eval succeeded");
     assert_eq!(res, JsValue::new(true));
+}
+
+#[test]
+fn side_table_private_elements_survive_storage_growth_and_gc() {
+    use crate::{
+        Context, JsValue,
+        object::{ObjectStorage, WeakJsObject},
+    };
+
+    let mut storage = ObjectStorage::default();
+    assert!(!storage.has_private_elements());
+    storage.set_has_private_elements(true);
+    for i in 0..20 {
+        storage.push(JsValue::new(i));
+        assert!(storage.has_private_elements());
+        assert!(storage.extensible());
+    }
+    storage.set_extensible(false);
+    assert!(storage.has_private_elements());
+    assert!(!storage.extensible());
+    drop(storage);
+
+    let mut context = Context::default();
+    let weak_live: WeakJsObject;
+    let weak_dead: WeakJsObject;
+    {
+        let res = context
+            .eval(crate::Source::from_bytes(
+                r"
+                (() => {
+                    class Secret {
+                        #val;
+                        #method() { return this.#val.tag; }
+                        constructor(tag) {
+                            this.#val = { tag };
+                            for (let i = 0; i < 16; ++i) this['p' + i] = i;
+                        }
+                        read() { return this.#method() + ':' + this.p15; }
+                        inner() { return this.#val; }
+                    }
+                    const live = new Secret('ok');
+                    const dead = new Secret('gone');
+                    globalThis.__live = live;
+                    return [live.inner(), dead.inner(), live.read()];
+                })()
+                ",
+            ))
+            .expect("eval succeeded");
+        let arr = res.as_object().expect("array");
+        let live_inner = arr
+            .get(0, &mut context)
+            .expect("0")
+            .as_object()
+            .expect("live inner");
+        let dead_inner = arr
+            .get(1, &mut context)
+            .expect("1")
+            .as_object()
+            .expect("dead inner");
+        let read = arr.get(2, &mut context).expect("2");
+        assert_eq!(read, JsValue::from(crate::js_string!("ok:15")));
+        weak_live = WeakJsObject::new(&live_inner);
+        weak_dead = WeakJsObject::new(&dead_inner);
+    }
+
+    boa_gc::force_collect();
+    assert!(
+        weak_live.upgrade().is_some(),
+        "private field object on live owner must stay alive"
+    );
+    assert!(
+        weak_dead.upgrade().is_none(),
+        "private field object on swept owner must be collected"
+    );
+
+    let check = context
+        .eval(crate::Source::from_bytes("globalThis.__live.read()"))
+        .expect("read after gc");
+    assert_eq!(check, JsValue::from(crate::js_string!("ok:15")));
 }

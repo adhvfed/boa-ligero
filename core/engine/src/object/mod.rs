@@ -20,10 +20,22 @@ use crate::{
 };
 
 use boa_gc::{Finalize, Trace};
+use rustc_hash::FxHashMap;
 use std::{
     any::{Any, TypeId},
+    cell::RefCell,
     fmt::Debug,
 };
+
+thread_local! {
+    /// Side table for `[[PrivateElements]]` (ES2022 private fields and class brands),
+    /// keyed by the pinned address of the owning `Object<T>` inside its GC box.
+    ///
+    /// Keeping this out of `Object<T>` shrinks every `JsObject` by 8 bytes so the entire
+    /// `GcBox<VTableObject<OrdinaryObject>>` header fits in a single 64-byte cache line.
+    static PRIVATE_ELEMENTS: RefCell<FxHashMap<usize, Vec<PrivateSlot>>> =
+        RefCell::new(FxHashMap::default());
+}
 
 #[cfg(test)]
 mod tests;
@@ -176,21 +188,15 @@ impl dyn NativeObject {
 //         as it is used for casting between types.
 #[repr(C)]
 pub struct Object<T: ?Sized> {
-    /// The collection of properties contained in the object (also packs the `[[Extensible]]` bit
-    /// inside `properties.storage`).
+    /// The collection of properties contained in the object (also packs the `[[Extensible]]`
+    /// and `[[PrivateElements]]` presence bits inside `properties.storage`).
     pub(crate) properties: PropertyMap,
-    /// The `[[PrivateElements]]` internal slot: the object's private fields, and the brands of
-    /// the classes whose private methods and accessors it has.
-    ///
-    /// Stored as an optional boxed `Vec` so the common empty case is a single null word (`None`)
-    /// with zero memory dereferences on trace and sweep hot paths.
-    private_elements: PrivateElements,
     /// The inner object data
     data: ObjectData<T>,
 }
 
 // SAFETY: `Object<T>` traces `properties.shape`, `properties.storage`, `properties.indexed_properties`,
-// `private_elements`, and `data`. `extensible` is a primitive `bool`. `Object` does not implement `Drop`.
+// any side-table `private_elements`, and `data`. `Object` does not implement `Drop`.
 unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
     #[inline]
     unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
@@ -206,10 +212,12 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
                 if this.properties.indexed_properties.needs_trace() {
                     Trace::trace(&this.properties.indexed_properties, tracer);
                 }
-                if let Some(private_elements) = this.private_elements.as_deref() {
-                    for slot in private_elements {
-                        Trace::trace(slot, tracer);
-                    }
+                if this.properties.storage.has_private_elements() {
+                    this.with_private_elements(|slots| {
+                        for slot in slots {
+                            Trace::trace(slot, tracer);
+                        }
+                    });
                 }
             }
         }
@@ -218,18 +226,22 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
         #[inline(never)]
         unsafe fn trace_rare(
             indexed: &IndexedProperties,
-            private_elements: Option<&Vec<PrivateSlot>>,
+            private_key: Option<usize>,
             tracer: &mut boa_gc::Tracer,
         ) {
             if indexed.needs_trace() {
                 // SAFETY: Forwarding trace to indexed properties.
                 unsafe { Trace::trace(indexed, tracer) };
             }
-            if let Some(private_elements) = private_elements {
-                for slot in private_elements {
-                    // SAFETY: Forwarding trace to private slot.
-                    unsafe { Trace::trace(slot, tracer) };
-                }
+            if let Some(key) = private_key {
+                let _ = PRIVATE_ELEMENTS.try_with(|table| {
+                    if let Some(slots) = table.borrow().get(&key) {
+                        for slot in slots {
+                            // SAFETY: Forwarding trace to private slot.
+                            unsafe { Trace::trace(slot, tracer) };
+                        }
+                    }
+                });
             }
         }
 
@@ -248,12 +260,15 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             self.properties.storage.trace_unchecked(&mut cursor);
             cursor.finish();
             Trace::trace(&self.data, tracer);
-            if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
-                trace_rare(
-                    &self.properties.indexed_properties,
-                    self.private_elements.as_deref(),
-                    tracer,
-                );
+            if self.properties.indexed_properties.needs_trace()
+                || self.properties.storage.has_private_elements()
+            {
+                let private_key = self
+                    .properties
+                    .storage
+                    .has_private_elements()
+                    .then(|| self.private_elements_key());
+                trace_rare(&self.properties.indexed_properties, private_key, tracer);
             }
         }
     }
@@ -262,19 +277,20 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
     unsafe fn trace_non_roots(&self) {
         #[cold]
         #[inline(never)]
-        unsafe fn trace_non_roots_rare(
-            indexed: &IndexedProperties,
-            private_elements: Option<&Vec<PrivateSlot>>,
-        ) {
+        unsafe fn trace_non_roots_rare(indexed: &IndexedProperties, private_key: Option<usize>) {
             if indexed.needs_trace() {
                 // SAFETY: Forwarding trace_non_roots to indexed properties.
                 unsafe { Trace::trace_non_roots(indexed) };
             }
-            if let Some(private_elements) = private_elements {
-                for slot in private_elements {
-                    // SAFETY: Forwarding trace_non_roots to private slot.
-                    unsafe { Trace::trace_non_roots(slot) };
-                }
+            if let Some(key) = private_key {
+                let _ = PRIVATE_ELEMENTS.try_with(|table| {
+                    if let Some(slots) = table.borrow().get(&key) {
+                        for slot in slots {
+                            // SAFETY: Forwarding trace_non_roots to private slot.
+                            unsafe { Trace::trace_non_roots(slot) };
+                        }
+                    }
+                });
             }
         }
 
@@ -283,11 +299,15 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             Trace::trace_non_roots(&self.properties.shape);
             Trace::trace_non_roots(&self.properties.storage);
             Trace::trace_non_roots(&self.data);
-            if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
-                trace_non_roots_rare(
-                    &self.properties.indexed_properties,
-                    self.private_elements.as_deref(),
-                );
+            if self.properties.indexed_properties.needs_trace()
+                || self.properties.storage.has_private_elements()
+            {
+                let private_key = self
+                    .properties
+                    .storage
+                    .has_private_elements()
+                    .then(|| self.private_elements_key());
+                trace_non_roots_rare(&self.properties.indexed_properties, private_key);
             }
         }
     }
@@ -296,17 +316,18 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
     fn run_finalizer(&self) {
         #[cold]
         #[inline(never)]
-        fn run_finalizer_rare(
-            indexed: &IndexedProperties,
-            private_elements: Option<&Vec<PrivateSlot>>,
-        ) {
+        fn run_finalizer_rare(indexed: &IndexedProperties, private_key: Option<usize>) {
             if indexed.needs_trace() {
                 Trace::run_finalizer(indexed);
             }
-            if let Some(private_elements) = private_elements {
-                for slot in private_elements {
-                    Trace::run_finalizer(slot);
-                }
+            if let Some(key) = private_key {
+                let _ = PRIVATE_ELEMENTS.try_with(|table| {
+                    if let Some(slots) = table.borrow().get(&key) {
+                        for slot in slots {
+                            Trace::run_finalizer(slot);
+                        }
+                    }
+                });
             }
         }
 
@@ -314,11 +335,15 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
         Trace::run_finalizer(&self.properties.shape);
         Trace::run_finalizer(&self.properties.storage);
         Trace::run_finalizer(&self.data);
-        if self.properties.indexed_properties.needs_trace() || self.private_elements.is_some() {
-            run_finalizer_rare(
-                &self.properties.indexed_properties,
-                self.private_elements.as_deref(),
-            );
+        if self.properties.indexed_properties.needs_trace()
+            || self.properties.storage.has_private_elements()
+        {
+            let private_key = self
+                .properties
+                .storage
+                .has_private_elements()
+                .then(|| self.private_elements_key());
+            run_finalizer_rare(&self.properties.indexed_properties, private_key);
         }
     }
 }
@@ -336,7 +361,6 @@ impl<T: Default> Default for Object<T> {
     fn default() -> Self {
         Self {
             properties: PropertyMap::default(),
-            private_elements: None,
             data: ObjectData::default(),
         }
     }
@@ -359,12 +383,12 @@ pub(crate) struct PrivateSlot {
     pub(crate) value: JsValue,
 }
 
-/// The private slots of an object, or `None` for an object without any.
-#[allow(
-    clippy::box_collection,
-    reason = "the box keeps the value one word wide"
-)]
-type PrivateElements = Option<Box<Vec<PrivateSlot>>>;
+fn take_private_elements(key: usize) -> Option<Vec<PrivateSlot>> {
+    PRIVATE_ELEMENTS
+        .try_with(|table| table.borrow_mut().remove(&key))
+        .ok()
+        .flatten()
+}
 
 impl<T> Object<T> {
     /// Writes all fields of `Object<T>` directly into uninitialized memory at `dst` without
@@ -389,13 +413,73 @@ impl<T> Object<T> {
             (&raw mut (*props).indexed_properties).write(indexed_properties);
             (&raw mut (*props).shape).write(shape);
             (&raw mut (*props).storage).write(storage);
-            (&raw mut (*dst).private_elements).write(None);
             (&raw mut (*dst).data).write(ObjectData::new(data));
         }
     }
 }
 
 impl<T: ?Sized> Object<T> {
+    #[inline]
+    pub(super) fn private_elements_key(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
+
+    #[inline]
+    pub(super) fn with_private_elements<R>(
+        &self,
+        f: impl FnOnce(&[PrivateSlot]) -> R,
+    ) -> Option<R> {
+        if !self.properties.storage.has_private_elements() {
+            return None;
+        }
+        let key = self.private_elements_key();
+        PRIVATE_ELEMENTS
+            .try_with(|table| table.borrow().get(&key).map(|slots| f(slots)))
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
+    pub(super) fn with_private_elements_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut Vec<PrivateSlot>) -> R,
+    ) -> Option<R> {
+        if !self.properties.storage.has_private_elements() {
+            return None;
+        }
+        let key = self.private_elements_key();
+        PRIVATE_ELEMENTS.with(|table| table.borrow_mut().get_mut(&key).map(f))
+    }
+
+    #[inline]
+    pub(super) fn with_private_elements_or_insert<R>(
+        &mut self,
+        f: impl FnOnce(&mut Vec<PrivateSlot>) -> R,
+    ) -> R {
+        let key = self.private_elements_key();
+        self.properties.storage.set_has_private_elements(true);
+        PRIVATE_ELEMENTS.with(|table| {
+            let mut map = table.borrow_mut();
+            let slots = map.entry(key).or_default();
+            f(slots)
+        })
+    }
+
+    /// Removes and drops any side-table private elements attached to this object.
+    #[inline]
+    pub(super) fn drop_private_elements_if_any(&mut self) {
+        #[cold]
+        #[inline(never)]
+        fn drop_slow(key: usize) {
+            drop(take_private_elements(key));
+        }
+
+        if self.properties.storage.has_private_elements() {
+            self.properties.storage.set_has_private_elements(false);
+            drop_slow(self.private_elements_key());
+        }
+    }
+
     /// Drops all non-GC-object resources owned by this object during GC sweep
     /// (`!boa_gc::finalizer_safe()`).
     ///
@@ -408,20 +492,23 @@ impl<T: ?Sized> Object<T> {
     pub(super) unsafe fn drop_in_sweep(&mut self) {
         #[cold]
         #[inline(never)]
-        unsafe fn drop_private_elements(elements: &mut PrivateElements) {
-            // SAFETY: Caller guarantees `elements` will not be dropped again.
-            unsafe { std::ptr::drop_in_place(elements) };
+        fn drop_private_elements(key: usize) {
+            drop(take_private_elements(key));
         }
 
+        let private_key = self
+            .properties
+            .storage
+            .has_private_elements()
+            .then(|| self.private_elements_key());
         // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
         // SAFETY: Forwarded to caller's contract.
         unsafe {
             std::ptr::drop_in_place(&raw mut self.properties.indexed_properties);
             self.properties.storage.drop_in_sweep();
         }
-        if self.private_elements.is_some() {
-            // SAFETY: Forwarded to caller's contract.
-            unsafe { drop_private_elements(&mut self.private_elements) };
+        if let Some(key) = private_key {
+            drop_private_elements(key);
         }
         // SAFETY: `self.data` is dropped once; for ZSTs such as `OrdinaryObject` and `Array`,
         // this compiles away completely.
@@ -453,18 +540,22 @@ impl<T: ?Sized> Object<T> {
             // `data`, and handle `indexed`/`private_elements`.
             unsafe {
                 ObjectStorage::finalize_and_drop_values_range(slot, end, cascade);
+                let private_key = this
+                    .properties
+                    .storage
+                    .has_private_elements()
+                    .then(|| this.private_elements_key());
                 if let Err(deferred_state) = this.properties.storage.try_deallocate_fast() {
                     this.properties
                         .storage
                         .finish_deallocate_slow(deferred_state);
                 }
                 this.data.finalize_and_drop_in_sweep_in_place(cascade);
-                if !this.properties.indexed_properties.is_empty_dense_i32()
-                    || this.private_elements.is_some()
+                if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
                 {
                     finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
-                        &mut this.private_elements,
+                        private_key,
                         cascade,
                     );
                 }
@@ -481,16 +572,20 @@ impl<T: ?Sized> Object<T> {
             // SAFETY: All storage slots are already finalized/dropped; finish releasing the
             // storage block, `data`, `indexed`, and `private_elements`.
             unsafe {
+                let private_key = this
+                    .properties
+                    .storage
+                    .has_private_elements()
+                    .then(|| this.private_elements_key());
                 this.properties
                     .storage
                     .finish_deallocate_slow(deferred_inline_state);
                 this.data.finalize_and_drop_in_sweep_in_place(cascade);
-                if !this.properties.indexed_properties.is_empty_dense_i32()
-                    || this.private_elements.is_some()
+                if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
                 {
                     finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
-                        &mut this.private_elements,
+                        private_key,
                         cascade,
                     );
                 }
@@ -501,22 +596,24 @@ impl<T: ?Sized> Object<T> {
         #[inline(never)]
         unsafe fn finalize_and_drop_rare(
             indexed: &mut IndexedProperties,
-            elements: &mut PrivateElements,
+            private_key: Option<usize>,
             cascade: &boa_gc::CascadeSink,
         ) {
-            // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
+            // SAFETY: Caller guarantees `indexed` will not be dropped again.
             unsafe {
                 if let Some(vec) = indexed.as_dense_i32_mut() {
                     std::ptr::drop_in_place(vec);
                 } else {
                     indexed.finalize_and_drop_in_sweep_non_empty(cascade);
                 }
-                if let Some(slots) = elements.as_deref() {
-                    for slot in slots {
-                        Trace::run_finalizer(slot);
-                    }
-                    std::ptr::drop_in_place(elements);
+            }
+            if let Some(key) = private_key
+                && let Some(slots) = take_private_elements(key)
+            {
+                for slot in &slots {
+                    Trace::run_finalizer(slot);
                 }
+                drop(slots);
             }
         }
 
@@ -545,6 +642,11 @@ impl<T: ?Sized> Object<T> {
             }
         }
         cursor.finish();
+        let private_key = self
+            .properties
+            .storage
+            .has_private_elements()
+            .then(|| self.private_elements_key());
         // SAFETY: All storage slots are finalized; try leaf-releasing empty or non-deferred inline storage.
         if let Err(deferred_state) = unsafe { self.properties.storage.try_deallocate_fast() } {
             // SAFETY: Tail-call continuation finishes releasing storage + rest of object.
@@ -556,14 +658,12 @@ impl<T: ?Sized> Object<T> {
         unsafe {
             self.data.finalize_and_drop_in_sweep_in_place(cascade);
         }
-        if !self.properties.indexed_properties.is_empty_dense_i32()
-            || self.private_elements.is_some()
-        {
+        if !self.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some() {
             // SAFETY: Forwarded to caller's contract.
             unsafe {
                 finalize_and_drop_rare(
                     &mut self.properties.indexed_properties,
-                    &mut self.private_elements,
+                    private_key,
                     cascade,
                 );
             }
@@ -592,25 +692,26 @@ impl<T: ?Sized> Object<T> {
         T: Trace,
     {
         #[inline(never)]
-        #[allow(clippy::box_collection)]
         unsafe fn finalize_and_drop_rare(
             indexed: &mut IndexedProperties,
-            elements: &mut PrivateElements,
+            private_key: Option<usize>,
             cascade: &boa_gc::CascadeSink,
         ) -> boa_gc::DropStorage {
-            // SAFETY: Caller guarantees `indexed` and `elements` will not be dropped again.
+            // SAFETY: Caller guarantees `indexed` will not be dropped again.
             unsafe {
                 if let Some(vec) = indexed.as_dense_i32_mut() {
                     std::ptr::drop_in_place(vec);
                 } else {
                     indexed.finalize_and_drop_in_sweep_non_empty(cascade);
                 }
-                if let Some(slots) = elements.as_deref() {
-                    for slot in slots {
-                        Trace::run_finalizer(slot);
-                    }
-                    std::ptr::drop_in_place(elements);
+            }
+            if let Some(key) = private_key
+                && let Some(slots) = take_private_elements(key)
+            {
+                for slot in &slots {
+                    Trace::run_finalizer(slot);
                 }
+                drop(slots);
             }
             boa_gc::DropStorage::Release
         }
@@ -628,6 +729,11 @@ impl<T: ?Sized> Object<T> {
             // finalize/drop `data`, and handle `indexed`/`private_elements`.
             unsafe {
                 ObjectStorage::finalize_and_drop_values_range(slot, end, cascade);
+                let private_key = this
+                    .properties
+                    .storage
+                    .has_private_elements()
+                    .then(|| this.private_elements_key());
                 let own_inline = this.properties.storage.is_own_inline(own_payload);
                 if !own_inline
                     && let Err(deferred_state) = this.properties.storage.try_deallocate_fast()
@@ -637,12 +743,11 @@ impl<T: ?Sized> Object<T> {
                         .finish_deallocate_slow(deferred_state);
                 }
                 this.data.finalize_and_drop_in_sweep_in_place(cascade);
-                if !this.properties.indexed_properties.is_empty_dense_i32()
-                    || this.private_elements.is_some()
+                if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
                 {
                     let _ = finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
-                        &mut this.private_elements,
+                        private_key,
                         cascade,
                     );
                 }
@@ -665,18 +770,22 @@ impl<T: ?Sized> Object<T> {
             // storage, finalize/drop `data`, handle `indexed`/`private_elements`, and release
             // the enclosing box head.
             unsafe {
+                let private_key = this
+                    .properties
+                    .storage
+                    .has_private_elements()
+                    .then(|| this.private_elements_key());
                 if let Err(deferred_state) = this.properties.storage.try_deallocate_fast() {
                     this.properties
                         .storage
                         .finish_deallocate_slow(deferred_state);
                 }
                 this.data.finalize_and_drop_in_sweep_in_place(cascade);
-                if !this.properties.indexed_properties.is_empty_dense_i32()
-                    || this.private_elements.is_some()
+                if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
                 {
                     let _ = finalize_and_drop_rare(
                         &mut this.properties.indexed_properties,
-                        &mut this.private_elements,
+                        private_key,
                         cascade,
                     );
                 }
@@ -717,15 +826,18 @@ impl<T: ?Sized> Object<T> {
             return unsafe { finalize_and_drop_non_own(self, own_payload, cascade) };
         }
         debug_assert!(self.properties.storage.is_own_inline(own_payload));
+        let private_key = self
+            .properties
+            .storage
+            .has_private_elements()
+            .then(|| self.private_elements_key());
         // SAFETY: `self.data` is finalized and dropped once; for ZSTs such as `OrdinaryObject`
         // and `Array`, both compile away completely.
         unsafe {
             self.data.finalize_and_drop_in_sweep_in_place(cascade);
         }
-        if !self.properties.indexed_properties.is_empty_dense_i32()
-            || self.private_elements.is_some()
-        {
-            if self.private_elements.is_none()
+        if !self.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some() {
+            if private_key.is_none()
                 && let Some(vec) = self.properties.indexed_properties.as_dense_i32_mut()
             {
                 // SAFETY: `DenseI32` holds no GC references and will not be dropped again.
@@ -736,7 +848,7 @@ impl<T: ?Sized> Object<T> {
             return unsafe {
                 finalize_and_drop_rare(
                     &mut self.properties.indexed_properties,
-                    &mut self.private_elements,
+                    private_key,
                     cascade,
                 )
             };
@@ -1136,12 +1248,10 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             constructor_object: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
-                private_elements: None,
             },
             prototype: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
-                private_elements: None,
             },
             length: 0,
             name: js_string!(),
@@ -1406,7 +1516,6 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             let internal_methods = data.internal_methods();
             let mut constructor = Object {
                 properties: self.constructor_object.properties,
-                private_elements: self.constructor_object.private_elements,
                 data: ObjectData::new(data),
             };
 

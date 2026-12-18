@@ -12,13 +12,14 @@ use crate::JsValue;
 /// Storage for named property values. Generated code can address slots using
 /// the data pointer and length without depending on Rust's `Vec` layout.
 ///
-/// The values live in one block, and `capacity` holds both the storage kind/capacity and the
-/// object's `[[Extensible]]` bit:
+/// The values live in one block, and `capacity` holds the storage kind/capacity, the
+/// object's `[[Extensible]]` bit, and whether the object has side-table `[[PrivateElements]]`:
 ///
 /// - Bit 31 (`INLINE_TAG`): trailing slots of the object's own GC allocation, leased through
 ///   [`RawTrailingStorage`].
 /// - Bit 30 (`NON_EXTENSIBLE_TAG`): set when the owning object is non-extensible.
-/// - Bits 0..30 (`CAPACITY_MASK`):
+/// - Bit 29 (`HAS_PRIVATE_ELEMENTS_TAG`): set when the owning object has private fields/brands.
+/// - Bits 0..29 (`CAPACITY_MASK`):
 ///   - 0: no block.
 ///   - With `INLINE_TAG` (`1..=MAX_INLINE_VALUES`): inline trailing slots.
 ///   - Without `INLINE_TAG` (`1..=ARENA_VALUES`): a raw slot of the collector's arena (`boa_gc::raw`).
@@ -93,7 +94,9 @@ impl ObjectStorage {
 
     const INLINE_TAG: u32 = 1 << 31;
     const NON_EXTENSIBLE_TAG: u32 = 1 << 30;
-    const CAPACITY_MASK: u32 = !(Self::INLINE_TAG | Self::NON_EXTENSIBLE_TAG);
+    const HAS_PRIVATE_ELEMENTS_TAG: u32 = 1 << 29;
+    const OBJECT_FLAGS_MASK: u32 = Self::NON_EXTENSIBLE_TAG | Self::HAS_PRIVATE_ELEMENTS_TAG;
+    const CAPACITY_MASK: u32 = !(Self::INLINE_TAG | Self::OBJECT_FLAGS_MASK);
 
     #[inline]
     const fn inline_capacity(cap: usize) -> u32 {
@@ -117,6 +120,20 @@ impl ObjectStorage {
             self.capacity &= !Self::NON_EXTENSIBLE_TAG;
         } else {
             self.capacity |= Self::NON_EXTENSIBLE_TAG;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn has_private_elements(&self) -> bool {
+        (self.capacity & Self::HAS_PRIVATE_ELEMENTS_TAG) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn set_has_private_elements(&mut self, has_private: bool) {
+        if has_private {
+            self.capacity |= Self::HAS_PRIVATE_ELEMENTS_TAG;
+        } else {
+            self.capacity &= !Self::HAS_PRIVATE_ELEMENTS_TAG;
         }
     }
 
@@ -248,7 +265,7 @@ impl ObjectStorage {
         #[inline(never)]
         fn realloc_empty(storage: &mut ObjectStorage, len: usize) {
             let (data, capacity) = ObjectStorage::allocate(len);
-            let flags = storage.capacity & ObjectStorage::NON_EXTENSIBLE_TAG;
+            let flags = storage.capacity & ObjectStorage::OBJECT_FLAGS_MASK;
             // SAFETY: `storage.length == 0`, so no values need dropping before replacing the block.
             unsafe { ObjectStorage::deallocate(storage.data, storage.capacity) };
             storage.data = data;
@@ -480,7 +497,7 @@ impl ObjectStorage {
     fn grow(&mut self, capacity: usize) {
         debug_assert!(capacity > self.capacity());
         let (data, capacity) = Self::allocate(capacity);
-        let flags = self.capacity & Self::NON_EXTENSIBLE_TAG;
+        let flags = self.capacity & Self::OBJECT_FLAGS_MASK;
         // SAFETY: Both blocks hold at least `length` values and do not overlap. The values move,
         // so the old block is freed without dropping them.
         unsafe {

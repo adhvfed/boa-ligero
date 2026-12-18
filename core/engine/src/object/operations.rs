@@ -1155,9 +1155,8 @@ impl JsObject {
     /// [spec]: https://tc39.es/ecma262/#sec-privateelementfind
     pub(crate) fn has_private_key(&self, key: usize) -> bool {
         self.borrow()
-            .private_elements
-            .as_deref()
-            .is_some_and(|elements| elements.iter().any(|slot| slot.key == key))
+            .with_private_elements(|elements| elements.iter().any(|slot| slot.key == key))
+            .unwrap_or(false)
     }
 
     /// `PrivateElementFind ( O, P )` for a private name.
@@ -1218,18 +1217,15 @@ impl JsObject {
         // 3. Let entry be PrivateElementFind(O, P).
         // 4. If entry is not empty, throw a TypeError exception.
         let mut object = self.borrow_mut();
-        let elements = object
-            .private_elements
-            .get_or_insert_with(|| Box::new(Vec::new()));
-        if elements.iter().any(|slot| slot.key == key) {
-            return Err(js_error!(TypeError: "private field already exists on prototype"));
-        }
+        object.with_private_elements_or_insert(|elements| {
+            if elements.iter().any(|slot| slot.key == key) {
+                return Err(js_error!(TypeError: "private field already exists on prototype"));
+            }
 
-        // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
-        elements.push(PrivateSlot { key, value });
-
-        // 6. Return unused.
-        Ok(())
+            // 5. Append PrivateElement { [[Key]]: P, [[Kind]]: field, [[Value]]: value } to O.[[PrivateElements]].
+            elements.push(PrivateSlot { key, value });
+            Ok(())
+        })
     }
 
     /// `PrivateMethodOrAccessorAdd ( O, method )` for every element of a class's
@@ -1263,20 +1259,20 @@ impl JsObject {
                 // 4. Let entry be PrivateElementFind(O, method.[[Key]]).
                 // 5. If entry is not empty, throw a TypeError exception.
                 let mut object = self.borrow_mut();
-                let elements = object
-                    .private_elements
-                    .get_or_insert_with(|| Box::new(Vec::new()));
-                if elements.iter().any(|slot| slot.key == brand) {
-                    return Err(
-                        js_error!(TypeError: "private method already exists on class instance"),
-                    );
-                }
+                object.with_private_elements_or_insert(|elements| {
+                    if elements.iter().any(|slot| slot.key == brand) {
+                        return Err(
+                            js_error!(TypeError: "private method already exists on class instance"),
+                        );
+                    }
 
-                // 6. Append method to O.[[PrivateElements]].
-                elements.push(PrivateSlot {
-                    key: brand,
-                    value: JsValue::undefined(),
-                });
+                    // 6. Append method to O.[[PrivateElements]].
+                    elements.push(PrivateSlot {
+                        key: brand,
+                        value: JsValue::undefined(),
+                    });
+                    Ok(())
+                })?;
             }
         }
 
@@ -1288,15 +1284,14 @@ impl JsObject {
     /// class, which the class gets while it is being defined.
     pub(crate) fn add_private_brand_once(&self, brand: usize) {
         let mut object = self.borrow_mut();
-        let elements = object
-            .private_elements
-            .get_or_insert_with(|| Box::new(Vec::new()));
-        if !elements.iter().any(|slot| slot.key == brand) {
-            elements.push(PrivateSlot {
-                key: brand,
-                value: JsValue::undefined(),
-            });
-        }
+        object.with_private_elements_or_insert(|elements| {
+            if !elements.iter().any(|slot| slot.key == brand) {
+                elements.push(PrivateSlot {
+                    key: brand,
+                    value: JsValue::undefined(),
+                });
+            }
+        });
     }
 
     /// Abstract operation `PrivateGet ( O, P )`
@@ -1320,10 +1315,13 @@ impl JsObject {
             PrivateNameKind::Field => {
                 let object = self.borrow();
                 return object
-                    .private_elements
-                    .as_deref()
-                    .and_then(|elements| elements.iter().find(|slot| slot.key == name.key))
-                    .map(|slot| slot.value.clone())
+                    .with_private_elements(|elements| {
+                        elements
+                            .iter()
+                            .find(|slot| slot.key == name.key)
+                            .map(|slot| slot.value.clone())
+                    })
+                    .flatten()
                     .ok_or_else(Self::missing_private_element);
             }
             _ if !self.has_private_key(name.brand) => {
@@ -1370,12 +1368,19 @@ impl JsObject {
             //    a. Set entry.[[Value]] to value.
             PrivateNameKind::Field => {
                 let mut object = self.borrow_mut();
-                let slot = object
-                    .private_elements
-                    .as_deref_mut()
-                    .and_then(|elements| elements.iter_mut().find(|slot| slot.key == name.key))
-                    .ok_or_else(Self::missing_private_element)?;
-                slot.value = value;
+                let updated = object
+                    .with_private_elements_mut(|elements| {
+                        if let Some(slot) = elements.iter_mut().find(|slot| slot.key == name.key) {
+                            slot.value = value;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !updated {
+                    return Err(Self::missing_private_element());
+                }
                 return Ok(());
             }
             _ if !self.has_private_key(name.brand) => {
