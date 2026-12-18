@@ -54,7 +54,7 @@ const MAX_VERSIONS: u8 = 2;
 const MAX_FEEDBACK_REFRESHES: u8 = 6;
 /// Project this much IR work per completed entry when considering a retry.
 const RETRY_IR_PER_COMPLETED_ENTRY: u64 = 16;
-const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS + 1);
 

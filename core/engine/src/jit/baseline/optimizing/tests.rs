@@ -1259,6 +1259,41 @@ fn ordinary_vtable_speculation_recovers_on_exotic_receivers_and_proxies() {
 }
 
 #[test]
+fn loop_preguards_hoist_untouched_globals_and_methods_when_another_global_is_written() {
+    let stats = differential(
+        r#"
+        var counter = 0;
+        var SCALE = 3;
+        function Item(v) { this.v = v; }
+        Item.prototype.step = function (k) { return this.v * SCALE + k; };
+        function runLoop(item, n) {
+            let sum = 0;
+            for (let i = 0; i < n; ++i) {
+                counter = counter + 1;
+                sum += item.step(counter);
+            }
+            return sum;
+        }
+        const item = new Item(5);
+        let warm = 0;
+        for (let i = 0; i < 60; ++i) {
+            counter = 0;
+            warm = runLoop(item, 10);
+        }
+        SCALE = 4;
+        counter = 0;
+        const afterGlobal = runLoop(item, 10);
+        Item.prototype.step = function (k) { return this.v + k; };
+        counter = 0;
+        const afterMethod = runLoop(item, 10);
+        [warm, afterGlobal, afterMethod, counter].join("|");
+        "#,
+        "205|255|105|10",
+    );
+    assert!(stats.entries > 50, "{stats:?}");
+}
+
+#[test]
 fn loose_word_equality_leaves_coercions_to_the_interpreter() {
     let stats = differential(
         r#"

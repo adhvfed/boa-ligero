@@ -1179,13 +1179,13 @@ impl Emitter<'_, '_> {
             && opaque.is_empty()
             && !selected.recursive
             && selected.preserves_shapes
-            && selected.written_globals.is_empty()
+            && !matches!(selected.written_globals, WrittenGlobals::All)
             && !has_vclosure_tail
             && construct_miss.is_none();
-        if frame_loop_stable && self.no_gc {
+        if frame_loop_stable && selected.written_globals.is_empty() && self.no_gc {
             self.predeclare_loop_callees(&mut frame);
         }
-        if frame_loop_stable && frame.poison_flag.is_none() {
+        if frame_loop_stable && selected.written_globals.is_empty() && frame.poison_flag.is_none() {
             self.predeclare_global_lexical_slots(&mut frame);
         }
         let frame_clobbered = if frame_loop_stable {
