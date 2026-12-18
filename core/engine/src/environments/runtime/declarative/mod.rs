@@ -51,6 +51,29 @@ unsafe impl Trace for BindingValues {
     });
 }
 
+/// Address an initialized value without deriving the pointer from a shared
+/// reference to the value. JIT kernels also write numeric slots, and must
+/// discard addresses before the vector can grow or JS can run again.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[allow(
+    clippy::ptr_arg,
+    reason = "Vec::as_ptr preserves the allocation's provenance for JIT writes"
+)]
+#[inline]
+fn jit_vector_slot(values: &Vec<Option<JsValue>>, index: usize) -> Option<*const JsValue> {
+    let value = values.get(index)?.as_ref()?;
+    Some(
+        values
+            .as_ptr()
+            .cast::<JsValue>()
+            .with_addr(ptr::from_ref(value).addr()),
+    )
+}
+
 /// Compact interior-mutable binding storage for [`FunctionEnvironment`] and [`LexicalEnvironment`].
 ///
 /// Layout (24 bytes, no `GcRefCell` borrow flag):
@@ -162,15 +185,7 @@ impl CompactBindingsInner {
         }
         // SAFETY: `self.len_and_tag != 0` and not inline.
         let values = unsafe { self.heap_ref() };
-        let value = values.get(idx)?.as_ref()?;
-        // The JIT also writes initialized captured slots. Keep the allocation's
-        // provenance instead of deriving the pointer from a shared reference.
-        Some(
-            values
-                .as_ptr()
-                .cast::<JsValue>()
-                .with_addr(ptr::from_ref(value).addr()),
-        )
+        jit_vector_slot(values, idx)
     }
 
     #[cfg(all(
@@ -1268,6 +1283,23 @@ impl DeclarativeEnvironment {
     #[inline]
     pub(crate) fn jit_slot(&self, index: u32) -> Option<*const JsValue> {
         self.kind.jit_slot(index)
+    }
+
+    /// Get the current address for a numeric kernel that may write back
+    /// before returning to the VM. Compact bindings use interior mutability
+    /// directly. Global vectors must additionally pass the borrow check.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn jit_mutable_slot(&self, index: u32) -> Option<*const JsValue> {
+        if let Some(global) = self.kind.as_global() {
+            global.jit_mutable_slot(index)
+        } else {
+            self.jit_slot(index)
+        }
     }
 
     #[cfg(all(

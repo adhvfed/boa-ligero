@@ -31,6 +31,19 @@ impl GlobalEnvironment {
             .map(std::ptr::from_ref)
     }
 
+    /// Resolve an initialized slot for this kernel entry. Require exclusive
+    /// access since a numeric kernel can write the slot on exit.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(super) fn jit_mutable_slot(&self, index: u32) -> Option<*const JsValue> {
+        let bindings = self.bindings.try_borrow_mut().ok()?;
+        super::jit_vector_slot(&bindings, index as usize)
+    }
+
     #[cfg(all(
         feature = "jit",
         target_pointer_width = "64",
@@ -75,4 +88,27 @@ impl GlobalEnvironment {
     pub(crate) const fn bindings(&self) -> &GcRefCell<BindingValues> {
         &self.bindings
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn numeric_kernel_requires_an_initialized_exclusive_global_slot() {
+    let env = GlobalEnvironment::new();
+    env.bindings.borrow_mut().extend([None, Some(42.into())]);
+    assert!(env.jit_mutable_slot(0).is_none());
+    assert!(env.jit_mutable_slot(2).is_none());
+    let reader = env.bindings.borrow();
+    assert!(env.jit_slot(1).is_some());
+    assert!(env.jit_mutable_slot(1).is_none());
+    drop(reader);
+    let slot = env.jit_mutable_slot(1).expect("initialized binding");
+    // SAFETY: No borrow, resize, or JS reentry intervenes, and the old
+    // and new values are non-owning integers, just as in a loop kernel.
+    unsafe { slot.cast_mut().write(43.into()) };
+    assert_eq!(env.get(1).and_then(|v| v.as_i32()), Some(43));
 }

@@ -181,7 +181,8 @@ impl Loops {
         let mut sites: Vec<_> = ranges
             .into_iter()
             .filter_map(|(header, last)| {
-                if let Some(site) = Site::new(operations, &live, header, last, fast_threshold, true)
+                if let Some(site) =
+                    Site::new(code, operations, &live, header, last, fast_threshold, true)
                 {
                     // A call kernel can load global lexical slots via its fast
                     // prologue. Keep stack bindings on the boxed frame path.
@@ -196,7 +197,7 @@ impl Loops {
                         return Some(site);
                     }
                 }
-                Site::new(operations, &live, header, last, self.threshold, false)
+                Site::new(code, operations, &live, header, last, self.threshold, false)
             })
             .collect();
         sites.sort_unstable_by_key(|site| site.header);
@@ -223,7 +224,7 @@ impl Loops {
         let mut sites: Vec<_> = ranges
             .into_iter()
             .filter_map(|(header, last)| {
-                let site = Site::new(operations, &live, header, last, 1, true)?;
+                let site = Site::new(code, operations, &live, header, last, 1, true)?;
                 if !site.validate_plan_site(code, operations) {
                     return None;
                 }
@@ -402,13 +403,29 @@ fn effects(instruction: &Instruction) -> (u64, u64) {
     }
 }
 
+/// Normal control flow only. Throws leave the kernel, even if the
+/// compiler emitted a jump after the throw to close a conditional.
 fn successors(op: &Operation) -> impl Iterator<Item = u32> + '_ {
     let next = (!matches!(
         op.instruction,
-        Instruction::Jump { .. } | Instruction::Return
+        Instruction::Jump { .. }
+            | Instruction::Return
+            | Instruction::Throw { .. }
+            | Instruction::ReThrow
+            | Instruction::ThrowNewTypeError { .. }
+            | Instruction::ThrowNewReferenceError { .. }
+            | Instruction::ThrowMutateImmutable { .. }
+            | Instruction::DeleteSuperThrow
     ))
     .then_some(op.next);
     next.into_iter().chain(op.targets.iter().copied())
+}
+
+/// The VM can fold a global call loop into a single range update. Preserve
+/// that path once observed. Otherwise optimize its ordinary bytecode body.
+pub(super) fn is_unobserved_global_affine(code: &CodeBlock, instruction: &Instruction) -> bool {
+    matches!(instruction, Instruction::PureGlobalAffineLoopIteration)
+        && !code.pure_range_loop_observed()
 }
 
 /// A bytecode that a kernel can run. Register operands are below 64.
@@ -628,7 +645,7 @@ impl CalleeStep {
             I::SetName { src, binding_index }
                 if matches!(
                     code.bindings[usize::from(binding_index)].scope(),
-                    BindingLocatorScope::Stack(_)
+                    BindingLocatorScope::Stack(_) | BindingLocatorScope::GlobalDeclarative
                 ) =>
             {
                 Some(Self::Loop(Step::StoreBinding(
@@ -2009,6 +2026,7 @@ pub(in crate::jit::baseline) struct Site {
 
 impl Site {
     fn new(
+        code: &CodeBlock,
         operations: &[Operation],
         live: &Liveness,
         mut header: u32,
@@ -2098,6 +2116,11 @@ impl Site {
         for (op, _) in range.iter().zip(&member).filter(|(_, member)| **member) {
             let step = match Step::decode(&op.instruction, allow_calls) {
                 Some(step) => step,
+                // A failed VM summary leaves the original call and update
+                // in place. Only the call-aware kernel can run that body.
+                None if allow_calls && is_unobserved_global_affine(code, &op.instruction) => {
+                    Step::Iteration
+                }
                 None if allow_calls && op.targets.len() <= 1 => {
                     has_cold_deopt = true;
                     Step::ColdDeopt
@@ -2696,7 +2719,10 @@ impl Site {
                         .iter()
                         .any(|op| matches!(op.step, Step::Update(_, _, 1)));
                     let is_backwards_store_only = !has_load && has_store && has_dec && !has_inc;
-                    let reject_unseeded = is_void
+                    // A global function can update a numeric binding even
+                    // when its result is discarded. The prologue guards its
+                    // identity and layout checks all effects before entry.
+                    let reject_unseeded = (is_void && callee != Producer::Global)
                         || (recv == Producer::Global && !has_store)
                         || is_backwards_store_only;
                     let ic_has_inlinable_inherited = |candidate: &crate::vm::InlineCache| {
@@ -4132,12 +4158,8 @@ extern "C" fn read_fast_binding(
             let value = env.get(index)?;
             // Numeric inputs need no GC root. Keep the address in the second
             // word for writeback and alias checks against other captures.
-            let slot = if value.is_number()
-                && matches!(
-                    code.bindings[binding as usize].scope(),
-                    BindingLocatorScope::Stack(_)
-                ) {
-                env.jit_slot(index).unwrap_or(ptr::null())
+            let slot = if value.is_number() {
+                env.jit_mutable_slot(index).unwrap_or(ptr::null())
             } else {
                 ptr::null()
             };

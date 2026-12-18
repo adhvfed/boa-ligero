@@ -2668,3 +2668,132 @@ fn integer_sum_helpers_agree_on_unaligned_vector_tails() {
         }
     }
 }
+
+#[test]
+fn inlined_global_lexical_writes_follow_environment_growth_and_type_changes() {
+    let mut script = String::new();
+    for i in 0..512 {
+        script.push_str(&format!("let padding{i};"));
+    }
+    script.push_str(
+        r#"
+        let result = [counter, advance(128), counter];
+        counter = 0.5;
+        result.push(advance(128), counter);
+        counter = "a";
+        advance(3);
+        result.push(counter);
+        result.join()
+    "#,
+    );
+    let warm = |context: &mut Context| {
+        context
+            .eval(Source::from_bytes(
+                r#"
+                let counter = 0;
+                function bump() {
+                    counter = counter + 1;
+                    return counter;
+                }
+                function advance(n) {
+                    let last;
+                    for (let i = 0; i < n; ++i) last = bump();
+                    return last;
+                }
+                for (let r = 0; r < 16; ++r) advance(128);
+            "#,
+            ))
+            .expect("warm global binding");
+    };
+    let expected = "2048,2176,2176,128.5,128.5,a111";
+    for stats in [
+        differential_with(&script, expected, warm),
+        differential_opt_with(&script, expected, warm),
+    ] {
+        assert!(stats.loop_iterations >= 1024, "{stats:?}");
+    }
+}
+
+#[test]
+fn inlined_global_lexical_writes_recheck_aliases_and_commit_before_deopt() {
+    let source = r#"
+        let count = 0;
+        function add(x) {
+            count = count + 1;
+            return (x + 2147483600) - 2147483600;
+        }
+        function sum() {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += add(i);
+            return total;
+        }
+        function increment() { count = count + 1; return count; }
+        function read() { return count; }
+        function aliased() {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) {
+                total += increment() - read();
+                total += count;
+            }
+            return total;
+        }
+        [sum(), count, aliased(), count].join()
+    "#;
+    let stats = differential(source, "8128,128,24640,256");
+    assert!(
+        stats.loop_iterations > 0 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+    differential_opt(source, "8128,128,24640,256");
+}
+
+#[test]
+fn discarded_global_calls_guard_target_and_binding_writes() {
+    let source = r#"
+        let a = 0, b = 0;
+        function bump() { a++; b = b + a; }
+        function run(n) {
+            for (let i = 0; i < n; ++i) bump();
+        }
+        run(128);
+        const out = [a, b];
+        bump = function() { a = a - 1; };
+        run(128);
+        out.push(a, b);
+        let effects = 0;
+        Object.defineProperty(globalThis, "hook", {get() { effects++; return 3; }});
+        bump = function() { a = a + hook; };
+        run(128);
+        out.push(a, b, effects);
+        out.join()
+    "#;
+    for run in [differential, differential_opt] {
+        let stats = run(source, "128,8256,0,8256,384,8256,128");
+        assert!(stats.loop_iterations >= 120, "{stats:?}");
+    }
+}
+
+#[test]
+fn global_lexical_writes_survive_a_throw_after_tier_up() {
+    let stats = differential_opt(
+        r#"
+        let count = 0;
+        function bump() { count++; return count; }
+        function run(stop) {
+            count = 0;
+            for (let i = 0; i < 128; ++i) {
+                if (bump() === stop) throw Error(i + ":" + count);
+            }
+            return count;
+        }
+        for (let r = 0; r < 16; ++r) {
+            if (run(-1) !== 128) throw Error("lost update");
+        }
+        let caught;
+        try { run(64); } catch (e) { caught = e.message; }
+        [caught, count, run(-1)].join()
+        "#,
+        "63:64,64,128",
+    );
+    assert!(stats.loop_iterations >= 12 * 128, "{stats:?}");
+}
