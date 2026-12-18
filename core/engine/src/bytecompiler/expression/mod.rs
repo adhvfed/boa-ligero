@@ -34,6 +34,7 @@ use boa_ast::{
         operator::Conditional,
     },
 };
+use boa_interner::Sym;
 use thin_vec::ThinVec;
 
 impl ByteCompiler<'_> {
@@ -60,29 +61,73 @@ impl ByteCompiler<'_> {
         );
     }
 
-    fn compile_template_literal(&mut self, template_literal: &TemplateLiteral, dst: &Register) {
-        let mut registers = Vec::with_capacity(template_literal.elements().len());
-        for element in template_literal.elements() {
-            let value = self.register_allocator.alloc();
-            match element {
-                TemplateElement::String(s) => {
-                    self.emit_store_interned_string(*s, &value);
-                }
-                TemplateElement::Expr(expr) => {
-                    self.compile_expr(expr, &value);
+    pub(super) fn compile_template_literal(
+        &mut self,
+        template_literal: &TemplateLiteral,
+        dst: Option<&Register>,
+    ) {
+        let Some(dst) = dst else {
+            // Discard the text, but preserve each substitution's conversion and exceptions.
+            for element in template_literal.elements() {
+                if let TemplateElement::Expr(expr) = element {
+                    let value = self.register_allocator.alloc();
+                    self.compile_template_substitution(expr, &value, &value);
+                    self.register_allocator.dealloc(value);
                 }
             }
-            registers.push(value);
+            return;
+        };
+        let mut parts = template_literal
+            .elements()
+            .iter()
+            .filter(|part| !matches!(part, TemplateElement::String(Sym::EMPTY_STRING)));
+        let count = parts.clone().count();
+        if count == 0 {
+            self.emit_store_interned_string(Sym::EMPTY_STRING, dst);
+            return;
+        }
+        if count == 1 {
+            match parts.next().expect("one template part") {
+                TemplateElement::String(s) => self.emit_store_interned_string(*s, dst),
+                TemplateElement::Expr(expr) => {
+                    let value = self.register_allocator.alloc();
+                    self.compile_template_substitution(expr, &value, dst);
+                    self.register_allocator.dealloc(value);
+                }
+            }
+            return;
         }
 
-        let mut values = ThinVec::with_capacity(registers.len());
-        for reg in &registers {
-            values.push(reg.variable());
+        let registers = self.register_allocator.alloc_contiguous(count);
+        for (element, value) in parts.zip(&registers) {
+            match element {
+                TemplateElement::String(s) => self.emit_store_interned_string(*s, value),
+                TemplateElement::Expr(expr) => {
+                    self.compile_template_substitution(expr, value, value);
+                }
+            }
         }
-        self.bytecode.emit_concat_to_string(dst.variable(), values);
+        self.bytecode.emit_concat_strings(
+            dst.variable(),
+            registers[0].variable(),
+            registers[count - 1].variable(),
+        );
         for reg in registers {
             self.register_allocator.dealloc(reg);
         }
+    }
+
+    fn compile_template_substitution(
+        &mut self,
+        expr: &Expression,
+        value: &Register,
+        dst: &Register,
+    ) {
+        // ToString can call user code or throw. Finish it before evaluating
+        // the next substitution, even when the intervening text is empty.
+        self.compile_expr(expr, value);
+        self.bytecode
+            .emit_coerce_to_string(value.variable(), dst.variable());
     }
 
     pub(crate) fn compile_expr_impl(&mut self, expr: &Expression, dst: &Register) {
@@ -157,7 +202,7 @@ impl ByteCompiler<'_> {
                 self.call(Callable::New(new), CallResultDest::Register(dst));
             }
             Expression::TemplateLiteral(template_literal) => {
-                self.compile_template_literal(template_literal, dst);
+                self.compile_template_literal(template_literal, Some(dst));
             }
             Expression::Await(expr) => {
                 self.compile_expr(expr.target(), dst);

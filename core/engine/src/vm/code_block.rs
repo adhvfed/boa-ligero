@@ -1334,6 +1334,7 @@ impl CodeBlock {
             Instruction::Inc { src, dst }
             | Instruction::Dec { src, dst }
             | Instruction::Move { src, dst }
+            | Instruction::CoerceToString { src, dst }
             | Instruction::ToPropertyKey { src, dst } => {
                 format!("src:{src}, dst:{dst}")
             }
@@ -1815,8 +1816,8 @@ impl CodeBlock {
                     addresses.iter().format(", ")
                 )
             }
-            Instruction::ConcatToString { dst, values } => {
-                format!("dst:{dst}, values:{values:?}")
+            Instruction::ConcatStrings { dst, first, last } => {
+                format!("dst:{dst}, first:{first}, last:{last}")
             }
             Instruction::CopyDataProperties {
                 object,
@@ -1891,7 +1892,6 @@ impl CodeBlock {
             | Instruction::Reserved43
             | Instruction::Reserved44
             | Instruction::Reserved45
-            | Instruction::Reserved52
             | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
         }
     }

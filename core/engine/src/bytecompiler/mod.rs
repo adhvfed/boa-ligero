@@ -2251,6 +2251,9 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// when it's not needed (e.g., expression statements, for-loop updates).
     pub(crate) fn compile_expr_for_side_effects(&mut self, expr: &Expression) {
         match expr {
+            Expression::TemplateLiteral(template) => {
+                self.compile_template_literal(template, None);
+            }
             Expression::Call(call) => {
                 self.call(Callable::Call(call), CallResultDest::Discard);
             }

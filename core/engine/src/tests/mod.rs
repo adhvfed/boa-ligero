@@ -699,6 +699,59 @@ fn template_literal() {
 }
 
 #[test]
+fn template_literal_converts_before_the_next_substitution() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            let log = "";
+            const part = {
+                [Symbol.toPrimitive](hint) {
+                    log += hint;
+                    return log.length;
+                }
+            };
+        "#}),
+        TestAction::assert_eq("`${part}${(log += '!', part)}`", js_str!("613")),
+        TestAction::assert_eq("log", js_str!("string!string")),
+        TestAction::assert_native_error(
+            "`start ${Symbol()} end ${log = 'ran'}`",
+            JsNativeErrorKind::Type,
+            "can't convert symbol to string",
+        ),
+        TestAction::assert_eq("log", js_str!("string!string")),
+        TestAction::run("function discard() { `a${part}b${Symbol()}c${log = 'ran'}`; }"),
+        TestAction::assert_native_error(
+            "discard()",
+            JsNativeErrorKind::Type,
+            "can't convert symbol to string",
+        ),
+        TestAction::assert_eq("log", js_str!("string!stringstring")),
+        TestAction::assert_native_error(
+            "`${Symbol()}`",
+            JsNativeErrorKind::Type,
+            "can't convert symbol to string",
+        ),
+    ]);
+}
+
+#[test]
+fn template_literal_preserves_parts_across_nested_calls_and_yield() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function* build(x) {
+                return `a${x}b${`[${x}]`}c${yield `pause ${x}`}d${x}e`;
+            }
+            const strings = build("β");
+        "#}),
+        TestAction::assert_eq("strings.next().value", js_str!("pause β")),
+        TestAction::assert_eq("strings.next(42).value", js_str!("aβb[β]c42dβe")),
+        TestAction::assert_eq("`${1}${2}${3}${4}${5}${6}${7}${8}`", js_str!("12345678")),
+        TestAction::assert_eq("`${1}${2}`", js_str!("12")),
+        TestAction::assert_eq("`${-0}`", js_str!("0")),
+        TestAction::assert_eq("``", js_str!("")),
+    ]);
+}
+
+#[test]
 fn null_bool_in_object_pattern() {
     run_test_actions([
         TestAction::run(indoc! {r#"

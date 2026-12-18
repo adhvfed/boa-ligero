@@ -158,7 +158,7 @@ impl CodeBlock {
                 | Instruction::Call { .. }
                 | Instruction::New { .. }
                 | Instruction::SuperCall { .. }
-                | Instruction::ConcatToString { .. }
+                | Instruction::ConcatStrings { .. }
                 | Instruction::GetArgument { .. } => {
                     graph.add_node(previous_pc, NodeShape::None, label.into(), Color::None);
                     graph.add_edge(previous_pc, pc, None, Color::None, EdgeStyle::Line);
@@ -325,6 +325,7 @@ impl CodeBlock {
                 | Instruction::DeletePropertyByValue { .. }
                 | Instruction::DeleteSuperThrow
                 | Instruction::GetMethod { .. }
+                | Instruction::CoerceToString { .. }
                 | Instruction::ToPropertyKey { .. }
                 | Instruction::This { .. }
                 | Instruction::ThisForObjectEnvironmentName { .. }
@@ -432,7 +433,6 @@ impl CodeBlock {
                 | Instruction::Reserved43
                 | Instruction::Reserved44
                 | Instruction::Reserved45
-                | Instruction::Reserved52
                 | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
             }
         }

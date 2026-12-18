@@ -106,6 +106,36 @@ impl RegisterAllocator {
         Register { index, flags }
     }
 
+    /// Reserve consecutive temporaries for an instruction that addresses a register range.
+    /// Reuse a free run, extending a free suffix if no complete run is available.
+    pub(crate) fn alloc_contiguous(&mut self, count: usize) -> Vec<Register> {
+        assert!(count > 0);
+        let mut first = 0;
+        for (i, register) in self.registers.iter().enumerate() {
+            if register.flags.is_used() {
+                first = i + 1;
+            } else if i + 1 - first == count {
+                break;
+            }
+        }
+        let end = first.checked_add(count).expect("register count overflow");
+        assert!(u32::try_from(end).is_ok(), "too many registers");
+        if end > self.registers.len() {
+            self.registers.resize_with(end, RegisterEntry::default);
+        }
+        (first..end)
+            .map(|index| {
+                let register = &mut self.registers[index];
+                debug_assert!(register.flags.is_empty());
+                register.flags = RegisterFlags::USED;
+                Register {
+                    index: index as u32,
+                    flags: register.flags,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn alloc_persistent(&mut self) -> Register {
         let mut reg = self.alloc();
 
@@ -152,4 +182,31 @@ impl RegisterAllocator {
 
         self.registers.len() as u32
     }
+}
+
+#[test]
+fn contiguous_temporaries_reuse_gaps_without_overwriting_live_registers() {
+    let mut allocator = RegisterAllocator::default();
+    let gap = allocator.alloc_contiguous(3);
+    let live = allocator.alloc();
+    let suffix = allocator.alloc();
+    for register in gap {
+        allocator.dealloc(register);
+    }
+    allocator.dealloc(suffix);
+    let reused = allocator.alloc_contiguous(3);
+    let extended = allocator.alloc_contiguous(2);
+    assert_eq!(
+        reused.iter().map(Register::index).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(live.index(), 3);
+    assert_eq!(
+        extended.iter().map(Register::index).collect::<Vec<_>>(),
+        [4, 5]
+    );
+    for register in reused.into_iter().chain(extended).chain([live]) {
+        allocator.dealloc(register);
+    }
+    assert_eq!(allocator.finish(), 6);
 }

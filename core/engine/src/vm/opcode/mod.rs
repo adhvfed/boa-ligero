@@ -2760,12 +2760,12 @@ generate_opcodes! {
     /// - Iterator Stack: `iterator` **=>**
     IteratorReturn { value: RegisterOperand, called: RegisterOperand },
 
-    /// Concat multiple stack objects into a string.
+    /// Concatenate the strings in the inclusive register range `first..=last`.
     ///
     /// - Registers:
-    ///   - Input: values
+    ///   - Input: first through last
     ///   - Output: dst
-    ConcatToString { dst: RegisterOperand, values: ThinVec<RegisterOperand> },
+    ConcatStrings { dst: RegisterOperand, first: RegisterOperand, last: RegisterOperand },
 
     /// Require the stack value to be neither null nor undefined.
     ///
@@ -3033,8 +3033,8 @@ generate_opcodes! {
         name: RegisterOperand,
         flags: IndexOperand,
     },
-    /// Reserved [`Opcode`].
-    Reserved52 => Reserved,
+    /// Apply ToString to src and write the result to dst.
+    CoerceToString { src: RegisterOperand, dst: RegisterOperand },
     /// Reserved [`Opcode`].
     Reserved53 => Reserved,
     /// Drop the binding reference on top of the `bindings_stack` without assigning it.
