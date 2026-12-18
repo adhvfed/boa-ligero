@@ -10392,7 +10392,7 @@ extern "C" fn read_indexed(
     out: *mut Value,
 ) -> u8 {
     // SAFETY: live receiver bits remain valid for the activation.
-    let Some(array) =
+    let Some(object) =
         (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         return 0;
@@ -10400,9 +10400,9 @@ extern "C" fn read_indexed(
     if index < 0 {
         return 0;
     }
-    if !array.is_array() {
+    if !object.uses_ordinary_property_reads() {
         // Only values that need no root for the activation.
-        let Some(value) = typed_array_get_index(&array, index as u32)
+        let Some(value) = typed_array_get_index(&object, index as u32)
             .filter(|value| value.is_number() || value.is_undefined())
         else {
             return 0;
@@ -10416,11 +10416,11 @@ extern "C" fn read_indexed(
         }
         return 1;
     }
-    let Ok(array) = array.try_borrow() else {
+    let Ok(object) = object.try_borrow() else {
         return 0;
     };
     let idx = index as usize;
-    match array.properties().indexed_properties.as_ref() {
+    match object.properties().indexed_properties.as_ref() {
         crate::object::IndexedPropertiesRef::DenseI32(values) => {
             let Some(&value) = values.get(idx) else {
                 return 0;
@@ -10449,7 +10449,7 @@ extern "C" fn read_indexed(
         }
         _ => {}
     }
-    let Some(value) = array.properties().get_indexed_data_property(index as u32) else {
+    let Some(value) = object.properties().get_indexed_data_property(index as u32) else {
         return 0;
     };
     let bits = value.jit_bits();

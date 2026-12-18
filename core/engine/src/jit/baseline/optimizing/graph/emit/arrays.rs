@@ -3,7 +3,9 @@
 use super::*;
 
 impl Emitter<'_, '_> {
-    pub(super) fn guard_array_object(
+    /// Only an indexed data read may accept an ordinary non-array.
+    /// Length, mutation, and array intrinsics require an actual array.
+    fn guard_array_access<const INDEXED_READ: bool>(
         &mut self,
         bits: Value,
         known_object: bool,
@@ -23,34 +25,67 @@ impl Emitter<'_, '_> {
                 .band_imm(bits, JsValue::JIT_POINTER_MASK as i64),
             Some(KnownArray::Guarded(var)) => {
                 let ok = self.builder.use_var(var);
-                let not_ok = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
-                self.check(not_ok, fail);
+                if INDEXED_READ {
+                    // A previous array check may have failed on an array-like
+                    // object. Recheck its current indexed read semantics.
+                    let ordinary = self.create_block();
+                    let ready = self.create_block();
+                    self.builder.ins().brif(ok, ready, &[], ordinary, &[]);
+                    self.builder.switch_to_block(ordinary);
+                    self.check_indexed_receiver::<true>(bits, known_object, None, fail);
+                    self.builder.ins().jump(ready, &[]);
+                    self.builder.switch_to_block(ready);
+                } else {
+                    self.require_nonzero(ok, fail);
+                }
                 self.builder
                     .ins()
                     .band_imm(bits, JsValue::JIT_POINTER_MASK as i64)
             }
             None => {
-                let object =
-                    guard_unborrowed_object(self.builder, fail, bits, known_object, self.cold);
-                let vtable = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    object,
-                    JsObject::JIT_VTABLE_OFFSET as i32,
-                );
-                let not_array = self.builder.ins().icmp_imm(
-                    IntCC::NotEqual,
-                    vtable,
-                    JsObject::jit_array_vtable() as usize as i64,
-                );
-                self.check(not_array, fail);
-                if let Some(var) = record_var {
-                    let one = self.builder.ins().iconst(types::I8, 1);
-                    self.builder.def_var(var, one);
-                }
-                object
+                self.check_indexed_receiver::<INDEXED_READ>(bits, known_object, record_var, fail)
             }
         }
+    }
+
+    fn check_indexed_receiver<const INDEXED_READ: bool>(
+        &mut self,
+        bits: Value,
+        known_object: bool,
+        record_var: Option<Variable>,
+        fail: Block,
+    ) -> Value {
+        let object = guard_unborrowed_object(self.builder, fail, bits, known_object, self.cold);
+        let vtable = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_VTABLE_OFFSET as i32,
+        );
+        let is_array = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            vtable,
+            JsObject::jit_array_vtable() as usize as i64,
+        );
+        if INDEXED_READ {
+            let reads = self.builder.ins().load(
+                types::I8,
+                MemFlags::trusted(),
+                vtable,
+                offset_of!(InternalObjectMethods, property_reads) as i32,
+            );
+            let exotic = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, reads, i64::from(READS_ALL));
+            self.check(exotic, fail);
+        } else {
+            self.require_nonzero(is_array, fail);
+        }
+        if let Some(var) = record_var {
+            self.builder.def_var(var, is_array);
+        }
+        object
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -75,8 +110,13 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
 
-        let object =
-            self.guard_array_object(receiver.bits, known_object, known_array, record_var, slow);
+        let object = self.guard_array_access::<false>(
+            receiver.bits,
+            known_object,
+            known_array,
+            record_var,
+            slow,
+        );
         // Load both storage fields from the same unboxed address. Only
         // dereference the data pointer after checking the slot exists.
         let len = self.builder.ins().load(
@@ -185,7 +225,7 @@ impl Emitter<'_, '_> {
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
 
-        let obj_ptr = self.guard_array_object(
+        let obj_ptr = self.guard_array_access::<false>(
             receiver.bits,
             receiver_ty == KnownType::Object,
             None,
@@ -510,7 +550,7 @@ impl Emitter<'_, '_> {
         self.builder.append_block_param(done, WORD);
         self.builder.append_block_param(done, WORD);
 
-        let obj_ptr = self.guard_array_object(
+        let obj_ptr = self.guard_array_access::<false>(
             receiver.bits,
             receiver_ty == KnownType::Object,
             None,
@@ -740,8 +780,13 @@ impl Emitter<'_, '_> {
         const INDEXED_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
 
-        let obj_ptr =
-            self.guard_array_object(object, known_object, known_array, record_var, fallback);
+        let obj_ptr = self.guard_array_access::<READ>(
+            object,
+            known_object,
+            known_array,
+            record_var,
+            fallback,
+        );
         let raw = self
             .builder
             .ins()
@@ -750,7 +795,7 @@ impl Emitter<'_, '_> {
             readable_dense_storage(
                 self.builder,
                 raw,
-                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                IndexedProperties::JIT_DENSE_READONLY_ELEMENT_TAG,
                 fallback,
             )
         } else {
@@ -840,8 +885,9 @@ impl Emitter<'_, '_> {
             .jump(joined, &[boxed.bits.into(), boxed.owner.into()]);
 
         self.builder.switch_to_block(not_i32);
+        // Writable and read-only elements have identical boxed storage.
         let is_el = self.builder.ins().icmp_imm(
-            IntCC::Equal,
+            IntCC::UnsignedGreaterThanOrEqual,
             tag,
             IndexedProperties::JIT_DENSE_ELEMENT_TAG,
         );

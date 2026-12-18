@@ -786,7 +786,7 @@ pub(super) fn may_contain_pointer(builder: &mut FunctionBuilder<'_>, bits: Value
     )
 }
 
-/// Resolve the header of a readable dense array. Shared integer arrays
+/// Resolve the header of readable dense indexed storage. Shared integer arrays
 /// have one extra indirection. Never use this result for stores, including
 /// a loop view that an inlined callee or an alias can write through.
 pub(super) fn readable_dense_storage(
@@ -796,7 +796,7 @@ pub(super) fn readable_dense_storage(
     miss: Block,
 ) -> (Value, Value) {
     debug_assert!(
-        (IndexedProperties::JIT_DENSE_I32_TAG..=IndexedProperties::JIT_DENSE_ELEMENT_TAG)
+        (IndexedProperties::JIT_DENSE_I32_TAG..=IndexedProperties::JIT_DENSE_READONLY_ELEMENT_TAG)
             .contains(&max_tag)
     );
     let tag = builder.ins().band_imm(raw, IndexedProperties::JIT_TAG_MASK);

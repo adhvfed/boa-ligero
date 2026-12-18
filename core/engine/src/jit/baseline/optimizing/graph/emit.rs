@@ -28,7 +28,7 @@ use crate::{
     object::{
         ErasedObject, IndexedProperties, ObjectStorage, PROTOTYPE, PropertyMap,
         internal_methods::{
-            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, ordinary_get_prototype_of,
+            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, ordinary_get_prototype_of,
         },
         shape::{Shape, SharedShape},
     },

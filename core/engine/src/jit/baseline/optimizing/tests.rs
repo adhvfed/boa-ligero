@@ -2889,6 +2889,80 @@ fn optimized_loop_kernel_handles_overflow_storage_transition_oob_and_preemption(
 }
 
 #[test]
+fn indexed_reads_of_ordinary_objects_do_not_prove_array_layout() {
+    let stats = differential(
+        r#"
+        function read(list, i) {
+            const item = list[i];
+            return item.id + list.length + list[1 - i].id;
+        }
+        function drive(list, i) { try { return read(list, i); } finally {} }
+        const a = {id: 2}, b = {id: 3};
+        const writable = { sentinel: 77, length: 2, 0: a, 1: b };
+        const readonly = { sentinel: 88, length: 2 };
+        for (const [key, value] of [[0, a], [1, b]]) {
+            Object.defineProperty(readonly, key, {value, configurable: true, enumerable: true});
+        }
+        const lists = [writable, readonly, [a, b]];
+        let sum = 0;
+        for (let i = 0; i < 192; ++i) sum += drive(lists[i % 3], i & 1);
+        String(sum);
+        "#,
+        "1344",
+    );
+    assert!(stats.entries > 128 && stats.exits < 8, "{stats:?}");
+}
+
+#[test]
+fn indexed_read_does_not_authorize_a_write_to_a_read_only_element() {
+    differential(
+        r#"
+        function update(list, i) {
+            "use strict";
+            const value = list[i];
+            list[i] = value + 1;
+        }
+        function attempt(list) {
+            try { update(list, 0); } catch (e) { return e.name; }
+        }
+        const writable = [0];
+        for (let i = 0; i < 128; ++i) attempt(writable);
+        const results = [writable[0]];
+        for (const list of [[], {length: 1}]) {
+            Object.defineProperty(list, 0, {value: 42, configurable: true, enumerable: true});
+            results.push(attempt(list), list[0]);
+        }
+        results.join(",");
+        "#,
+        "128,TypeError,42,TypeError,42",
+    );
+}
+
+#[test]
+fn indexed_reads_recheck_getters_holes_and_exotic_receivers() {
+    differential(
+        r#"
+        function get(list, i) { return list[i]; }
+        function drive(o) { try { return get(o, 0); } finally {} }
+        const list = { 0: 7, 1: 9 };
+        for (let i = 0; i < 128; ++i) drive(list);
+        const calls = [];
+        const proxy = new Proxy(list, { get(o, k) { calls.push(k); return 11; } });
+        const trapped = drive(proxy);
+        Object.defineProperty(list, 0, {
+            get() { calls.push("own"); return 13; }, configurable: true
+        });
+        const own = drive(list);
+        delete list[0];
+        Object.setPrototypeOf(list, { get 0() { calls.push("proto"); return 17; } });
+        [trapped, own, drive(list), drive(new Uint8Array([19])), drive(Object("x")),
+         calls.join()].join("|");
+        "#,
+        "11|13|17|19|x|0,own,proto",
+    );
+}
+
+#[test]
 fn indexed_writes_handle_append_reverse_fill_and_descriptor_guards() {
     const SOURCE: &str = r#"
         function fillForward(arr, n) {

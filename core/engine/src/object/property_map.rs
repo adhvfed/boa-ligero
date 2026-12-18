@@ -930,6 +930,7 @@ impl IndexedProperties {
     )]
     pub(crate) const JIT_DENSE_F64_TAG: i64 = TAG_DENSE_F64 as i64;
     pub(crate) const JIT_DENSE_ELEMENT_TAG: i64 = TAG_DENSE_ELEMENT as i64;
+    pub(crate) const JIT_DENSE_READONLY_ELEMENT_TAG: i64 = TAG_DENSE_READONLY_ELEMENT as i64;
     /// Byte offset of `_len: usize` inside `thin_vec::Header`.
     pub(crate) const JIT_THIN_VEC_LEN_OFFSET: usize = 0;
     /// Byte offset of the first element inside `thin_vec::Header` (`{ _len: usize, _cap: usize }`).
