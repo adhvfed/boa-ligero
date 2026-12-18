@@ -43,6 +43,10 @@ impl NativeInheritedSlot {
     pub(crate) fn value_bits(&self) -> u64 {
         self.value.jit_bits()
     }
+
+    pub(crate) fn is_ordinary_vtable(&self) -> bool {
+        self.receiver.is_ordinary_vtable()
+    }
 }
 
 /// A snapshot of an own data slot at one receiver layout. The shape owner
@@ -59,6 +63,10 @@ pub(crate) struct NativeOwnSnapshot {
 impl NativeOwnSnapshot {
     pub(crate) fn shape(&self) -> usize {
         self.owner.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    pub(crate) fn is_ordinary_vtable(&self) -> bool {
+        self.owner.is_ordinary_vtable()
     }
 }
 

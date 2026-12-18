@@ -1589,12 +1589,13 @@ pub(crate) struct ObjectTemplates {
 
 impl ObjectTemplates {
     pub(crate) fn new(root_shape: &RootShape, constructors: &StandardConstructors) -> Self {
+        let exotic_root = root_shape.exotic_shape();
         let root_shape = root_shape.shape();
 
         // pre-initialize used shapes.
         let ordinary_object =
             ObjectTemplate::with_prototype(root_shape, constructors.object().prototype());
-        let mut array = ObjectTemplate::new(root_shape);
+        let mut array = ObjectTemplate::new(exotic_root);
         let length_property_key: PropertyKey = js_string!("length").into();
         array.property(
             length_property_key.clone(),
@@ -1612,7 +1613,7 @@ impl ObjectTemplates {
         let bigint = ObjectTemplate::with_prototype(root_shape, constructors.bigint().prototype());
         let boolean =
             ObjectTemplate::with_prototype(root_shape, constructors.boolean().prototype());
-        let mut string = ObjectTemplate::new(root_shape);
+        let mut string = ObjectTemplate::new(exotic_root);
         string.property(
             length_property_key.clone(),
             Attribute::READONLY | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
@@ -1626,7 +1627,7 @@ impl ObjectTemplates {
         regexp.set_prototype(constructors.regexp().prototype());
 
         let name_property_key: PropertyKey = js_string!("name").into();
-        let mut function = ObjectTemplate::new(root_shape);
+        let mut function = ObjectTemplate::new(exotic_root);
         function.property(
             length_property_key.clone(),
             Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
@@ -1666,7 +1667,7 @@ impl ObjectTemplates {
         // 4. Perform DefinePropertyOrThrow(obj, "length", PropertyDescriptor { [[Value]]: 𝔽(len),
         // [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: true }).
         unmapped_arguments.property(
-            length_property_key,
+            length_property_key.clone(),
             Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
         );
 
@@ -1678,7 +1679,17 @@ impl ObjectTemplates {
             Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
         );
 
-        let mut mapped_arguments = unmapped_arguments.clone();
+        let mut mapped_arguments =
+            ObjectTemplate::with_prototype(exotic_root, constructors.object().prototype());
+        mapped_arguments
+            .property(
+                length_property_key,
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                JsSymbol::iterator().into(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            );
 
         // 8. Perform ! DefinePropertyOrThrow(obj, "callee", PropertyDescriptor {
         // [[Get]]: %ThrowTypeError%, [[Set]]: %ThrowTypeError%, [[Enumerable]]: false,
@@ -1707,7 +1718,7 @@ impl ObjectTemplates {
             Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
         );
 
-        let mut namespace = ObjectTemplate::new(root_shape);
+        let mut namespace = ObjectTemplate::new(exotic_root);
         namespace.property(JsSymbol::to_string_tag().into(), Attribute::empty());
 
         let with_resolvers = {

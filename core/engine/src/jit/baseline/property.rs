@@ -261,6 +261,27 @@ impl ReadReceiver {
         (shape, vtable)
     }
 
+    /// Verify receiver is an unborrowed object and load its shape and storage data,
+    /// omitting the vtable load and comparison when the caller immediately guards
+    /// `shape` against ordinary-vtable-only `SharedShape`s.
+    pub(super) fn emit_no_vtable(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Self {
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
+        let object = emitter.object_checked(boxed, known_object, check_tag);
+        let shape = emitter.shape_identity(object);
+        let data = emitter.storage(object, ObjectStorage::DATA_OFFSET);
+        Self::known(shape, data, shape)
+    }
+
     /// Verify receiver uses ordinary internal methods and load only its shared shape.
     pub(super) fn emit_shape_only_ordinary_writes(
         builder: &mut FunctionBuilder<'_>,
@@ -279,6 +300,25 @@ impl ReadReceiver {
         let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
         shape
+    }
+
+    /// Verify receiver is an unborrowed object and load only its shared shape,
+    /// omitting the vtable load and comparison when the caller immediately guards
+    /// `shape` against ordinary-vtable-only `SharedShape`s.
+    pub(super) fn emit_shape_only_no_vtable(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Value {
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
+        let object = emitter.object_checked(boxed, known_object, check_tag);
+        emitter.shape_identity(object)
     }
 
     /// A receiver that an earlier guard verified to have `shape`.
@@ -483,6 +523,19 @@ impl WriteReceiver {
     ) -> Self {
         let receiver =
             ReadReceiver::emit_ordinary_writes(builder, miss, boxed, known_object, check_tag);
+        Self::known(receiver.shape, receiver.data)
+    }
+
+    /// Verify receiver is an unborrowed object for writes when the caller
+    /// immediately guards `shape` against ordinary-vtable-only `SharedShape`s.
+    pub(super) fn emit_no_vtable(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> Self {
+        let receiver = ReadReceiver::emit_no_vtable(builder, miss, boxed, known_object, check_tag);
         Self::known(receiver.shape, receiver.data)
     }
 

@@ -1259,6 +1259,52 @@ fn ordinary_vtable_speculation_recovers_on_exotic_receivers_and_proxies() {
 }
 
 #[test]
+fn ordinary_and_exotic_shapes_stay_disjoint_under_proven_by_shape_guards() {
+    let stats = differential(
+        r#"
+        function mkArgs(a, b) { return arguments; }
+        function readLen(o) { return o.length; }
+        function writeLen(o, v) { o.length = v; return o.length; }
+        function drive(o, v) {
+            try { return readLen(o) + writeLen(o, v); } finally {}
+        }
+        // Ordinary object with Array.prototype and an own "length" property.
+        const fakeArr = Object.create(Array.prototype);
+        Object.defineProperty(fakeArr, "length", {
+            value: 3, writable: true, enumerable: false, configurable: false,
+        });
+        let sum = 0;
+        for (let i = 0; i < 80; ++i) {
+            sum += drive(fakeArr, 3);
+        }
+        // Now pass a real Array (exotic length setter truncates elements!) and mapped arguments.
+        const realArr = [10, 20, 30, 40];
+        const r1 = drive(realArr, 2);
+        const args = mkArgs(7, 8, 9);
+        const r2 = drive(args, 5);
+        // Also pass a Proxy whose prototype matches an ordinary constructor's prototype.
+        function Cell(x) { this.x = x; }
+        Cell.prototype.getX = function () { return this.x; };
+        function getCellX(c) { return c.getX() + c.x; }
+        const cell = new Cell(11);
+        let cSum = 0;
+        for (let i = 0; i < 80; ++i) cSum += getCellX(cell);
+        const p = new Proxy(cell, {
+            get(t, k, r) {
+                if (k === "x") return 100;
+                return Reflect.get(t, k, r);
+            }
+        });
+        Object.setPrototypeOf(p, Cell.prototype);
+        const pRes = getCellX(p);
+        [sum, r1, realArr.length, String(realArr[2]), r2, args.length, cSum, pRes].join("|");
+        "#,
+        "480|6|2|undefined|8|5|1760|200",
+    );
+    assert!(stats.entries > 80, "{stats:?}");
+}
+
+#[test]
 fn loop_preguards_hoist_untouched_globals_and_methods_when_another_global_is_written() {
     let stats = differential(
         r#"

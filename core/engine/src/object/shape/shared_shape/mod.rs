@@ -49,6 +49,10 @@ bitflags! {
     pub struct ShapeFlags: u8 {
         /// Represents the transition type of a [`SharedShape`].
         const TRANSITION_TYPE = 0b0000_0011;
+        /// Set on shapes rooted at the ordinary-vtable root. Any object carrying
+        /// a [`SharedShape`] with this flag is guaranteed to use
+        /// [`ORDINARY_INTERNAL_METHODS`](crate::object::internal_methods::ORDINARY_INTERNAL_METHODS).
+        const ORDINARY_VTABLE = 0b0000_0100;
     }
 }
 
@@ -197,6 +201,12 @@ impl SharedShape {
     fn flags(&self) -> ShapeFlags {
         self.inner.flags
     }
+    /// Returns `true` if every object carrying this [`SharedShape`] is guaranteed
+    /// to use [`ORDINARY_INTERNAL_METHODS`](crate::object::internal_methods::ORDINARY_INTERNAL_METHODS).
+    #[inline]
+    pub(crate) fn is_ordinary_vtable(&self) -> bool {
+        self.inner.flags.contains(ShapeFlags::ORDINARY_VTABLE)
+    }
     /// Getter for the [`ForwardTransition`] field.
     fn forward_transitions(&self) -> &ForwardTransition {
         &self.inner.forward_transitions
@@ -267,9 +277,19 @@ impl SharedShape {
         }
     }
 
-    /// Create a root [`SharedShape`].
+    /// Create an ordinary-vtable root [`SharedShape`].
     #[must_use]
     pub(crate) fn root() -> Self {
+        Self::root_with_flags(ShapeFlags::ORDINARY_VTABLE)
+    }
+
+    /// Create a non-ordinary-vtable root [`SharedShape`] for exotic and callable objects.
+    #[must_use]
+    pub(crate) fn exotic_root() -> Self {
+        Self::root_with_flags(ShapeFlags::empty())
+    }
+
+    fn root_with_flags(flags: ShapeFlags) -> Self {
         Self::new(Inner {
             forward_transitions: ForwardTransition::default(),
             prototype: None,
@@ -279,7 +299,7 @@ impl SharedShape {
             attributes: None,
             previous: None,
             weak_self: OnceCell::new(),
-            flags: ShapeFlags::default(),
+            flags,
             transition_count: 0,
         })
     }

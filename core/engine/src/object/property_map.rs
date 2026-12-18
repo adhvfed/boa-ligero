@@ -1875,7 +1875,17 @@ impl PropertyMap {
         root_shape: &RootShape,
         prototype: JsPrototype,
     ) -> Self {
-        let shape = root_shape.shape().change_prototype_transition(prototype);
+        Self::from_prototype_with_shared_shape_root(root_shape.shape(), prototype)
+    }
+
+    /// Construct a [`PropertyMap`] with the given prototype starting from `root`.
+    #[must_use]
+    #[inline]
+    pub(crate) fn from_prototype_with_shared_shape_root(
+        root: &crate::object::shape::SharedShape,
+        prototype: JsPrototype,
+    ) -> Self {
+        let shape = root.change_prototype_transition(prototype);
         Self {
             indexed_properties: IndexedProperties::default(),
             shape: shape.into(),

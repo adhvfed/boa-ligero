@@ -343,10 +343,26 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
-        let ordinary_writes = speculate_ic
+        let proven_ordinary_by_shape = speculate_ic
             && !has_string_proto
-            && (facts.is_some_and(|f| f.require_ordinary_writes)
-                || (!ic.observed_non_ordinary() && (!own.is_empty() || !inherited.is_empty())));
+            && (!own.is_empty() || !inherited.is_empty())
+            && own.iter().all(NativeOwnSnapshot::is_ordinary_vtable)
+            && inherited
+                .iter()
+                .all(NativeInheritedSlot::is_ordinary_vtable);
+        let ordinary_writes = proven_ordinary_by_shape
+            || (speculate_ic
+                && !has_string_proto
+                && (facts.is_some_and(|f| f.require_ordinary_writes)
+                    || (!ic.observed_non_ordinary()
+                        && (!own.is_empty() || !inherited.is_empty()))));
+        let receiver_vtable = if proven_ordinary_by_shape {
+            ReceiverVtable::ProvenByShape
+        } else if ordinary_writes {
+            ReceiverVtable::OrdinaryWrites
+        } else {
+            ReceiverVtable::Checked
+        };
         let use_inherited_cache = !speculate_ic
             && (!inherited.is_empty() || ic.has_observed_inherited() || method.is_some());
         let try_inherited_cache = use_inherited_cache.then(|| {
@@ -379,7 +395,7 @@ impl Emitter<'_, '_> {
                     receiver_miss,
                     receiver.bits,
                     facts,
-                    ordinary_writes,
+                    receiver_vtable,
                     known_object,
                     check_tag,
                 ),
@@ -390,7 +406,7 @@ impl Emitter<'_, '_> {
                 receiver_miss,
                 receiver.bits,
                 facts,
-                ordinary_writes,
+                receiver_vtable,
                 known_object,
                 check_tag,
             );
@@ -1250,7 +1266,17 @@ impl Emitter<'_, '_> {
         let mono_shape = (speculate_ic && own.len() == 1).then(|| own[0].shape());
         let slots = self.builder.create_block();
         self.builder.append_block_param(slots, WORD);
-        let prepared = self.write_receiver(fallback, target.bits, facts, known_object, false);
+        let proven_ordinary_by_shape = speculate_ic
+            && !own.is_empty()
+            && own.iter().all(NativeOwnSnapshot::is_ordinary_vtable);
+        let prepared = self.write_receiver(
+            fallback,
+            target.bits,
+            facts,
+            proven_ordinary_by_shape,
+            known_object,
+            false,
+        );
         for (idx, entry) in own.iter().enumerate() {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();

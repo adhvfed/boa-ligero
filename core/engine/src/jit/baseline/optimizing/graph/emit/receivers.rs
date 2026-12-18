@@ -2,6 +2,17 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverVtable {
+    /// Load vtable and verify `property_reads != 0`.
+    Checked,
+    /// Load vtable and require exact `&ORDINARY_INTERNAL_METHODS`.
+    OrdinaryWrites,
+    /// Caller immediately guards `shape` against ordinary-vtable-only `SharedShape`s
+    /// and deopts on miss, so matching the shape proves `&ORDINARY_INTERNAL_METHODS`.
+    ProvenByShape,
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn forget(&mut self, facts: Option<&Vec<ReceiverFacts>>) {
         let Some(facts) = facts else {
@@ -54,33 +65,34 @@ impl Emitter<'_, '_> {
         miss: Block,
         bits: Value,
         facts: Option<ReceiverFacts>,
-        ordinary_writes: bool,
+        vtable: ReceiverVtable,
         known_object: bool,
         check_tag: bool,
     ) -> ReadReceiver {
-        let Some(facts) = facts else {
-            return if ordinary_writes {
-                ReadReceiver::emit_ordinary_writes(
-                    self.builder,
-                    miss,
-                    bits,
-                    known_object,
-                    check_tag,
-                )
-            } else {
-                ReadReceiver::emit_checked(self.builder, miss, bits, known_object, check_tag)
-            };
+        let emit_fresh = |builder: &mut FunctionBuilder<'_>| match vtable {
+            ReceiverVtable::Checked => {
+                ReadReceiver::emit_checked(builder, miss, bits, known_object, check_tag)
+            }
+            ReceiverVtable::OrdinaryWrites => {
+                ReadReceiver::emit_ordinary_writes(builder, miss, bits, known_object, check_tag)
+            }
+            ReceiverVtable::ProvenByShape => {
+                ReadReceiver::emit_no_vtable(builder, miss, bits, known_object, check_tag)
+            }
         };
-        if ordinary_writes && let Some(write_shape) = facts.write_shape {
-            let known = self.builder.use_var(write_shape);
+        let Some(facts) = facts else {
+            return emit_fresh(self.builder);
+        };
+        if vtable != ReceiverVtable::Checked
+            && let Some(write_shape) = facts.write_shape
+        {
+            let known = if vtable == ReceiverVtable::ProvenByShape {
+                self.builder.use_var(facts.shape)
+            } else {
+                self.builder.use_var(write_shape)
+            };
             let ready = self.reuse_storage(known, facts.data, bits);
-            let fresh = ReadReceiver::emit_ordinary_writes(
-                self.builder,
-                miss,
-                bits,
-                known_object,
-                check_tag,
-            );
+            let fresh = emit_fresh(self.builder);
             self.nonzero.push(fresh.shape);
             self.nonzero.push(fresh.data);
             self.builder.def_var(facts.shape, fresh.shape);
@@ -102,18 +114,14 @@ impl Emitter<'_, '_> {
         }
         let known = self.builder.use_var(facts.shape);
         let ready = self.reuse_storage(known, facts.data, bits);
-        let fresh = if ordinary_writes {
-            ReadReceiver::emit_ordinary_writes(self.builder, miss, bits, known_object, check_tag)
+        let fresh = emit_fresh(self.builder);
+        if vtable == ReceiverVtable::Checked {
+            self.define_read_facts(facts, fresh);
         } else {
-            ReadReceiver::emit_checked(self.builder, miss, bits, known_object, check_tag)
-        };
-        if ordinary_writes {
             self.nonzero.push(fresh.shape);
             self.nonzero.push(fresh.data);
             self.builder.def_var(facts.shape, fresh.shape);
             self.builder.def_var(facts.data, fresh.data);
-        } else {
-            self.define_read_facts(facts, fresh);
         }
         self.builder
             .ins()
@@ -135,25 +143,40 @@ impl Emitter<'_, '_> {
         miss: Block,
         bits: Value,
         facts: Option<ReceiverFacts>,
-        ordinary_writes: bool,
+        vtable: ReceiverVtable,
         known_object: bool,
         check_tag: bool,
     ) -> Value {
         let Some(facts) = facts else {
-            return if ordinary_writes {
-                ReadReceiver::emit_shape_only_ordinary_writes(
+            return match vtable {
+                ReceiverVtable::Checked => {
+                    ReadReceiver::emit_shape_only(self.builder, miss, bits, known_object, check_tag)
+                        .0
+                }
+                ReceiverVtable::OrdinaryWrites => ReadReceiver::emit_shape_only_ordinary_writes(
                     self.builder,
                     miss,
                     bits,
                     known_object,
                     check_tag,
-                )
-            } else {
-                ReadReceiver::emit_shape_only(self.builder, miss, bits, known_object, check_tag).0
+                ),
+                ReceiverVtable::ProvenByShape => ReadReceiver::emit_shape_only_no_vtable(
+                    self.builder,
+                    miss,
+                    bits,
+                    known_object,
+                    check_tag,
+                ),
             };
         };
-        if ordinary_writes && let Some(write_shape) = facts.write_shape {
-            let known = self.builder.use_var(write_shape);
+        if vtable != ReceiverVtable::Checked
+            && let Some(write_shape) = facts.write_shape
+        {
+            let known = if vtable == ReceiverVtable::ProvenByShape {
+                self.builder.use_var(facts.shape)
+            } else {
+                self.builder.use_var(write_shape)
+            };
             let verify = self.builder.create_block();
             let ready = self.builder.create_block();
             self.builder.append_block_param(ready, WORD);
@@ -161,13 +184,23 @@ impl Emitter<'_, '_> {
                 .ins()
                 .brif(known, ready, &[known.into()], verify, &[]);
             self.builder.switch_to_block(verify);
-            let shape = ReadReceiver::emit_shape_only_ordinary_writes(
-                self.builder,
-                miss,
-                bits,
-                known_object,
-                check_tag,
-            );
+            let shape = if vtable == ReceiverVtable::ProvenByShape {
+                ReadReceiver::emit_shape_only_no_vtable(
+                    self.builder,
+                    miss,
+                    bits,
+                    known_object,
+                    check_tag,
+                )
+            } else {
+                ReadReceiver::emit_shape_only_ordinary_writes(
+                    self.builder,
+                    miss,
+                    bits,
+                    known_object,
+                    check_tag,
+                )
+            };
             self.nonzero.push(shape);
             self.builder.def_var(facts.shape, shape);
             self.builder.def_var(write_shape, shape);
@@ -187,25 +220,38 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(known, ready, &[known.into()], verify, &[]);
         self.builder.switch_to_block(verify);
-        let shape = if ordinary_writes {
-            ReadReceiver::emit_shape_only_ordinary_writes(
+        let shape = match vtable {
+            ReceiverVtable::ProvenByShape => ReadReceiver::emit_shape_only_no_vtable(
                 self.builder,
                 miss,
                 bits,
                 known_object,
                 check_tag,
-            )
-        } else {
-            let (shape, vtable) =
-                ReadReceiver::emit_shape_only(self.builder, miss, bits, known_object, check_tag);
-            if let Some(variable) = facts.write_shape {
-                let ordinary =
-                    ReadReceiver::known(shape, shape, vtable).ordinary_writes(self.builder);
-                let zero = self.word(0);
-                let write_shape = self.builder.ins().select(ordinary, shape, zero);
-                self.builder.def_var(variable, write_shape);
+            ),
+            ReceiverVtable::OrdinaryWrites => ReadReceiver::emit_shape_only_ordinary_writes(
+                self.builder,
+                miss,
+                bits,
+                known_object,
+                check_tag,
+            ),
+            ReceiverVtable::Checked => {
+                let (shape, vtable) = ReadReceiver::emit_shape_only(
+                    self.builder,
+                    miss,
+                    bits,
+                    known_object,
+                    check_tag,
+                );
+                if let Some(variable) = facts.write_shape {
+                    let ordinary =
+                        ReadReceiver::known(shape, shape, vtable).ordinary_writes(self.builder);
+                    let zero = self.word(0);
+                    let write_shape = self.builder.ins().select(ordinary, shape, zero);
+                    self.builder.def_var(variable, write_shape);
+                }
+                shape
             }
-            shape
         };
         self.nonzero.push(shape);
         self.builder.def_var(facts.shape, shape);
@@ -293,21 +339,60 @@ impl Emitter<'_, '_> {
 
     /// Verifies that `bits` is an object that allows cached own-slot writes,
     /// or reuses the facts of an earlier guard.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_receiver(
         &mut self,
         miss: Block,
         bits: Value,
         facts: Option<ReceiverFacts>,
+        proven_by_shape: bool,
         known_object: bool,
         check_tag: bool,
     ) -> WriteReceiver {
+        let emit_fresh = |builder: &mut FunctionBuilder<'_>| {
+            if proven_by_shape {
+                WriteReceiver::emit_no_vtable(builder, miss, bits, known_object, check_tag)
+            } else {
+                WriteReceiver::emit(builder, miss, bits, known_object, check_tag)
+            }
+        };
+        if proven_by_shape {
+            let Some(facts) = facts else {
+                return emit_fresh(self.builder);
+            };
+            let known = self.builder.use_var(facts.shape);
+            let ready = self.reuse_storage(known, facts.data, bits);
+            let fresh = emit_fresh(self.builder);
+            self.nonzero.push(fresh.shape);
+            self.nonzero.push(fresh.data);
+            self.builder.def_var(facts.shape, fresh.shape);
+            self.builder.def_var(facts.data, fresh.data);
+            if let Some(write_shape) = facts.write_shape {
+                self.builder.def_var(write_shape, fresh.shape);
+            }
+            self.builder
+                .ins()
+                .jump(ready, &[fresh.shape.into(), fresh.data.into()]);
+            self.builder.switch_to_block(ready);
+            let &[shape, data] = self.builder.block_params(ready) else {
+                unreachable!()
+            };
+            self.nonzero.push(shape);
+            self.nonzero.push(data);
+            self.builder.def_var(facts.shape, shape);
+            self.builder.def_var(facts.data, data);
+            if let Some(write_shape) = facts.write_shape {
+                self.builder.def_var(write_shape, shape);
+            }
+            return WriteReceiver::known(shape, data);
+        }
         let Some((facts, write_shape)) = facts.and_then(|facts| Some((facts, facts.write_shape?)))
         else {
-            return WriteReceiver::emit(self.builder, miss, bits, known_object, check_tag);
+            return emit_fresh(self.builder);
         };
         let known = self.builder.use_var(write_shape);
         let ready = self.reuse_storage(known, facts.data, bits);
-        let fresh = WriteReceiver::emit(self.builder, miss, bits, known_object, check_tag);
+        let fresh = emit_fresh(self.builder);
         self.define_write_facts(facts, write_shape, fresh);
         self.builder
             .ins()

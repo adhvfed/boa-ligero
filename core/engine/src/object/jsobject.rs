@@ -796,11 +796,36 @@ impl JsObject {
         Self::with_object_proto(intrinsics)
     }
 
+    #[inline]
+    fn ensure_shape_vtable(shape: Shape, vtable: &'static InternalObjectMethods) -> Shape {
+        if !std::ptr::eq(vtable, &raw const ORDINARY_INTERNAL_METHODS)
+            && let Some(shared) = shape.as_shared()
+            && shared.is_ordinary_vtable()
+        {
+            debug_assert!(
+                false,
+                "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
+            );
+            return shared.to_unique().into();
+        }
+        shape
+    }
+
     /// Creates a new `JsObject` from its inner object and its vtable.
     pub(crate) fn from_object_and_vtable<T: NativeObject>(
-        object: Object<T>,
+        mut object: Object<T>,
         vtable: &'static InternalObjectMethods,
     ) -> Self {
+        if !std::ptr::eq(vtable, &raw const ORDINARY_INTERNAL_METHODS)
+            && let Some(shared) = object.properties.shape.as_shared()
+            && shared.is_ordinary_vtable()
+        {
+            debug_assert!(
+                false,
+                "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
+            );
+            object.properties.shape = shared.to_unique().into();
+        }
         let inner = VTableObject::alloc_gc(object, vtable);
 
         JsObject { inner }.upcast()
@@ -841,8 +866,8 @@ impl JsObject {
             JsObject { inner }.upcast()
         }
 
-        let shape: Shape = shape.clone().into();
         let vtable = data.internal_methods();
+        let shape: Shape = Self::ensure_shape_vtable(shape.clone().into(), vtable);
         let values = values.into_iter();
         let (low, high) = values.size_hint();
         if let Some(high) = high
@@ -1024,7 +1049,7 @@ impl JsObject {
     ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let shape = root_shape
-            .shape()
+            .shape_for_vtable(internal_methods)
             .change_prototype_transition(prototype.into())
             .into();
         let inner = VTableObject::alloc_parts_gc(
@@ -1045,6 +1070,7 @@ impl JsObject {
     #[inline(always)]
     pub(crate) fn from_shape_and_data<T: NativeObject>(shape: Shape, data: T) -> JsObject<T> {
         let internal_methods = data.internal_methods();
+        let shape = Self::ensure_shape_vtable(shape, internal_methods);
         let inner = VTableObject::allocate_parts_with_empty_inline_slots(
             internal_methods,
             shape,
@@ -1103,6 +1129,7 @@ impl JsObject {
         }
 
         let vtable = data.internal_methods();
+        let shape = Self::ensure_shape_vtable(shape, vtable);
         let len = values.len();
         if len == 0 || len > ObjectStorage::MAX_INLINE_VALUES {
             return from_shape_and_values_slow(vtable, shape, values, data);
@@ -2132,8 +2159,8 @@ impl<T: NativeObject> JsObject<T> {
         let inner = VTableObject::alloc_gc(
             Object {
                 data: ObjectData::new(data),
-                properties: PropertyMap::from_prototype_with_shared_shape(
-                    root_shape,
+                properties: PropertyMap::from_prototype_with_shared_shape_root(
+                    root_shape.shape_for_vtable(internal_methods),
                     prototype.into(),
                 ),
                 private_elements: None,

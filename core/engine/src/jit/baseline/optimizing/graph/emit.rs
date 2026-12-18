@@ -112,6 +112,7 @@ mod operation;
 mod predeclare;
 mod properties;
 mod receivers;
+use receivers::ReceiverVtable;
 mod registers;
 mod roots;
 mod transient_loads;
