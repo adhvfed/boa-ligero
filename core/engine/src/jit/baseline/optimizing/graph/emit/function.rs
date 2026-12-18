@@ -1562,6 +1562,23 @@ impl Emitter<'_, '_> {
             } else {
                 None
             };
+            let equal_branch_fusion = if init_count < 2
+                && leaf_object_literal_fusion.is_none()
+                && literal_slot_fusion.is_none()
+                && direct_method_fusion.is_none()
+                && !for_loop_peels.contains_key(&op_index)
+            {
+                Self::find_equal_branch_fusion(
+                    &frame,
+                    op_index,
+                    &pred_count,
+                    &backward_targets,
+                    &opaque,
+                    &loop_sites,
+                )
+            } else {
+                None
+            };
             let (end_index, end_op, jumped_target, fell_through) = if init_count >= 2 {
                 skip_until = batch_end;
                 let fell = self.emit_frame_binding_init_batch(
@@ -1609,6 +1626,18 @@ impl Emitter<'_, '_> {
                     loop_site,
                 );
                 (call_index, &ops[call_index], false, fell)
+            } else if let Some((target_pc, jump_on_neq)) = equal_branch_fusion {
+                skip_until = op_index + 2;
+                self.emit_equal_branch_fusion(
+                    &frame,
+                    op_index,
+                    target_pc,
+                    jump_on_neq,
+                    callers,
+                    check_preemption,
+                    loop_site,
+                );
+                (op_index + 1, &ops[op_index + 1], true, true)
             } else if let Some(&peel) = for_loop_peels.get(&op_index) {
                 let pre_peel_roots = self.roots_emitted;
                 let mut ok = true;

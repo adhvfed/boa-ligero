@@ -478,6 +478,7 @@ pub(in super::super) fn compile(
         const_global_slots: FxHashSet::default(),
         spec_written_global_slots: Vec::new(),
         cold: false,
+        staged_init_all_primitive: true,
         dependencies: Dependencies::default(),
         profiling: tier.profile.is_some(),
         // A loop that runs longer than the root areas have room for would
@@ -839,6 +840,9 @@ struct Emitter<'a, 'b> {
     spec_written_global_slots: Vec<(usize, u32)>,
     /// True while emitting blocks inside a cold path so helper-created blocks stay cold.
     cold: bool,
+    /// Tracks whether every store into the current `staged_init` constructor has a
+    /// statically non-owning source type, enabling primitive-only materialization.
+    staged_init_all_primitive: bool,
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,

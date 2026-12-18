@@ -446,30 +446,40 @@ impl Emitter<'_, '_> {
         )
     }
 
-    /// Evaluates `value == null` (identical to `value == undefined`) inline, including Annex B
-    /// `[[IsHTMLDDA]]` objects without invoking the C equality helper.
-    pub(super) fn loose_eq_nullish(&mut self, slot: RegSlot, ty: KnownType) -> Value {
+    /// Evaluates `value == null` (or `value != null` when `invert` is true) inline,
+    /// including Annex B `[[IsHTMLDDA]]` objects without invoking the C equality helper.
+    pub(super) fn loose_eq_nullish(&mut self, slot: RegSlot, ty: KnownType, invert: bool) -> Value {
         if ty.is_nullish() {
-            return self.builder.ins().iconst(types::I8, 1);
+            return self.builder.ins().iconst(types::I8, i64::from(!invert));
         }
         if ty.is_number()
             || ty.is_bool()
             || matches!(ty.kind(), KnownType::String | KnownType::TypeName)
         {
-            return self.builder.ins().iconst(types::I8, 0);
+            return self.builder.ins().iconst(types::I8, i64::from(invert));
         }
         let pair = slot.get_pair(self.builder);
         if ty.is_object() {
             if !cfg!(feature = "annex-b") {
-                return self.builder.ins().iconst(types::I8, 0);
+                return self.builder.ins().iconst(types::I8, i64::from(invert));
             }
-            return self.object_is_html_dda(pair.bits);
+            let dda = self.object_is_html_dda(pair.bits);
+            return if invert {
+                self.builder.ins().bxor_imm(dda, 1)
+            } else {
+                dda
+            };
         }
         let kind = self.kind(pair.bits);
+        let nullish_cc = if invert {
+            IntCC::NotEqual
+        } else {
+            IntCC::Equal
+        };
         let is_nullish =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, kind, JsValue::JIT_NULLISH_TAG as i64);
+                .icmp_imm(nullish_cc, kind, JsValue::JIT_NULLISH_TAG as i64);
         if !cfg!(feature = "annex-b") {
             return is_nullish;
         }
@@ -485,7 +495,12 @@ impl Emitter<'_, '_> {
             .brif(is_obj, obj_block, &[], done, &[is_nullish.into()]);
         self.builder.switch_to_block(obj_block);
         let is_dda = self.object_is_html_dda(pair.bits);
-        self.builder.ins().jump(done, &[is_dda.into()]);
+        let obj_res = if invert {
+            self.builder.ins().bxor_imm(is_dda, 1)
+        } else {
+            is_dda
+        };
+        self.builder.ins().jump(done, &[obj_res.into()]);
         self.builder.switch_to_block(done);
         self.builder.block_params(done)[0]
     }

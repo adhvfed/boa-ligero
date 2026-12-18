@@ -1305,6 +1305,58 @@ fn ordinary_and_exotic_shapes_stay_disjoint_under_proven_by_shape_guards() {
 }
 
 #[test]
+fn fused_equality_branches_and_staged_primitive_constructors_match_interpreter() {
+    let stats = differential(
+        r#"
+        function Vec3(x, y, z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+        function makeVec(a, b, c) {
+            return new Vec3(a + 1, b * 2, c - 0.5);
+        }
+        function classify(v, target) {
+            let acc = 0;
+            if (v != null) acc += 1;
+            if (v == null) acc += 100;
+            if (v == 2) acc += 2;
+            if (v != 2) acc += 4;
+            if (v === 2) acc += 8;
+            if (v !== 2) acc += 16;
+            switch (v) {
+                case 0: acc += 32; break;
+                case 2: acc += 64; break;
+                default: acc += 128; break;
+            }
+            if (v == target) acc += 256;
+            return acc;
+        }
+        function run(x, y, z) {
+            const v = makeVec(x, y, z);
+            return v.x + v.y + v.z;
+        }
+        let sum = 0;
+        for (let i = 0; i < 60; ++i) {
+            sum += run(i, i + 0.25, i + 1);
+        }
+        const inputs = [0, -0, 2, 2.0, 2.5, NaN, null, undefined, "2", true, false, {}];
+        const results = [];
+        for (let iter = 0; iter < 50; ++iter) {
+            let row = 0;
+            for (let i = 0; i < inputs.length; ++i) {
+                row += classify(inputs[i], 2);
+            }
+            if (iter === 49) results.push(row);
+        }
+        [Math.round(sum * 10), results[0]].join("|");
+        "#,
+        "72000|2412",
+    );
+    assert!(stats.entries > 40, "{stats:?}");
+}
+
+#[test]
 fn loop_preguards_hoist_untouched_globals_and_methods_when_another_global_is_written() {
     let stats = differential(
         r#"

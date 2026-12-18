@@ -1020,6 +1020,7 @@ impl Emitter<'_, '_> {
             src_pair,
             WriteSrcKind::from_reg_type(src_ty),
             false,
+            false,
             done,
         );
 

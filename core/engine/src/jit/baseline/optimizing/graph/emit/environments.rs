@@ -642,7 +642,7 @@ impl Emitter<'_, '_> {
         {
             let slot = self.resolve_captured_slot(frame, binding, miss);
             let done = self.builder.create_block();
-            self.emit_write_slot(slot, src, src_kind, false, done);
+            self.emit_write_slot(slot, src, src_kind, false, false, done);
             self.builder.switch_to_block(done);
             return;
         }

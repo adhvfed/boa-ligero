@@ -1133,14 +1133,17 @@ impl Emitter<'_, '_> {
             .store(MemFlags::trusted(), next, ptr, offset);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_write_slot(
         &mut self,
         slot: Value,
         src: Pair,
         src_kind: WriteSrcKind,
         prev_non_owning: bool,
+        cold_rc: bool,
         done: Block,
     ) {
+        let cold_rc = cold_rc || src_kind == WriteSrcKind::NonOwning;
         let previous =
             (!prev_non_owning).then(|| self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0));
         if let Some(old) = previous
@@ -1172,7 +1175,7 @@ impl Emitter<'_, '_> {
             if src_kind != WriteSrcKind::Object {
                 let owns = is_owning(self.builder, word);
                 let owned = self.create_block();
-                if src_kind == WriteSrcKind::NonOwning {
+                if cold_rc {
                     self.builder.set_cold_block(owned);
                 }
                 let primitive = self.create_block();
@@ -1186,7 +1189,7 @@ impl Emitter<'_, '_> {
             }
             let fast = self.primitive_or_object(word);
             let objects = self.create_block();
-            if src_kind == WriteSrcKind::NonOwning {
+            if cold_rc {
                 self.builder.set_cold_block(objects);
             }
             self.builder.ins().brif(fast, objects, &[], fallback, &[]);
@@ -1197,13 +1200,23 @@ impl Emitter<'_, '_> {
         // clone/drop path. With a primitive source the old word must be an
         // object, so go directly to its release without testing it again.
         let may_retain = matches!(src_kind, WriteSrcKind::Any | WriteSrcKind::Object);
-        let release = previous.filter(|_| may_retain).map(|_| self.create_block());
+        let release = previous.filter(|_| may_retain).map(|_| {
+            let block = self.create_block();
+            if cold_rc {
+                self.builder.set_cold_block(block);
+            }
+            block
+        });
         if src_kind == WriteSrcKind::Any
             && let Some(release) = release
         {
             let owns = is_owning(self.builder, src.bits);
             let retain = self.create_block();
             let overwrite = self.create_block();
+            if cold_rc {
+                self.builder.set_cold_block(retain);
+                self.builder.set_cold_block(overwrite);
+            }
             self.builder.ins().brif(owns, retain, &[], overwrite, &[]);
             self.builder.switch_to_block(overwrite);
             self.builder
@@ -1213,7 +1226,12 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(retain);
         }
         if may_retain {
+            let prev_cold = self.cold;
+            if cold_rc {
+                self.cold = true;
+            }
             self.retain_object(src.bits, fallback);
+            self.cold = prev_cold;
         }
         self.builder
             .ins()
@@ -1312,7 +1330,8 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
         self.event(9);
-        self.emit_write_slot(slot, src, src_kind, prev_non_owning, done);
+        let cold_rc = !ic.observed_owning_write();
+        self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
         self.builder.switch_to_block(fallback);
         if speculate_ic {
             self.emit_ic_deopt(function, pc, false, miss);

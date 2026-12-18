@@ -460,6 +460,7 @@ impl Emitter<'_, '_> {
             self.slot_cache_allocated = false;
             let staged_field_slots: Vec<FieldSlot> =
                 staged_slots.iter().copied().map(FieldSlot::Boxed).collect();
+            let prev_staged_prim = std::mem::replace(&mut self.staged_init_all_primitive, true);
             self.function(
                 ctor_fn,
                 ctor_selected,
@@ -486,6 +487,8 @@ impl Emitter<'_, '_> {
                     float_demand: FloatDemandHint::default(),
                 },
             );
+            let staged_all_primitive =
+                std::mem::replace(&mut self.staged_init_all_primitive, prev_staged_prim);
             let ctor_mutated = std::mem::take(&mut self.slot_cache_mutated);
             saved_mutated.merge(&ctor_mutated);
             self.slot_cache_mutated = saved_mutated;
@@ -529,7 +532,12 @@ impl Emitter<'_, '_> {
                 self.dependencies.virtual_construct_metas.push(boxed);
                 let emit_fast_materialize = |this: &mut Self| {
                     this.emit_virtual_construct_guard(meta_idx, miss);
-                    this.materialize_fields(template_ptr, &staged_slots, Slot::get)
+                    this.materialize_fields_typed(
+                        template_ptr,
+                        &staged_slots,
+                        staged_all_primitive,
+                        Slot::get,
+                    )
                 };
                 if let Some(ctor_bits) = expected_ctor_bits {
                     let same_ctor = self.builder.create_block();

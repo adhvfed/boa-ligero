@@ -55,6 +55,7 @@ fn set_by_name<const SAME_RECEIVER: bool>(
 ) -> JsResult<()> {
     let object = target.to_object(context)?;
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    ic.observe_write_value(&value);
     let name: PropertyKey = ic.name.clone().into();
 
     let cacheable = SAME_RECEIVER

@@ -240,6 +240,18 @@ impl Emitter<'_, '_> {
         self.materialize_fields_inner(template, fields, false, load)
     }
 
+    /// Materialize a fixed shape whose fields are known to be non-owning primitives when
+    /// `all_primitive` is true, dispatching 2- and 3-field shapes to the primitive-only helpers.
+    pub(super) fn materialize_fields_typed<T: Copy>(
+        &mut self,
+        template: usize,
+        fields: &[T],
+        all_primitive: bool,
+        load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
+    ) -> Value {
+        self.materialize_fields_inner(template, fields, all_primitive, load)
+    }
+
     fn materialize_fields_inner<T: Copy>(
         &mut self,
         template: usize,

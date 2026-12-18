@@ -755,4 +755,111 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(next, &[]);
         next != miss
     }
+
+    /// Detect a single-use `Step::Equal` immediately followed by a
+    /// `Primitive::BooleanBranch` on the same dead destination register so the
+    /// comparison can branch directly without materializing a boolean byte.
+    pub(super) fn find_equal_branch_fusion(
+        frame: &Frame<'_>,
+        op_index: usize,
+        pred_count: &[u32],
+        backward_targets: &FxHashSet<u32>,
+        opaque: &FxHashSet<u32>,
+        loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
+    ) -> Option<(u32, bool)> {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        if !frame.can_return[op_index] || op.target.is_some() {
+            return None;
+        }
+        let Step::Equal(dst, _, _, _, invert) = op.step else {
+            return None;
+        };
+        if u32::from(dst) >= 64 {
+            return None;
+        }
+        let branch_idx = op_index + 1;
+        if branch_idx >= ops.len() || !frame.can_return[branch_idx] {
+            return None;
+        }
+        let branch_op = &ops[branch_idx];
+        let Step::Primitive(Primitive::BooleanBranch(src, sense)) = branch_op.step else {
+            return None;
+        };
+        if u32::from(src) != u32::from(dst)
+            || op.next != branch_op.pc
+            || pred_count[branch_idx] != 1
+            || backward_targets.contains(&branch_op.pc)
+            || opaque.contains(&branch_op.pc)
+            || loop_sites.contains_key(&branch_op.pc)
+            || frame.virtual_edges.contains_key(&(op_index, branch_op.pc))
+            || frame.merge_resets.contains_key(&branch_op.pc)
+        {
+            return None;
+        }
+        let target_pc = branch_op.target?;
+        if !frame.blocks.contains_key(&target_pc)
+            || !frame.blocks.contains_key(&branch_op.next)
+            || frame.virtual_edges.contains_key(&(branch_idx, target_pc))
+            || frame
+                .virtual_edges
+                .contains_key(&(branch_idx, branch_op.next))
+        {
+            return None;
+        }
+        let dst_bit = 1_u64 << u32::from(dst);
+        if (frame.function.plan.live_registers(target_pc) & dst_bit) != 0
+            || (frame.function.plan.live_registers(branch_op.next) & dst_bit) != 0
+        {
+            return None;
+        }
+        Some((target_pc, invert ^ !sense))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_equal_branch_fusion(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        target_pc: u32,
+        jump_on_neq: bool,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+    ) {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        let branch_op = &ops[op_index + 1];
+        let miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
+        if check_preemption {
+            self.emit_preemption_check(miss);
+        }
+        if let Some(site) = loop_site {
+            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+            self.clobber();
+            self.emit_loop_site(frame, site, callers);
+        }
+        let Step::Equal(_, left, right, mode, _) = op.step else {
+            unreachable!("equal branch fusion starts with Step::Equal");
+        };
+        let target_block = frame.blocks[&target_pc];
+        let fallthrough_block = frame.blocks[&branch_op.next];
+        let (eq_block, neq_block) = if jump_on_neq {
+            (fallthrough_block, target_block)
+        } else {
+            (target_block, fallthrough_block)
+        };
+        self.forget(frame.result_resets.get(&op.pc));
+        self.forget(frame.result_resets.get(&branch_op.pc));
+        self.branch_equality_typed(
+            frame.registers[usize::from(left)],
+            frame.reg_type(op_index, left),
+            frame.registers[usize::from(right)],
+            frame.reg_type(op_index, right),
+            mode,
+            eq_block,
+            neq_block,
+            miss,
+        );
+    }
 }

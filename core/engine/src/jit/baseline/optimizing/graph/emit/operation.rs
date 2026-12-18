@@ -480,9 +480,13 @@ impl Emitter<'_, '_> {
                         .is_some_and(|(_, _, def_ctor_slot, _)| def_ctor_slot == ctor_slot)
                     {
                         // Deferred child was staged directly into `def.fields` with `active = 1`.
+                        self.staged_init_all_primitive = false;
                     } else {
                         match slots[ctor_slot] {
                             FieldSlot::Boxed(slot) => {
+                                if !reg_ty(src).is_non_owning() {
+                                    self.staged_init_all_primitive = false;
+                                }
                                 let pair = reg(src).get_pair(self.builder);
                                 slot.set(self.builder, pair);
                             }
@@ -710,7 +714,7 @@ impl Emitter<'_, '_> {
                             .store(MemFlags::trusted(), src.bits, slot, 0);
                     } else {
                         let done = self.builder.create_block();
-                        self.emit_write_slot(slot, src, src_kind, true, done);
+                        self.emit_write_slot(slot, src, src_kind, true, false, done);
                         self.builder.switch_to_block(done);
                     }
                 } else {
@@ -1367,23 +1371,32 @@ impl Emitter<'_, '_> {
                 reg(dst).set_bool(self.builder, result);
             }
             S::CaseBranch(value, condition) => {
-                let matched = self.equality_typed(
-                    reg(value),
-                    reg_ty(value),
-                    reg(condition),
-                    reg_ty(condition),
-                    Equality::Strict,
-                    false,
-                    miss,
-                );
-                self.emit_branch_with_edges(
-                    frame,
-                    op_index,
-                    matched,
-                    op.target.expect("case target"),
-                    op.next,
-                    miss,
-                );
+                let target_pc = op.target.expect("case target");
+                if !frame.virtual_edges.contains_key(&(op_index, target_pc))
+                    && !frame.virtual_edges.contains_key(&(op_index, op.next))
+                {
+                    self.branch_equality_typed(
+                        reg(value),
+                        reg_ty(value),
+                        reg(condition),
+                        reg_ty(condition),
+                        Equality::Strict,
+                        frame.blocks[&target_pc],
+                        frame.blocks[&op.next],
+                        miss,
+                    );
+                } else {
+                    let matched = self.equality_typed(
+                        reg(value),
+                        reg_ty(value),
+                        reg(condition),
+                        reg_ty(condition),
+                        Equality::Strict,
+                        false,
+                        miss,
+                    );
+                    self.emit_branch_with_edges(frame, op_index, matched, target_pc, op.next, miss);
+                }
                 next = None;
             }
             S::Not(dst) => {

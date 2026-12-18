@@ -697,7 +697,7 @@ impl Emitter<'_, '_> {
                     self.spec_written_global_slots
                         .push((access.object, field_index));
                 }
-                self.emit_write_slot(slot, src, src_kind, prev_non_owning, done);
+                self.emit_write_slot(slot, src, src_kind, prev_non_owning, false, done);
                 self.builder.switch_to_block(fallback);
                 if speculate_ic {
                     self.emit_ic_deopt(function, pc, false, miss);

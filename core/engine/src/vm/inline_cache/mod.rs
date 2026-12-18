@@ -379,6 +379,12 @@ pub(crate) struct InlineCache {
     /// are not `&ORDINARY_INTERNAL_METHODS` (e.g. Array, Function, Proxy, primitive).
     #[unsafe_ignore_trace]
     observed_non_ordinary: Cell<bool>,
+
+    /// Whether this store site has ever written a reference-counted/GC-owning value
+    /// (object, string, symbol, or bigint). Used as a branch-layout hint to keep RC
+    /// retain/release paths out of hot loops for primitive-only fields.
+    #[unsafe_ignore_trace]
+    observed_owning_write: Cell<bool>,
 }
 
 impl fmt::Display for InlineCache {
@@ -433,6 +439,7 @@ impl InlineCache {
             ))]
             has_native_inherited: Cell::new(false),
             observed_non_ordinary: Cell::new(false),
+            observed_owning_write: Cell::new(false),
         }
     }
 
@@ -440,6 +447,28 @@ impl InlineCache {
     #[inline]
     pub(crate) fn observe_non_ordinary(&self) {
         self.observed_non_ordinary.set(true);
+    }
+
+    /// Record that this store site wrote an owning value (object, string, symbol, or bigint).
+    #[inline]
+    pub(crate) fn observe_write_value(&self, value: &JsValue) {
+        if value.is_object() || value.is_string() || value.is_symbol() || value.is_bigint() {
+            self.observed_owning_write.set(true);
+        }
+    }
+
+    /// Whether this store site has ever observed a write of an owning value.
+    #[inline]
+    #[cfg_attr(
+        not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )),
+        allow(dead_code, reason = "only the native JIT reads it")
+    )]
+    pub(crate) fn observed_owning_write(&self) -> bool {
+        self.observed_owning_write.get()
     }
 
     /// Whether this site has observed any receiver without `&ORDINARY_INTERNAL_METHODS`.
@@ -811,6 +840,7 @@ impl InlineCache {
             .then_some(entry.slot.index as usize)
         });
         if let Some(slot) = slot {
+            self.observe_write_value(&value);
             object.properties_mut().storage[slot] = value;
             return Ok(());
         }
@@ -823,6 +853,7 @@ impl InlineCache {
             return Err(value);
         };
 
+        self.observe_write_value(&value);
         let properties = object.properties_mut();
         properties.storage.push(value);
         properties.shape = shape;
