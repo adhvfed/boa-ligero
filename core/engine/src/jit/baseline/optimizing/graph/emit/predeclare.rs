@@ -809,6 +809,14 @@ impl Emitter<'_, '_> {
         block
     }
 
+    #[inline]
+    pub(super) fn with_cold<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev_cold = std::mem::replace(&mut self.cold, true);
+        let result = f(self);
+        self.cold = prev_cold;
+        result
+    }
+
     pub(super) fn bump_const_gen(&mut self) {
         let gen_ptr = self.word(self.const_gen_addr);
         let cur_gen = self

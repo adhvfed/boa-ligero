@@ -28,11 +28,14 @@ impl Emitter<'_, '_> {
                 if INDEXED_READ {
                     // A previous array check may have failed on an array-like
                     // object. Recheck its current indexed read semantics.
-                    let ordinary = self.create_block();
+                    let ordinary = self.builder.create_block();
+                    self.builder.set_cold_block(ordinary);
                     let ready = self.create_block();
                     self.builder.ins().brif(ok, ready, &[], ordinary, &[]);
                     self.builder.switch_to_block(ordinary);
-                    self.check_indexed_receiver::<true>(bits, known_object, None, fail);
+                    self.with_cold(|this| {
+                        this.check_indexed_receiver::<true>(bits, known_object, None, fail);
+                    });
                     self.builder.ins().jump(ready, &[]);
                     self.builder.switch_to_block(ready);
                 } else {
@@ -966,15 +969,17 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(fallback);
-        let out = self.call_result.values(self.builder, 1);
-        let ok = self.helper(
-            self.signatures.read_indexed,
-            read_indexed as *const () as usize,
-            &[self.activation, object.bits, index, out],
-        );
-        self.require_nonzero(ok, miss);
-        let value = Pair::load(self.builder, out, 0);
-        self.builder.ins().jump(joined, &[value.bits.into()]);
+        self.with_cold(|this| {
+            let out = this.call_result.values(this.builder, 1);
+            let ok = this.helper(
+                this.signatures.read_indexed,
+                read_indexed as *const () as usize,
+                &[this.activation, object.bits, index, out],
+            );
+            this.require_nonzero(ok, miss);
+            let value = Pair::load(this.builder, out, 0);
+            this.builder.ins().jump(joined, &[value.bits.into()]);
+        });
 
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
@@ -1154,31 +1159,33 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(fallback);
-        let src_fallback = src_slot.get_pair(self.builder);
-        let meta_ptr = self.word(meta_addr);
-        let wrote = self.helper(
-            self.signatures.write_indexed,
-            write_indexed as *const () as usize,
-            &[
-                self.activation,
-                object.bits,
-                index,
-                src_fallback.bits,
-                meta_ptr,
-            ],
-        );
-        self.require_nonzero(wrote, miss);
-        self.clobber_array_proto_clean();
-        let dirty_write = self.builder.create_block();
-        self.builder.set_cold_block(dirty_write);
-        let is_dirty = self.builder.ins().icmp_imm(IntCC::NotEqual, wrote, 1);
-        self.builder
-            .ins()
-            .brif(is_dirty, dirty_write, &[], done, &[]);
-        self.builder.switch_to_block(dirty_write);
-        self.clobber_local_inherited_values();
-        self.clobber_local_vconstruct_values();
-        self.builder.ins().jump(done, &[]);
+        self.with_cold(|this| {
+            let src_fallback = src_slot.get_pair(this.builder);
+            let meta_ptr = this.word(meta_addr);
+            let wrote = this.helper(
+                this.signatures.write_indexed,
+                write_indexed as *const () as usize,
+                &[
+                    this.activation,
+                    object.bits,
+                    index,
+                    src_fallback.bits,
+                    meta_ptr,
+                ],
+            );
+            this.require_nonzero(wrote, miss);
+            this.clobber_array_proto_clean();
+            let dirty_write = this.builder.create_block();
+            this.builder.set_cold_block(dirty_write);
+            let is_dirty = this.builder.ins().icmp_imm(IntCC::NotEqual, wrote, 1);
+            this.builder
+                .ins()
+                .brif(is_dirty, dirty_write, &[], done, &[]);
+            this.builder.switch_to_block(dirty_write);
+            this.clobber_local_inherited_values();
+            this.clobber_local_vconstruct_values();
+            this.builder.ins().jump(done, &[]);
+        });
 
         self.builder.switch_to_block(done);
     }

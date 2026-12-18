@@ -859,7 +859,9 @@ pub(super) fn readable_dense_storage(
         .ins()
         .icmp_imm(IntCC::UnsignedLessThanOrEqual, tag, max_tag);
     let other = builder.create_block();
+    builder.set_cold_block(other);
     let shared = builder.create_block();
+    builder.set_cold_block(shared);
     let ready = builder.create_block();
     builder.append_block_param(ready, types::I64);
     builder.append_block_param(ready, types::I64);

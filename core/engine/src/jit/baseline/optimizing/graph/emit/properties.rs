@@ -1269,41 +1269,42 @@ impl Emitter<'_, '_> {
         let cold_rc = !ic.observed_owning_write();
         self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
         self.builder.switch_to_block(fallback);
-        if speculate_ic {
-            self.emit_ic_deopt(function, pc, false, miss);
-        } else {
-            let store_cache = Box::new(StoreCache::default());
-            let cache_ptr = self.word(std::ptr::from_ref(&*store_cache) as usize);
-            self.dependencies.store_caches.push(store_cache);
-            let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
-            let index = self.word(index);
-            let wrote = self.helper(
-                self.signatures.write,
-                write as *const () as usize,
-                &[
-                    self.activation,
-                    cache_ptr,
-                    function,
-                    index,
-                    target.bits,
-                    src.bits,
-                ],
-            );
-            self.require_nonzero(wrote, miss);
-            let dirty_write = self.builder.create_block();
-            self.builder.set_cold_block(dirty_write);
-            let clean_write = self.builder.create_block();
-            let is_dirty = self.builder.ins().icmp_imm(IntCC::NotEqual, wrote, 1);
-            self.builder
-                .ins()
-                .brif(is_dirty, dirty_write, &[], clean_write, &[]);
-            self.builder.switch_to_block(clean_write);
-            self.clobber_after_clean_shared_write();
-            self.builder.ins().jump(done, &[]);
-            self.builder.switch_to_block(dirty_write);
-            self.clobber_after_dirty_write();
-            self.builder.ins().jump(done, &[]);
-        }
+        self.with_cold(|this| {
+            if speculate_ic {
+                this.emit_ic_deopt(function, pc, false, miss);
+            } else {
+                let store_cache = Box::new(StoreCache::default());
+                let cache_ptr = this.word(std::ptr::from_ref(&*store_cache) as usize);
+                this.dependencies.store_caches.push(store_cache);
+                let function = this.word(std::ptr::from_ref::<Function>(&**function) as usize);
+                let index = this.word(index);
+                let wrote = this.helper(
+                    this.signatures.write,
+                    write as *const () as usize,
+                    &[
+                        this.activation,
+                        cache_ptr,
+                        function,
+                        index,
+                        target.bits,
+                        src.bits,
+                    ],
+                );
+                this.require_nonzero(wrote, miss);
+                let dirty_write = this.create_block();
+                let clean_write = this.create_block();
+                let is_dirty = this.builder.ins().icmp_imm(IntCC::NotEqual, wrote, 1);
+                this.builder
+                    .ins()
+                    .brif(is_dirty, dirty_write, &[], clean_write, &[]);
+                this.builder.switch_to_block(clean_write);
+                this.clobber_after_clean_shared_write();
+                this.builder.ins().jump(done, &[]);
+                this.builder.switch_to_block(dirty_write);
+                this.clobber_after_dirty_write();
+                this.builder.ins().jump(done, &[]);
+            }
+        });
         self.builder.switch_to_block(done);
         if let (Some(shape_addr), Some(facts)) = (mono_shape, facts) {
             let shape_const = self.word(shape_addr);

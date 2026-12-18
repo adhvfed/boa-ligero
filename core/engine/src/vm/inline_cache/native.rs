@@ -299,26 +299,28 @@ fn snapshot_own(entry: &CacheEntry) -> Option<NativeOwnSnapshot> {
 }
 
 fn push_unique_inherited(
-    out: &mut ArrayVec<NativeInheritedSlot, NATIVE_PIC_CAPACITY>,
+    out: &mut ArrayVec<(u32, NativeInheritedSlot), NATIVE_PIC_CAPACITY>,
+    hits: u32,
     slot: NativeInheritedSlot,
 ) {
     let receiver = slot.receiver_shape();
     if !out.is_full()
         && !out
             .iter()
-            .any(|existing| existing.receiver_shape() == receiver)
+            .any(|(_, existing)| existing.receiver_shape() == receiver)
     {
-        out.push(slot);
+        out.push((hits, slot));
     }
 }
 
 fn push_unique_own(
-    out: &mut ArrayVec<NativeOwnSnapshot, NATIVE_PIC_CAPACITY>,
+    out: &mut ArrayVec<(u32, NativeOwnSnapshot), NATIVE_PIC_CAPACITY>,
+    hits: u32,
     slot: NativeOwnSnapshot,
 ) {
     let shape = slot.shape();
-    if !out.is_full() && !out.iter().any(|existing| existing.shape() == shape) {
-        out.push(slot);
+    if !out.is_full() && !out.iter().any(|(_, existing)| existing.shape() == shape) {
+        out.push((hits, slot));
     }
 }
 
@@ -326,36 +328,36 @@ impl InlineCache {
     pub(crate) fn native_inherited_slots(
         &self,
     ) -> ArrayVec<NativeInheritedSlot, NATIVE_PIC_CAPACITY> {
-        let mut out: ArrayVec<NativeInheritedSlot, NATIVE_PIC_CAPACITY> = ArrayVec::new();
+        let mut ranked: ArrayVec<(u32, NativeInheritedSlot), NATIVE_PIC_CAPACITY> = ArrayVec::new();
 
         for entry in self.entries.borrow().iter() {
-            if out.is_full() {
+            if ranked.is_full() {
                 break;
             }
             if let Some(slot) = snapshot_direct_inherited(entry) {
-                push_unique_inherited(&mut out, slot);
+                push_unique_inherited(&mut ranked, entry.hits.get(), slot);
             }
         }
 
-        if !out.is_full() && self.megamorphic.get() {
+        if !ranked.is_full() && self.megamorphic.get() {
             let table = self.megamorphic_entries.borrow();
             if let Some(table) = table.as_ref() {
                 for entry in table.iter().flatten() {
-                    if out.is_full() {
+                    if ranked.is_full() {
                         break;
                     }
                     if let Some(slot) = snapshot_direct_inherited(entry) {
-                        push_unique_inherited(&mut out, slot);
+                        push_unique_inherited(&mut ranked, entry.hits.get(), slot);
                     }
                 }
             }
         }
 
-        if !out.is_full() && self.has_chain.get() {
+        if !ranked.is_full() && self.has_chain.get() {
             let chain = self.chain.borrow();
             if let Some(entries) = chain.as_ref() {
                 for entry in entries.iter() {
-                    if out.is_full() {
+                    if ranked.is_full() {
                         break;
                     }
                     let ChainRead::Data { index, .. } = entry.read else {
@@ -389,7 +391,8 @@ impl InlineCache {
                         continue;
                     };
                     push_unique_inherited(
-                        &mut out,
+                        &mut ranked,
+                        entry.hits.get(),
                         NativeInheritedSlot {
                             receiver,
                             field,
@@ -404,39 +407,45 @@ impl InlineCache {
             }
         }
 
-        out
+        if ranked.len() > 1 {
+            ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        ranked.into_iter().map(|(_, slot)| slot).collect()
     }
 
     /// The own data properties that the site observed at each of its receiver
     /// layouts, so that generated code can serve polymorphic and megamorphic
     /// sites inline without falling back to C helpers.
     pub(crate) fn native_own_snapshots(&self) -> ArrayVec<NativeOwnSnapshot, NATIVE_PIC_CAPACITY> {
-        let mut out: ArrayVec<NativeOwnSnapshot, NATIVE_PIC_CAPACITY> = ArrayVec::new();
+        let mut ranked: ArrayVec<(u32, NativeOwnSnapshot), NATIVE_PIC_CAPACITY> = ArrayVec::new();
 
         for entry in self.entries.borrow().iter() {
-            if out.is_full() {
+            if ranked.is_full() {
                 break;
             }
             if let Some(slot) = snapshot_own(entry) {
-                push_unique_own(&mut out, slot);
+                push_unique_own(&mut ranked, entry.hits.get(), slot);
             }
         }
 
-        if !out.is_full() && self.megamorphic.get() {
+        if !ranked.is_full() && self.megamorphic.get() {
             let table = self.megamorphic_entries.borrow();
             if let Some(table) = table.as_ref() {
                 for entry in table.iter().flatten() {
-                    if out.is_full() {
+                    if ranked.is_full() {
                         break;
                     }
                     if let Some(slot) = snapshot_own(entry) {
-                        push_unique_own(&mut out, slot);
+                        push_unique_own(&mut ranked, entry.hits.get(), slot);
                     }
                 }
             }
         }
 
-        out
+        if ranked.len() > 1 {
+            ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        ranked.into_iter().map(|(_, slot)| slot).collect()
     }
 
     pub(crate) fn native_own_slot(&self) -> Gc<NativeOwnCache> {

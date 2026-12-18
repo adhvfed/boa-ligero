@@ -261,6 +261,28 @@ pub(crate) struct CacheEntry {
 
     #[unsafe_ignore_trace]
     pub(crate) slot: Slot,
+
+    /// Polymorphic interpreter hit counter used to order JIT shape checks hottest-first.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(super) hits: Cell<u32>,
+}
+
+impl CacheEntry {
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::unused_self)]
+    fn record_hit(&self) {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        self.hits.set(self.hits.get().saturating_add(1));
+    }
 }
 
 /// The layouts of a receiver and of its first prototype before a read.
@@ -297,6 +319,27 @@ struct ChainEntry {
     holder: Option<WeakJsObject>,
     #[unsafe_ignore_trace]
     read: ChainRead,
+    /// Interpreter hit counter used to order JIT shape checks hottest-first.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    hits: Cell<u32>,
+}
+
+impl ChainEntry {
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::unused_self)]
+    fn record_hit(&self) {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        self.hits.set(self.hits.get().saturating_add(1));
+    }
 }
 
 /// How many chain entries a site keeps. A site that sees more receiver layouts walks the chain for
@@ -522,6 +565,12 @@ impl InlineCache {
             shape: shape.into(),
             prototype_shape,
             slot,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            hits: Cell::new(1),
         };
 
         if let Err(error) = entries.try_push(new_entry) {
@@ -588,6 +637,12 @@ impl InlineCache {
             shape: shape.into(),
             prototype_shape,
             slot,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            hits: Cell::new(1),
         };
         self.insert_megamorphic(shape, entry);
         #[cfg(all(
@@ -716,6 +771,12 @@ impl InlineCache {
             cell,
             holder: holder.map(WeakJsObject::new),
             read,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            hits: Cell::new(1),
         };
         let mut entries = self.chain.borrow_mut();
         let entries = entries.get_or_insert_with(Box::default);
@@ -796,6 +857,12 @@ impl InlineCache {
             shape: shape.into(),
             prototype_shape,
             slot,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            hits: Cell::new(1),
         });
     }
 
@@ -1015,6 +1082,9 @@ impl InlineCache {
         if let Some(first) = entries.first()
             && first.shape.points_to(shape)
         {
+            if entries.len() > 1 {
+                first.record_hit();
+            }
             let index = first.slot.index as usize;
             let value = if let Some(prototype_shape) = &first.prototype_shape {
                 // SAFETY: Forwarded from caller.
@@ -1053,6 +1123,7 @@ impl InlineCache {
         let entries = unsafe { self.entries.try_borrow_unguarded() }.ok()?;
         let value = if let Some((_, rest)) = entries.split_first() {
             Self::find_secondary_entry(rest, shape).and_then(|entry| {
+                entry.record_hit();
                 let index = entry.slot.index as usize;
                 if let Some(prototype_shape) = &entry.prototype_shape {
                     // SAFETY: Forwarded from caller.
@@ -1127,6 +1198,7 @@ impl InlineCache {
             .find(|entry| entry.shape.points_to(shape))?;
         #[cfg(test)]
         MEGAMORPHIC_HITS.with(|hits| hits.set(hits.get() + 1));
+        entry.record_hit();
         let index = entry.slot.index as usize;
         if let Some(prototype_shape) = &entry.prototype_shape {
             // SAFETY: Forwarded from caller.
@@ -1160,6 +1232,7 @@ impl InlineCache {
             let ChainRead::Data { index, .. } = entry.read else {
                 return None;
             };
+            entry.record_hit();
             (entry.holder.as_ref()?.upgrade()?, index)
         };
         // SAFETY: `holder` is strongly referenced above, and only a slot read
@@ -1230,6 +1303,7 @@ impl InlineCache {
         if !entry.cell.is_valid() {
             return None;
         }
+        entry.record_hit();
         let (index, getter) = match entry.read {
             ChainRead::Data { index, .. } => (index, false),
             ChainRead::Getter { index, .. } if all_reads => (index, true),
@@ -1276,9 +1350,14 @@ impl InlineCache {
         let entries = self.entries.borrow();
         let (first, rest) = entries.split_first()?;
         let entry = if first.shape.points_to(shape) {
+            if !rest.is_empty() {
+                first.record_hit();
+            }
             first
         } else {
-            Self::find_secondary_entry(rest, shape)?
+            let entry = Self::find_secondary_entry(rest, shape)?;
+            entry.record_hit();
+            entry
         };
         f(entry)
     }
@@ -1303,9 +1382,14 @@ impl InlineCache {
             return self.with_megamorphic_entry(shape, f);
         };
         let entry = if first.shape.points_to(shape) {
+            if !rest.is_empty() {
+                first.record_hit();
+            }
             first
         } else {
-            Self::find_secondary_entry(rest, shape)?
+            let entry = Self::find_secondary_entry(rest, shape)?;
+            entry.record_hit();
+            entry
         };
         f(entry)
     }

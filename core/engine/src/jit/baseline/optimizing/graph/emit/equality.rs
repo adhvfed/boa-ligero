@@ -119,16 +119,18 @@ impl Emitter<'_, '_> {
                 .brif(same_word, eq_block, &[], neq_block, &[]);
 
             self.builder.switch_to_block(float_block);
-            let known_f64 = self.read_f64(known_slot, known_ty, miss);
-            let other_f64 = self
-                .builder
-                .ins()
-                .bitcast(types::F64, MemFlags::new(), other.bits);
-            let eq = self
-                .builder
-                .ins()
-                .fcmp(FloatCC::Equal, known_f64, other_f64);
-            self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+            self.with_cold(|this| {
+                let known_f64 = this.read_f64(known_slot, known_ty, miss);
+                let other_f64 = this
+                    .builder
+                    .ins()
+                    .bitcast(types::F64, MemFlags::new(), other.bits);
+                let eq = this
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::Equal, known_f64, other_f64);
+                this.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+            });
             return;
         }
         if matches!(mode, Equality::Loose)
@@ -201,32 +203,34 @@ impl Emitter<'_, '_> {
                 .brif(same_word, eq_block, &[], neq_block, &[]);
 
             self.builder.switch_to_block(check_float);
-            let is_float = self.builder.ins().icmp_imm(
-                IntCC::SignedLessThan,
-                other_tag,
-                jit_tag(JsValue::JIT_INT32_TAG),
-            );
-            self.builder
-                .ins()
-                .brif(is_float, float_block, &[], slow, &[]);
+            self.with_cold(|this| {
+                let is_float = this.builder.ins().icmp_imm(
+                    IntCC::SignedLessThan,
+                    other_tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
+                );
+                this.builder
+                    .ins()
+                    .brif(is_float, float_block, &[], slow, &[]);
 
-            self.builder.switch_to_block(float_block);
-            let known_f64 = self.read_f64(known_slot, known_ty, miss);
-            let other_f64 = self
-                .builder
-                .ins()
-                .bitcast(types::F64, MemFlags::new(), other.bits);
-            let eq = self
-                .builder
-                .ins()
-                .fcmp(FloatCC::Equal, known_f64, other_f64);
-            self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+                this.builder.switch_to_block(float_block);
+                let known_f64 = this.read_f64(known_slot, known_ty, miss);
+                let other_f64 = this
+                    .builder
+                    .ins()
+                    .bitcast(types::F64, MemFlags::new(), other.bits);
+                let eq = this
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::Equal, known_f64, other_f64);
+                this.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
 
-            self.builder.switch_to_block(slow);
-            let helper_res = self.equality_helper(left, right, mode, miss);
-            self.builder
-                .ins()
-                .brif(helper_res, eq_block, &[], neq_block, &[]);
+                this.builder.switch_to_block(slow);
+                let helper_res = this.equality_helper(left, right, mode, miss);
+                this.builder
+                    .ins()
+                    .brif(helper_res, eq_block, &[], neq_block, &[]);
+            });
             return;
         }
         let equal =
@@ -293,13 +297,15 @@ impl Emitter<'_, '_> {
                 let same_word = self.builder.ins().icmp(int_cc, known_bits, other.bits);
                 self.builder.ins().jump(joined, &[same_word.into()]);
                 self.builder.switch_to_block(float_block);
-                let known_f64 = self.read_f64(known_slot, known_ty, miss);
-                let other_f64 = self
-                    .builder
-                    .ins()
-                    .bitcast(types::F64, MemFlags::new(), other.bits);
-                let eq = self.builder.ins().fcmp(float_cc, known_f64, other_f64);
-                self.builder.ins().jump(joined, &[eq.into()]);
+                self.with_cold(|this| {
+                    let known_f64 = this.read_f64(known_slot, known_ty, miss);
+                    let other_f64 =
+                        this.builder
+                            .ins()
+                            .bitcast(types::F64, MemFlags::new(), other.bits);
+                    let eq = this.builder.ins().fcmp(float_cc, known_f64, other_f64);
+                    this.builder.ins().jump(joined, &[eq.into()]);
+                });
                 self.builder.switch_to_block(joined);
                 return self.builder.block_params(joined)[0];
             }
@@ -387,30 +393,32 @@ impl Emitter<'_, '_> {
                 };
                 self.builder.ins().jump(joined, &[result.into()]);
                 self.builder.switch_to_block(check_float);
-                let is_float = self.builder.ins().icmp_imm(
-                    IntCC::SignedLessThan,
-                    other_tag,
-                    jit_tag(JsValue::JIT_INT32_TAG),
-                );
-                self.builder
-                    .ins()
-                    .brif(is_float, float_block, &[], slow, &[]);
-                self.builder.switch_to_block(float_block);
-                let known_f64 = self.read_f64(known_slot, known_ty, miss);
-                let other_f64 = self
-                    .builder
-                    .ins()
-                    .bitcast(types::F64, MemFlags::new(), other.bits);
-                let eq = self.builder.ins().fcmp(float_cc, known_f64, other_f64);
-                self.builder.ins().jump(joined, &[eq.into()]);
-                self.builder.switch_to_block(slow);
-                let helper_res = self.equality_helper(left, right, mode, miss);
-                let slow_res = if invert {
-                    self.builder.ins().bxor_imm(helper_res, 1)
-                } else {
-                    helper_res
-                };
-                self.builder.ins().jump(joined, &[slow_res.into()]);
+                self.with_cold(|this| {
+                    let is_float = this.builder.ins().icmp_imm(
+                        IntCC::SignedLessThan,
+                        other_tag,
+                        jit_tag(JsValue::JIT_INT32_TAG),
+                    );
+                    this.builder
+                        .ins()
+                        .brif(is_float, float_block, &[], slow, &[]);
+                    this.builder.switch_to_block(float_block);
+                    let known_f64 = this.read_f64(known_slot, known_ty, miss);
+                    let other_f64 =
+                        this.builder
+                            .ins()
+                            .bitcast(types::F64, MemFlags::new(), other.bits);
+                    let eq = this.builder.ins().fcmp(float_cc, known_f64, other_f64);
+                    this.builder.ins().jump(joined, &[eq.into()]);
+                    this.builder.switch_to_block(slow);
+                    let helper_res = this.equality_helper(left, right, mode, miss);
+                    let slow_res = if invert {
+                        this.builder.ins().bxor_imm(helper_res, 1)
+                    } else {
+                        helper_res
+                    };
+                    this.builder.ins().jump(joined, &[slow_res.into()]);
+                });
                 self.builder.switch_to_block(joined);
                 return self.builder.block_params(joined)[0];
             }
@@ -472,13 +480,15 @@ impl Emitter<'_, '_> {
                 };
                 self.builder.ins().jump(joined, &[dda_res.into()]);
                 self.builder.switch_to_block(slow);
-                let helper_res = self.equality_helper(left, right, mode, miss);
-                let slow_res = if invert {
-                    self.builder.ins().bxor_imm(helper_res, 1)
-                } else {
-                    helper_res
-                };
-                self.builder.ins().jump(joined, &[slow_res.into()]);
+                self.with_cold(|this| {
+                    let helper_res = this.equality_helper(left, right, mode, miss);
+                    let slow_res = if invert {
+                        this.builder.ins().bxor_imm(helper_res, 1)
+                    } else {
+                        helper_res
+                    };
+                    this.builder.ins().jump(joined, &[slow_res.into()]);
+                });
                 self.builder.switch_to_block(joined);
                 return self.builder.block_params(joined)[0];
             }
@@ -592,8 +602,10 @@ impl Emitter<'_, '_> {
         let is_dda = self.object_is_html_dda(obj_bits);
         self.builder.ins().jump(joined, &[is_dda.into()]);
         self.builder.switch_to_block(slow);
-        let helper_res = self.equality_helper(left, right, mode, miss);
-        self.builder.ins().jump(joined, &[helper_res.into()]);
+        self.with_cold(|this| {
+            let helper_res = this.equality_helper(left, right, mode, miss);
+            this.builder.ins().jump(joined, &[helper_res.into()]);
+        });
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }
@@ -673,8 +685,10 @@ impl Emitter<'_, '_> {
                 .brif(both_int, joined, &[same_word.into()], slow, &[]);
         }
         self.builder.switch_to_block(slow);
-        let equal = self.equality_helper(left, right, mode, miss);
-        self.builder.ins().jump(joined, &[equal.into()]);
+        self.with_cold(|this| {
+            let equal = this.equality_helper(left, right, mode, miss);
+            this.builder.ins().jump(joined, &[equal.into()]);
+        });
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }
@@ -705,8 +719,10 @@ impl Emitter<'_, '_> {
         let num_eq = self.numbers_equal(left, right);
         self.builder.ins().jump(joined, &[num_eq.into()]);
         self.builder.switch_to_block(slow);
-        let helper_res = self.equality_helper(left, right, Equality::Loose, miss);
-        self.builder.ins().jump(joined, &[helper_res.into()]);
+        self.with_cold(|this| {
+            let helper_res = this.equality_helper(left, right, Equality::Loose, miss);
+            this.builder.ins().jump(joined, &[helper_res.into()]);
+        });
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }
@@ -728,8 +744,10 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(fast, joined, &[result.into()], fallback, &[]);
         self.builder.switch_to_block(fallback);
-        let result = self.equality_helper(left, right, mode, miss);
-        self.builder.ins().jump(joined, &[result.into()]);
+        self.with_cold(|this| {
+            let result = this.equality_helper(left, right, mode, miss);
+            this.builder.ins().jump(joined, &[result.into()]);
+        });
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }

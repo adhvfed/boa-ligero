@@ -73,7 +73,7 @@ enum Step {
         ic: usize,
         group: Option<usize>,
     },
-    Index(usize, usize, usize),
+    Index(usize, usize, usize, usize),
     Global(usize, usize),
     Binary(usize, Arithmetic, usize, usize),
     Not(usize),
@@ -178,8 +178,12 @@ impl ShortMethod {
                     ic_index,
                 } => Step::Read(dst.into(), value.into(), ic_index.into(), true),
                 Instruction::GetPropertyByValue {
-                    dst, object, key, ..
-                } => Step::Index(dst.into(), object.into(), key.into()),
+                    dst,
+                    object,
+                    key,
+                    ic_index,
+                    ..
+                } => Step::Index(dst.into(), object.into(), key.into(), ic_index.into()),
                 Instruction::GetNameGlobal {
                     dst,
                     binding_index,
@@ -395,11 +399,16 @@ impl ShortMethod {
                         };
                         (dst, Local::Owned(loaded))
                     }
-                    Step::Index(dst, src, index) => {
+                    Step::Index(dst, src, index, ic) => {
                         let index =
                             u32::try_from(locals[index].value(&undefined).as_integer32()?).ok()?;
                         let object = locals[src].value(&undefined).as_object_borrowed()?;
                         let loaded = if object.is_array() {
+                            if context.collects_jit_feedback()
+                                && code.element_ic[ic].indexed_kind().is_none()
+                            {
+                                return None;
+                            }
                             object
                                 .borrow()
                                 .properties()
