@@ -6,7 +6,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    Context, JsObject, JsString,
+    Context, JsObject, JsString, JsValue,
     builtins::{Math, function::OrdinaryFunction, string::String as JsStringBuiltin},
     native_function::NativeFunctionObject,
     vm::CodeBlock,
@@ -124,15 +124,13 @@ pub(super) struct Layout {
     pub(super) operand_states: Vec<Option<OperandState>>,
     /// `CodeBlock`s referenced by inlined callees (`code_index = 1 + pos`).
     pub(super) callee_codes: Vec<Gc<CodeBlock>>,
-    /// `(input_index, expected_callee_object)` identity guards for inlined calls.
-    pub(super) callee_checks: Vec<(u8, JsObject)>,
     /// Analyzed inlined call plans keyed by outer node (`phase * ops_len + op_idx`).
     pub(super) inlined_calls: FxHashMap<usize, InlinedCall>,
     /// Non-inlined outer `Step::Call` actions (native math builtins or cold-branch deopts).
     pub(super) outer_builtins: FxHashMap<usize, CalleeCall>,
     /// Outer nodes on cold branches (e.g. unseeded `Step::Named`) that unconditionally deopt.
     pub(super) outer_cold_deopts: Vec<bool>,
-    values: ArrayVec<crate::JsValue, MAX_INPUTS>,
+    values: ArrayVec<JsValue, MAX_INPUTS>,
     equivalent_inputs: Vec<(Source, usize)>,
 }
 
@@ -215,7 +213,6 @@ impl Layout {
                 states: vec![None; total_nodes],
                 operand_states: vec![None; total_nodes],
                 callee_codes: Vec::new(),
-                callee_checks: Vec::new(),
                 inlined_calls: FxHashMap::default(),
                 outer_builtins: FxHashMap::default(),
                 outer_cold_deopts: vec![false; total_nodes],
@@ -732,6 +729,34 @@ impl Layout {
         Ok(false)
     }
 
+    /// Select the same pure builtins at outer and nested call sites. Their
+    /// identity guards, like ordinary callee guards, belong to the input.
+    fn guarded_builtin(&mut self, input: u8, receiver: Kind, args: &[Kind]) -> Option<CalleeCall> {
+        let index = usize::from(input);
+        let object = self.values[index].as_object_borrowed()?;
+        object.try_borrow().ok()?;
+        let native = object.downcast_ref::<NativeFunctionObject>()?;
+        let action = match (receiver, args) {
+            (_, [Kind::Int, Kind::Int]) if native.f.is_pointer(Math::max) => CalleeCall::MathMax,
+            (_, [Kind::Int, Kind::Int]) if native.f.is_pointer(Math::min) => CalleeCall::MathMin,
+            (_, [Kind::Int | Kind::Double]) if native.f.is_pointer(Math::floor) => {
+                CalleeCall::MathFloor
+            }
+            (Kind::String(string), [Kind::Int])
+                if native.f.is_pointer(JsStringBuiltin::char_code_at) =>
+            {
+                CalleeCall::StringCharCodeAt(string)
+            }
+            _ => return None,
+        };
+        self.inputs[index].guard_callee = true;
+        Some(action)
+    }
+
+    pub(super) fn guarded_callee(&self, index: usize) -> Option<&JsValue> {
+        self.inputs[index].guard_callee.then(|| &self.values[index])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn analyze_outer_call(
         &mut self,
@@ -760,44 +785,8 @@ impl Layout {
             return Ok(Some(existing.return_kind));
         }
         if matches!(reader, Reader::Optimized(_))
-            && let Some((builtin, obj)) = self.values[usize::from(callee_input)]
-                .as_object()
-                .and_then(|obj| {
-                    if obj.try_borrow().is_err() {
-                        return None;
-                    }
-                    let native = obj.downcast_ref::<NativeFunctionObject>()?;
-                    if args.len() == 2 && args[0] == Kind::Int && args[1] == Kind::Int {
-                        if native.f.is_pointer(Math::max) {
-                            return Some((CalleeCall::MathMax, obj.clone()));
-                        }
-                        if native.f.is_pointer(Math::min) {
-                            return Some((CalleeCall::MathMin, obj.clone()));
-                        }
-                    }
-                    if args.len() == 1
-                        && matches!(args[0], Kind::Int | Kind::Double)
-                        && native.f.is_pointer(Math::floor)
-                    {
-                        return Some((CalleeCall::MathFloor, obj.clone()));
-                    }
-                    if args.len() == 1
-                        && args[0] == Kind::Int
-                        && let Kind::String(str_input) = receiver
-                        && native.f.is_pointer(JsStringBuiltin::char_code_at)
-                    {
-                        return Some((CalleeCall::StringCharCodeAt(str_input), obj.clone()));
-                    }
-                    None
-                })
+            && let Some(builtin) = self.guarded_builtin(callee_input, receiver, &args)
         {
-            if !self
-                .callee_checks
-                .iter()
-                .any(|(inp, _)| *inp == callee_input)
-            {
-                self.callee_checks.push((callee_input, obj));
-            }
             self.outer_builtins.insert(node, builtin);
             return Ok(Some(Kind::Int));
         }
@@ -858,11 +847,11 @@ impl Layout {
         {
             return Err(Rejection::Unsupported);
         }
-        let code = {
+        let (code, has_environment) = {
             let ordinary = callee_object
                 .downcast_ref::<OrdinaryFunction>()
                 .ok_or(Rejection::Unsupported)?;
-            if ordinary.environments.len() != 0 || *ordinary.realm() != *env.function.realm {
+            if *ordinary.realm() != *env.function.realm {
                 return Err(Rejection::Unsupported);
             }
             let code = ordinary.compiled_code_gc().ok_or(Rejection::Unsupported)?;
@@ -876,7 +865,7 @@ impl Layout {
             if active_codes.contains(&code.debug_id) {
                 return Err(Rejection::Unsupported);
             }
-            code
+            (code, ordinary.environments.len() != 0)
         };
 
         let code_index = if let Some(pos) = self
@@ -889,19 +878,26 @@ impl Layout {
             self.callee_codes.push(Gc::clone(&code));
             self.callee_codes.len() as u16
         };
-        if !self
-            .callee_checks
-            .iter()
-            .any(|(input, _)| *input == callee_input)
-        {
-            self.callee_checks.push((callee_input, callee_object));
-        }
+        self.inputs[usize::from(callee_input)].guard_callee = true;
 
         let plan = if let Some(prev) = reused_plan {
             prev
         } else {
-            CalleePlan::new(&code, &site.callee_wide.borrow()).ok_or(Rejection::Unsupported)?
+            CalleePlan::new(&code, code_index, callee_input, &site.callee_wide.borrow())
+                .ok_or(Rejection::Unsupported)?
         };
+        // Global object lookups inside callees guard only the realm. A closure
+        // may have a nearer environment poisoned by eval or with.
+        if has_environment
+            && plan.operations.iter().any(|op| {
+                matches!(
+                    op.step,
+                    CalleeStep::Loop(Step::Hoisted(_, Source::Global { .. }))
+                )
+            })
+        {
+            return Err(Rejection::Unsupported);
+        }
         *budget_ops = budget_ops.saturating_add(plan.operations.len());
         if *budget_ops > MAX_TOTAL_INLINED_OPS {
             return Err(Rejection::BudgetExceeded);
@@ -1050,93 +1046,50 @@ impl Layout {
                                 && existing.args == call_args
                             {
                                 resolved = Some(existing.return_kind);
-                            } else {
-                                let math_kind = self.values[usize::from(nested_input)]
-                                    .as_object()
-                                    .and_then(|obj| {
-                                        if obj.try_borrow().is_err() {
-                                            return None;
-                                        }
-                                        let native = obj.downcast_ref::<NativeFunctionObject>()?;
-                                        if arg_count == 2
-                                            && call_args[0] == Kind::Int
-                                            && call_args[1] == Kind::Int
-                                        {
-                                            if native.f.is_pointer(Math::max) {
-                                                return Some((CalleeCall::MathMax, obj.clone()));
-                                            }
-                                            if native.f.is_pointer(Math::min) {
-                                                return Some((CalleeCall::MathMin, obj.clone()));
-                                            }
-                                        }
-                                        if arg_count == 1
-                                            && matches!(call_args[0], Kind::Int | Kind::Double)
-                                            && native.f.is_pointer(Math::floor)
-                                        {
-                                            return Some((CalleeCall::MathFloor, obj.clone()));
-                                        }
-                                        if arg_count == 1
-                                            && call_args[0] == Kind::Int
-                                            && let Kind::String(str_input) = call_recv
-                                            && native.f.is_pointer(JsStringBuiltin::char_code_at)
-                                        {
-                                            return Some((
-                                                CalleeCall::StringCharCodeAt(str_input),
-                                                obj.clone(),
-                                            ));
-                                        }
-                                        None
-                                    });
-                                if let Some((builtin, obj)) = math_kind {
-                                    if !self
-                                        .callee_checks
-                                        .iter()
-                                        .any(|(inp, _)| *inp == nested_input)
-                                    {
-                                        self.callee_checks.push((nested_input, obj));
+                            } else if let Some(builtin) =
+                                self.guarded_builtin(nested_input, call_recv, &call_args)
+                            {
+                                nested_calls.insert(ci, builtin);
+                                resolved = Some(Kind::Int);
+                            } else if depth < MAX_INLINE_DEPTH {
+                                let (reused_plan, prev_ops) = match nested_calls.remove(&ci) {
+                                    Some(CalleeCall::Inlined(c)) => {
+                                        let ops = c.total_ops();
+                                        let plan =
+                                            (c.callee_input == nested_input).then_some(c.plan);
+                                        (plan, ops)
                                     }
-                                    nested_calls.insert(ci, builtin);
-                                    resolved = Some(Kind::Int);
-                                } else if depth < MAX_INLINE_DEPTH {
-                                    let (reused_plan, prev_ops) = match nested_calls.remove(&ci) {
-                                        Some(CalleeCall::Inlined(c)) => {
-                                            let ops = c.total_ops();
-                                            let plan =
-                                                (c.callee_input == nested_input).then_some(c.plan);
-                                            (plan, ops)
-                                        }
-                                        _ => (None, 0),
-                                    };
-                                    *budget_ops = budget_ops.saturating_sub(prev_ops);
-                                    let saved_budget = *budget_ops;
-                                    match self.analyze_inlined_call(
-                                        site,
-                                        reader,
-                                        mutable_targets,
-                                        call_recv,
-                                        nested_input,
-                                        call_args,
-                                        depth + 1,
-                                        active_codes,
-                                        budget_ops,
-                                        reused_plan,
-                                    ) {
-                                        Ok(inner) => {
-                                            let ret = inner.return_kind;
-                                            nested_calls
-                                                .insert(ci, CalleeCall::Inlined(Box::new(inner)));
-                                            resolved = Some(ret);
-                                        }
-                                        Err(
-                                            err @ (Rejection::MutableProp
-                                            | Rejection::Input(_)
-                                            | Rejection::BudgetExceeded),
-                                        ) => {
-                                            return Err(err);
-                                        }
-                                        Err(Rejection::Unsupported | Rejection::ObjectSwap) => {
-                                            *budget_ops = saved_budget;
-                                        }
+                                    _ => (None, 0),
+                                };
+                                *budget_ops = budget_ops.saturating_sub(prev_ops);
+                                let saved_budget = *budget_ops;
+                                match self.analyze_inlined_call(
+                                    site,
+                                    reader,
+                                    mutable_targets,
+                                    call_recv,
+                                    nested_input,
+                                    call_args,
+                                    depth + 1,
+                                    active_codes,
+                                    budget_ops,
+                                    reused_plan,
+                                ) {
+                                    Ok(inner) => {
+                                        let ret = inner.return_kind;
+                                        nested_calls
+                                            .insert(ci, CalleeCall::Inlined(Box::new(inner)));
+                                        resolved = Some(ret);
+                                    }
+                                    Err(
+                                        err @ (Rejection::MutableProp
+                                        | Rejection::Input(_)
+                                        | Rejection::BudgetExceeded),
+                                    ) => {
+                                        return Err(err);
+                                    }
+                                    Err(Rejection::Unsupported | Rejection::ObjectSwap) => {
+                                        *budget_ops = saved_budget;
                                     }
                                 }
                             }
@@ -1252,15 +1205,11 @@ impl Layout {
                             write(&mut state, register, kind);
                         }
                     }
-                    Step::Hoisted(_, Source::Global { binding, ic, .. }) => {
-                        self.input(
-                            reader,
-                            Source::Global {
-                                code: code_index,
-                                binding,
-                                ic,
-                            },
-                        )?;
+                    Step::Hoisted(
+                        _,
+                        source @ (Source::Global { .. } | Source::CalleeBinding { .. }),
+                    ) => {
+                        self.input(reader, source)?;
                         if let Some((register, kind)) =
                             self.result_step(step, cop.wide, code_index, Some(receiver), &state)?
                         {
@@ -1471,9 +1420,8 @@ impl Layout {
                 if is_callee {
                     match source {
                         Source::This => (dst, receiver.expect("callee receiver")),
-                        Source::Global { binding, ic, .. } => {
-                            let input = self.find(Source::Global { code, binding, ic });
-                            (dst, self.input_kind(input))
+                        Source::Global { .. } | Source::CalleeBinding { .. } => {
+                            (dst, self.input_kind(self.find(source)))
                         }
                         _ => return Err(Rejection::Unsupported),
                     }
@@ -1579,7 +1527,7 @@ impl Layout {
     }
 
     pub(super) fn sample_int(&self, index: usize) -> Option<i32> {
-        self.values.get(index).and_then(crate::JsValue::as_i32)
+        self.values.get(index).and_then(JsValue::as_i32)
     }
 
     fn mutable_prop(
@@ -1645,6 +1593,13 @@ impl Layout {
                     .iter()
                     .find_map(|&(alias, index)| (alias == source).then_some(index))
             })
+    }
+
+    pub(super) fn callee_input(&self, source: Source) -> Option<usize> {
+        match source {
+            Source::Global { .. } | Source::CalleeBinding { .. } => Some(self.find(source)),
+            _ => None,
+        }
     }
 
     pub(super) fn find(&self, source: Source) -> usize {
@@ -1727,7 +1682,11 @@ impl Layout {
             Kind::of_primitive(&value).ok_or(Rejection::Unsupported)?
         };
         self.inputs
-            .try_push(Input { source, kind })
+            .try_push(Input {
+                source,
+                kind,
+                guard_callee: false,
+            })
             .map_err(|_| Rejection::Unsupported)?;
         self.values.push(value);
         Ok(kind)

@@ -1044,14 +1044,7 @@ impl<'a> Emitter<'a, '_> {
                 (b_reg, i64::from(bits as i32))
             }
             CalleeStep::Loop(Step::Hoisted(b_reg, source)) => {
-                let Source::Global { binding, ic, .. } = source else {
-                    return None;
-                };
-                let idx = self.layout.find(Source::Global {
-                    code: call.code_index,
-                    binding,
-                    ic,
-                });
+                let idx = self.layout.callee_input(source)?;
                 let v = self.inputs[idx]?;
                 (b_reg, self.range_of(v).max)
             }
@@ -4224,9 +4217,8 @@ impl<'a> Emitter<'a, '_> {
                 if let Some(callee) = self.callee() {
                     match source {
                         Source::This => callee.receiver_val,
-                        Source::Global { binding, ic, .. } => {
-                            let code = callee.call.code_index;
-                            self.inputs[self.layout.find(Source::Global { code, binding, ic })]
+                        Source::Global { .. } | Source::CalleeBinding { .. } => {
+                            self.inputs[self.layout.find(source)]
                         }
                         _ => unreachable!("unsupported callee hoisted source"),
                     }
@@ -6242,7 +6234,8 @@ impl<'a> Emitter<'a, '_> {
         let mut seen_fixed_slots: FixedSlotCache = FxHashMap::default();
         let mut seen_globals = FxHashMap::default();
         let mut seen_global_values = FxHashMap::default();
-        for input in &self.layout.inputs {
+        let mut checked_callees = FxHashSet::default();
+        for (index, input) in self.layout.inputs.iter().enumerate() {
             let mut global_key = None;
             let mut slot_origin = RoSlotOrigin::Unknown;
             let (bits, owner_or_slot, needs_root) = match input.source {
@@ -6814,7 +6807,14 @@ impl<'a> Emitter<'a, '_> {
                         (bits, owner, false)
                     }
                 }
-                Source::Binding(binding) => {
+                Source::Binding(binding) | Source::CalleeBinding { binding, .. } => {
+                    let (block, owner) = match input.source {
+                        Source::CalleeBinding { code, callee, .. } => {
+                            let block = &*self.layout.callee_codes[usize::from(code - 1)];
+                            (block, pairs[usize::from(callee)].1)
+                        }
+                        _ => (function.code(), callee_owner),
+                    };
                     let bits_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         size_of::<u64>() as u32,
@@ -6831,7 +6831,7 @@ impl<'a> Emitter<'a, '_> {
                     let code_val = self
                         .builder
                         .ins()
-                        .iconst(types::I64, ptr::from_ref(function.code()) as usize as i64);
+                        .iconst(types::I64, ptr::from_ref(block) as usize as i64);
                     let binding_val = self.builder.ins().iconst(types::I32, i64::from(binding));
                     let helper = self
                         .builder
@@ -6844,7 +6844,7 @@ impl<'a> Emitter<'a, '_> {
                             opt_activation,
                             realm_val,
                             code_val,
-                            callee_owner,
+                            owner,
                             binding_val,
                             bits_ptr,
                             owner_ptr,
@@ -7098,6 +7098,22 @@ impl<'a> Emitter<'a, '_> {
                 decoded
             };
 
+            // Check identity before any dependent input can use this closure's
+            // code-specific binding locators.
+            if let Some(callee) = self.layout.guarded_callee(index) {
+                let expected = callee.jit_bits();
+                if checked_callees.insert((bits, expected)) {
+                    let mismatch =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, bits, expected as i64);
+                    self.guard_fast(mismatch, miss);
+                }
+                if let Mode::Fast { ref mut deps, .. } = self.mode {
+                    deps.callees
+                        .push(callee.as_object().expect("guarded callee"));
+                }
+            }
             pairs.push((bits, owner_or_slot, needs_root));
             self.inputs.push(value);
             if let Source::Register(register) = input.source {
@@ -7319,23 +7335,6 @@ impl<'a> Emitter<'a, '_> {
             } = self.mode
             {
                 *mutable_prop_slots = Some(slots);
-            }
-        }
-
-        // Guard inlined callee identities once per loop entry.
-        let mut checked_callees: FxHashSet<(Value, u64)> = FxHashSet::default();
-        for &(callee_input, ref callee_object) in &self.layout.callee_checks {
-            let expected_bits = JsValue::from(callee_object.clone()).jit_bits();
-            let actual_bits = pairs[usize::from(callee_input)].0;
-            if checked_callees.insert((actual_bits, expected_bits)) {
-                let mismatch =
-                    self.builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, actual_bits, expected_bits as i64);
-                self.guard_fast(mismatch, miss);
-            }
-            if let Mode::Fast { ref mut deps, .. } = self.mode {
-                deps.callees.push(callee_object.clone());
             }
         }
 
@@ -10656,16 +10655,7 @@ impl<'a> Emitter<'a, '_> {
                         resolve_named_src(&st, obj, ic, length).map(BoundExpr::Src);
                 }
                 CalleeStep::Loop(Step::Hoisted(dst, source)) => {
-                    let inp = match source {
-                        Source::Global { binding, ic, .. } => {
-                            Some(self.layout.find(Source::Global {
-                                code: call.code_index,
-                                binding,
-                                ic,
-                            }))
-                        }
-                        _ => None,
-                    };
+                    let inp = self.layout.callee_input(source);
                     sym[usize::from(dst)] = inp.and_then(|input_idx| {
                         (self.layout.inputs[input_idx].kind == Kind::Int
                             && self.inputs[input_idx].is_some())
@@ -10950,16 +10940,7 @@ impl<'a> Emitter<'a, '_> {
                             });
                     }
                     CalleeStep::Loop(Step::Hoisted(dst, source)) => {
-                        let inp = match source {
-                            Source::Global { binding, ic, .. } => {
-                                Some(self.layout.find(Source::Global {
-                                    code: call.code_index,
-                                    binding,
-                                    ic,
-                                }))
-                            }
-                            _ => None,
-                        };
+                        let inp = self.layout.callee_input(source);
                         lregs[usize::from(dst)] = inp.and_then(|i| {
                             let src = CalleeBoundSrc::Input(i);
                             if src == bound_src {

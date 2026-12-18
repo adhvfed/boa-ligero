@@ -622,13 +622,7 @@ impl CalleeStep {
             I::SetRegisterFromAccumulator { dst } => Some(Self::FromAccumulator(reg(dst)?)),
             I::CheckReturn => Some(Self::CheckReturn),
             I::Return => Some(Self::Return),
-            _ => {
-                let step = Step::decode(instruction, true)?;
-                if matches!(step, Step::Hoisted(_, Source::Binding(_))) {
-                    return None;
-                }
-                Some(Self::Loop(step))
-            }
+            _ => Step::decode(instruction, true).map(Self::Loop),
         }
     }
 
@@ -675,7 +669,12 @@ struct CalleePlan {
 }
 
 impl CalleePlan {
-    fn new(code: &Gc<CodeBlock>, callee_wide: &FxHashMap<(u64, u32), bool>) -> Option<Self> {
+    fn new(
+        code: &Gc<CodeBlock>,
+        code_index: u16,
+        callee_input: u8,
+        callee_wide: &FxHashMap<(u64, u32), bool>,
+    ) -> Option<Self> {
         if !code.is_ordinary()
             || code.is_class_constructor()
             || !code.handlers.is_empty()
@@ -699,7 +698,22 @@ impl CalleePlan {
         let mut operations = Vec::with_capacity(baseline.operations.len());
         let mut has_return = false;
         for op in &baseline.operations {
-            let step = CalleeStep::decode(&op.instruction)?;
+            let mut step = CalleeStep::decode(&op.instruction)?;
+            // Qualify hoisted inputs once. Closures sharing bytecode can still
+            // refer to different environments within the same kernel.
+            if let CalleeStep::Loop(Step::Hoisted(_, source)) = &mut step {
+                match source {
+                    Source::Binding(binding) => {
+                        *source = Source::CalleeBinding {
+                            code: code_index,
+                            callee: callee_input,
+                            binding: *binding,
+                        };
+                    }
+                    Source::Global { code, .. } => *code = code_index,
+                    _ => {}
+                }
+            }
             has_return |= matches!(step, CalleeStep::Return);
             let branch = match op.targets.as_slice() {
                 [] => None,
@@ -1547,6 +1561,13 @@ enum Source {
     Register(u8),
     This,
     Binding(u32),
+    /// A read from an inlined function's environment. The callee is a prior
+    /// input whose identity is checked before loading the binding.
+    CalleeBinding {
+        code: u16,
+        callee: u8,
+        binding: u32,
+    },
     Global {
         /// `0` for the outer function's `CodeBlock`; `1 + k` for `callee_codes[k]`.
         code: u16,
@@ -1599,7 +1620,10 @@ impl Source {
                     try_read_by_name_or_chain::<false>(object, context, ic.into())
                 }
             }
-            Self::Global { .. } | Self::Named { .. } | Self::StringProto { .. } => None,
+            Self::CalleeBinding { .. }
+            | Self::Global { .. }
+            | Self::Named { .. }
+            | Self::StringProto { .. } => None,
         }
     }
 
@@ -1634,6 +1658,16 @@ impl Source {
             Self::Binding(index) => {
                 read_binding_optimized(env.function.code(), env.function.realm, env.callee, index)
             }
+            Self::CalleeBinding {
+                code,
+                callee,
+                binding,
+            } => read_binding_optimized(
+                resolve_code(code).0,
+                env.function.realm,
+                &raw const inputs[usize::from(callee)],
+                binding,
+            ),
             Self::Global { code, binding, ic } => {
                 let (block, is_callee) = resolve_code(code);
                 read_global_in_code(
@@ -1713,7 +1747,10 @@ impl Source {
                     length,
                 )?)
             }
-            Self::Global { .. } | Self::Named { .. } | Self::StringProto { .. } => None,
+            Self::CalleeBinding { .. }
+            | Self::Global { .. }
+            | Self::Named { .. }
+            | Self::StringProto { .. } => None,
         }
     }
 }
@@ -1721,6 +1758,8 @@ impl Source {
 struct Input {
     source: Source,
     kind: Kind,
+    /// The fast prologue must check this function's identity before using it.
+    guard_callee: bool,
 }
 
 /// The element representation of a borrowed array.

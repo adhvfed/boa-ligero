@@ -539,6 +539,101 @@ fn bare_parameter_calls_guard_closures_with_the_same_code() {
 }
 
 #[test]
+fn inlined_closures_distinguish_environments_and_reload_captured_values() {
+    let stats = differential(
+        r#"
+        function make(base) {
+            return [function(x) { return x + base; }, function(v) { base = v; }];
+        }
+        const [left, setLeft] = make(7);
+        const [right, setRight] = make(13);
+        function sum(a, b) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += a(i) - b(i);
+            return total;
+        }
+        const first = sum(left, right);
+        setLeft(25);
+        const changed = sum(left, right);
+        setRight(0.5);
+        [first, changed, sum(right, left), sum(left, left)].join();
+        "#,
+        "-768,1536,-3136,0",
+    );
+    assert!(stats.loop_iterations >= 240, "{stats:?}");
+}
+
+#[test]
+fn inlined_closure_exits_restore_bindings_and_observe_initialization() {
+    let stats = differential(
+        r#"
+        function sum(add) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += add(i) | 0;
+            return total;
+        }
+        function make() {
+            const add = function(x) { return (x + offset) - offset; };
+            let tdz = false;
+            try { sum(add); } catch (err) { tdz = err instanceof ReferenceError; }
+            let offset = 2147483600;
+            return [tdz, sum(add)].join();
+        }
+        make();
+        "#,
+        "true,8128",
+    );
+    assert!(
+        stats.loop_iterations > 0 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn inlined_closures_recheck_captured_objects_before_reading_properties() {
+    let stats = differential(
+        r#"
+        function make(box) {
+            return function(i) { return box.n + i; };
+        }
+        function sum(read) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += read(i);
+            return total;
+        }
+        const box = { n: 5 };
+        const read = make(box);
+        const first = sum(read);
+        let reads = 0;
+        Object.defineProperty(box, "n", { get() { return ++reads; } });
+        [first, sum(read), reads].join();
+        "#,
+        "8768,16384,128",
+    );
+    assert!(stats.loop_iterations >= 120, "{stats:?}");
+}
+
+#[test]
+fn inlined_helper_reloads_global_lexical_slots() {
+    let stats = differential(
+        r#"
+        let scale = 2;
+        function helper(x) { return scale * x; }
+        function sum() {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += helper(i);
+            return total;
+        }
+        const first = sum();
+        scale = 3;
+        [first, sum()].join();
+        "#,
+        "16256,24384",
+    );
+    assert!(stats.loop_iterations >= 240, "{stats:?}");
+}
+
+#[test]
 fn first_function_entry_can_inline_a_parameter_call_loop() {
     let stats = differential_with(
         r#"

@@ -1468,6 +1468,8 @@ mod captured_bindings {
                     for (var i = 0; i < count; ++i) sum += read();
                     return sum;
                 }
+                // Warm direct reads before the loop kernel can hoist them.
+                for (var i = 0; i < 32; ++i) read();
                 readAll(400);
                 "#,
             ))
@@ -1477,6 +1479,8 @@ mod captured_bindings {
             before.captured_loads > 0,
             "the reads must use a fixed address: {before:?}"
         );
+
+        assert!(before.loop_entries > 0, "{before:?}");
 
         // Grow the environment that holds `a`, the way a sloppy `eval` does:
         // poison it, add bindings to its scope, and extend its bindings.
@@ -1499,13 +1503,15 @@ mod captured_bindings {
         environment.extend_from_compile();
 
         let result = context
-            .eval(Source::from_bytes("write(500); readAll(20)"))
+            .eval(Source::from_bytes(
+                "write(500); [read(), readAll(20)].join()",
+            ))
             .expect("read after the resize");
         let after = context.jit_stats().expect("stats").optimizing;
         // Optimized code was entered after the resize, and the guard sent it
         // to the interpreter, which reads the current value of `a`.
         assert!(after.entries > before.entries, "{before:?} {after:?}");
-        assert_eq!(result, JsValue::new(20 * 510), "{after:?}");
+        assert_eq!(result, JsValue::from(js_string!("510,10200")), "{after:?}");
     }
 
     #[test]
@@ -3112,6 +3118,8 @@ fn optimized_callers_enter_loop_kernels_directly_with_aliasing_and_hoisted_input
             dst[i] = i * 7;
         }
 
+        // Compile the inner kernel before driver can inline both loops.
+        for (let t = 0; t < 16; ++t) scaleWithHoisted(src, 16);
         let warm = '';
         for (let t = 0; t < 24; ++t) {
             warm = driver(src, dst, 6);
