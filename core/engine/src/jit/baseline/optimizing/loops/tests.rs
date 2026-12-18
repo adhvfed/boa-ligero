@@ -860,6 +860,51 @@ fn int32_truncation_after_inlined_calls() {
 }
 
 #[test]
+fn int32_truncation_follows_alternating_callee_phases() {
+    let stats = differential(
+        r#"
+        function make(b) { return function(x) { return x + b; }; }
+        function sum(a, b) {
+            let total = 0;
+            for (let i = 0; i < 256; ++i) {
+                const add = (i & 1) ? a : b;
+                total = (total + add(i)) | 0;
+            }
+            return total;
+        }
+        String(sum(make(123456789), make(150000001)));
+        "#,
+        "642763392",
+    );
+    assert!(stats.loop_iterations >= 250, "{stats:?}");
+    assert_eq!(stats.loop_exits, 0, "{stats:?}");
+}
+
+#[test]
+fn int32_truncation_keeps_exact_and_rounded_results_in_both_phases() {
+    let stats = differential(
+        r#"
+        function make(b) { return function(x) { return x + b; }; }
+        function run(a, b) {
+            let product = 0, exact = 0, wrapped = 0;
+            for (let i = 0; i < 64; ++i) {
+                const add = (i & 1) ? a : b;
+                const value = add(i >> 5) * (i >> 5);
+                product = (value * 2147483647) | 0;
+                exact = 2147483640 + value;
+                wrapped = exact | 0;
+            }
+            return [product, exact, wrapped].join();
+        }
+        const a = make(4194306), b = make(0);
+        [run(a, b), run(b, a)].join();
+        "#,
+        "2143289340,2151677947,-2143289349,2147483647,2147483641,2147483641",
+    );
+    assert!(stats.loop_iterations > 0, "{stats:?}");
+}
+
+#[test]
 fn int32_truncation_inside_inlined_calls() {
     let stats = differential(
         r#"

@@ -14762,21 +14762,28 @@ impl<'a> Emitter<'a, '_> {
     // wrap. A single block may contain several regions separated by calls.
     fn analyze_outer_region_truncation(&mut self, start: usize, ops_end: usize) -> usize {
         self.truncate_ops.clear();
-        self.truncate_start = start;
-        let site = self.site;
-        let is_truncatable = |index| {
-            !self.layout.is_outer_deopt(index) && TruncOp::supports(site.operations[index].step)
-        };
+        // Each phase has its own block boundaries, types and exits. Work
+        // in layout nodes here. Emission indexes the mask by bytecode op.
+        let operations = &self.site.operations;
+        let phase_start = start - start % operations.len();
+        let phase_end = ops_end.min(phase_start + operations.len());
+        let op_at = |node: usize| &operations[node - phase_start];
+        self.truncate_start = start - phase_start;
+        let is_truncatable =
+            |node| !self.layout.is_outer_deopt(node) && TruncOp::supports(op_at(node).step);
         if !is_truncatable(start) {
             return start + 1;
         }
         let mut end = start + 1;
-        while end < ops_end {
+        while end < phase_end {
             if self.blocks[end].is_some() || !is_truncatable(end) {
                 break;
             }
-            let prev = &site.operations[end - 1];
-            if prev.branch.is_some() || prev.next != Target::Inside(end) {
+            let prev = op_at(end - 1);
+            let Target::Inside(next) = prev.next else {
+                break;
+            };
+            if prev.branch.is_some() || self.layout.target_node(end - 1, false, next) != end {
                 break;
             }
             end += 1;
@@ -14786,7 +14793,7 @@ impl<'a> Emitter<'a, '_> {
         }
         let mut ops = Vec::with_capacity(end - start);
         for index in start..end {
-            let op = &site.operations[index];
+            let op = op_at(index);
             let Some(state) = self.layout.states[index] else {
                 return end;
             };
@@ -14801,10 +14808,10 @@ impl<'a> Emitter<'a, '_> {
             });
         }
         let target_live = |target: Target| match target {
-            Target::Inside(idx) => site.operations[idx].live,
-            Target::Outside(exit) => site.exits[exit].1,
+            Target::Inside(idx) => self.site.operations[idx].live,
+            Target::Outside(exit) => self.site.exits[exit].1,
         };
-        let last = &site.operations[end - 1];
+        let last = op_at(end - 1);
         let mut live_after = target_live(last.next);
         if let Some(branch) = last.branch {
             live_after |= target_live(branch);
@@ -15395,7 +15402,7 @@ impl<'a> Emitter<'a, '_> {
                     }
                 }
             }
-            if self.layout.phase_count == 1 && node >= truncation_end {
+            if node >= truncation_end {
                 truncation_end = self.analyze_outer_region_truncation(node, ops_end);
             }
             if self.layout.is_outer_deopt(node) {
