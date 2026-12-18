@@ -161,24 +161,14 @@ fn assert_every_case(mut make: impl FnMut() -> Context, mode: &str) {
 
 #[test]
 fn closures_see_variables_that_an_eval_declares_in_the_interpreter() {
-    assert_every_case(
-        || {
-            let mut context = Context::default();
-            #[cfg(feature = "jit")]
-            context.disable_jit();
-            context
-        },
-        "the interpreter",
-    );
+    assert_every_case(crate::interpreter, "the interpreter");
 }
 
 #[test]
 fn closures_see_variables_that_an_eval_declares_with_metering() {
     assert_every_case(
         || {
-            let mut context = Context::default();
-            #[cfg(feature = "jit")]
-            context.disable_jit();
+            let mut context = crate::interpreter();
             context.set_instruction_budget(usize::MAX / 2);
             context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(3600)));
             context

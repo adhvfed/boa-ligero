@@ -31,17 +31,14 @@ fn run(context: &mut Context, program: &str) -> String {
 
 /// A context for each mode: the interpreter, and the JIT if it is available.
 fn contexts() -> Vec<(&'static str, Context)> {
-    let mut interpreter = Context::default();
-    #[cfg(feature = "jit")]
-    interpreter.disable_jit();
-    #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
-    let mut contexts = vec![("the interpreter", interpreter)];
-    #[cfg(feature = "jit")]
-    contexts.push((
-        "the JIT",
-        Context::builder().jit(true).build().expect("JIT context"),
-    ));
-    contexts
+    vec![
+        ("the interpreter", crate::interpreter()),
+        #[cfg(feature = "jit")]
+        (
+            "the JIT",
+            Context::builder().jit(true).build().expect("JIT context"),
+        ),
+    ]
 }
 
 #[test]

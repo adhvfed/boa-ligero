@@ -1920,7 +1920,7 @@ impl Operation for ImportCall {
 
 #[cfg(all(test, not(feature = "trace"), not(feature = "arith-instrument")))]
 mod tests {
-    use crate::{Context, JsValue, Source};
+    use crate::{JsValue, Source, interpreter};
 
     /// Functions with a loop do not run as short methods, so a call to one enters a frame.
     const FUNCTIONS: &str = r#"
@@ -1947,13 +1947,6 @@ mod tests {
             return s;
         }
     "#;
-
-    fn interpreter() -> Context {
-        let mut context = Context::default();
-        #[cfg(feature = "jit")]
-        context.disable_jit();
-        context
-    }
 
     #[test]
     fn metered_calls_start_after_the_instructions_that_set_up_the_parameters() {
@@ -2096,7 +2089,7 @@ mod tests {
 
         #[cfg(feature = "jit")]
         {
-            let mut jit = Context::default();
+            let mut jit = crate::Context::default();
             jit.set_jit_thresholds(crate::jit::JitThresholds {
                 function_entries: 1,
                 loop_backedges: 1,

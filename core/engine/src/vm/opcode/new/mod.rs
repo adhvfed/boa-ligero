@@ -186,7 +186,7 @@ impl Operation for NewSpread {
 
 #[cfg(all(test, not(feature = "trace"), not(feature = "arith-instrument")))]
 mod tests {
-    use crate::{Context, JsValue, Source};
+    use crate::{JsValue, Source, interpreter};
 
     /// Classes whose constructors need no environment, with fields, private methods and a
     /// derived class, which keeps its environment. The constructors have a loop, so that they
@@ -209,13 +209,6 @@ mod tests {
             return s;
         }
     "#;
-
-    fn interpreter() -> Context {
-        let mut context = Context::default();
-        #[cfg(feature = "jit")]
-        context.disable_jit();
-        context
-    }
 
     #[test]
     fn new_enters_a_class_constructor_without_an_environment_directly() {

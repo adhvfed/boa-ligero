@@ -71,7 +71,6 @@ impl JsVariant {
             JsVariant::Undefined => "undefined",
             JsVariant::BigInt(_) => "bigint",
             JsVariant::Object(object) => {
-                #[cfg(feature = "annex-b")]
                 if object.is_html_dda() {
                     return "undefined";
                 }
@@ -96,7 +95,6 @@ impl JsVariant {
             JsVariant::Undefined => js_string!("undefined"),
             JsVariant::BigInt(_) => js_string!("bigint"),
             JsVariant::Object(object) => {
-                #[cfg(feature = "annex-b")]
                 if object.is_html_dda() {
                     return js_string!("undefined");
                 }

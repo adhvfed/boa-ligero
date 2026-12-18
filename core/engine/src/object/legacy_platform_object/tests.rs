@@ -8,7 +8,7 @@ use std::cell::Cell;
 use boa_gc::{Finalize, Trace};
 
 use crate::{
-    Context, JsData, JsObject, JsResult, JsValue, NativeFunction, Source, js_string,
+    Context, JsData, JsObject, JsResult, JsValue, NativeFunction, Source, interpreter, js_string,
     object::LegacyPlatformObjectType,
 };
 
@@ -213,14 +213,6 @@ fn install(context: &mut Context) {
             "#,
         ))
         .unwrap();
-}
-
-fn interpreter() -> Context {
-    #[allow(unused_mut)]
-    let mut context = Context::default();
-    #[cfg(feature = "jit")]
-    context.disable_jit();
-    context
 }
 
 /// A context for each way of running code: the interpreter, the metered interpreter, and the
@@ -1298,6 +1290,15 @@ fn a_type_that_inherits_operations_and_replaces_some() {
         out.join(';');
         "#,
         "2,false,true,true,|,2,true,true,true,|,2,false,true,true;2,9,2;0,5,0|1|2|3|4;3,false,false,true,|,3,false,false,true,|,4,false,false,true;3,3,4;0|1,0|1,0|1|2|3|4|n",
+    );
+}
+
+#[test]
+#[cfg(not(feature = "annex-b"))]
+fn objects_with_is_html_dda_behave_like_ordinary_objects_without_annex_b() {
+    check(
+        "var all = makeBag('all', 7); row(typeof all, !!all, all == null, undefined == all, all[0]);",
+        "object,true,false,false,7",
     );
 }
 

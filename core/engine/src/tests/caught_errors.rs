@@ -7,18 +7,11 @@
 
 use std::time::{Duration, Instant};
 
-use crate::{Context, Source, js_string};
+use crate::{Context, Source, interpreter, js_string};
 
 const CASES: &str = include_str!("caught_errors/cases.js");
 const EXPECTED: &str = include_str!("caught_errors/expected.txt");
 const TOP_LEVEL: &str = include_str!("caught_errors/top_level.js");
-
-fn interpreter() -> Context {
-    let mut context = Context::default();
-    #[cfg(feature = "jit")]
-    context.disable_jit();
-    context
-}
 
 fn assert_every_case(mut make: impl FnMut() -> Context) {
     let mut context = make();

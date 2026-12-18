@@ -371,9 +371,7 @@ mod tests {
     use crate::{Context, JsValue, Source, js_string, property::Attribute};
 
     fn interpreter() -> Context {
-        let mut context = Context::default();
-        #[cfg(feature = "jit")]
-        context.disable_jit();
+        let mut context = crate::interpreter();
         context.set_lazy_functions(true);
         context
     }

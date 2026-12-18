@@ -534,17 +534,7 @@ mod tests {
     use indoc::indoc;
 
     use super::*;
-    use crate::{Source, builtins::function::OrdinaryFunction};
-
-    fn interpreter() -> Context {
-        #[cfg(feature = "jit")]
-        let mut context = Context::default();
-        #[cfg(feature = "jit")]
-        context.disable_jit();
-        #[cfg(not(feature = "jit"))]
-        let context = Context::default();
-        context
-    }
+    use crate::{Source, builtins::function::OrdinaryFunction, interpreter};
 
     fn eval(context: &mut Context, source: &str) -> JsValue {
         context

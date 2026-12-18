@@ -153,16 +153,9 @@ mod tests {
 
     use super::{super::call_operands::START_WITH_TRANSFER, *};
     use crate::{
-        JsValue, Source, builtins::function::OrdinaryFunction, js_string,
+        JsValue, Source, builtins::function::OrdinaryFunction, interpreter, js_string,
         vm::opcode::InstructionIterator,
     };
-
-    fn interpreter() -> Context {
-        let mut context = Context::default();
-        #[cfg(feature = "jit")]
-        context.disable_jit();
-        context
-    }
 
     fn eval(context: &mut Context, source: &str) -> JsValue {
         context

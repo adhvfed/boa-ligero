@@ -359,6 +359,15 @@ impl TestAction {
     }
 }
 
+/// Constructs an interpreter-only context for tests that exercise the VM directly.
+#[cfg(test)]
+fn interpreter() -> Context {
+    let builder = Context::builder();
+    #[cfg(feature = "jit")]
+    let builder = builder.jit(false);
+    builder.build().expect("interpreter context")
+}
+
 /// Executes a list of test actions on a new, default context.
 #[cfg(test)]
 #[track_caller]

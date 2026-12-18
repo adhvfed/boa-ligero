@@ -1422,10 +1422,9 @@ impl JsObject {
     }
 
     /// Whether this object has the `[[IsHTMLDDA]]` internal slot.
-    #[cfg(feature = "annex-b")]
     #[inline]
     pub(crate) fn is_html_dda(&self) -> bool {
-        self.vtable().is_html_dda
+        cfg!(feature = "annex-b") && self.vtable().is_html_dda
     }
 
     /// Tests whether `[[Set]]` searches this object's ordinary named layout and prototype.
