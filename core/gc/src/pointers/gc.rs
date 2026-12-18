@@ -1,6 +1,6 @@
 use crate::{
     Allocator, Ephemeron, GcErasedPointer, Tracer, WeakGc, finalizer_safe,
-    internals::{EphemeronBox, GcBox, VTable},
+    internals::{EphemeronBox, GcBox, GcHeader, VTable},
     trace::{Finalize, Trace},
 };
 use std::{
@@ -662,15 +662,15 @@ impl<T: Trace + ?Sized> Gc<T> {
 impl<T: Trace + ?Sized> Finalize for Gc<T> {
     #[inline]
     fn finalize(&self) {
-        // SAFETY: inner_ptr should be alive when calling finalize.
-        // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
-        unsafe {
-            let header = &self.inner_ptr.as_ref().header;
-            if !header.try_dec_shared_ref_count()
-                && !crate::try_defer_final_decrement(self.as_erased_pointer())
-            {
-                header.dec_ref_count();
-            }
+        let node = self.as_erased_pointer();
+        // SAFETY: A dead cycle can point to a previously dropped value.
+        // Sweep keeps its header mapped until all edges are finalized.
+        let header = unsafe { GcHeader::from_erased(&node) };
+        if !header.try_dec_shared_ref_count()
+            // SAFETY: This handle still owns the last reference being finalized.
+            && !unsafe { crate::try_defer_final_decrement(node) }
+        {
+            header.dec_ref_count();
         }
     }
 }

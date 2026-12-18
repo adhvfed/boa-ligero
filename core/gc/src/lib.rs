@@ -37,7 +37,9 @@ pub(crate) mod internals;
 
 use arena::{Arena, ReleaseBatch};
 use heap_cell::HeapCell;
-use internals::{EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, PreSweepState, WeakMapBox};
+use internals::{
+    EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, GcHeader, PreSweepState, WeakMapBox,
+};
 use pointers::{NonTraceable, RawWeakMap};
 use std::{cell::Cell, mem, ptr::NonNull};
 
@@ -783,8 +785,8 @@ impl CascadeSink {
         if self.try_enqueue(node) {
             prefetch_header_and_payload(node);
         } else {
-            // SAFETY: `gc` points to a valid `GcBox` throughout sweep.
-            unsafe { node.as_ref() }.header.dec_ref_count();
+            // SAFETY: `gc` retains a mapped header throughout sweep.
+            unsafe { GcHeader::from_erased(&node) }.dec_ref_count();
         }
     }
 
@@ -853,8 +855,8 @@ impl CascadeCursor<'_> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn finalize_likely_shared_ptr(&mut self, node: GcErasedPointer) {
-        // SAFETY: `node` points to a valid `GcBox` throughout sweep.
-        let header = &unsafe { node.as_ref() }.header;
+        // SAFETY: `node` retains a mapped header throughout sweep.
+        let header = unsafe { GcHeader::from_erased(&node) };
         if !header.try_dec_shared_ref_count() {
             if self.cur < self.end {
                 // SAFETY: `self.cur < self.end` means `*self.cur` lies within the cascade buffer;
@@ -880,8 +882,8 @@ impl CascadeCursor<'_> {
                 self.cur = self.cur.add(1);
             }
         } else {
-            // SAFETY: `node` points to a valid `GcBox` throughout sweep.
-            unsafe { node.as_ref() }.header.dec_ref_count();
+            // SAFETY: `node` retains a mapped header throughout sweep.
+            unsafe { GcHeader::from_erased(&node) }.dec_ref_count();
         }
     }
 
@@ -1747,7 +1749,8 @@ impl Collector {
                         debug_assert!(gc.strongs.as_slice().iter().chain(unmarked_old.iter()).all(
                             |node| {
                                 // SAFETY: `defer_chunk_free` keeps all dropped arena headers readable.
-                                unsafe { node.as_ref() }.header.dropped_boxed() == Some(false)
+                                unsafe { GcHeader::from_erased(node) }.dropped_boxed()
+                                    == Some(false)
                             }
                         ));
                         gc.strongs.clear();
@@ -1764,7 +1767,8 @@ impl Collector {
                             {
                                 debug_assert!(unmarked_old.iter().all(|node| {
                                     // SAFETY: `defer_chunk_free` keeps all dropped arena headers readable.
-                                    unsafe { node.as_ref() }.header.dropped_boxed() == Some(false)
+                                    unsafe { GcHeader::from_erased(node) }.dropped_boxed()
+                                        == Some(false)
                                 }));
                                 unmarked_old.clear();
                                 remaining = 0;
@@ -2184,9 +2188,8 @@ impl Collector {
             let node = unsafe { *head };
             head = unsafe { head.add(1) };
             // SAFETY: Every queue entry holds one reference until this point.
-            let (is_zero, nrc) = unsafe { node.as_ref() }
-                .header
-                .dec_ref_count_with_non_root_count();
+            let header = unsafe { GcHeader::from_erased(&node) };
+            let (is_zero, nrc) = header.dec_ref_count_with_non_root_count();
             if !is_zero || nrc == mark_bit {
                 continue;
             }
@@ -2195,14 +2198,10 @@ impl Collector {
             // references reach this point. Dropping one can queue more edges.
             let vtable = unsafe { node.as_ref() }.vtable;
             debug_assert!(!vtable.can_resurrect());
-            debug_assert!(unsafe { node.as_ref() }.header.dropped_boxed().is_none());
+            debug_assert!(header.dropped_boxed().is_none());
             let storage = unsafe { (vtable.finalize_and_drop_fn())(node, cascade) };
             freed += vtable.size();
-            // SAFETY: The header stays readable until the tracking vector is
-            // compacted. Arena free links do not overlap the header.
-            unsafe { node.as_ref() }
-                .header
-                .set_dropped(storage == DropStorage::Boxed);
+            header.set_dropped(storage == DropStorage::Boxed);
             match storage {
                 DropStorage::Release => {
                     if let Some(batch) = batch.as_deref_mut() {
@@ -2324,9 +2323,10 @@ impl Collector {
             ($i:expr) => {{
                 // SAFETY: `$i < len`, and every element in `strongs[0..=$i]` is mapped.
                 let node = unsafe { *ptr.add($i) };
-                match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                let header = unsafe { GcHeader::from_erased(&node) };
+                match header.pre_sweep_state(mark_bit) {
                     PreSweepState::Marked => {
-                        if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
+                        if check_resurrecting && header.can_resurrect() {
                             check_resurrecting = false;
                         }
                         marked_out.push(node);
@@ -2348,7 +2348,7 @@ impl Collector {
                             while write < len {
                                 // SAFETY: `write < len`, and `defer_chunk_free` keeps headers readable.
                                 let tip = unsafe { *ptr.add(write) };
-                                let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                                let Some(is_boxed) = unsafe { GcHeader::from_erased(&tip) }.dropped_boxed()
                                 else {
                                     break;
                                 };
@@ -2428,7 +2428,8 @@ impl Collector {
             ($i:expr) => {{
                 // SAFETY: `$i < scan_len`, and every element in `old_strongs[0..=$i]` is mapped.
                 let node = unsafe { *ptr.add($i) };
-                match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                let header = unsafe { GcHeader::from_erased(&node) };
+                match header.pre_sweep_state(mark_bit) {
                     PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
                         write -= 1;
                         if write != $i {
@@ -2453,7 +2454,7 @@ impl Collector {
                             while write < scan_len {
                                 // SAFETY: `write < scan_len`, and `defer_chunk_free` keeps headers readable.
                                 let tip = unsafe { *ptr.add(write) };
-                                let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                                let Some(is_boxed) = unsafe { GcHeader::from_erased(&tip) }.dropped_boxed()
                                 else {
                                     break;
                                 };
@@ -2535,9 +2536,10 @@ impl Collector {
             ($i:expr) => {{
                 // SAFETY: `$i < scan_len`, and every element in `old_strongs[0..=$i]` is mapped.
                 let node = unsafe { *ptr.add($i) };
-                match unsafe { node.as_ref() }.header.pre_sweep_state(mark_bit) {
+                let header = unsafe { GcHeader::from_erased(&node) };
+                match header.pre_sweep_state(mark_bit) {
                     PreSweepState::Marked => {
-                        if check_resurrecting && unsafe { node.as_ref() }.header.can_resurrect() {
+                        if check_resurrecting && header.can_resurrect() {
                             check_resurrecting = false;
                         }
                         live_write -= 1;
@@ -2562,7 +2564,7 @@ impl Collector {
                         if cascaded {
                             while let Some(&tip) = unmarked_old.last() {
                                 // SAFETY: `tip` was kept in `unmarked_old`, and `defer_chunk_free` keeps headers readable.
-                                let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                                let Some(is_boxed) = unsafe { GcHeader::from_erased(&tip) }.dropped_boxed()
                                 else {
                                     break;
                                 };
@@ -2639,7 +2641,7 @@ impl Collector {
             () => {{
                 // SAFETY: `read < len`, and every element in `ptr[read..len]` is mapped.
                 let node = unsafe { *ptr.add(read) };
-                if let Some(is_boxed) = unsafe { node.as_ref() }.header.dropped_boxed() {
+                if let Some(is_boxed) = unsafe { GcHeader::from_erased(&node) }.dropped_boxed() {
                     if is_boxed {
                         // SAFETY: `node` was finalized and dropped by `pre_sweep_drain_cascade`.
                         unsafe { Self::dealloc_already_dropped_boxed(node) };
@@ -3467,9 +3469,8 @@ impl Collector {
             }
             // SAFETY: `i < len`, and every element in `vec[0..=i]` is mapped.
             let node = unsafe { *ptr.add(i) };
-            let entry_state = unsafe { node.as_ref() }
-                .header
-                .pre_sweep_state(unused_mark_bit);
+            let entry_state =
+                unsafe { GcHeader::from_erased(&node) }.pre_sweep_state(unused_mark_bit);
             match entry_state {
                 PreSweepState::Marked | PreSweepState::UnmarkedKeep => {
                     debug_assert!(!matches!(entry_state, PreSweepState::Marked));
@@ -3498,7 +3499,8 @@ impl Collector {
                         while write < len {
                             // SAFETY: `write < len`, and arena chunks stay mapped during dump.
                             let tip = unsafe { *ptr.add(write) };
-                            let Some(is_boxed) = unsafe { tip.as_ref() }.header.dropped_boxed()
+                            let Some(is_boxed) =
+                                unsafe { GcHeader::from_erased(&tip) }.dropped_boxed()
                             else {
                                 break;
                             };
@@ -3596,7 +3598,8 @@ impl Collector {
                                 .chain(gc.old_strongs.iter())
                                 .all(|node| {
                                     // SAFETY: Arena chunks stay mapped during dump.
-                                    unsafe { node.as_ref() }.header.dropped_boxed() == Some(false)
+                                    unsafe { GcHeader::from_erased(node) }.dropped_boxed()
+                                        == Some(false)
                                 })
                         );
                         gc.strongs.clear();

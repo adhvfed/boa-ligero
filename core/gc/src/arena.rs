@@ -19,10 +19,10 @@
 //! - A3. So a page that is not current holds `capacity - released` live boxes, and it holds none
 //!   when `released == capacity`. Only then does it go back to its chunk. The current page is
 //!   never emptied that way: its class may still hold some of its slots.
-//! - A4. A slot goes back on a free list only in the sweep, after the collector dropped the value
-//!   of the unmarked box in it and removed the box from the heap vectors. An unmarked box has no
-//!   handle outside dead boxes, and a `Gc` in a dead box does not touch its target during the
-//!   sweep (`finalizer_safe`). This is the same condition under which a boxed allocation is freed.
+//! - A4. A box slot goes back on a free list after its value is dropped. Only dead boxes
+//!   may still point to it. Until all tracking entries and dead edges have been processed,
+//!   sweep keeps the chunk mapped and may access only the header of a released box.
+//!   The free-list link replaces the vtable, leaving the header intact.
 //! - A5. The collector allocates nothing while it collects. A released slot is therefore reused
 //!   only after the collection ends, and the addresses that a collection records (I5 in
 //!   `lib.rs`) belong to no new box until then.
@@ -241,10 +241,7 @@ mod system {
     pub(super) unsafe fn reuse(_start: NonNull<u8>, _length: usize) {}
 }
 
-/// A free slot holds the address of the next free slot in the place of the box's vtable. The
-/// header stays out of it, so that a stray write to the reference count of a dead box cannot
-/// break a free list. Nothing reads the vtable of a dead box: the sweep reads it before it drops
-/// the value, and no handle reaches the box afterwards (A4).
+/// The link replaces the vtable. Header accesses during sweep must remain disjoint (A4).
 pub(crate) const LINK_OFFSET: usize = std::mem::offset_of!(GcBox<NonTraceable>, vtable);
 /// The smallest raw class: a free slot holds its link at `LINK_OFFSET`.
 const MIN_RAW_CLASS: usize = (LINK_OFFSET + size_of::<Option<Slot>>()).div_ceil(BOX_ALIGNMENT);

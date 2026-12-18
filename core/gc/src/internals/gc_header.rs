@@ -32,15 +32,11 @@ pub(crate) enum PreSweepState {
     AlreadyDroppedBoxed,
 }
 
-/// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
-/// Mark/Sweep as well as a pointer to the next node in the heap.
+/// The reference counts and mark state of a GC box or ephemeron.
 ///
 /// `ref_count` is the number of Gc instances in bits `0..30`, plus `CAN_RESURRECT_BIT` in bit 30.
 /// `non_root_count` is the number of Gc instances in the heap in bits `0..30`, plus the 2-bit
 /// alternating Mark Epoch flag in bits `30..32`.
-///
-/// The next node is set by the `Allocator` during initialization and by the
-/// `Collector` during the sweep phase.
 #[repr(C)]
 pub(crate) struct GcHeader {
     ref_count: Cell<u32>,
@@ -49,6 +45,19 @@ pub(crate) struct GcHeader {
 
 impl GcHeader {
     pub(crate) const REF_COUNT_OFFSET: usize = std::mem::offset_of!(Self, ref_count);
+
+    /// Borrow only the header, even after an arena free-list link has
+    /// replaced the vtable or the value has been dropped.
+    ///
+    /// # Safety
+    /// The header must remain initialized and accessible for the lifetime
+    /// of the returned reference. Sweep defers chunk release for this reason.
+    #[inline]
+    pub(crate) unsafe fn from_erased(node: &crate::GcErasedPointer) -> &Self {
+        // SAFETY: GcBox is repr(C) with GcHeader first. The caller guarantees
+        // access to that prefix, independently of the rest of the slot.
+        unsafe { node.cast::<Self>().as_ref() }
+    }
 
     /// Creates a new non-resurrecting [`GcHeader`] with a ref count of 1.
     #[inline]
@@ -320,6 +329,38 @@ impl fmt::Debug for GcHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_header_does_not_borrow_the_free_list_link() {
+        use crate::{GcErasedPointer, arena};
+        use std::ptr::NonNull;
+
+        #[repr(C)]
+        struct ReleasedSlot {
+            header: GcHeader,
+            link: Option<arena::Slot>,
+        }
+
+        assert_eq!(std::mem::offset_of!(ReleasedSlot, link), arena::LINK_OFFSET);
+        let mut slot = ReleasedSlot {
+            header: GcHeader::new(),
+            link: Some(NonNull::dangling()),
+        };
+        slot.header.set_dropped(false);
+        let node: GcErasedPointer = NonNull::from(&mut slot).cast();
+        // Simulate the arena replacing the vtable through its own pointer.
+        // Miri checks that subsequent reads through `node` skip this word.
+        slot.link = None;
+        // SAFETY: The slot still contains its initialized header at offset zero.
+        let header = unsafe { GcHeader::from_erased(&node) };
+        assert_eq!(
+            header.pre_sweep_state(MARK_A),
+            PreSweepState::AlreadyDropped
+        );
+        header.dec_ref_count();
+        assert_eq!(header.ref_count(), 0);
+        assert!(slot.link.is_none());
+    }
 
     #[test]
     fn non_root_count_skips_marked_objects() {
