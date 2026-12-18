@@ -179,9 +179,12 @@ mod bits {
     pub(super) const MASK_POINTER_VALUE: u64 = 0x0000_FFFF_FFFF_FFFF;
     const MASK_BOOLEAN_VALUE: u64 = 1;
 
-    // The JIT compares signed boxed words at the object and string
-    // boundaries. Pointer payloads never overlap the tag or sign bit.
+    // The JIT compares signed boxed words at the boolean, object and
+    // string boundaries. Payloads never overlap the tag or sign bit.
     const _: () = {
+        assert!(MASK_QUIET_NAN < MASK_INT32);
+        assert!(MASK_INT32 + MASK_INT32_VALUE < MASK_BOOLEAN);
+        assert!(MASK_BOOLEAN + MASK_BOOLEAN_VALUE < MASK_OTHER);
         assert!(MASK_OBJECT - MASK_OTHER > MASK_POINTER_VALUE);
         assert!(MASK_STRING - MASK_OBJECT == MASK_POINTER_VALUE + 1);
         assert!(MASK_STRING < MASK_SYMBOL && MASK_SYMBOL < MASK_BIGINT);

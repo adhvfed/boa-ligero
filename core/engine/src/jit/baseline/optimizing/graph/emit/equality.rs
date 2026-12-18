@@ -202,7 +202,7 @@ impl Emitter<'_, '_> {
         miss: Block,
     ) -> Value {
         if !matches!(mode, Equality::Loose) {
-            return self.word_equality(left, right, mode, miss);
+            return self.non_coercing_equality(left, right, mode, miss);
         }
         let left_kind = self.kind(left.bits);
         let right_kind = self.kind(right.bits);
@@ -236,9 +236,7 @@ impl Emitter<'_, '_> {
         if !cfg!(feature = "annex-b") {
             let nullish = self.builder.ins().bor(left_nullish, right_nullish);
             fast = self.builder.ins().bor(fast, nullish);
-            return self.guarded_numeric_equality(
-                left, right, left_kind, right_kind, mode, miss, fast, result,
-            );
+            return self.guarded_loose_equality(left, right, miss, fast, result);
         }
         let left_obj = self
             .builder
@@ -276,24 +274,12 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(fast, joined, &[result.into()], fallback, &[]);
         self.builder.switch_to_block(fallback);
-        let left_num = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            left_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let right_num = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            right_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let both_num = self.builder.ins().band(left_num, right_num);
+        let both_num = self.both_numbers(left, right);
         self.builder
             .ins()
             .brif(both_num, num_block, &[], check_dda, &[]);
         self.builder.switch_to_block(num_block);
-        let l_f64 = self.number_unchecked(left);
-        let r_f64 = self.number_unchecked(right);
-        let num_eq = self.builder.ins().fcmp(FloatCC::Equal, l_f64, r_f64);
+        let num_eq = self.numbers_equal(left, right);
         self.builder.ins().jump(joined, &[num_eq.into()]);
         self.builder.switch_to_block(check_dda);
         let left_null_obj = self.builder.ins().band(left_nullish, right_obj);
@@ -316,70 +302,100 @@ impl Emitter<'_, '_> {
         self.builder.block_params(joined)[0]
     }
 
-    pub(super) fn word_equality(
+    fn both_numbers(&mut self, left: Pair, right: Pair) -> Value {
+        // In signed word order, negative doubles precede positive doubles,
+        // canonical NaN and the int32 range. False is the first non-number.
+        let first_non_number = JsValue::from(false).jit_bits() as i64;
+        let left = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThan, left.bits, first_non_number);
+        let right =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::SignedLessThan, right.bits, first_non_number);
+        self.builder.ins().band(left, right)
+    }
+
+    /// Both operands have passed the Number guard.
+    fn numbers_equal(&mut self, left: Pair, right: Pair) -> Value {
+        let left = self.number_unchecked(left);
+        let right = self.number_unchecked(right);
+        self.builder.ins().fcmp(FloatCC::Equal, left, right)
+    }
+
+    fn non_coercing_equality(
         &mut self,
         left: Pair,
         right: Pair,
         mode: Equality,
         miss: Block,
     ) -> Value {
+        let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
         let left_kind = self.kind(left.bits);
         let right_kind = self.kind(right.bits);
-        // Either boolean, nullish or object operand determines equality by
-        // its exact word. Any non-number (boolean..=bigint) paired with a
-        // different kind is also unequal without calling the helper.
-        // Numbers can use exact word equality when both are int32.
-        let boolean = JsValue::from(false).jit_bits();
-        let object = JsValue::JIT_FIRST_POINTER_TAG;
-        let non_num_max = JsValue::JIT_STRING_TAG
-            + (JsValue::JIT_STRING_TAG - JsValue::JIT_FIRST_POINTER_TAG) * 2;
-        let left_word = self.kind_range(left_kind, boolean, object);
-        let right_word = self.kind_range(right_kind, boolean, object);
-        let word = self.builder.ins().bor(left_word, right_word);
-        let left_non_num = self.kind_range(left_kind, boolean, non_num_max);
-        let right_non_num = self.kind_range(right_kind, boolean, non_num_max);
-        let any_non_num = self.builder.ins().bor(left_non_num, right_non_num);
-        let diff_kind = self
+        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_kind, right_kind);
+        let numbers = self.both_numbers(left, right);
+        let numeric = self.builder.create_block();
+        let other = self.builder.create_block();
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+        self.builder.ins().brif(numbers, numeric, &[], other, &[]);
+
+        // With at least one non-number, different tags imply different
+        // types. Only distinct words of the same string, symbol or bigint
+        // kind need a helper to decide whether their values are equal.
+        self.builder.switch_to_block(other);
+        let reference = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            left_kind,
+            JsValue::JIT_STRING_TAG as i64,
+        );
+        let same_reference_kind = self.builder.ins().band(reference, same_kind);
+        let distinct = self
             .builder
             .ins()
-            .icmp(IntCC::NotEqual, left_kind, right_kind);
-        let diff_non_num = self.builder.ins().band(any_non_num, diff_kind);
-        let left_int =
+            .icmp(IntCC::NotEqual, left.bits, right.bits);
+        let compare = self.builder.ins().band(same_reference_kind, distinct);
+        self.builder
+            .ins()
+            .brif(compare, slow, &[], joined, &[same_word.into()]);
+
+        // Only two int32s can use word equality here. Strict comparison
+        // handles NaN and signed zero with IEEE equality. Value comparison
+        // has its own semantics for these cases.
+        self.builder.switch_to_block(numeric);
+        let integer =
             self.builder
                 .ins()
                 .icmp_imm(IntCC::Equal, left_kind, JsValue::JIT_INT32_TAG as i64);
-        let right_int =
+        let both_int = self.builder.ins().band(integer, same_kind);
+        if matches!(mode, Equality::Strict) {
+            let floats = self.builder.create_block();
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, right_kind, JsValue::JIT_INT32_TAG as i64);
-        let both_int = self.builder.ins().band(left_int, right_int);
-        let fast = self.builder.ins().bor(word, diff_non_num);
-        let fast = self.builder.ins().bor(fast, both_int);
-        let result = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-        let non_float = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            left_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let identical_non_float = self.builder.ins().band(result, non_float);
-        let fast = self.builder.ins().bor(fast, identical_non_float);
-        if matches!(mode, Equality::Strict) {
-            self.guarded_numeric_equality(
-                left, right, left_kind, right_kind, mode, miss, fast, result,
-            )
+                .brif(both_int, joined, &[same_word.into()], floats, &[]);
+            self.builder.switch_to_block(floats);
+            let equal = self.numbers_equal(left, right);
+            self.builder.ins().jump(joined, &[equal.into()]);
         } else {
-            self.guarded_equality(left, right, mode, miss, fast, result)
+            self.builder
+                .ins()
+                .brif(both_int, joined, &[same_word.into()], slow, &[]);
         }
+        self.builder.switch_to_block(slow);
+        let equal = self.equality_helper(left, right, mode, miss);
+        self.builder.ins().jump(joined, &[equal.into()]);
+        self.builder.switch_to_block(joined);
+        self.builder.block_params(joined)[0]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn guarded_numeric_equality(
+    fn guarded_loose_equality(
         &mut self,
         left: Pair,
         right: Pair,
-        left_kind: Value,
-        right_kind: Value,
-        mode: Equality,
         miss: Block,
         fast: Value,
         result: Value,
@@ -396,25 +412,13 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(fast, joined, &[result.into()], fallback, &[]);
         self.builder.switch_to_block(fallback);
-        let left_num = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            left_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let right_num = self.builder.ins().icmp_imm(
-            IntCC::UnsignedLessThanOrEqual,
-            right_kind,
-            JsValue::JIT_INT32_TAG as i64,
-        );
-        let both_num = self.builder.ins().band(left_num, right_num);
+        let both_num = self.both_numbers(left, right);
         self.builder.ins().brif(both_num, num_block, &[], slow, &[]);
         self.builder.switch_to_block(num_block);
-        let l_f64 = self.number_unchecked(left);
-        let r_f64 = self.number_unchecked(right);
-        let num_eq = self.builder.ins().fcmp(FloatCC::Equal, l_f64, r_f64);
+        let num_eq = self.numbers_equal(left, right);
         self.builder.ins().jump(joined, &[num_eq.into()]);
         self.builder.switch_to_block(slow);
-        let helper_res = self.equality_helper(left, right, mode, miss);
+        let helper_res = self.equality_helper(left, right, Equality::Loose, miss);
         self.builder.ins().jump(joined, &[helper_res.into()]);
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]

@@ -1044,6 +1044,43 @@ fn native_predicates_keep_number_and_reference_semantics() {
 }
 
 #[test]
+fn dynamic_strict_equality_compares_numbers_and_references_by_value() {
+    let stats = differential(
+        r#"
+        const object = { valueOf() { throw Error("coercion"); } };
+        const symbol = Symbol("x");
+        const values = [
+            null, undefined, true, false, NaN, -Infinity, Infinity, 0, -0,
+            -1, 1, 1.5, -1.5, -2147483648, 2147483647, 2147483648,
+            object, {}, object, symbol, Symbol("x"), symbol,
+            "abc", "ab" + String.fromCharCode(99), "bc",
+            123n, BigInt("123"), -123n
+        ];
+        function compare(a, b) {
+            let score = (a === b ? 1 : 0) + (a !== b ? 2 : 0);
+            switch (a) { case b: score += 4; }
+            return score;
+        }
+        function drive(a, b) { try { return compare(a, b); } finally {} }
+        let checked = 0;
+        for (let i = 0; i < 80; ++i) drive(object, object);
+        for (const a of values) {
+            for (const b of values) {
+                const same = (Object.is(a, b) && !Number.isNaN(a)) ||
+                             (Object.is(a, 0) && Object.is(b, -0)) ||
+                             (Object.is(a, -0) && Object.is(b, 0));
+                if (drive(a, b) !== (same ? 5 : 2)) throw Error("comparison " + checked);
+                ++checked;
+            }
+        }
+        String(checked)
+        "#,
+        "784",
+    );
+    assert!(stats.entries >= 784, "{stats:?}");
+}
+
+#[test]
 fn loose_integer_equality_distinguishes_nullish_values_and_coercions() {
     let stats = differential(
         r#"
