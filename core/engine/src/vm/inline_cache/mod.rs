@@ -431,7 +431,7 @@ impl InlineCache {
     }
 
     /// Cache a `(shape, slot)` pair for a data property. If the cache is full, the site becomes
-    /// megamorphic, and it keeps its entries in a larger table that only the interpreter reads.
+    /// megamorphic, and stores its entries in a larger table for data reads.
     /// Stale (dead-weak) entries are evicted before deciding whether the cache is full.
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
         let inherited = slot.attributes.contains(SlotAttributes::PROTOTYPE);

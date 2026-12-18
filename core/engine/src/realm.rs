@@ -314,6 +314,7 @@ impl Realm {
             .cloned()
     }
 
+    #[inline]
     pub(crate) fn environment(&self) -> &Gc<DeclarativeEnvironment> {
         &self.inner.environment
     }

@@ -849,7 +849,7 @@ pub struct BindingLocator {
 }
 
 impl BindingLocator {
-    /// Creates a new declarative binding locator that has knows indices.
+    /// Creates a new declarative binding locator with known indices.
     pub(crate) const fn declarative(
         name: JsString,
         scope_index: u32,
@@ -887,6 +887,7 @@ impl BindingLocator {
     }
 
     /// Returns the scope of the binding.
+    #[inline]
     #[must_use]
     pub fn scope(&self) -> BindingLocatorScope {
         match self.scope {
@@ -906,6 +907,7 @@ impl BindingLocator {
     }
 
     /// Returns the binding index of the binding.
+    #[inline]
     #[must_use]
     pub const fn binding_index(&self) -> u32 {
         self.binding_index

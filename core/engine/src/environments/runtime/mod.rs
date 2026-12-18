@@ -1329,6 +1329,27 @@ impl Context {
         self.vm.frame().binding_locators_stable()
     }
 
+    /// Resolve a stable declarative binding for direct reads and writes.
+    /// A poisoned environment can redirect the lookup through `with` or `eval`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn stable_declarative_binding(
+        &self,
+        index: usize,
+    ) -> Option<(&DeclarativeEnvironment, u32)> {
+        if !self.binding_locator_stable() {
+            return None;
+        }
+        let frame = self.vm.frame();
+        let binding = &frame.code_block.bindings[index];
+        let environment = match binding.scope() {
+            BindingLocatorScope::Stack(index) => self.environment_expect(index).as_declarative()?,
+            BindingLocatorScope::GlobalDeclarative => frame.realm.environment(),
+            BindingLocatorScope::GlobalObject => return None,
+        };
+        Some((environment, binding.binding_index()))
+    }
+
     /// Gets the corresponding runtime binding of the provided `BindingLocator`, modifying
     /// its indexes in place.
     ///
@@ -1341,12 +1362,7 @@ impl Context {
     #[inline]
     pub(crate) fn find_runtime_binding(&mut self, locator: &mut BindingLocator) -> JsResult<()> {
         let realm = &self.vm.frame().realm;
-        let global = realm.environment();
-        if !global.poisoned()
-            && let Some(env) = self.vm.frame().environments.current_declarative_ref(global)
-            && !env.with()
-            && !env.poisoned()
-        {
+        if self.binding_locator_stable() {
             if locator.is_global()
                 && realm.has_late_global_lex()
                 && let Some(b) = realm.scope().get_binding(locator.name())

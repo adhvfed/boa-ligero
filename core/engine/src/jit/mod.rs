@@ -11118,6 +11118,42 @@ mod tests {
     }
 
     #[test]
+    fn native_global_reads_follow_lexical_shadowing_after_property_deletion() {
+        let mut context = Context::default();
+        context.enable_jit_diagnostics(JitDiagnosticLimits::default());
+        let warm = context
+            .eval(crate::Source::from_bytes(
+                r#"
+                globalThis.limit = 4;
+                function sum() {
+                    let total = 0;
+                    for (let index = 0; index < limit; index++) total += 2;
+                    return total;
+                }
+                let answer = 0;
+                for (let i = 0; i < 80; i++) answer = sum();
+                delete globalThis.limit;
+                answer
+            "#,
+            ))
+            .unwrap();
+        assert_eq!(warm, JsValue::new(8));
+        let stats = context.jit_stats().unwrap();
+        assert!(stats.native_entries > 0, "{stats:?}");
+        let shadowed = context
+            .eval(crate::Source::from_bytes(
+                r#"
+                let limit = 2;
+                globalThis.limit = 4;
+                for (let i = 0; i < 80; ++i) answer = sum();
+                answer
+                "#,
+            ))
+            .unwrap();
+        assert_eq!(shadowed, JsValue::new(4));
+    }
+
+    #[test]
     fn context_owned_jit_reads_current_numeric_global_object_binding() {
         let mut context = Context::default();
         context.enable_jit_diagnostics(JitDiagnosticLimits::default());

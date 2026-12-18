@@ -13,7 +13,7 @@ use crate::builtins::function::OrdinaryFunction;
 use crate::builtins::number::f64_to_int32;
 use crate::builtins::typed_array::typed_array_get_index;
 use crate::object::internal_methods::InternalMethodCallContext;
-use crate::object::shape::slot::SlotAttributes;
+use crate::vm::opcode::GetNameGlobal;
 use crate::vm::{CodeBlock, IndexedKind, Instruction, InstructionIterator};
 use crate::{Context, JsObject, JsValue};
 
@@ -6338,22 +6338,8 @@ extern "C" fn jit_copy_global_declarative_binding_register(
 ) -> u64 {
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
-    if !context.binding_locator_stable() {
+    let Some(value) = global_declarative_binding_value(context, binding_index) else {
         return 0;
-    }
-
-    let value = {
-        let frame = context.vm.frame();
-        let Some(binding) = frame.code_block.bindings.get(binding_index as usize) else {
-            return 0;
-        };
-        if binding.scope() != BindingLocatorScope::GlobalDeclarative {
-            return 0;
-        }
-        let Some(value) = frame.realm.environment().get(binding.binding_index()) else {
-            return 0;
-        };
-        value
     };
 
     if !value_matches_native_representation(&value, representation) {
@@ -6377,23 +6363,8 @@ extern "C" fn jit_copy_global_object_binding_register(
 ) -> u64 {
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
-    if !context.binding_locator_stable() {
-        return 0;
-    }
-
-    let binding_is_global = context
-        .vm
-        .frame()
-        .code_block
-        .bindings
-        .get(binding_index as usize)
-        .is_some_and(|binding| binding.scope() == BindingLocatorScope::GlobalObject);
-    if !binding_is_global {
-        return 0;
-    }
-
-    let object = context.global_object();
-    let Some(value) = cached_named_property_value(context, &object, ic_index) else {
+    let Some(value) = GetNameGlobal::try_read(binding_index.into(), ic_index.into(), context)
+    else {
         return 0;
     };
     if !value_matches_native_representation(&value, representation) {
@@ -6737,20 +6708,7 @@ fn global_binding_data_value(
     if ic_index == JIT_GLOBAL_DECLARATIVE_IC {
         return global_declarative_binding_value(context, binding_index);
     }
-    if !context.binding_locator_stable() {
-        return None;
-    }
-
-    let code = context.vm.frame().code_block().clone();
-    if code
-        .bindings
-        .get(binding_index as usize)
-        .is_none_or(|binding| binding.scope() != BindingLocatorScope::GlobalObject)
-    {
-        return None;
-    }
-    let global = context.global_object();
-    cached_named_data_property_value(&code, &global, ic_index)
+    GetNameGlobal::try_read(binding_index.into(), ic_index.into(), context)
 }
 
 fn encode_pure_reader_range_result(sum: i32, iterations: u64, applied: bool) -> u64 {
@@ -7402,56 +7360,8 @@ extern "C" fn jit_diagnostic_indexed_wrapping_sum_f64_guarded(
 fn named_property_value(context: &Context, register: u32, ic_index: u32) -> Option<JsValue> {
     let value = context.vm.get_register(register as usize);
     let object = value.as_object_borrowed()?;
-    cached_named_property_value(context, &object, ic_index)
-}
-
-fn cached_named_property_value(
-    context: &Context,
-    object: &JsObject,
-    ic_index: u32,
-) -> Option<JsValue> {
-    cached_named_property_value_from_code(context.vm.frame().code_block(), object, ic_index, false)
-}
-
-fn cached_named_data_property_value(
-    code: &CodeBlock,
-    object: &JsObject,
-    ic_index: u32,
-) -> Option<JsValue> {
-    cached_named_property_value_from_code(code, object, ic_index, true)
-}
-
-fn cached_named_property_value_from_code(
-    code: &CodeBlock,
-    object: &JsObject,
-    ic_index: u32,
-    data_only: bool,
-) -> Option<JsValue> {
-    let object = object.borrow();
-    let ic = code.ic.get(ic_index as usize)?;
-    let slot = ic.get(object.shape())?;
-    if if data_only {
-        slot.attributes.is_accessor_descriptor()
-    } else {
-        slot.attributes.has_get()
-    } {
-        return None;
-    }
-    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-        let prototype = object.shape().prototype()?;
-        let prototype = prototype.borrow();
-        prototype
-            .properties()
-            .storage
-            .get(slot.index as usize)
-            .cloned()
-    } else {
-        object
-            .properties()
-            .storage
-            .get(slot.index as usize)
-            .cloned()
-    }
+    let ic = context.vm.frame().code_block().ic.get(ic_index as usize)?;
+    ic.read_named_data::<false>(&object)
 }
 
 extern "C" fn jit_named_property_boxed_guarded(

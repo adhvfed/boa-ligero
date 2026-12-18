@@ -1,8 +1,8 @@
-use boa_ast::scope::{BindingLocator, BindingLocatorScope};
+use boa_ast::scope::BindingLocator;
 
 use crate::{
     Context, JsResult, JsValue,
-    environments::{Environment, missing_binding_error},
+    environments::missing_binding_error,
     error::JsNativeError,
     object::internal_methods::InternalMethodPropertyContext,
     property::PropertyKey,
@@ -52,25 +52,10 @@ impl GetName {
     }
 
     /// Read an initialized declarative binding without repeating name resolution.
-    ///
-    /// A poisoned environment can redirect the lookup through `with` or `eval`.
     #[inline(always)]
     pub(crate) fn try_read(index: IndexOperand, context: &Context) -> Option<JsValue> {
-        if !context.binding_locator_stable() {
-            return None;
-        }
-        let binding = &context.vm.frame().code_block.bindings[usize::from(index)];
-        let binding_index = binding.binding_index();
-        match binding.scope() {
-            BindingLocatorScope::Stack(env_index) => match context.environment_expect(env_index) {
-                Environment::Declarative(env) => env.get(binding_index),
-                Environment::Object(_) => None,
-            },
-            BindingLocatorScope::GlobalDeclarative => {
-                context.vm.frame().realm.environment().get(binding_index)
-            }
-            BindingLocatorScope::GlobalObject => None,
-        }
+        let (env, slot) = context.stable_declarative_binding(usize::from(index))?;
+        env.get(slot)
     }
 
     /// Returns a pointer to an initialized declarative binding slot without
@@ -84,24 +69,8 @@ impl GetName {
     ))]
     #[inline(always)]
     pub(crate) fn try_read_slot(index: u32, context: &Context) -> Option<*const JsValue> {
-        if !context.binding_locator_stable() {
-            return None;
-        }
-        let binding = &context.vm.frame().code_block.bindings[index as usize];
-        let binding_index = binding.binding_index();
-        match binding.scope() {
-            BindingLocatorScope::Stack(env_index) => match context.environment_expect(env_index) {
-                Environment::Declarative(env) => env.jit_slot(binding_index),
-                Environment::Object(_) => None,
-            },
-            BindingLocatorScope::GlobalDeclarative => context
-                .vm
-                .frame()
-                .realm
-                .environment()
-                .jit_slot(binding_index),
-            BindingLocatorScope::GlobalObject => None,
-        }
+        let (env, slot) = context.stable_declarative_binding(index as usize)?;
+        env.jit_slot(slot)
     }
 }
 
@@ -170,7 +139,7 @@ impl GetNameGlobal {
         context: &Context,
     ) -> Option<JsValue> {
         let frame = context.vm.frame();
-        let binding = &frame.code_block.bindings[usize::from(index)];
+        let binding = frame.code_block.bindings.get(usize::from(index))?;
         if !frame.binding_locators_stable()
             || !binding.is_global()
             || frame.realm.is_global_lex_shadowed(binding.name())
@@ -183,7 +152,7 @@ impl GetNameGlobal {
     #[inline(always)]
     pub(crate) fn read_cached_global(frame: &CallFrame, ic_index: IndexOperand) -> Option<JsValue> {
         let object = frame.realm.global_object();
-        let ic = &frame.code_block().ic[usize::from(ic_index)];
+        let ic = frame.code_block().ic.get(usize::from(ic_index))?;
         if !object.uses_ordinary_property_reads() {
             return None;
         }
@@ -405,12 +374,14 @@ impl GetNameAndLocator {
         (value, index): (RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let mut binding_locator =
-            context.vm.frame().code_block.bindings[usize::from(index)].clone();
-        context.find_runtime_binding(&mut binding_locator)?;
-        let result = context
-            .get_binding(&binding_locator)?
-            .ok_or_else(|| missing_binding_error(&binding_locator))?;
+        let (result, binding_locator) = if let Some(result) = GetName::try_read(index, context) {
+            (
+                result,
+                context.vm.frame().code_block.bindings[usize::from(index)].clone(),
+            )
+        } else {
+            read_resolved_binding(usize::from(index), context)?
+        };
 
         context
             .vm
@@ -439,6 +410,11 @@ impl GetNameOrUndefined {
         (value, index): (RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        if let Some(result) = GetName::try_read(index, context) {
+            context.vm.set_register(value.into(), result);
+            return Ok(());
+        }
+
         let mut binding_locator =
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
 
@@ -468,6 +444,40 @@ mod tests {
     use indoc::indoc;
 
     use crate::{Context, Source, js_string};
+
+    #[test]
+    fn declarative_reads_and_writes_preserve_resolution_and_initialization() {
+        let mut context = crate::interpreter();
+        let value = context
+            .eval(Source::from_bytes(indoc! {r#"
+                let outer = 3;
+                function make() {
+                    let captured = 4;
+                    return () => [typeof captured, ++captured, outer += captured];
+                }
+                const step = make();
+                const results = [step(), step(), typeof missing];
+                function read() { return typeof later; }
+                try { read(); } catch (error) { results.push(error.name); }
+                let later = 1;
+                results.push(read());
+                const scope = { outer: "inner" };
+                with (scope) { results.push(typeof outer, outer += "!"); }
+                function shadow() {
+                    const update = () => outer += 2;
+                    eval("var outer = 7");
+                    return update();
+                }
+                results.push(shadow(), outer);
+                results.join();
+            "#}))
+            .expect("evaluate binding operations");
+        assert_eq!(
+            value,
+            js_string!("number,5,8,number,6,14,undefined,ReferenceError,number,string,inner!,9,14")
+                .into()
+        );
+    }
 
     #[test]
     fn global_get_observes_accessors_deletion_and_dynamic_bindings() {
