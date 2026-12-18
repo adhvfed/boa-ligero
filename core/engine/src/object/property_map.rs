@@ -36,10 +36,10 @@ pub use holey::{HoleyElements, HoleyIter};
     reason = "vectorize the reduction using the selected CPU features"
 )]
 #[inline(always)]
-pub(crate) fn wrapping_sum_i32(values: &[i32], initial: i32) -> i32 {
+pub(crate) fn wrapping_sum_i32<T: Copy + Into<i64>>(values: &[T], initial: i32) -> i32 {
     let mut sum = initial;
     for &value in values {
-        sum = sum.wrapping_add(value);
+        sum = sum.wrapping_add(value.into() as i32);
     }
     sum
 }

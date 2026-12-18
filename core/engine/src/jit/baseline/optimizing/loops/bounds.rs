@@ -88,6 +88,7 @@ pub(super) struct CopyLoop {
 /// A contiguous integer reduction. An explicit int32 conversion allows
 /// modular arithmetic. Ordinary addition must preserve every Number sum.
 pub(super) struct IntegerSum {
+    pub(super) helper: super::SumRange,
     pub(super) array: usize,
     pub(super) index: u8,
     pub(super) accumulator: u8,
@@ -149,10 +150,7 @@ impl IntegerSum {
         if key != index || hoisted.is_some_and(|dst| dst != object) {
             return None;
         }
-        let (array, kind) = layout.element_of(&load.state, object);
-        if kind != Kind::Int || !layout.arrays[array].has_native_lanes() {
-            return None;
-        }
+        let (array, _) = layout.element_of(&load.state, object);
         temps |= super::bit(element);
         let add = ops.next()?;
         let Step::Binary(sum, lhs, rhs, Binary::Add) = add.step else {
@@ -205,7 +203,14 @@ impl IntegerSum {
         {
             return None;
         }
+        let storage = layout.arrays[array].storage;
+        let helper = if mode == SumMode::Wrapping {
+            storage.sum_helper::<true>()?
+        } else {
+            storage.sum_helper::<false>()?
+        };
         Some(Self {
+            helper,
             array,
             index,
             accumulator,

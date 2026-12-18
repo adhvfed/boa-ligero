@@ -1929,6 +1929,24 @@ impl Array {
 }
 
 impl ArrayStorage {
+    /// Only contiguous integer lanes support reassociating additions.
+    /// Select the matching signedness and width while planning the kernel.
+    fn sum_helper<const WRAPPING: bool>(self) -> Option<SumRange> {
+        match self {
+            Self::DenseI32 | Self::Typed(TypedArrayKind::Int32) => {
+                Some(sum_range_helper::<i32, WRAPPING>())
+            }
+            Self::Typed(TypedArrayKind::Int8) => Some(sum_range_helper::<i8, WRAPPING>()),
+            Self::Typed(TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped) => {
+                Some(sum_range_helper::<u8, WRAPPING>())
+            }
+            Self::Typed(TypedArrayKind::Int16) => Some(sum_range_helper::<i16, WRAPPING>()),
+            Self::Typed(TypedArrayKind::Uint16) => Some(sum_range_helper::<u16, WRAPPING>()),
+            Self::Typed(TypedArrayKind::Uint32) => Some(sum_range_helper::<u32, WRAPPING>()),
+            _ => None,
+        }
+    }
+
     fn classify(object: &JsObject) -> Option<Self> {
         use crate::object::IndexedPropertiesRef;
         if !object.is_array() {
@@ -4932,50 +4950,50 @@ impl View {
     }
 }
 
-type SumRange = unsafe extern "C" fn(*const i32, usize, i32) -> i64;
+type SumRange = unsafe extern "C" fn(*const u8, usize, i32) -> i64;
 
 /// Select the vector width when compiling a kernel, outside the hot path.
-fn sum_range_helper<const WRAPPING: bool>() -> SumRange {
+fn sum_range_helper<T: Copy + Into<i64>, const WRAPPING: bool>() -> SumRange {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         #[target_feature(enable = "avx2")]
-        unsafe extern "C" fn avx2<const WRAPPING: bool>(
-            start: *const i32,
+        unsafe extern "C" fn avx2<T: Copy + Into<i64>, const WRAPPING: bool>(
+            start: *const u8,
             count: usize,
             initial: i32,
         ) -> i64 {
             // SAFETY: Same range contract as the portable entry point.
-            unsafe { sum_i32_range::<WRAPPING>(start, count, initial) }
+            unsafe { sum_integer_range::<T, WRAPPING>(start, count, initial) }
         }
-        return avx2::<WRAPPING>;
+        return avx2::<T, WRAPPING>;
     }
-    sum_i32_range::<WRAPPING>
+    sum_integer_range::<T, WRAPPING>
 }
 
 /// # Safety
 /// The entry guards prove that the view is contiguous, aligned, and backed
-/// by dense i32 or unshared `Int32Array` storage. The bounds guard covers
+/// by dense i32 or unshared typed storage matching `T`. The bounds guard covers
 /// the entire span. The caller keeps the owner live and cannot reenter JS.
 #[allow(
     clippy::inline_always,
     reason = "vectorize the reduction using the selected CPU features"
 )]
 #[inline(always)]
-unsafe extern "C" fn sum_i32_range<const WRAPPING: bool>(
-    start: *const i32,
+unsafe extern "C" fn sum_integer_range<T: Copy + Into<i64>, const WRAPPING: bool>(
+    start: *const u8,
     count: usize,
     initial: i32,
 ) -> i64 {
     #[cfg(all(test, not(feature = "trace")))]
     tests::SUMMED_LANES.set(tests::SUMMED_LANES.get() + count);
     // SAFETY: The caller proves the nonempty prefix is inside the live view.
-    let values = unsafe { std::slice::from_raw_parts(start, count) };
+    let values = unsafe { std::slice::from_raw_parts(start.cast::<T>(), count) };
     if WRAPPING {
         i64::from(crate::object::wrapping_sum_i32(values, initial))
     } else {
         let mut total = i64::from(initial);
         for &value in values {
-            total += i64::from(value);
+            total += value.into();
         }
         total
     }

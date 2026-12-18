@@ -3298,17 +3298,23 @@ impl<'a> Emitter<'a, '_> {
             max: i64::from(i32::MAX) - 1,
         });
         self.block_ranges.insert(key, refined);
-        let size = match self.layout.arrays[array].storage {
+        let address = self.element_address(array, data, offset);
+        self.checked_addr.insert((array, key), address);
+        (element, address, key)
+    }
+
+    /// Scale a checked element offset by the physical width of the view.
+    fn element_address(&mut self, array: usize, data: Value, offset: Value) -> Value {
+        let array = self.layout.arrays[array];
+        let size = match array.storage {
             ArrayStorage::Typed(kind) => kind.element_size() as u32,
-            _ => element.lane().expect("numeric element").1.bytes(),
+            _ => array.element().lane().expect("numeric element").1.bytes(),
         };
         let offset = self
             .builder
             .ins()
             .ishl_imm(offset, i64::from(size.trailing_zeros()));
-        let address = self.builder.ins().iadd(data, offset);
-        self.checked_addr.insert((array, key), address);
-        (element, address, key)
+        self.builder.ins().iadd(data, offset)
     }
 
     /// Read a bounds-checked element and extend it to the kernel's numeric representation.
@@ -14415,12 +14421,16 @@ impl<'a> Emitter<'a, '_> {
             .icmp_imm(IntCC::UnsignedLessThan, trips, 16);
         self.guard_fast(short, checked);
         if sum.mode != SumMode::Wrapping {
-            // One signed seed plus trips - 1 signed lanes. Every partial
-            // sum has magnitude <= 2^53, so JS never rounds an addition.
+            // Bound the signed seed and every lane so that no partial sum
+            // exceeds 2^53 in magnitude. Uint32 needs one more value bit.
+            let limit = match self.layout.arrays[sum.array].storage {
+                ArrayStorage::Typed(TypedArrayKind::Uint32) => 1 << 21,
+                _ => 1 << 22,
+            };
             let too_many = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThan, trips, 1 << 22);
+                .icmp_imm(IntCC::UnsignedGreaterThan, trips, limit);
             self.guard_fast(too_many, checked);
         }
         let count = self.builder.ins().iadd_imm(trips, -1);
@@ -14442,22 +14452,16 @@ impl<'a> Emitter<'a, '_> {
             .expect("integer induction variable");
         let (data, _) = self.view(sum.array);
         let offset = self.builder.ins().uextend(types::I64, index);
-        let offset = self.builder.ins().ishl_imm(offset, 2);
-        let start = self.builder.ins().iadd(data, offset);
+        let start = self.element_address(sum.array, data, offset);
         let mut sig = cranelift_codegen::ir::Signature::new(self.builder.func.signature.call_conv);
         sig.params
             .extend([types::I64, types::I64, types::I32].map(AbiParam::new));
         sig.returns.push(AbiParam::new(types::I64));
         let sig = self.builder.import_signature(sig);
-        let helper = if sum.mode == SumMode::Wrapping {
-            super::sum_range_helper::<true>()
-        } else {
-            super::sum_range_helper::<false>()
-        };
         let helper = self
             .builder
             .ins()
-            .iconst(types::I64, helper as *const () as usize as i64);
+            .iconst(types::I64, sum.helper as *const () as usize as i64);
         let call = self
             .builder
             .ins()

@@ -2445,6 +2445,72 @@ fn wrapping_sum_preserves_offsets_overflow_and_live_loop_state() {
 }
 
 #[test]
+fn typed_integer_sums_use_the_guarded_width_and_signedness() {
+    for (kind, value) in [
+        ("Int8", -128_i64),
+        ("Uint8", 255),
+        ("Uint8Clamped", 255),
+        ("Int16", -32768),
+        ("Uint16", 65535),
+        ("Uint32", 4_294_967_295),
+    ] {
+        for (assignment, expected) in [
+            ("total += a[i]", value * 127 + 17),
+            (
+                "total = (total + a[i]) | 0",
+                i64::from((value * 127 + 17) as i32),
+            ),
+        ] {
+            let source = format!(
+                r#"
+                function sum(a, start, end, seed) {{
+                    let total = seed;
+                    for (let i = start; i < end; ++i) {assignment};
+                    return total;
+                }}
+                const a = new {kind}Array(144).fill(19).subarray(3, 139);
+                a.fill({value}, 5, 132);
+                let result;
+                for (let k = 0; k < 16; ++k) {{
+                    result = sum(a, 5, 132, 17);
+                    if (result !== {expected}) throw Error("wrong sum");
+                }}
+                String(result)
+                "#,
+            );
+            for run in [differential, differential_opt] {
+                SUMMED_LANES.set(0);
+                let stats = run(&source, &expected.to_string());
+                assert!(
+                    SUMMED_LANES.get() >= 12 * 126,
+                    "{kind} {assignment} {stats:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn floating_point_views_keep_sequential_addition() {
+    SUMMED_LANES.set(0);
+    differential(
+        r#"
+        function sum(a, n) {
+            let total = 0;
+            for (let i = 0; i < n; ++i) total += a[i];
+            return total;
+        }
+        const f = new Float32Array(128).fill(0.5);
+        f[0] = 2**60;
+        f[126] = -(2**60);
+        [sum(f, 128), sum(new Float64Array(f), 128)].join()
+        "#,
+        "0.5,0.5",
+    );
+    assert_eq!(SUMMED_LANES.get(), 0);
+}
+
+#[test]
 fn wrapping_sum_rechecks_ranges_and_storage() {
     SUMMED_LANES.set(0);
     let stats = differential_with(
@@ -2656,14 +2722,20 @@ fn integer_sum_helpers_agree_on_unaligned_vector_tails() {
         let values = &data[1..=len];
         let exact = values.iter().map(|&v| i64::from(v)).sum::<i64>() + 42;
         let cases: [(super::SumRange, i64); 4] = [
-            (super::sum_i32_range::<false>, exact),
-            (super::sum_range_helper::<false>(), exact),
-            (super::sum_i32_range::<true>, i64::from(exact as i32)),
-            (super::sum_range_helper::<true>(), i64::from(exact as i32)),
+            (super::sum_integer_range::<i32, false>, exact),
+            (super::sum_range_helper::<i32, false>(), exact),
+            (
+                super::sum_integer_range::<i32, true>,
+                i64::from(exact as i32),
+            ),
+            (
+                super::sum_range_helper::<i32, true>(),
+                i64::from(exact as i32),
+            ),
         ];
         for (helper, expected) in cases {
             // SAFETY: The live slice is aligned for i32 and covers len elements.
-            let result = unsafe { helper(values.as_ptr(), len, 42) };
+            let result = unsafe { helper(values.as_ptr().cast(), len, 42) };
             assert_eq!(result, expected, "length {len}");
         }
     }
