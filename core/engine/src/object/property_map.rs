@@ -544,14 +544,8 @@ impl IndexedProperties {
         vec: DenseElementVec,
         cascade: &boa_gc::CascadeSink,
     ) {
-        if !vec.is_empty() {
-            let mut cursor = cascade.cursor();
-            for value in vec {
-                // SAFETY: The iterator transfers each slot once. Sweep takes over its drop.
-                unsafe { ManuallyDrop::new(value).finalize_and_drop_in_sweep(&mut cursor) };
-            }
-            cursor.finish();
-        }
+        // SAFETY: Forwarded to caller's sweep contract.
+        unsafe { vec.finalize_and_drop_in_sweep(cascade) };
     }
 
     #[cfg(not(feature = "trace"))]

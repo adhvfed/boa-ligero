@@ -356,6 +356,7 @@ impl Emitter<'_, '_> {
             return self.builder.ins().fcmp(float_cc, left, right);
         }
         let float = self.builder.create_block();
+        self.builder.set_cold_block(float);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, types::I8);
         let left = self.read_i32(lhs_slot, lhs_ty, float);
@@ -368,5 +369,62 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[result.into()]);
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn branch_compare_numbers_typed(
+        &mut self,
+        lhs_slot: RegSlot,
+        lhs_ty: KnownType,
+        rhs_slot: RegSlot,
+        rhs_ty: KnownType,
+        condition: IntCC,
+        unordered: bool,
+        then_block: Block,
+        else_block: Block,
+        miss: Block,
+    ) {
+        if lhs_ty.is_int32() && rhs_ty.is_int32() {
+            let left = self.read_i32(lhs_slot, lhs_ty, miss);
+            let right = self.read_i32(rhs_slot, rhs_ty, miss);
+            let cmp = self.builder.ins().icmp(condition, left, right);
+            self.builder
+                .ins()
+                .brif(cmp, then_block, &[], else_block, &[]);
+            return;
+        }
+        let float_cc = match (condition, unordered) {
+            (IntCC::SignedLessThan, false) => FloatCC::LessThan,
+            (IntCC::SignedLessThanOrEqual, false) => FloatCC::LessThanOrEqual,
+            (IntCC::SignedGreaterThan, false) => FloatCC::GreaterThan,
+            (IntCC::SignedGreaterThanOrEqual, false) => FloatCC::GreaterThanOrEqual,
+            (IntCC::SignedLessThan, true) => FloatCC::UnorderedOrLessThan,
+            (IntCC::SignedLessThanOrEqual, true) => FloatCC::UnorderedOrLessThanOrEqual,
+            (IntCC::SignedGreaterThan, true) => FloatCC::UnorderedOrGreaterThan,
+            (IntCC::SignedGreaterThanOrEqual, true) => FloatCC::UnorderedOrGreaterThanOrEqual,
+            _ => unreachable!("relational comparison"),
+        };
+        if lhs_ty.is_float() || rhs_ty.is_float() {
+            let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
+            let cmp = self.builder.ins().fcmp(float_cc, left, right);
+            self.builder
+                .ins()
+                .brif(cmp, then_block, &[], else_block, &[]);
+            return;
+        }
+        let float = self.builder.create_block();
+        self.builder.set_cold_block(float);
+        let left = self.read_i32(lhs_slot, lhs_ty, float);
+        let right = self.read_i32(rhs_slot, rhs_ty, float);
+        let cmp = self.builder.ins().icmp(condition, left, right);
+        self.builder
+            .ins()
+            .brif(cmp, then_block, &[], else_block, &[]);
+        self.builder.switch_to_block(float);
+        let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
+        let cmp = self.builder.ins().fcmp(float_cc, left, right);
+        self.builder
+            .ins()
+            .brif(cmp, then_block, &[], else_block, &[]);
     }
 }

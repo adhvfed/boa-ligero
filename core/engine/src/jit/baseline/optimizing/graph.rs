@@ -377,8 +377,8 @@ enum Step {
         ConcatThird,
     ),
     PushArray(RegisterOperand, RegisterOperand),
-    LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
-    StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand),
+    LoadIndexed(RegisterOperand, RegisterOperand, RegisterOperand, usize),
+    StoreIndexed(RegisterOperand, RegisterOperand, RegisterOperand, usize),
     Global(RegisterOperand, usize, Option<usize>),
     StoreGlobal(RegisterOperand, usize, Option<usize>),
     CaptureGlobalLocator(Option<RegisterOperand>, usize, Option<usize>),
@@ -484,18 +484,29 @@ impl Step {
             I::StoreNewArray { dst } => Self::NewArray(dst),
             I::PushValueToArray { value, array } => Self::PushArray(value, array),
             I::GetPropertyByValue {
-                dst, object, key, ..
+                dst,
+                object,
+                key,
+                ic_index,
+                ..
             }
             | I::GetPropertyByValuePush {
-                dst, object, key, ..
-            } => Self::LoadIndexed(dst, object, key),
+                dst,
+                object,
+                key,
+                ic_index,
+                ..
+            } => Self::LoadIndexed(dst, object, key, usize::from(ic_index)),
             I::SetPropertyByValue {
                 object,
                 receiver,
                 key,
                 value,
+                ic_index,
                 ..
-            } if u32::from(object) == u32::from(receiver) => Self::StoreIndexed(object, key, value),
+            } if u32::from(object) == u32::from(receiver) => {
+                Self::StoreIndexed(object, key, value, usize::from(ic_index))
+            }
             I::GetNameGlobal {
                 dst,
                 binding_index,
@@ -721,7 +732,7 @@ impl Step {
             | Self::Primitive(Primitive::Move(dst, src) | Primitive::Update(dst, src, _)) => {
                 (bit(src), bit(dst))
             }
-            Self::LoadIndexed(dst, lhs, rhs)
+            Self::LoadIndexed(dst, lhs, rhs, _)
             | Self::InstanceOf(dst, lhs, rhs)
             | Self::Equal(dst, lhs, rhs, ..)
             | Self::Remainder(dst, lhs, rhs)
@@ -735,7 +746,7 @@ impl Step {
             | Self::Primitive(Primitive::IntegerBranch(object, src, _)) => {
                 (bit(object) | bit(src), 0)
             }
-            Self::StoreIndexed(object, key, src) => (bit(object) | bit(key) | bit(src), 0),
+            Self::StoreIndexed(object, key, src, _) => (bit(object) | bit(key) | bit(src), 0),
             Self::Pop(None)
             | Self::CaptureGlobalLocator(None, ..)
             | Self::CaptureCapturedLocator(None, _)
@@ -1496,7 +1507,7 @@ impl Plan {
                         self.varg_length_pcs.insert(op.pc);
                     }
                 }
-                Step::LoadIndexed(_, _, key) => {
+                Step::LoadIndexed(_, _, key, _) => {
                     if is_varg_reg(key) {
                         return false;
                     }
@@ -2521,7 +2532,7 @@ impl Plan {
                 _ => None,
             };
             let (Step::Load(dst, _, _)
-            | Step::LoadIndexed(dst, _, _)
+            | Step::LoadIndexed(dst, _, _, _)
             | Step::Captured(dst, _)
             | Step::Global(dst, _, _)
             | Step::CaptureGlobalLocator(Some(dst), _, _)) = self.operations[start_idx].step
@@ -2581,7 +2592,7 @@ impl Plan {
                         used_in_store = true;
                         0
                     }
-                    Step::StoreIndexed(_, _, _) => {
+                    Step::StoreIndexed(..) => {
                         if is_indexed_load {
                             if crossed_backedge {
                                 transient = false;
@@ -2628,7 +2639,7 @@ impl Plan {
                     }
                     Step::Load(_, _, _)
                     | Step::Length(_, _, _)
-                    | Step::LoadIndexed(_, _, _)
+                    | Step::LoadIndexed(..)
                     | Step::Global(_, _, _)
                     | Step::Captured(_, _)
                     | Step::Literal(_, _)
@@ -3789,7 +3800,7 @@ impl Plan {
                     }
                     state[d] = KnownType::Number;
                 }
-                Step::LoadIndexed(dst, obj, key) => {
+                Step::LoadIndexed(dst, obj, key, _) => {
                     let (d, o, k) = (reg(dst), reg(obj), reg(key));
                     if o != d {
                         state[o] = state[o].refine_object();
@@ -3799,7 +3810,7 @@ impl Plan {
                     }
                     state[d] = KnownType::Any;
                 }
-                Step::StoreIndexed(obj, key, _) => {
+                Step::StoreIndexed(obj, key, _, _) => {
                     let (o, k) = (reg(obj), reg(key));
                     state[o] = state[o].refine_object();
                     state[k] = state[k].refine_number();

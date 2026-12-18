@@ -812,8 +812,11 @@ impl Emitter<'_, '_> {
         index: Value,
         transient: bool,
         no_gc_object: bool,
+        observed_kind: Option<crate::vm::IndexedKind>,
         miss: Block,
     ) -> Pair {
+        use crate::vm::IndexedKind;
+
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
@@ -828,15 +831,101 @@ impl Emitter<'_, '_> {
             fallback,
         );
 
-        let is_i32 =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
         let dense_i32 = self.builder.create_block();
-        let not_i32 = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_i32, dense_i32, &[], not_i32, &[]);
+        let dense_el = self.builder.create_block();
+        let dense_float = self.builder.create_block();
+
+        match observed_kind {
+            Some(IndexedKind::DenseElement) => {
+                let not_el = self.builder.create_block();
+                self.builder.set_cold_block(not_el);
+                self.builder.set_cold_block(dense_i32);
+                self.builder.set_cold_block(dense_float);
+                let is_el = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                self.builder.ins().brif(is_el, dense_el, &[], not_el, &[]);
+                self.builder.switch_to_block(not_el);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], dense_float, &[]);
+            }
+            Some(IndexedKind::DenseF64) => {
+                let not_f64 = self.builder.create_block();
+                self.builder.set_cold_block(not_f64);
+                self.builder.set_cold_block(dense_i32);
+                self.builder.set_cold_block(dense_el);
+                let is_float = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_F64_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_float, dense_float, &[], not_f64, &[]);
+                self.builder.switch_to_block(not_f64);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], dense_el, &[]);
+            }
+            Some(IndexedKind::DenseI32) => {
+                let not_i32 = self.builder.create_block();
+                self.builder.set_cold_block(not_i32);
+                self.builder.set_cold_block(dense_el);
+                self.builder.set_cold_block(dense_float);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], not_i32, &[]);
+                self.builder.switch_to_block(not_i32);
+                let is_el = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_el, dense_el, &[], dense_float, &[]);
+            }
+            None | Some(IndexedKind::SparseData) => {
+                let not_i32 = self.builder.create_block();
+                self.builder.set_cold_block(dense_float);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], not_i32, &[]);
+                self.builder.switch_to_block(not_i32);
+                // Writable and read-only elements have identical boxed storage.
+                let is_el = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_el, dense_el, &[], dense_float, &[]);
+            }
+        }
 
         self.builder.switch_to_block(dense_i32);
         let offset = self.builder.ins().ishl_imm(idx64, 2);
@@ -849,19 +938,6 @@ impl Emitter<'_, '_> {
         );
         let boxed = self.integer_value(value);
         self.builder.ins().jump(joined, &[boxed.bits.into()]);
-
-        self.builder.switch_to_block(not_i32);
-        // Writable and read-only elements have identical boxed storage.
-        let is_el = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            tag,
-            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-        );
-        let dense_el = self.builder.create_block();
-        let dense_float = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_el, dense_el, &[], dense_float, &[]);
 
         self.builder.switch_to_block(dense_el);
         let offset = self.builder.ins().ishl_imm(idx64, 3);
@@ -915,8 +991,11 @@ impl Emitter<'_, '_> {
         index: Value,
         src_slot: RegSlot,
         src_ty: KnownType,
+        observed_kind: Option<crate::vm::IndexedKind>,
         miss: Block,
     ) {
+        use crate::vm::IndexedKind;
+
         let meta = Box::new(ArrayProtoMeta::new(realm));
         let meta_addr = std::ptr::from_ref(&*meta) as usize;
         self.dependencies.array_proto_metas.push(meta);
@@ -934,15 +1013,100 @@ impl Emitter<'_, '_> {
             fallback,
         );
 
-        let is_i32 =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
         let dense_i32 = self.builder.create_block();
-        let not_i32 = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_i32, dense_i32, &[], not_i32, &[]);
+        let dense_el = self.builder.create_block();
+        let dense_float = self.builder.create_block();
+
+        match observed_kind {
+            Some(IndexedKind::DenseElement) => {
+                let not_el = self.builder.create_block();
+                self.builder.set_cold_block(not_el);
+                self.builder.set_cold_block(dense_i32);
+                self.builder.set_cold_block(dense_float);
+                let is_el = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                self.builder.ins().brif(is_el, dense_el, &[], not_el, &[]);
+                self.builder.switch_to_block(not_el);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], dense_float, &[]);
+            }
+            Some(IndexedKind::DenseF64) => {
+                let not_f64 = self.builder.create_block();
+                self.builder.set_cold_block(not_f64);
+                self.builder.set_cold_block(dense_i32);
+                self.builder.set_cold_block(dense_el);
+                let is_float = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_F64_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_float, dense_float, &[], not_f64, &[]);
+                self.builder.switch_to_block(not_f64);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], dense_el, &[]);
+            }
+            Some(IndexedKind::DenseI32) => {
+                let not_i32 = self.builder.create_block();
+                self.builder.set_cold_block(not_i32);
+                self.builder.set_cold_block(dense_el);
+                self.builder.set_cold_block(dense_float);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], not_i32, &[]);
+                self.builder.switch_to_block(not_i32);
+                let is_el = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_el, dense_el, &[], dense_float, &[]);
+            }
+            None | Some(IndexedKind::SparseData) => {
+                let not_i32 = self.builder.create_block();
+                self.builder.set_cold_block(dense_float);
+                let is_i32 = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_i32, dense_i32, &[], not_i32, &[]);
+                self.builder.switch_to_block(not_i32);
+                let is_el = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                self.builder
+                    .ins()
+                    .brif(is_el, dense_el, &[], dense_float, &[]);
+            }
+        }
 
         self.builder.switch_to_block(dense_i32);
         let val = self.read_i32(src_slot, src_ty, fallback);
@@ -956,18 +1120,6 @@ impl Emitter<'_, '_> {
         );
         self.builder.ins().jump(done, &[]);
 
-        self.builder.switch_to_block(not_i32);
-        let is_el = self.builder.ins().icmp_imm(
-            IntCC::Equal,
-            tag,
-            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-        );
-        let dense_el = self.builder.create_block();
-        let dense_float = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_el, dense_el, &[], dense_float, &[]);
-
         self.builder.switch_to_block(dense_el);
         let src_pair = src_slot.get_pair(self.builder);
         let offset = self.builder.ins().ishl_imm(idx64, 3);
@@ -976,12 +1128,16 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+        let cold_el = matches!(
+            observed_kind,
+            Some(IndexedKind::DenseI32 | IndexedKind::DenseF64)
+        );
         self.emit_write_slot(
             slot,
             src_pair,
             WriteSrcKind::from_reg_type(src_ty),
             false,
-            false,
+            cold_el,
             done,
         );
 

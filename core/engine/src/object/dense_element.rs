@@ -143,6 +143,42 @@ impl DenseElementVec {
         }
     }
 
+    /// Finalizes GC references and drops non-GC resources in a single raw-pointer pass
+    /// during fused non-resurrecting GC sweep (`!boa_gc::finalizer_safe()`), then releases
+    /// the backing buffer directly without `IntoIter` unwind overhead.
+    ///
+    /// # Safety
+    ///
+    /// Must be called only when `!boa_gc::finalizer_safe()`.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) unsafe fn finalize_and_drop_in_sweep(self, cascade: &boa_gc::CascadeSink) {
+        let vec = ManuallyDrop::new(self);
+        let ptr = vec.ptr;
+        // SAFETY: `ptr` always points to an initialized `Header`.
+        let (len, cap) = unsafe {
+            let hdr = &*ptr.as_ptr();
+            (hdr.len, hdr.cap)
+        };
+        if len != 0 {
+            let mut cursor = cascade.cursor();
+            // SAFETY: `len` initialized `JsValue` elements sit immediately after `Header`.
+            unsafe {
+                let mut cur = ptr.as_ptr().add(1).cast::<JsValue>();
+                let end = cur.add(len);
+                while cur < end {
+                    (*cur).finalize_and_drop_in_sweep(&mut cursor);
+                    cur = cur.add(1);
+                }
+            }
+            cursor.finish();
+        }
+        if cap != 0 {
+            // SAFETY: `cap != 0` guarantees `ptr` was allocated by `allocate_raw` with `cap`.
+            unsafe { Self::deallocate_raw(ptr, cap) };
+        }
+    }
+
     /// Returns the number of elements.
     #[inline]
     #[must_use]

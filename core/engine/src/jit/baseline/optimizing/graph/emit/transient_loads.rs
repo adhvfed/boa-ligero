@@ -255,7 +255,7 @@ pub(super) fn compute_frame_return_transient_calls(
                 | Step::CaptureCapturedLocator(..)
                 | Step::Load(_, _, _)
                 | Step::Length(_, _, _)
-                | Step::LoadIndexed(_, _, _)
+                | Step::LoadIndexed(..)
                 | Step::Global(_, _, _)
                 | Step::Captured(_, _)
                 | Step::Literal(_, _)
@@ -938,7 +938,7 @@ pub(super) fn compute_frame_transient_shared_loads(
                 | Step::CaptureCapturedLocator(..)
                 | Step::Load(_, _, _)
                 | Step::Length(_, _, _)
-                | Step::LoadIndexed(_, _, _)
+                | Step::LoadIndexed(..)
                 | Step::Global(_, _, _)
                 | Step::Captured(_, _)
                 | Step::Literal(_, _)
@@ -1150,7 +1150,7 @@ pub(super) fn compute_frame_transient_shared_loads(
                     }
                 }
             }
-            Step::LoadIndexed(dst, arr, _) => {
+            Step::LoadIndexed(dst, arr, _, _) => {
                 let dst_m = 1_u64 << u32::from(dst);
                 let arr_m = 1_u64 << u32::from(arr);
                 let is_transient = function.plan.transient_loads.contains(&op.pc)
@@ -1478,7 +1478,7 @@ pub(super) fn compute_frame_transient_shared_loads(
                     can_cross_backedge,
                 )
             }
-            Step::LoadIndexed(dst, arr, _) => {
+            Step::LoadIndexed(dst, arr, _, _) => {
                 let src_m = 1_u64 << u32::from(arr);
                 if !visited[start_idx] || (unstable[start_idx].0 & src_m) != 0 {
                     continue;
@@ -1584,7 +1584,7 @@ pub(super) fn compute_frame_no_gc_object_loads(
     let mut result = FxHashSet::default();
     for (start_idx, start_op) in ops.iter().enumerate() {
         let (Step::Load(dst, _, _)
-        | Step::LoadIndexed(dst, _, _)
+        | Step::LoadIndexed(dst, _, _, _)
         | Step::Global(dst, _, _)
         | Step::CaptureGlobalLocator(Some(dst), _, _)
         | Step::Captured(dst, _)) = start_op.step

@@ -808,7 +808,7 @@ impl Emitter<'_, '_> {
                     entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
                 });
             }
-            S::LoadIndexed(dst, object, index) => {
+            S::LoadIndexed(dst, object, index, ic_index) => {
                 let obj_class = frame.classes.register(op_index, object);
                 if frame.virtual_args_of(obj_class).is_some() {
                     let idx_ty = reg_ty(index);
@@ -832,6 +832,12 @@ impl Emitter<'_, '_> {
                             && frame.virtuals.is_empty()
                             && frame.function.plan.store_transient_loads.contains(&op.pc));
                     let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
+                    let observed_kind = frame
+                        .function
+                        .code()
+                        .element_ic
+                        .get(ic_index)
+                        .and_then(crate::vm::ElementIC::indexed_kind);
                     let value = self.load_indexed(
                         object,
                         obj_ty.is_object(),
@@ -840,6 +846,7 @@ impl Emitter<'_, '_> {
                         index,
                         transient,
                         no_gc_object,
+                        observed_kind,
                         miss,
                     );
                     if let Some(var) = record_var {
@@ -849,7 +856,7 @@ impl Emitter<'_, '_> {
                     reg(dst).set_pair(self.builder, value);
                 }
             }
-            S::StoreIndexed(object, index, src) => {
+            S::StoreIndexed(object, index, src, ic_index) => {
                 let obj_class = frame.classes.register(op_index, object);
                 let obj_alias = self.alias_for_class(frame, obj_class);
                 let known_array = (obj_alias != 0)
@@ -862,6 +869,12 @@ impl Emitter<'_, '_> {
                 let src_ty = reg_ty(src);
                 let object = reg(object).get_pair(self.builder);
                 let index = self.read_exact_index(reg(index), idx_ty, miss);
+                let observed_kind = frame
+                    .function
+                    .code()
+                    .element_ic
+                    .get(ic_index)
+                    .and_then(crate::vm::ElementIC::indexed_kind);
                 self.store_indexed(
                     &frame.function.realm,
                     object,
@@ -871,6 +884,7 @@ impl Emitter<'_, '_> {
                     index,
                     reg(src),
                     src_ty,
+                    observed_kind,
                     miss,
                 );
                 if let Some(var) = record_var {
@@ -1357,6 +1371,46 @@ impl Emitter<'_, '_> {
                 let value = self.read_numeric_int32(reg(src), reg_ty(src), miss);
                 self.mark_slot_cache_non_owning(frame, src_class);
                 reg(dst).set_i32(self.builder, value);
+            }
+            S::Primitive(Primitive::IntegerBranch(lhs, rhs, condition))
+                if next_override.is_some()
+                    || (!frame
+                        .virtual_edges
+                        .contains_key(&(op_index, op.target.expect("branch target")))
+                        && !frame.virtual_edges.contains_key(&(op_index, op.next))) =>
+            {
+                let target_pc = op.target.expect("branch target");
+                let target_block = frame.blocks[&target_pc];
+                let fallthrough_block = next_override.unwrap_or_else(|| frame.blocks[&op.next]);
+                if condition == IntCC::NotEqual {
+                    self.branch_equality_typed(
+                        reg(lhs),
+                        reg_ty(lhs),
+                        reg(rhs),
+                        reg_ty(rhs),
+                        Equality::Value,
+                        fallthrough_block,
+                        target_block,
+                        miss,
+                    );
+                } else {
+                    let lhs_class = frame.classes.register(op_index, lhs);
+                    let rhs_class = frame.classes.register(op_index, rhs);
+                    self.branch_compare_numbers_typed(
+                        reg(lhs),
+                        reg_ty(lhs),
+                        reg(rhs),
+                        reg_ty(rhs),
+                        condition,
+                        true,
+                        target_block,
+                        fallthrough_block,
+                        miss,
+                    );
+                    self.mark_slot_cache_non_owning(frame, lhs_class);
+                    self.mark_slot_cache_non_owning(frame, rhs_class);
+                }
+                next = None;
             }
             S::Primitive(primitive) => {
                 if let Some((condition, jump_if_true)) =
