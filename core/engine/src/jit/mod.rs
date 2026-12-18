@@ -2995,25 +2995,19 @@ impl JitBackend {
         use crate::vm::JitAdmissionState;
 
         match code.jit_admission(self.id) {
-            JitAdmissionState::Allowed
-            | JitAdmissionState::AllowedIndexedLoop
-            | JitAdmissionState::AllowedBoxed => return true,
-            JitAdmissionState::Denied
-            | JitAdmissionState::DeniedLeaf
-            | JitAdmissionState::DeniedSmall
-            | JitAdmissionState::DeniedNoLoop
-            | JitAdmissionState::Suppressed => return false,
             JitAdmissionState::Unknown => {}
+            JitAdmissionState::AllowedBoxed => return true,
+            state => return state.allows_specialization(),
         }
 
         let analysis = native::admission_profile(code, false);
         let (allowed, mut state, reason, profile, rejection) = match analysis {
-            Ok((profile, bulk)) if profile.backward_branches > 0 => (
+            Ok((profile, opportunity)) if profile.backward_branches > 0 => (
                 true,
-                if bulk {
-                    JitAdmissionState::AllowedIndexedLoop
-                } else {
-                    JitAdmissionState::Allowed
+                match opportunity {
+                    native::LoopOpportunity::IndexedFusion => JitAdmissionState::AllowedIndexedLoop,
+                    native::LoopOpportunity::Inlining => JitAdmissionState::AllowedCallLoop,
+                    native::LoopOpportunity::None => JitAdmissionState::Allowed,
                 },
                 JitAdmissionReason::AllowedBackwardBranch,
                 profile,
@@ -3470,14 +3464,21 @@ impl JitBackend {
         use crate::vm::JitAdmissionState;
         let (entries, backedges) = code.jit_hotness(self.id);
         // After boxed OSR, reuse the boxed entry or enter a proven bulk loop
-        // at PC zero. Other specializations still need repeated calls.
+        // at PC zero. For loops with calls, require a completed hot run
+        // before trying to inline callees at the next function entry.
+        // Backedge heat alone does not justify another scalar compilation.
         entries >= self.thresholds.function_entries
             || (self.thresholds.function_entries != u32::MAX
                 && backedges >= self.thresholds.loop_backedges
-                && matches!(
-                    code.jit_admission(self.id),
-                    JitAdmissionState::AllowedIndexedLoop | JitAdmissionState::AllowedBoxed
-                ))
+                && match code.jit_admission(self.id) {
+                    JitAdmissionState::AllowedIndexedLoop | JitAdmissionState::AllowedBoxed => true,
+                    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+                    JitAdmissionState::AllowedCallLoop => self
+                        .optimizing
+                        .as_ref()
+                        .is_some_and(|tier| tier.has_hot_loop(code.debug_id)),
+                    _ => false,
+                })
     }
 
     /// Return a cached entry if one exists, compiling and caching it otherwise.
@@ -3562,11 +3563,7 @@ impl JitBackend {
                     loop_iterations: charge_loop_iterations,
                 },
                 diagnostic,
-                matches!(
-                    code.jit_admission(self.id),
-                    crate::vm::JitAdmissionState::Allowed
-                        | crate::vm::JitAdmissionState::AllowedIndexedLoop
-                ),
+                code.jit_admission(self.id).allows_specialization(),
             )
         };
         let (compile_ns, compiler_cpu_ns) = started.finish();
@@ -3739,8 +3736,7 @@ impl JitBackend {
         } else {
             let mut key = JitCacheKey::function_with_loop_mode(code_id, false, false, true);
             match frame.code_block.jit_admission(self.id) {
-                crate::vm::JitAdmissionState::Allowed
-                | crate::vm::JitAdmissionState::AllowedIndexedLoop => {}
+                state if state.allows_specialization() => {}
                 crate::vm::JitAdmissionState::AllowedBoxed => {
                     key.entry_point = JitEntryPoint::Boxed;
                 }
@@ -9038,8 +9034,8 @@ mod tests {
     }
 
     #[test]
-    fn backedge_heat_requires_compatible_indexed_feedback_or_boxed_code() {
-        use crate::vm::JitAdmissionState::{Allowed, AllowedBoxed};
+    fn backedge_heat_alone_does_not_promote_specialized_scalar_or_call_loops() {
+        use crate::vm::JitAdmissionState::{Allowed, AllowedBoxed, AllowedCallLoop};
 
         let mut backend = JitBackend::new();
         backend.thresholds.loop_backedges = 1;
@@ -9047,6 +9043,7 @@ mod tests {
             // A cold IC alone cannot justify an early dense integer specialization.
             ("sum = (sum + values[i]) | 0;", Allowed),
             ("sum = (sum + i) | 0;", Allowed),
+            ("sum = (sum + add(i)) | 0;", AllowedCallLoop),
             ("sum = (sum + values[i + 1]) | 0;", Allowed),
             ("sum = (sum + values[i & 1]) | 0;", AllowedBoxed),
         ] {
@@ -9063,10 +9060,31 @@ mod tests {
             assert!(!backend.is_function_hot(&code));
             code.record_jit_loop_backedge(backend.id);
             assert_eq!(code.jit_admission(backend.id), state, "{body}");
-            assert_eq!(backend.is_function_hot(&code), state != Allowed, "{body}");
+            assert_eq!(
+                backend.is_function_hot(&code),
+                state == AllowedBoxed,
+                "{body}"
+            );
             backend.thresholds.function_entries = u32::MAX;
             assert!(!backend.is_function_hot(&code));
         }
+    }
+
+    #[test]
+    fn calls_outside_a_loop_do_not_trigger_early_inlining() {
+        let mut backend = JitBackend::new();
+        let code = first_function_code(
+            "function run(n) {
+                let sum = f(n);
+                for (let i = 0; i < n; ++i) sum = (sum + i) | 0;
+                return f(sum);
+            }",
+        );
+        assert!(backend.admit_function_entry(&code));
+        assert_eq!(
+            code.jit_admission(backend.id),
+            crate::vm::JitAdmissionState::Allowed
+        );
     }
 
     fn indexed_sum_context(values: &str) -> Context {

@@ -181,6 +181,75 @@ fn both_tiers_use_canonical_arguments_and_returns_after_marked_final_uses() {
 }
 
 #[test]
+fn hot_call_loop_uses_the_next_entry_and_respects_limits() {
+    use crate::error::{EngineError, RuntimeLimitError};
+
+    for function_entries in [256, u32::MAX] {
+        let mut context = Context::builder().jit(true).build().expect("JIT context");
+        context
+            .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(256, true))
+            .expect("backend");
+        context.set_jit_thresholds(JitThresholds {
+            function_entries,
+            loop_backedges: 8,
+        });
+        let setup = r#"
+            function makeAdder(base) {
+                let shift = 0;
+                return function(x) {
+                    shift = shift + 1;
+                    return x + base + shift;
+                };
+            }
+            let add = makeAdder(7);
+            const n = 8192;
+            function calc() {
+                let acc = 0;
+                for (let i = 0; i < n; i++) acc = (acc + add(i ^ 7)) | 0;
+                return acc;
+            }
+            calc()
+        "#;
+        let prepared = |context: &Context| {
+            context
+                .jit_stats()
+                .expect("stats")
+                .optimizing
+                .prepared_entries
+        };
+        let n = 8192;
+        assert_eq!(
+            context.eval(Source::from_bytes(setup)).expect("warmup"),
+            JsValue::from(n * (n + 7))
+        );
+        assert_eq!(prepared(&context), 0);
+        assert_eq!(
+            context
+                .eval(Source::from_bytes("calc()"))
+                .expect("second call"),
+            JsValue::from(n * (2 * n + 7))
+        );
+        assert_eq!(prepared(&context), u64::from(function_entries != u32::MAX));
+        assert_eq!(
+            context
+                .eval(Source::from_bytes("add = makeAdder(11); calc()"))
+                .expect("new closure"),
+            JsValue::from(n * (n + 11))
+        );
+        let before = prepared(&context);
+        context.runtime_limits_mut().set_loop_iteration_limit(3);
+        let error = context
+            .eval(Source::from_bytes("calc()"))
+            .expect_err("limited");
+        assert_eq!(
+            error.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+        assert_eq!(prepared(&context), before);
+    }
+}
+
+#[test]
 fn a_prepared_loop_reclaims_roots_and_exits_after_a_committed_store() {
     let stats = differential_with_setup(
         r#"

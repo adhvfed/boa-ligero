@@ -72,6 +72,14 @@ pub(super) struct NativeRejection {
     pub(super) bytecode_instructions: u32,
 }
 
+/// Work a second compilation could remove from a hot loop.
+#[derive(Debug)]
+pub(super) enum LoopOpportunity {
+    None,
+    IndexedFusion,
+    Inlining,
+}
+
 /// Return the source-free static shape used by context-tier admission.
 ///
 /// This performs no code generation. Unsupported or otherwise ineligible
@@ -80,7 +88,7 @@ pub(super) struct NativeRejection {
 pub(super) fn admission_profile(
     code: &CodeBlock,
     collect_diagnostic_metadata: bool,
-) -> Result<(NativeStaticProfile, bool), NativeRejection> {
+) -> Result<(NativeStaticProfile, LoopOpportunity), NativeRejection> {
     if let Some(kind) = eligibility_blocker(code) {
         let bytecode_instructions = if collect_diagnostic_metadata {
             match decode(code, true, MAX_FUNCTION_BYTECODE_INSTRUCTIONS) {
@@ -103,14 +111,21 @@ pub(super) fn admission_profile(
         collect_diagnostic_metadata,
         MAX_FUNCTION_BYTECODE_INSTRUCTIONS,
     )?;
-    let profile = instructions.static_profile();
+    let (profile, has_loop_call) = instructions.static_profile();
     // A call-free loop can amortize a second compilation if the specialized
     // entry replaces its indexed accesses with a guarded range operation.
-    let bulk = profile.backward_branches != 0
+    let opportunity = if has_loop_call {
+        LoopOpportunity::Inlining
+    } else if profile.backward_branches != 0
         && profile.call_instructions == 0
         && !code.element_ic.is_empty()
-        && instructions.has_indexed_fusion(code);
-    Ok((profile, bulk))
+        && instructions.has_indexed_fusion(code)
+    {
+        LoopOpportunity::IndexedFusion
+    } else {
+        LoopOpportunity::None
+    };
+    Ok((profile, opportunity))
 }
 
 const MAX_LOOP_REGION_INSTRUCTIONS: usize = 128;
@@ -737,7 +752,7 @@ pub(super) fn compile(
         Err(rejection) => return NativeCompileResult::Rejected(rejection),
     };
     let bytecode_instructions = instructions.instructions.len();
-    let profile = instructions.static_profile();
+    let (profile, _) = instructions.static_profile();
     let mode = select_mode(&instructions);
     let Some(mut compiler) = NativeCompiler::new(backend, code, instructions, mode, options) else {
         return NativeCompileResult::Rejected(NativeRejection::new(
@@ -812,17 +827,24 @@ impl DecodedInstructions {
             })
     }
 
-    fn static_profile(&self) -> NativeStaticProfile {
+    fn static_profile(&self) -> (NativeStaticProfile, bool) {
         let mut profile = NativeStaticProfile {
             bytecode_instructions: self.instructions.len() as u32,
             ..NativeStaticProfile::default()
         };
 
+        // The last call before a backedge is in its loop if any call is.
+        let mut last_call = None;
+        let mut has_loop_call = false;
         for (pc, _, instruction) in &self.instructions {
-            if branch_target(instruction).is_some_and(|target| target < *pc) {
+            if let Some(target) = branch_target(instruction)
+                && target < *pc
+            {
+                has_loop_call |= last_call.is_some_and(|call| call >= target);
                 profile.backward_branches = profile.backward_branches.saturating_add(1);
             }
             if matches!(instruction, Instruction::Call { .. }) {
+                last_call = Some(*pc);
                 profile.call_instructions = profile.call_instructions.saturating_add(1);
             }
             if matches!(
@@ -839,7 +861,7 @@ impl DecodedInstructions {
             }
         }
 
-        profile
+        (profile, has_loop_call)
     }
 }
 

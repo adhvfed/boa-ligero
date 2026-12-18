@@ -572,7 +572,7 @@ fn specialized_call_uses_the_generic_handler_and_continues_in_native_code() {
         .expect("active JIT");
     assert_eq!(
         function.jit_admission(backend_id),
-        crate::vm::JitAdmissionState::Allowed
+        crate::vm::JitAdmissionState::AllowedCallLoop
     );
     let diagnostics = native.jit_diagnostic_snapshot().expect("diagnostics");
     let exits = diagnostics

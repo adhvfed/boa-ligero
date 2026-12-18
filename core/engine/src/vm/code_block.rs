@@ -44,6 +44,24 @@ pub(crate) enum JitAdmissionState {
     Suppressed,
     /// A specialized entry can fuse an indexed loop after the first hot call.
     AllowedIndexedLoop,
+    /// Loop code with calls can use an optimized entry after a hot boxed run.
+    AllowedCallLoop,
+}
+
+#[cfg(feature = "jit")]
+impl JitAdmissionState {
+    pub(crate) const fn allows_specialization(self) -> bool {
+        match self {
+            Self::Allowed | Self::AllowedIndexedLoop | Self::AllowedCallLoop => true,
+            Self::Unknown
+            | Self::AllowedBoxed
+            | Self::Denied
+            | Self::DeniedLeaf
+            | Self::DeniedSmall
+            | Self::DeniedNoLoop
+            | Self::Suppressed => false,
+        }
+    }
 }
 
 #[cfg(feature = "jit")]
@@ -107,6 +125,7 @@ impl JitTieringCache {
             6 => JitAdmissionState::AllowedBoxed,
             7 => JitAdmissionState::Suppressed,
             8 => JitAdmissionState::AllowedIndexedLoop,
+            9 => JitAdmissionState::AllowedCallLoop,
             _ => JitAdmissionState::Unknown,
         }
     }

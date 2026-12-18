@@ -4532,8 +4532,7 @@ impl Tier {
                 && artifact.enabled.get() != 0
             {
                 let needs_loop_upgrade = candidate.function.plan.has_loop_count
-                    && !self.hot_loops.is_empty()
-                    && self.hot_loops.contains(&candidate.function.code().debug_id)
+                    && self.has_hot_loop(candidate.function.code().debug_id)
                     && artifact.dependencies.has_retired_callee();
                 if !needs_loop_upgrade {
                     *viable = true;
@@ -4576,10 +4575,7 @@ impl Tier {
         if was_absent {
             self.refresh_unvirtualized_local_closures(Some(key));
         }
-        if function.plan.has_loop_count
-            && !self.hot_loops.is_empty()
-            && self.hot_loops.contains(&function.code().debug_id)
-        {
+        if function.plan.has_loop_count && self.has_hot_loop(function.code().debug_id) {
             if self.has_unresolved_construct(&function) {
                 graph::seed_feedback(self, &function);
             }
@@ -4687,8 +4683,7 @@ impl Tier {
                 && artifact.enabled.get() != 0
             {
                 let needs_loop_upgrade = candidate.function.plan.has_loop_count
-                    && !self.hot_loops.is_empty()
-                    && self.hot_loops.contains(&candidate.function.code().debug_id)
+                    && self.has_hot_loop(candidate.function.code().debug_id)
                     && artifact.dependencies.has_retired_callee();
                 if !needs_loop_upgrade {
                     *viable = true;
@@ -4741,21 +4736,19 @@ impl Tier {
             }
             Gc::clone(&candidate.function)
         };
-        let loop_artifact = if function.plan.has_loop_count
-            && !self.hot_loops.is_empty()
-            && self.hot_loops.contains(&function.code().debug_id)
-        {
-            if self.has_unresolved_construct(&function) {
-                graph::seed_feedback(self, &function);
-            }
-            if self.has_unresolved_construct(&function) {
-                None
+        let loop_artifact =
+            if function.plan.has_loop_count && self.has_hot_loop(function.code().debug_id) {
+                if self.has_unresolved_construct(&function) {
+                    graph::seed_feedback(self, &function);
+                }
+                if self.has_unresolved_construct(&function) {
+                    None
+                } else {
+                    self.loop_artifact(key)
+                }
             } else {
-                self.loop_artifact(key)
-            }
-        } else {
-            None
-        };
+                None
+            };
         let artifact = if let Some(artifact) = loop_artifact {
             *viable = true;
             artifact
@@ -5221,12 +5214,13 @@ impl Tier {
         self.compile(&function, true)
     }
 
+    pub(in crate::jit) fn has_hot_loop(&self, code_id: u64) -> bool {
+        !self.hot_loops.is_empty() && self.hot_loops.contains(&code_id)
+    }
+
     fn invoke_prepared(&mut self, ctx: &mut Context) -> Option<Execution> {
         let frame = ctx.vm.frame();
-        if frame.pc != 0
-            || frame.construct()
-            || !self.hot_loops.contains(&frame.code_block().debug_id)
-        {
+        if frame.pc != 0 || frame.construct() || !self.has_hot_loop(frame.code_block().debug_id) {
             return None;
         }
         let argc = frame.argument_count as usize;
@@ -5944,7 +5938,7 @@ pub(in crate::jit) fn note_optimized_loop_heat(ctx: &mut Context) {
             let Some(tier) = &mut backend.optimizing else {
                 return;
             };
-            if tier.hot_loops.contains(&id) || tier.hot_loops.len() >= MAX_FUNCTIONS {
+            if tier.has_hot_loop(id) || tier.hot_loops.len() >= MAX_FUNCTIONS {
                 return;
             }
             if count >= HOT_LOOP_ITERATIONS {
