@@ -347,7 +347,6 @@ impl Emitter<'_, '_> {
                 let val = self.immediate(expected_bits);
                 self.builder.def_var(cached.valid, one);
                 self.builder.def_var(cached.bits, val.bits);
-                self.builder.def_var(cached.owner, val.owner);
             }
             self.builder.ins().jump(done, &[]);
 
@@ -368,7 +367,6 @@ impl Emitter<'_, '_> {
                 && let Some(snapshot) = snapshot
             {
                 let expected_bits = snapshot.jit_bits();
-                let owner_ptr = std::ptr::from_ref(&*snapshot) as usize;
                 let const_obj = snapshot.as_object();
                 self.dependencies.global_values.push(snapshot);
                 self.dependencies.const_globals.push((obj_addr, slot_idx));
@@ -381,7 +379,6 @@ impl Emitter<'_, '_> {
                     return (
                         Pair {
                             bits: self.word(expected_bits as usize),
-                            owner: self.word(owner_ptr),
                         },
                         const_obj,
                     );
@@ -475,10 +472,8 @@ impl Emitter<'_, '_> {
                 } else if let Some(cached) = cached {
                     let one = self.word(1);
                     let bits_const = self.word(expected_bits as usize);
-                    let owner_const = self.word(owner_ptr);
                     self.builder.def_var(cached.valid, one);
                     self.builder.def_var(cached.bits, bits_const);
-                    self.builder.def_var(cached.owner, owner_const);
                 }
                 self.builder.ins().jump(done, &[]);
 
@@ -489,13 +484,11 @@ impl Emitter<'_, '_> {
                 return (
                     Pair {
                         bits: self.word(expected_bits as usize),
-                        owner: self.word(owner_ptr),
                     },
                     const_obj,
                 );
             }
             let joined = self.builder.create_block();
-            self.builder.append_block_param(joined, WORD);
             self.builder.append_block_param(joined, WORD);
             if let Some(cached) = cached {
                 let hit = self.builder.create_block();
@@ -504,10 +497,7 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(valid, hit, &[], miss_cache, &[]);
                 self.builder.switch_to_block(hit);
                 let bits = self.builder.use_var(cached.bits);
-                let owner = self.builder.use_var(cached.owner);
-                self.builder
-                    .ins()
-                    .jump(joined, &[bits.into(), owner.into()]);
+                self.builder.ins().jump(joined, &[bits.into()]);
                 self.builder.switch_to_block(miss_cache);
             }
             if let Some(poison_flag) = poison_flag {
@@ -535,16 +525,13 @@ impl Emitter<'_, '_> {
             let retain_target = if populate_cache.is_some() {
                 let fast_loaded = self.builder.create_block();
                 self.builder.append_block_param(fast_loaded, WORD);
-                self.builder.append_block_param(fast_loaded, WORD);
                 fast_loaded
             } else {
                 joined
             };
             if skip_retain {
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-                self.builder
-                    .ins()
-                    .jump(retain_target, &[bits.into(), slot.into()]);
+                self.builder.ins().jump(retain_target, &[bits.into()]);
             } else {
                 self.retain_slot_no_gc(slot, no_gc_object, retain_target, miss);
             }
@@ -554,19 +541,14 @@ impl Emitter<'_, '_> {
                 let one = self.word(1);
                 self.builder.def_var(cached.valid, one);
                 self.builder.def_var(cached.bits, value.bits);
-                self.builder.def_var(cached.owner, value.owner);
-                self.builder
-                    .ins()
-                    .jump(joined, &[value.bits.into(), value.owner.into()]);
+                self.builder.ins().jump(joined, &[value.bits.into()]);
             }
             self.builder.switch_to_block(fallback);
             if speculate_ic {
                 self.emit_ic_deopt(function, pc, false, miss);
             } else {
                 let value = self.load_global_slow(function, callee, cache, miss);
-                self.builder
-                    .ins()
-                    .jump(joined, &[value.bits.into(), value.owner.into()]);
+                self.builder.ins().jump(joined, &[value.bits.into()]);
             }
             self.builder.switch_to_block(joined);
             (Pair::block_params(self.builder, joined), None)
@@ -707,7 +689,7 @@ impl Emitter<'_, '_> {
                     let wrote = self.helper(
                         self.signatures.write_global,
                         write_global as *const () as usize,
-                        &[func_ptr, index, src.bits, src.owner],
+                        &[func_ptr, index, src.bits],
                     );
                     self.require_nonzero(wrote, miss);
                     self.clobber_global_values();
@@ -721,7 +703,7 @@ impl Emitter<'_, '_> {
             let wrote = self.helper(
                 self.signatures.write_global,
                 write_global as *const () as usize,
-                &[func_ptr, index, src.bits, src.owner],
+                &[func_ptr, index, src.bits],
             );
             self.require_nonzero(wrote, miss);
             self.clobber_global_values();
@@ -731,7 +713,7 @@ impl Emitter<'_, '_> {
             let wrote = self.helper(
                 self.signatures.write_global,
                 write_global_declarative as *const () as usize,
-                &[func_ptr, index, src.bits, src.owner],
+                &[func_ptr, index, src.bits],
             );
             self.require_nonzero(wrote, miss);
             self.clobber_global_values();

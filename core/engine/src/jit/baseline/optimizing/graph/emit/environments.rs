@@ -6,11 +6,7 @@ impl Emitter<'_, '_> {
     pub(super) fn load_lazy_binding(&mut self, lazy: &LazyVmEnvState, bidx: usize) -> Pair {
         let base = (bidx * size_of::<NativeValue>()) as i32;
         let bits = self.builder.ins().stack_load(WORD, lazy.values_slot, base);
-        let owner =
-            self.builder
-                .ins()
-                .stack_load(WORD, lazy.values_slot, base + size_of::<u64>() as i32);
-        Pair { bits, owner }
+        Pair { bits }
     }
 
     pub(super) fn store_lazy_binding(&mut self, lazy: &LazyVmEnvState, bidx: usize, value: Pair) {
@@ -18,11 +14,6 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .stack_store(value.bits, lazy.values_slot, base);
-        self.builder.ins().stack_store(
-            value.owner,
-            lazy.values_slot,
-            base + size_of::<u64>() as i32,
-        );
     }
 
     pub(super) fn emit_ensure_lazy_vm_env_materialized(
@@ -182,7 +173,6 @@ impl Emitter<'_, '_> {
             let ssa_block = self.builder.create_block();
             let done = self.builder.create_block();
             self.builder.append_block_param(done, WORD);
-            self.builder.append_block_param(done, WORD);
             self.builder
                 .ins()
                 .brif(active, env_block, &[], ssa_block, &[]);
@@ -191,14 +181,10 @@ impl Emitter<'_, '_> {
             let initialized = self.builder.ins().band_imm(mask, bit_mask);
             self.require_nonzero(initialized, miss);
             let ssa_val = self.load_lazy_binding(lazy, bidx);
-            self.builder
-                .ins()
-                .jump(done, &[ssa_val.bits.into(), ssa_val.owner.into()]);
+            self.builder.ins().jump(done, &[ssa_val.bits.into()]);
             self.builder.switch_to_block(env_block);
             let env_val = self.load_captured(frame, binding, transient, no_gc_object, miss);
-            self.builder
-                .ins()
-                .jump(done, &[env_val.bits.into(), env_val.owner.into()]);
+            self.builder.ins().jump(done, &[env_val.bits.into()]);
             self.builder.switch_to_block(done);
             return Pair::block_params(self.builder, done);
         }
@@ -305,15 +291,9 @@ impl Emitter<'_, '_> {
             let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
             let binding_word = self.word(binding);
             let slot = self.helper(
-                self.signatures.global,
+                self.signatures.read,
                 init_frame_binding as *const () as usize,
-                &[
-                    self.activation,
-                    function,
-                    binding_word,
-                    value.bits,
-                    value.owner,
-                ],
+                &[self.activation, function, binding_word, value.bits],
             );
             self.require_nonzero(slot, miss);
             if let Some(&var) = frame.captured_slots.get(&binding) {
@@ -327,15 +307,9 @@ impl Emitter<'_, '_> {
         let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
         let binding_word = self.word(binding);
         let slot = self.helper(
-            self.signatures.global,
+            self.signatures.read,
             init_frame_binding as *const () as usize,
-            &[
-                self.activation,
-                function,
-                binding_word,
-                value.bits,
-                value.owner,
-            ],
+            &[self.activation, function, binding_word, value.bits],
         );
         self.require_nonzero(slot, miss);
         if let Some(&var) = frame.captured_slots.get(&binding) {
@@ -527,7 +501,6 @@ impl Emitter<'_, '_> {
                 self.activation,
                 function_word,
                 callee.bits,
-                callee.owner,
                 cache_ptr,
                 local_ptr,
             ],
@@ -615,10 +588,9 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         if transient {
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            Pair { bits, owner: slot }
+            Pair { bits }
         } else {
             let joined = self.builder.create_block();
-            self.builder.append_block_param(joined, WORD);
             self.builder.append_block_param(joined, WORD);
             self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
             self.builder.switch_to_block(joined);
@@ -655,21 +627,15 @@ impl Emitter<'_, '_> {
         let binding = self.word(binding);
         let wrote = if use_frame_env {
             self.helper(
-                self.signatures.runtime_call,
+                self.signatures.write_captured,
                 frame_write_captured as *const () as usize,
-                &[self.activation, function, binding, src.bits, src.owner],
+                &[self.activation, function, binding, src.bits],
             )
         } else {
             self.helper(
-                self.signatures.runtime_call,
+                self.signatures.write_captured,
                 write_captured as *const () as usize,
-                &[
-                    function,
-                    frame.captured_callee.bits,
-                    binding,
-                    src.bits,
-                    src.owner,
-                ],
+                &[function, frame.captured_callee.bits, binding, src.bits],
             )
         };
         self.require_nonzero(wrote, miss);

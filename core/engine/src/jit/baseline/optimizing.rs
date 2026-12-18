@@ -60,41 +60,46 @@ const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS + 1);
 
 type Entry = extern "C" fn(*mut Activation, *const Value, u64, u64, u64, *mut Value, usize) -> u8;
 
-#[repr(C)]
+#[repr(transparent)]
 #[derive(Clone, Copy)]
 struct Value {
     bits: u64,
-    owner: *const JsValue,
 }
 
 impl Value {
+    #[inline]
+    const fn from_bits(bits: u64) -> Self {
+        Self { bits }
+    }
+
+    #[inline]
     fn borrowed(value: &JsValue) -> Self {
-        let bits = value.jit_bits();
         Self {
-            bits,
-            owner: if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
-                ptr::from_ref(value)
-            } else {
-                ptr::null()
-            },
+            bits: value.jit_bits(),
         }
     }
 
-    /// A non-null owner points to an initialized value held live by its
-    /// owner or the activation. A null owner denotes a non-owning primitive.
+    /// Borrows this NaN-boxed word as a `&JsValue`.
+    ///
+    /// # Safety
+    /// `self.bits` must be the exact NaN-boxed representation of a live `JsValue`.
+    #[inline]
+    unsafe fn as_js_value_ref(&self) -> &JsValue {
+        unsafe { &*ptr::from_ref(&self.bits).cast::<JsValue>() }
+    }
+
+    /// Clones the live `JsValue` represented by `self.bits`.
+    ///
+    /// # Safety
+    /// Any pointer-tagged `self.bits` must remain rooted/alive in its owner or the activation.
     #[inline]
     unsafe fn clone_value(self) -> JsValue {
-        if (self.bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG {
-            // SAFETY: `bits` is the exact bit pattern of a live `JsObject`-tagged `JsValue`
-            // (identical to what `borrow_object` writes into `ObjectRoots`).
-            return unsafe { (&*ptr::from_ref(&self.bits).cast::<JsValue>()).clone() };
-        }
-        if self.owner.is_null()
-            || (self.bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
-        {
+        if (self.bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
             return unsafe { JsValue::from_jit_primitive(self.bits) };
         }
-        unsafe { (&*self.owner).clone() }
+        // SAFETY: `self.bits` is the exact bit pattern of a live pointer-tagged `JsValue`
+        // (Object, String, BigInt, or Symbol) kept alive by its owner or the activation.
+        unsafe { (&*ptr::from_ref(&self.bits).cast::<JsValue>()).clone() }
     }
 }
 
@@ -468,73 +473,64 @@ extern "C" fn compact_loop_roots(
     activation: *mut Activation,
     object_base: usize,
     owned_base: usize,
-    owners: *mut *const JsValue,
+    live_bits: *const u64,
     count: usize,
 ) {
-    // SAFETY: `owners[..count]` holds every live owner in the current frame;
-    // all caller frames and frame inputs only point below the respective bases.
-    let owners = unsafe { std::slice::from_raw_parts_mut(owners, count) };
+    // SAFETY: `live_bits[..count]` holds every live boxed value in the current frame;
+    // all caller frames and frame inputs only rely on roots below the respective bases.
+    let live_bits = unsafe { std::slice::from_raw_parts(live_bits, count) };
     let threshold = MAX_ROOTS / 2;
 
     let objects = unsafe { &*(*activation).objects };
     let obj_prev = objects.len.get();
     if obj_prev >= threshold && obj_prev > object_base {
-        let start = objects.slots[object_base].get().cast::<JsValue>() as usize;
-        let end = start + (obj_prev - object_base) * size_of::<JsValue>();
-        let mut keep: ArrayVec<usize, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
-        for &owner in owners.iter() {
-            let addr = owner as usize;
-            if addr >= start && addr < end {
-                let idx = object_base + (addr - start) / size_of::<JsValue>();
-                if !keep.contains(&idx) {
-                    keep.push(idx);
-                }
+        let mut live_objs: ArrayVec<u64, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
+        for &bits in live_bits {
+            if (bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG
+                && !live_objs.contains(&bits)
+            {
+                live_objs.push(bits);
             }
         }
-        keep.sort_unstable();
-        for (offset, &src_idx) in keep.iter().enumerate() {
-            let dst_idx = object_base + offset;
-            if dst_idx != src_idx {
+        let mut write_idx = object_base;
+        if !live_objs.is_empty() {
+            for idx in object_base..obj_prev {
                 // SAFETY: `ObjectRoots` slots hold raw non-dropping object words.
-                unsafe {
-                    let bits = objects.slots[src_idx].get().cast::<u64>().read();
-                    objects.slots[dst_idx].get().cast::<u64>().write(bits);
+                let bits = unsafe { objects.slots[idx].get().cast::<u64>().read() };
+                if let Some(pos) = live_objs.iter().position(|&b| b == bits) {
+                    live_objs.swap_remove(pos);
+                    if write_idx != idx {
+                        unsafe {
+                            objects.slots[write_idx].get().cast::<u64>().write(bits);
+                        }
+                    }
+                    write_idx += 1;
+                    if live_objs.is_empty() {
+                        break;
+                    }
                 }
             }
         }
-        objects.len.set(object_base + keep.len());
-        for owner in owners.iter_mut() {
-            let addr = *owner as usize;
-            if addr >= start && addr < end {
-                let idx = object_base + (addr - start) / size_of::<JsValue>();
-                let offset = keep
-                    .binary_search(&idx)
-                    .expect("live object root was recorded");
-                *owner = objects.slots[object_base + offset].get().cast::<JsValue>();
-            }
-        }
+        objects.len.set(write_idx);
     }
 
     let roots = unsafe { &(*activation).roots };
     let owned_prev = roots.len.get();
     if owned_prev >= threshold && owned_prev > owned_base {
-        let start = roots.slots[owned_base].get().cast::<JsValue>() as usize;
-        let end = start + (owned_prev - owned_base) * size_of::<JsValue>();
-        let mut keep: ArrayVec<usize, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
-        for &owner in owners.iter() {
-            let addr = owner as usize;
-            if addr >= start && addr < end {
-                let idx = owned_base + (addr - start) / size_of::<JsValue>();
-                if !keep.contains(&idx) {
-                    keep.push(idx);
-                }
+        let mut live_owned: ArrayVec<u64, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
+        for &bits in live_bits {
+            if (bits & JsValue::JIT_KIND_MASK) > JsValue::JIT_FIRST_POINTER_TAG
+                && !live_owned.contains(&bits)
+            {
+                live_owned.push(bits);
             }
         }
-        keep.sort_unstable();
-        let mut next_keep = 0usize;
         let mut write_idx = owned_base;
         for idx in owned_base..owned_prev {
-            if next_keep < keep.len() && keep[next_keep] == idx {
+            // SAFETY: `idx` is initialized and stores a NaN-boxed `JsValue` word.
+            let bits = unsafe { roots.slots[idx].get().cast::<u64>().read() };
+            if let Some(pos) = live_owned.iter().position(|&b| b == bits) {
+                live_owned.swap_remove(pos);
                 if write_idx != idx {
                     // SAFETY: `idx` is initialized and moved out; `write_idx < idx`
                     // has already been dropped or moved out in an earlier iteration.
@@ -544,83 +540,77 @@ extern "C" fn compact_loop_roots(
                     }
                 }
                 write_idx += 1;
-                next_keep += 1;
             } else {
-                // SAFETY: `idx` is initialized and has no live owner.
+                // SAFETY: `idx` is initialized and no longer needed (or a duplicate).
                 unsafe { (*roots.slots[idx].get()).assume_init_drop() };
             }
         }
-        debug_assert_eq!(write_idx, owned_base + keep.len());
-        roots.len.set(owned_base + keep.len());
-        for owner in owners.iter_mut() {
-            let addr = *owner as usize;
-            if addr >= start && addr < end {
-                let idx = owned_base + (addr - start) / size_of::<JsValue>();
-                let offset = keep
-                    .binary_search(&idx)
-                    .expect("live owned root was recorded");
-                *owner = roots.slots[owned_base + offset].get().cast::<JsValue>();
-            }
-        }
+        roots.len.set(write_idx);
     }
 }
 
-/// If the result is rooted in the callee's suffix, move that root to the
-/// first slot and update the owner. The caller can discard the other slots.
+/// If `result_bits` is rooted in the callee's suffix, move one matching root to
+/// the first slot so the caller can truncate the rest.
 ///
 /// # Safety
-/// All slots must be initialized, and only `owner` may refer to them after
-/// the call. No collection or other access can intervene during the move.
-unsafe fn retain_returned_root(
+/// All slots must be initialized and no collection or other access may intervene.
+unsafe fn retain_returned_root_bits(
     slots: &[UnsafeCell<MaybeUninit<JsValue>>],
-    owner: &mut *const JsValue,
+    result_bits: u64,
 ) -> usize {
-    // The owner may be null, an older root, or from a different allocation.
-    let offset = owner.addr().wrapping_sub(slots.as_ptr().addr());
-    if offset >= size_of_val(slots) {
-        return 0;
+    for idx in (0..slots.len()).rev() {
+        // SAFETY: `slots[idx]` is initialized and stores a NaN-boxed `JsValue` word.
+        let bits = unsafe { slots[idx].get().cast::<u64>().read() };
+        if bits == result_bits {
+            if idx != 0 {
+                // SAFETY: Both slots are initialized.
+                unsafe { ptr::swap(slots[0].get(), slots[idx].get()) };
+            }
+            return 1;
+        }
     }
-    let first = slots[0].get();
-    if offset != 0 {
-        let index = offset / size_of::<JsValue>();
-        // SAFETY: Both slots are initialized. Swapping leaves the suffix
-        // valid for either an owning drop or a non-owning truncation.
-        unsafe { ptr::swap(first, slots[index].get()) };
-    }
-    *owner = first.cast::<JsValue>();
-    1
+    0
 }
 
 extern "C" fn release_call_roots(
     activation: *mut Activation,
     object_base: usize,
     owned_base: usize,
-    mut owner: *const JsValue,
-) -> *const JsValue {
+    result_bits: u64,
+) {
     // SAFETY: The activation and both root arrays remain live. Only the
     // returned value can refer to a slot published by this callee.
     let activation = unsafe { &*activation };
+    let kind = result_bits & JsValue::JIT_KIND_MASK;
     let objects = unsafe { &*activation.objects };
-    let count = objects.len.get();
-    if count > object_base {
-        let callee = &objects.slots[object_base..count];
-        let kept = unsafe { retain_returned_root(callee, &mut owner) };
+    let obj_count = objects.len.get();
+    if obj_count > object_base {
+        let kept = if kind == JsValue::JIT_FIRST_POINTER_TAG {
+            unsafe {
+                retain_returned_root_bits(&objects.slots[object_base..obj_count], result_bits)
+            }
+        } else {
+            0
+        };
         objects.len.set(object_base + kept);
     }
     let roots = &activation.roots;
-    let count = roots.len.get();
-    if count > owned_base {
-        let callee = &roots.slots[owned_base..count];
-        let kept = unsafe { retain_returned_root(callee, &mut owner) };
+    let owned_count = roots.len.get();
+    if owned_count > owned_base {
+        let kept = if kind > JsValue::JIT_FIRST_POINTER_TAG {
+            unsafe { retain_returned_root_bits(&roots.slots[owned_base..owned_count], result_bits) }
+        } else {
+            0
+        };
         roots.truncate(owned_base + kept);
     }
-    owner
 }
 
-extern "C" fn clone_root(activation: *mut Activation, value: *const JsValue) -> *const JsValue {
-    // SAFETY: the load's address is valid until the next heap operation. The
-    // activation owns its storage for the entire generated call chain.
-    unsafe { (&*activation).roots.push((&*value).clone()) }
+extern "C" fn clone_root(activation: *mut Activation, bits: u64) -> *const JsValue {
+    // SAFETY: `bits` is a live `JsValue` word and the activation owns its root
+    // storage for the entire generated call chain.
+    let value = unsafe { Value::from_bits(bits).clone_value() };
+    unsafe { (&*activation).roots.push(value) }
 }
 
 extern "C" fn check_preemption(activation: *mut Activation) -> u8 {
@@ -2426,10 +2416,7 @@ extern "C" fn call_native_vm_frame(
         return 2;
     }
     // SAFETY: caller spilled `inputs[0..argc+2]` and kept `activation` and `result` live.
-    let callee_owner = unsafe { (*inputs.add(1)).owner };
-    let Some(callee_val) = (unsafe { callee_owner.as_ref() }) else {
-        return 2;
-    };
+    let callee_val = unsafe { (*inputs.add(1)).as_js_value_ref() };
     let this_input = unsafe { *inputs };
     let ctx = unsafe { &mut *(*activation).context };
     let object_base = unsafe { (*(*activation).objects).len.get() };
@@ -2515,8 +2502,9 @@ fn try_fast_call(
             return None;
         }
         // SAFETY: the caller spilled all live operands up to `frame.operands`.
-        let target_slot = unsafe { (*frame.state.add(first)).assume_init() };
-        let target_val = unsafe { target_slot.owner.as_ref() }?;
+        let target_slot_ref = unsafe { (&*frame.state.add(first)).assume_init_ref() };
+        let target_val = unsafe { target_slot_ref.as_js_value_ref() };
+        let target_slot = *target_slot_ref;
         inputs[0].write(if argc >= 1 {
             unsafe { (*frame.state.add(first + 2)).assume_init() }
         } else {
@@ -2841,10 +2829,7 @@ fn try_fast_call(
             unsafe { result.write(Value::borrowed(&*owner)) };
         } else {
             unsafe {
-                result.write(Value {
-                    bits,
-                    owner: ptr::null(),
-                });
+                result.write(Value::from_bits(bits));
             }
         }
         return Some(BoundaryStatus::Returned);
@@ -2867,10 +2852,7 @@ fn try_fast_call(
         unsafe { result.write(Value::borrowed(&*owner)) };
     } else {
         unsafe {
-            result.write(Value {
-                bits,
-                owner: ptr::null(),
-            });
+            result.write(Value::from_bits(bits));
         }
     }
     if let Some(profile) = unsafe { (*activation).profile.as_ref() } {
@@ -2997,21 +2979,21 @@ fn install_boundary_caller(
 extern "C" fn call_boundary<const CONSTRUCT: bool>(
     activation: *mut Activation,
     frame: *const SavedFrame,
-    callee: *const JsValue,
+    callee_bits: u64,
     argc: usize,
     result: *mut Value,
 ) -> BoundaryStatus {
-    // SAFETY: the call's typed owner and spill record stay valid until the
+    // SAFETY: the call's callee word and spill record stay valid until the
     // generated frame returns. Only disjoint fields are mutated via `activation`.
     let activation_ptr = activation;
     let activation = unsafe { &*activation_ptr };
+    let callee_slot = Value::from_bits(callee_bits);
+    let callee_val = unsafe { callee_slot.as_js_value_ref() };
     if activation.roots.len.get() == MAX_ROOTS
         || (CONSTRUCT
-            && !unsafe { callee.as_ref() }
-                .and_then(JsValue::as_object_borrowed)
-                .is_some_and(|object| {
-                    object.is_constructor() && !object.is::<crate::builtins::Proxy>()
-                }))
+            && !callee_val.as_object_borrowed().is_some_and(|object| {
+                object.is_constructor() && !object.is::<crate::builtins::Proxy>()
+            }))
     {
         return BoundaryStatus::Miss;
     }
@@ -3024,26 +3006,22 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     let frame = unsafe { &*frame };
     let pc = frame.pc as u32;
     let opcode = if CONSTRUCT { Opcode::New } else { Opcode::Call };
-    if let Some(callee_val) = unsafe { callee.as_ref() } {
-        let fast = if CONSTRUCT {
-            try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
-        } else {
-            try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result)
-        };
-        if let Some(status) = fast {
-            return status;
-        }
+    let fast = if CONSTRUCT {
+        try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
+    } else {
+        try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result)
+    };
+    if let Some(status) = fast {
+        return status;
     }
     install_boundary_caller(ctx, activation, boundary, frame);
-    if let Some(callee) = unsafe { callee.as_ref() } {
-        debug_assert_eq!(
-            ctx.vm
-                .stack
-                .calling_convention_get_function(argc)
-                .jit_bits(),
-            callee.jit_bits()
-        );
-    }
+    debug_assert_eq!(
+        ctx.vm
+            .stack
+            .calling_convention_get_function(argc)
+            .jit_bits(),
+        callee_bits
+    );
     let limits = ctx.runtime_limits();
     let status = if CONSTRUCT {
         ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
@@ -3093,10 +3071,7 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     } else {
         // SAFETY: non-owning primitive requires no root slot.
         unsafe {
-            result.write(Value {
-                bits,
-                owner: ptr::null(),
-            });
+            result.write(Value::from_bits(bits));
         }
     }
     if let Some(profile) = unsafe { activation.profile.as_ref() } {
@@ -3206,14 +3181,15 @@ extern "C" fn profile_event(activation: *mut Activation, event: u8) {
     counter.set(counter.get().saturating_add(1));
 }
 
-extern "C" fn profile_boundary(activation: *mut Activation, callee: *const JsValue) {
-    // SAFETY: profiling code passes its live activation and callee owner.
+extern "C" fn profile_boundary(activation: *mut Activation, callee_bits: u64) {
+    // SAFETY: profiling code passes its live activation and callee bits.
     let profile = unsafe { &*(*activation).profile };
     profile
         .boundaries
         .set(profile.boundaries.get().saturating_add(1));
-    if unsafe { callee.as_ref() }
-        .and_then(JsValue::as_object_borrowed)
+    let callee_slot = Value::from_bits(callee_bits);
+    if unsafe { callee_slot.as_js_value_ref() }
+        .as_object_borrowed()
         .is_some_and(|object| object.is::<NativeFunctionObject>())
     {
         profile

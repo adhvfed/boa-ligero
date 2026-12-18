@@ -10,14 +10,14 @@ impl Emitter<'_, '_> {
         input: Pair,
         miss: Block,
     ) -> Pair {
-        let owner = self.helper(
-            self.signatures.type_of,
+        let bits = self.helper(
+            self.signatures.clone,
             to_string_primitive::<ROOT_STRING> as *const () as usize,
-            &[self.activation, input.bits, input.owner],
+            &[self.activation, input.bits],
         );
-        self.require_nonzero(owner, miss);
+        self.require_nonzero(bits, miss);
         self.invalidate_slot_cache_gc();
-        self.root_value(owner)
+        Pair { bits }
     }
 
     /// Compute a call of a built-in function. The guard on the function word
@@ -52,7 +52,6 @@ impl Emitter<'_, '_> {
                 );
                 Pair {
                     bits: self.float_bits(value),
-                    owner: self.word(0),
                 }
             }
             Intrinsic::MathPow => {
@@ -202,7 +201,6 @@ impl Emitter<'_, '_> {
                 };
                 Pair {
                     bits: self.float_bits(value),
-                    owner: self.word(0),
                 }
             }
             Intrinsic::ArrayPush => {
@@ -255,7 +253,7 @@ impl Emitter<'_, '_> {
                 let bits = self.helper(
                     self.signatures.string_char_code_at,
                     string_char_code_at as *const () as usize,
-                    &[receiver.owner, argument.bits, argument.owner],
+                    &[receiver.bits, argument.bits],
                 );
                 let failed = self.builder.ins().icmp_imm(
                     IntCC::Equal,
@@ -263,10 +261,7 @@ impl Emitter<'_, '_> {
                     JsValue::null().jit_bits() as i64,
                 );
                 self.check(failed, miss);
-                Pair {
-                    bits,
-                    owner: self.word(0),
-                }
+                Pair { bits }
             }
             Intrinsic::StringCharAt => {
                 let receiver = frame.operands[first].get(self.builder);
@@ -274,12 +269,7 @@ impl Emitter<'_, '_> {
                 let owner = self.helper(
                     self.signatures.string_char_at,
                     string_char_at as *const () as usize,
-                    &[
-                        self.activation,
-                        receiver.owner,
-                        argument.bits,
-                        argument.owner,
-                    ],
+                    &[self.activation, receiver.bits, argument.bits],
                 );
                 self.require_nonzero(owner, miss);
                 self.invalidate_slot_cache_gc();
@@ -315,7 +305,6 @@ impl Emitter<'_, '_> {
                 if kind == Intrinsic::Sqrt {
                     Pair {
                         bits: self.float_bits(value),
-                        owner: self.word(0),
                     }
                 } else {
                     self.number_value(value)
@@ -338,10 +327,7 @@ impl Emitter<'_, '_> {
         let integer = self.integer_value(integer).bits;
         let double = self.float_bits(value);
         let bits = self.builder.ins().select(as_integer, integer, double);
-        Pair {
-            bits,
-            owner: self.word(0),
-        }
+        Pair { bits }
     }
 
     pub(super) fn one_call(
@@ -562,9 +548,7 @@ impl Emitter<'_, '_> {
                 self.clobber_after_native_call_full(pre_call_gen);
                 let value = Pair::load(self.builder, result, 0);
                 let value = self.release_call_roots(value, object_base, owned_base);
-                self.builder
-                    .ins()
-                    .jump(returns, &[value.bits.into(), value.owner.into()]);
+                self.builder.ins().jump(returns, &[value.bits.into()]);
             }
         }
     }

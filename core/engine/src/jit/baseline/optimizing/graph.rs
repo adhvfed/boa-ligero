@@ -8056,13 +8056,11 @@ extern "C" fn read_unique(
     function: *const Function,
     index: usize,
     receiver_bits: u64,
-    receiver_owner: *const JsValue,
     unique_cache: *const UniqueOwnCache,
 ) -> *const JsValue {
-    // SAFETY: the generated guard provides live bits/owner and rooted metadata.
+    // SAFETY: the generated guard provides live bits and rooted metadata.
     unsafe {
-        if let Some(object) = value_from_bits_or_owner(&receiver_bits, receiver_owner)
-            .and_then(JsValue::as_object_borrowed)
+        if let Some(object) = value_from_bits(&receiver_bits).as_object_borrowed()
             && object.uses_ordinary_named_reads()
             && let Ok(borrowed) = object.try_borrow()
             && borrowed.shape().is_unique()
@@ -8087,7 +8085,7 @@ extern "C" fn read_unique(
             }
         }
     }
-    read(activation, function, index, receiver_bits, receiver_owner)
+    read(activation, function, index, receiver_bits)
 }
 
 extern "C" fn read(
@@ -8095,13 +8093,10 @@ extern "C" fn read(
     function: *const Function,
     index: usize,
     receiver_bits: u64,
-    receiver_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: the generated guard provides live bits/owner and rooted metadata.
+    // SAFETY: the generated guard provides live bits and rooted metadata.
     let object_ref = unsafe {
-        let Some(value) = value_from_bits_or_owner(&receiver_bits, receiver_owner) else {
-            return ptr::null();
-        };
+        let value = value_from_bits(&receiver_bits);
         if let Some(object) = value.as_object_borrowed() {
             if !object.has_ordinary_internal_methods() {
                 (&*function).code().ic[index].observe_non_ordinary();
@@ -8182,11 +8177,9 @@ extern "C" fn read(
     }
 }
 
-extern "C" fn length(bits: u64, owner: *const JsValue) -> u64 {
-    // SAFETY: live bits or a non-null owner hold the typed receiver through the load.
-    let Some(value) = (unsafe { value_from_bits_or_owner(&bits, owner) }) else {
-        return JsValue::null().jit_bits();
-    };
+extern "C" fn length(bits: u64) -> u64 {
+    // SAFETY: live bits hold the typed receiver through the load.
+    let value = unsafe { value_from_bits(&bits) };
     if let Some(array) = value.as_object_borrowed()
         && array.is_array()
         && let Ok(array) = array.try_borrow()
@@ -8205,19 +8198,18 @@ extern "C" fn write(
     cache: *const StoreCache,
     function: *const Function,
     index: usize,
-    receiver: *const JsValue,
+    receiver_bits: u64,
     bits: u64,
-    owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: both source owners, when present, belong to the native activation
-    // or its immutable entry record, and `cache` is boxed in `Dependencies`.
+    // SAFETY: live receiver/value bits belong to the native activation or its
+    // immutable entry record, and `cache` is boxed in `Dependencies`.
     // The fast path runs no JS and does not allocate on the GC heap.
     let activation = unsafe { &*activation };
     let watch = activation.const_watch();
     let ic = unsafe { &(&*function).code().ic[index] };
     let cache = unsafe { &*cache };
     let (object_ref, value) = unsafe {
-        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
+        let Some(object) = value_from_bits(&receiver_bits).as_object_borrowed() else {
             return 0;
         };
         if !object.can_cache_named_write(&ic.name) {
@@ -8232,7 +8224,7 @@ extern "C" fn write(
             return 0;
         }
         let result = {
-            let value = Value { bits, owner }.clone_value();
+            let value = Value::from_bits(bits).clone_value();
             let Ok(mut borrowed) = object.try_borrow_mut() else {
                 return 0;
             };
@@ -8725,29 +8717,23 @@ fn nested_i32_array(activation: &Activation, func: &Function, index: usize) -> J
 
 /// Creates a 2-property object literal with one constant integer array
 /// and one 3-part string concatenation in a single helper call.
-#[allow(clippy::too_many_arguments)]
 extern "C" fn new_object_literal_i32_array_concat3(
     activation: *mut Activation,
     function: *const Function,
     meta: *const ObjectLiteralMeta,
     a_bits: u64,
-    a_owner: *const JsValue,
     b_bits: u64,
-    b_owner: *const JsValue,
     c_bits: u64,
-    c_owner: *const JsValue,
 ) -> *const JsValue {
     // SAFETY: activation, function metadata, boxed literal metadata and
-    // non-null owners stay live for the native call.
+    // live operand words stay live for the native call.
     let activation_ref = unsafe { &*activation };
     if activation_ref.objects_is_full() {
         return ptr::null();
     }
     // Validate and build the concatenated string before allocating any GC
     // objects so a deopt leaves VM state untouched.
-    let Some(string) =
-        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
-    else {
+    let Some(string) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
         return ptr::null();
     };
     let meta = unsafe { &*meta };
@@ -8777,26 +8763,19 @@ extern "C" fn define_own_property(
     _activation: *mut Activation,
     function: *const Function,
     index: usize,
-    receiver: *const JsValue,
+    receiver_bits: u64,
     bits: u64,
-    owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: owners stay live for the activation. The fast path runs no JS
+    // SAFETY: live words stay valid for the activation. The fast path runs no JS
     // and allocates no GC objects.
     let (object_ref, value) = unsafe {
-        let Some(object) = receiver.as_ref().and_then(JsValue::as_object_borrowed) else {
+        let Some(object) = value_from_bits(&receiver_bits).as_object_borrowed() else {
             return 0;
         };
         if !object.uses_ordinary_named_writes() {
             return 0;
         }
-        let primitive;
-        let value_ref = if let Some(owner) = owner.as_ref() {
-            owner
-        } else {
-            primitive = JsValue::from_jit_primitive(bits);
-            &primitive
-        };
+        let value_ref = value_from_bits(&bits);
         let defined = {
             let Ok(mut borrowed) = object.try_borrow_mut() else {
                 return 0;
@@ -8956,19 +8935,12 @@ extern "C" fn new_array_one(
     activation: *mut Activation,
     function: *const Function,
     bits: u64,
-    owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: activation, function metadata, and non-null owner stay live for the native call.
+    // SAFETY: activation, function metadata, and live word stay valid for the native call.
     if unsafe { (*activation).objects_is_full() } {
         return ptr::null();
     }
-    let primitive;
-    let arg = if let Some(owner) = unsafe { owner.as_ref() } {
-        owner
-    } else {
-        primitive = unsafe { JsValue::from_jit_primitive(bits) };
-        &primitive
-    };
+    let arg = unsafe { value_from_bits(&bits) };
     let array = if let Some(number) = arg.as_number() {
         let len = number as u32;
         #[allow(clippy::float_cmp)]
@@ -8999,9 +8971,9 @@ extern "C" fn new_array_one(
     unsafe { (&*activation).push_object(array) }
 }
 
-extern "C" fn push_array(array: *const JsValue, bits: u64, owner: *const JsValue) -> u8 {
-    // SAFETY: source and array owners stay live for the native call.
-    let Some(object) = (unsafe { array.as_ref() }).and_then(JsValue::as_object_borrowed) else {
+extern "C" fn push_array(array_bits: u64, bits: u64) -> u8 {
+    // SAFETY: live array and element words stay valid for the native call.
+    let Some(object) = (unsafe { value_from_bits(&array_bits) }).as_object_borrowed() else {
         return 0;
     };
     if !object.is_array() {
@@ -9021,13 +8993,7 @@ extern "C" fn push_array(array: *const JsValue, bits: u64, owner: *const JsValue
     let Some(next_len) = (len >= 0).then(|| len.checked_add(1)).flatten() else {
         return 0;
     };
-    let primitive;
-    let value = if let Some(owner) = unsafe { owner.as_ref() } {
-        owner
-    } else {
-        primitive = unsafe { JsValue::from_jit_primitive(bits) };
-        &primitive
-    };
+    let value = unsafe { value_from_bits(&bits) };
     if object.properties_mut().indexed_properties.push_dense(value) {
         object.properties_mut().storage[0] = JsValue::new(next_len);
         return 1;
@@ -9053,23 +9019,20 @@ extern "C" fn concat_string_range(
 extern "C" fn concat_strings(
     activation: *mut Activation,
     lhs_bits: u64,
-    lhs_owner: *const JsValue,
     rhs_bits: u64,
-    rhs_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: non-null owners stay live for the activation; null owners hold
-    // valid non-owning primitives.
+    // SAFETY: live operand words stay valid for the activation.
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
         return ptr::null();
     }
     let result = unsafe {
-        if let Some(left) = lhs_owner.as_ref().and_then(JsValue::as_string_borrowed) {
-            if let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string_borrowed) {
+        let lhs_val = value_from_bits(&lhs_bits);
+        let rhs_val = value_from_bits(&rhs_bits);
+        if let Some(left) = lhs_val.as_string_borrowed() {
+            if let Some(right) = rhs_val.as_string_borrowed() {
                 JsString::concat(left.as_str(), right.as_str())
-            } else if rhs_owner.is_null()
-                && (rhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
-            {
-                match JsValue::from_jit_primitive(rhs_bits).variant() {
+            } else if (rhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
+                match rhs_val.variant() {
                     JsVariant::Integer32(right) => left.concat_number(right),
                     JsVariant::Float64(right) => left.concat_f64(right),
                     _ => return ptr::null(),
@@ -9077,11 +9040,10 @@ extern "C" fn concat_strings(
             } else {
                 return ptr::null();
             }
-        } else if lhs_owner.is_null()
-            && (lhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
-            && let Some(right) = rhs_owner.as_ref().and_then(JsValue::as_string_borrowed)
+        } else if (lhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+            && let Some(right) = rhs_val.as_string_borrowed()
         {
-            match JsValue::from_jit_primitive(lhs_bits).variant() {
+            match lhs_val.variant() {
                 JsVariant::Integer32(left) => right.concat_after_number(left),
                 JsVariant::Float64(left) => right.concat_after_f64(left),
                 _ => return ptr::null(),
@@ -9113,20 +9075,15 @@ fn format_i32_latin1(value: i32, buf: &mut [u8; 16]) -> &[u8] {
 }
 
 #[inline]
-unsafe fn build_concat_strings_3(
-    a_bits: u64,
-    a_owner: *const JsValue,
-    b_bits: u64,
-    b_owner: *const JsValue,
-    c_bits: u64,
-    c_owner: *const JsValue,
-) -> Option<JsString> {
-    // SAFETY: caller guarantees non-null owners stay live and null owners hold
-    // valid non-owning primitives.
+unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Option<JsString> {
+    // SAFETY: caller guarantees all three words hold live `JsValue` bit patterns.
     unsafe {
-        let a_str = a_owner.as_ref().and_then(JsValue::as_string_borrowed);
-        let b_str = b_owner.as_ref().and_then(JsValue::as_string_borrowed);
-        let c_str = c_owner.as_ref().and_then(JsValue::as_string_borrowed);
+        let a_val = value_from_bits(&a_bits);
+        let b_val = value_from_bits(&b_bits);
+        let c_val = value_from_bits(&c_bits);
+        let a_str = a_val.as_string_borrowed();
+        let b_str = b_val.as_string_borrowed();
+        let c_str = c_val.as_string_borrowed();
         if let (Some(sa), Some(sb), Some(sc)) = (&a_str, &b_str, &c_str) {
             return Some(JsString::concat_array(&[
                 sa.as_str(),
@@ -9141,34 +9098,25 @@ unsafe fn build_concat_strings_3(
         let sa = if let Some(s) = &a_str {
             a_or_b_string = true;
             s.as_str()
-        } else if a_owner.is_null()
-            && let Some(n) = JsValue::from_jit_primitive(a_bits).as_i32()
-        {
-            JsStr::latin1(format_i32_latin1(n, &mut buf_a))
         } else {
-            return None;
+            let n = a_val.as_i32()?;
+            JsStr::latin1(format_i32_latin1(n, &mut buf_a))
         };
         let sb = if let Some(s) = &b_str {
             a_or_b_string = true;
             s.as_str()
-        } else if b_owner.is_null()
-            && let Some(n) = JsValue::from_jit_primitive(b_bits).as_i32()
-        {
-            JsStr::latin1(format_i32_latin1(n, &mut buf_b))
         } else {
-            return None;
+            let n = b_val.as_i32()?;
+            JsStr::latin1(format_i32_latin1(n, &mut buf_b))
         };
         if !a_or_b_string {
             return None;
         }
         let sc = if let Some(s) = &c_str {
             s.as_str()
-        } else if c_owner.is_null()
-            && let Some(n) = JsValue::from_jit_primitive(c_bits).as_i32()
-        {
-            JsStr::latin1(format_i32_latin1(n, &mut buf_c))
         } else {
-            return None;
+            let n = c_val.as_i32()?;
+            JsStr::latin1(format_i32_latin1(n, &mut buf_c))
         };
         Some(JsString::concat_array(&[sa, sb, sc]))
     }
@@ -9177,20 +9125,14 @@ unsafe fn build_concat_strings_3(
 extern "C" fn concat_strings_3(
     activation: *mut Activation,
     a_bits: u64,
-    a_owner: *const JsValue,
     b_bits: u64,
-    b_owner: *const JsValue,
     c_bits: u64,
-    c_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: non-null owners stay live for the activation; null owners hold
-    // valid non-owning primitives.
+    // SAFETY: live operand words stay valid for the activation.
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
         return ptr::null();
     }
-    let Some(result) =
-        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
-    else {
+    let Some(result) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
         return ptr::null();
     };
     unsafe { (&*activation).roots.push(JsValue::from(result)) }
@@ -9199,18 +9141,12 @@ extern "C" fn concat_strings_3(
 extern "C" fn concat_strings_3_into_slot(
     slot: *mut JsValue,
     a_bits: u64,
-    a_owner: *const JsValue,
     b_bits: u64,
-    b_owner: *const JsValue,
     c_bits: u64,
-    c_owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: non-null owners stay live for the activation; null owners hold
-    // valid non-owning primitives; `slot` points into an unescaped object
-    // literal rooted by the activation.
-    let Some(result) =
-        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
-    else {
+    // SAFETY: live operand words stay valid for the activation; `slot` points
+    // into an unescaped object literal rooted by the activation.
+    let Some(result) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
         return 0;
     };
     unsafe {
@@ -9223,48 +9159,48 @@ extern "C" fn concat_strings_3_into_slot(
 /// Both String(value) and template substitution convert non-symbol primitives
 /// the same way. Objects and symbols resume the appropriate bytecode instead.
 /// A template result must outlive a potentially borrowed property or binding.
+/// Returns `0` on failure (a valid `JsString` word is never `0`).
 extern "C" fn to_string_primitive<const ROOT_STRING: bool>(
     activation: *mut Activation,
     bits: u64,
-    owner: *const JsValue,
-) -> *const JsValue {
-    // SAFETY: A non-null owner stays live for this call. Avoid touching
-    // objects, including virtual objects with no materialized owner.
-    let primitive = if let Some(value) = unsafe { owner.as_ref() } {
-        if value.is_string() {
-            if ROOT_STRING {
-                // SAFETY: The activation is live, and push returns null if full.
-                return unsafe { (*activation).roots.push(value.clone()) };
-            }
-            return owner;
+) -> u64 {
+    // SAFETY: `bits` is a live `JsValue` word. Avoid touching objects,
+    // including virtual objects with no materialized backing.
+    let kind = bits & JsValue::JIT_KIND_MASK;
+    if kind == JsValue::JIT_FIRST_POINTER_TAG {
+        return 0;
+    }
+    let value = unsafe { value_from_bits(&bits) };
+    if value.is_string() {
+        if ROOT_STRING {
+            // SAFETY: The activation is live, and push returns null if full.
+            let owner = unsafe { (*activation).roots.push(value.clone()) };
+            return if owner.is_null() { 0 } else { bits };
         }
-        if !value.is_bigint() {
-            return ptr::null();
-        }
-        value.variant()
-    } else {
-        if (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
-            return ptr::null();
-        }
-        // SAFETY: Only non-owning primitives pass the pointer-tag check.
-        unsafe { JsValue::from_jit_primitive(bits) }.variant()
-    };
+        return bits;
+    }
+    if value.is_symbol() {
+        return 0;
+    }
     // SAFETY: The activation is live. Avoid formatting if the result cannot be rooted.
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
-        return ptr::null();
+        return 0;
     }
-    let Ok(string) = primitive.into_primitive_string() else {
-        return ptr::null();
+    let Ok(string) = value.variant().into_primitive_string() else {
+        return 0;
     };
+    let result = JsValue::from(string);
+    let result_bits = result.jit_bits();
     // SAFETY: The activation is live, and push returns null if full.
-    unsafe { (*activation).roots.push(JsValue::from(string)) }
+    let owner = unsafe { (*activation).roots.push(result) };
+    if owner.is_null() { 0 } else { result_bits }
 }
 
-extern "C" fn write_slot(slot: *mut JsValue, bits: u64, owner: *const JsValue) {
+extern "C" fn write_slot(slot: *mut JsValue, bits: u64) {
     // SAFETY: the guards verified an ordinary unborrowed data slot. Clone
-    // its source before replacing it, using the typed owner for pointers.
+    // its source before replacing it.
     unsafe {
-        let value = Value { bits, owner }.clone_value();
+        let value = Value::from_bits(bits).clone_value();
         (&mut *slot).overwrite(value);
     }
 }
@@ -9291,14 +9227,8 @@ pub(super) fn binding_env_unpoisoned_ref(
 static ALWAYS_POISONED: u8 = 1;
 
 #[inline]
-unsafe fn value_from_bits_or_owner(bits: &u64, owner: *const JsValue) -> Option<&JsValue> {
-    if let Some(val) = unsafe { owner.as_ref() } {
-        return Some(val);
-    }
-    if (*bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG {
-        return Some(unsafe { &*ptr::from_ref(bits).cast::<JsValue>() });
-    }
-    None
+unsafe fn value_from_bits(bits: &u64) -> &JsValue {
+    unsafe { &*ptr::from_ref(bits).cast::<JsValue>() }
 }
 
 #[inline]
@@ -9440,13 +9370,8 @@ extern "C" fn global(
     })
 }
 
-extern "C" fn write_global(
-    function: *const Function,
-    cache: usize,
-    bits: u64,
-    owner: *const JsValue,
-) -> u8 {
-    // SAFETY: metadata and source owner remain live for the activation.
+extern "C" fn write_global(function: *const Function, cache: usize, bits: u64) -> u8 {
+    // SAFETY: metadata and source word remain live for the activation.
     let function = unsafe { &*function };
     let global = function.realm.global_object();
     if !global.uses_ordinary_named_writes() {
@@ -9469,18 +9394,13 @@ extern "C" fn write_global(
     let Some(dest) = object.properties_mut().storage.get_mut(slot.index as usize) else {
         return 0;
     };
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     dest.overwrite(value);
     1
 }
 
-extern "C" fn write_global_declarative(
-    function: *const Function,
-    binding: usize,
-    bits: u64,
-    owner: *const JsValue,
-) -> u8 {
-    // SAFETY: metadata and source owner remain live for the activation.
+extern "C" fn write_global_declarative(function: *const Function, binding: usize, bits: u64) -> u8 {
+    // SAFETY: metadata and source word remain live for the activation.
     let function = unsafe { &*function };
     let env = function.realm.environment();
     let index = function.code().bindings[binding].binding_index() as usize;
@@ -9493,7 +9413,7 @@ extern "C" fn write_global_declarative(
     let Some(Some(dest)) = bindings.get_mut(index) else {
         return 0;
     };
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     dest.overwrite(value);
     1
 }
@@ -9703,9 +9623,8 @@ extern "C" fn write_captured(
     callee_bits: u64,
     binding: usize,
     bits: u64,
-    owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: metadata, live callee bits, and source owner remain live for the activation.
+    // SAFETY: metadata, live callee bits, and source word remain live for the activation.
     let function = unsafe { &*function };
     let Some(object) =
         (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
@@ -9738,7 +9657,7 @@ extern "C" fn write_captured(
     if environment.is_function() && environment.poisoned() {
         return 0;
     }
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     u8::from(environment.jit_write_slot(locator.binding_index(), value))
 }
 
@@ -9777,9 +9696,8 @@ extern "C" fn frame_write_captured(
     function: *const Function,
     binding: usize,
     bits: u64,
-    owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: activation, context, function metadata, and source owner remain live.
+    // SAFETY: activation, context, function metadata, and source word remain live.
     let function = unsafe { &*function };
     let ctx = unsafe { &*(*activation).context };
     let environments = unsafe { current_frame_environments(activation, ctx) };
@@ -9799,7 +9717,7 @@ extern "C" fn frame_write_captured(
     if environment.is_function() && environment.poisoned() {
         return 0;
     }
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     u8::from(environment.jit_write_slot(locator.binding_index(), value))
 }
 
@@ -9807,7 +9725,7 @@ extern "C" fn frame_write_captured(
 pub(super) struct FrameBindingInit {
     pub(super) binding: usize,
     pub(super) bits: u64,
-    pub(super) owner: *const JsValue,
+    pub(super) slot_out: *const JsValue,
 }
 
 pub(super) const FRAME_BINDING_INIT_DEF_VAR: usize = 1_usize << (usize::BITS - 1);
@@ -9819,9 +9737,8 @@ extern "C" fn init_frame_binding(
     function: *const Function,
     binding: usize,
     bits: u64,
-    owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: activation, context, function metadata, and source owner remain live.
+    // SAFETY: activation, context, function metadata, and source word remain live.
     let function = unsafe { &*function };
     let ctx = unsafe { &*(*activation).context };
     let environments = unsafe { current_frame_environments(activation, ctx) };
@@ -9845,7 +9762,7 @@ extern "C" fn init_frame_binding(
     {
         return ptr::null();
     }
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     environment.set(bidx, value);
     environment.jit_slot(bidx).unwrap_or(ptr::null())
 }
@@ -9941,17 +9858,11 @@ extern "C" fn init_frame_bindings_batch(
                     if is_def_var {
                         func_env.set_if_uninitialized(bidx, JsValue::undefined());
                     } else {
-                        let value = unsafe {
-                            Value {
-                                bits: item.bits,
-                                owner: item.owner,
-                            }
-                            .clone_value()
-                        };
+                        let value = unsafe { Value::from_bits(item.bits).clone_value() };
                         func_env.set(bidx, value);
                     }
                     if want_slot {
-                        item.owner = func_env.jit_slot(bidx).unwrap_or(ptr::null());
+                        item.slot_out = func_env.jit_slot(bidx).unwrap_or(ptr::null());
                     }
                 }
                 return 1;
@@ -10011,17 +9922,11 @@ extern "C" fn init_frame_bindings_batch(
         if is_def_var {
             environment.set_if_uninitialized(bidx, JsValue::undefined());
         } else {
-            let value = unsafe {
-                Value {
-                    bits: item.bits,
-                    owner: item.owner,
-                }
-                .clone_value()
-            };
+            let value = unsafe { Value::from_bits(item.bits).clone_value() };
             environment.set(bidx, value);
         }
         if want_slot {
-            item.owner = environment.jit_slot(bidx).unwrap_or(ptr::null());
+            item.slot_out = environment.jit_slot(bidx).unwrap_or(ptr::null());
         }
     }
     1
@@ -10065,11 +9970,10 @@ extern "C" fn fetch_captured_slots_batch_cached(
     activation: *mut Activation,
     function: *const Function,
     callee_bits: u64,
-    callee: *const JsValue,
     cache_ptr: *const CapturedSlotsCache,
     local_slots_ptr: *mut *const JsValue,
 ) -> usize {
-    // SAFETY: activation, function, callee owner, boxed cache, and optional
+    // SAFETY: activation, function, callee bits, boxed cache, and optional
     // caller stack buffer stay live for the duration of this call.
     let cache = unsafe { &*cache_ptr };
     let count = cache.bindings.len();
@@ -10089,8 +9993,8 @@ extern "C" fn fetch_captured_slots_batch_cached(
         }
         out_slots.fill(ptr::null());
     };
-    let Some(object) = (unsafe { value_from_bits_or_owner(&callee_bits, callee) })
-        .and_then(JsValue::as_object_borrowed)
+    let Some(object) =
+        (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         clear_on_fail(cache, out_slots);
         return 0;
@@ -10201,7 +10105,7 @@ extern "C" fn materialize_lazy_vm_env(
         .own_scope_stack_idx
         .expect("lazy vm env own scope") as usize;
     let num_bindings = function.plan.own_scope_bindings as usize;
-    let callee_ref = unsafe { args.callee_val.owner.as_ref() }.expect("lazy env callee owner");
+    let callee_ref = unsafe { args.callee_val.as_js_value_ref() };
     let env = super::build_fast_vm_environments(callee_ref, args.this_val)
         .expect("lazy vm env build after entry this guard");
     let values = unsafe { std::slice::from_raw_parts_mut(args.values, num_bindings) };
@@ -10224,12 +10128,10 @@ extern "C" fn materialize_lazy_vm_env(
                 *slot_out = ptr::null();
             }
             val.bits = undef_bits;
-            val.owner = ptr::null();
         }
     } else {
         for val in values.iter_mut() {
             val.bits = undef_bits;
-            val.owner = ptr::null();
         }
         out_slots.fill(ptr::null());
     }
@@ -10315,10 +10217,10 @@ pub(super) extern "C" fn materialize_virtual_closure(
     activation: *mut Activation,
     function: *const Function,
     fn_index: usize,
-    fallback_callee_owner: *const JsValue,
+    fallback_callee_bits: u64,
     own_binding_index: u32,
 ) -> *const JsValue {
-    // SAFETY: activation, function, and fallback_callee_owner stay live for the
+    // SAFETY: activation, function, and fallback_callee_bits stay live for the
     // duration of the cold deopt exit sequence.
     let function = unsafe { &*function };
     let code = function.code().constant_function(fn_index);
@@ -10326,7 +10228,7 @@ pub(super) extern "C" fn materialize_virtual_closure(
     let ctx = unsafe { &mut *(*activation).context };
     let environments = if let Some(envs) = unsafe { (*activation).active_environments.as_ref() } {
         Some(envs.snapshot_for_closure())
-    } else if let Some(callee_val) = unsafe { fallback_callee_owner.as_ref() }
+    } else if let Some(callee_val) = unsafe { object_value_from_bits(&fallback_callee_bits) }
         && let Some(callee_obj) = callee_val.as_object()
         && let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>()
     {
@@ -10376,18 +10278,10 @@ pub(super) extern "C" fn materialize_virtual_closure(
 }
 
 /// The `typeof` string of a value, as an entry of the tier's table of names.
-extern "C" fn type_of(bits: u64, owner: *const JsValue, names: *const JsValue) -> *const JsValue {
-    // SAFETY: a null owner denotes a valid non-owning primitive. Otherwise the
-    // owner is a live value of the activation. The table has `TYPE_NAMES`
-    // entries.
+extern "C" fn type_of(bits: u64, names: *const JsValue) -> *const JsValue {
+    // SAFETY: `bits` is a live `JsValue` word. The table has `TYPE_NAMES` entries.
     unsafe {
-        let primitive;
-        let value = if let Some(value) = value_from_bits_or_owner(&bits, owner) {
-            value
-        } else {
-            primitive = JsValue::from_jit_primitive(bits);
-            &primitive
-        };
+        let value = value_from_bits(&bits);
         let index = if value.is_object() {
             // Only an object can be callable, or behave as `undefined`. The
             // three names that an object can have differ in length.
@@ -10439,10 +10333,7 @@ extern "C" fn read_indexed(
         };
         // SAFETY: caller provides a valid writable Value slot.
         unsafe {
-            out.write(Value {
-                bits: value.jit_bits(),
-                owner: ptr::null(),
-            });
+            out.write(Value::from_bits(value.jit_bits()));
         }
         return 1;
     }
@@ -10457,10 +10348,7 @@ extern "C" fn read_indexed(
             };
             // SAFETY: caller provides a valid writable Value slot.
             unsafe {
-                out.write(Value {
-                    bits: JsValue::new(value).jit_bits(),
-                    owner: ptr::null(),
-                });
+                out.write(Value::from_bits(JsValue::new(value).jit_bits()));
             }
             return 1;
         }
@@ -10470,10 +10358,7 @@ extern "C" fn read_indexed(
             };
             // SAFETY: caller provides a valid writable Value slot.
             unsafe {
-                out.write(Value {
-                    bits: JsValue::new(value).jit_bits(),
-                    owner: ptr::null(),
-                });
+                out.write(Value::from_bits(JsValue::new(value).jit_bits()));
             }
             return 1;
         }
@@ -10483,19 +10368,16 @@ extern "C" fn read_indexed(
         return 0;
     };
     let bits = value.jit_bits();
-    let owner = if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+    if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
         // SAFETY: the activation is live and owns the next uninitialized slot.
         let owner = unsafe { (&*activation).push_root(value) };
         if owner.is_null() {
             return 0;
         }
-        owner
-    } else {
-        ptr::null()
-    };
+    }
     // SAFETY: caller provides a valid writable Value slot.
     unsafe {
-        out.write(Value { bits, owner });
+        out.write(Value::from_bits(bits));
     }
     1
 }
@@ -10505,10 +10387,9 @@ extern "C" fn write_indexed(
     receiver_bits: u64,
     index: i32,
     bits: u64,
-    owner: *const JsValue,
     meta: *const ArrayProtoMeta,
 ) -> u8 {
-    // SAFETY: source owners, live receiver bits, and boxed meta stay live for the activation.
+    // SAFETY: live value/receiver bits and boxed meta stay live for the activation.
     let meta = unsafe { &*meta };
     let Some(receiver_ref) = (unsafe { object_value_from_bits(&receiver_bits) }) else {
         return 0;
@@ -10530,10 +10411,9 @@ extern "C" fn write_indexed(
         return 1;
     }
     // SAFETY: the source is live throughout the store. Clone before mutating
-    // `indexed_properties` so a transient owner pointing into the same array
-    // cannot dangle across reallocation, and never dereference `owner` for
-    // primitives whose bits are already unboxed.
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    // `indexed_properties` so a transient value pointing into the same array
+    // cannot dangle across reallocation.
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     let value = &value;
     let index = index as u32;
     if array.properties_mut().replace_element(index, value) {
@@ -10657,23 +10537,12 @@ fn unshadowed_index(shape: &Shape, key: &PropertyKey, remaining: u8) -> bool {
     })
 }
 
-extern "C" fn truthy(bits: u64, owner: *const JsValue) -> u8 {
-    // SAFETY: a null owner denotes a valid non-owning primitive or unrooted GC-free JsObject.
-    u8::from(unsafe {
-        value_from_bits_or_owner(&bits, owner).map_or_else(
-            || JsValue::from_jit_primitive(bits).to_boolean(),
-            JsValue::to_boolean,
-        )
-    })
+extern "C" fn truthy(bits: u64) -> u8 {
+    // SAFETY: `bits` is a live `JsValue` word.
+    u8::from(unsafe { value_from_bits(&bits) }.to_boolean())
 }
 
-extern "C" fn equal(
-    left: u64,
-    left_owner: *const JsValue,
-    right: u64,
-    right_owner: *const JsValue,
-    mode: u8,
-) -> u8 {
+extern "C" fn equal(left: u64, right: u64, mode: u8) -> u8 {
     let left_kind = left & JsValue::JIT_KIND_MASK;
     let right_kind = right & JsValue::JIT_KIND_MASK;
     if left == right && left_kind >= JsValue::JIT_INT32_TAG {
@@ -10683,12 +10552,13 @@ extern "C" fn equal(
         return 0;
     }
     if left_kind == JsValue::JIT_STRING_TAG && right_kind == JsValue::JIT_STRING_TAG {
-        // SAFETY: string values always have non-null live owners.
-        if let (Some(l), Some(r)) = (unsafe { left_owner.as_ref() }, unsafe {
-            right_owner.as_ref()
-        }) && let (Some(left_str), Some(right_str)) =
-            (l.as_string_borrowed(), r.as_string_borrowed())
-        {
+        // SAFETY: both words are live string `JsValue`s.
+        if let (Some(left_str), Some(right_str)) = unsafe {
+            (
+                value_from_bits(&left).as_string_borrowed(),
+                value_from_bits(&right).as_string_borrowed(),
+            )
+        } {
             return u8::from(left_str.as_str() == right_str.as_str());
         }
     }
@@ -10698,26 +10568,10 @@ extern "C" fn equal(
     {
         return 0;
     }
-    // SAFETY: null owners denote valid non-owning primitives or unrooted GC-free JsObjects.
-    // Non-object owned words always carry a live owner.
+    // SAFETY: both words are live `JsValue` bit patterns.
     unsafe {
-        let (left_primitive, right_primitive);
-        let left = if left_kind >= JsValue::JIT_FIRST_POINTER_TAG
-            && let Some(left) = value_from_bits_or_owner(&left, left_owner)
-        {
-            left
-        } else {
-            left_primitive = JsValue::from_jit_primitive(left);
-            &left_primitive
-        };
-        let right = if right_kind >= JsValue::JIT_FIRST_POINTER_TAG
-            && let Some(right) = value_from_bits_or_owner(&right, right_owner)
-        {
-            right
-        } else {
-            right_primitive = JsValue::from_jit_primitive(right);
-            &right_primitive
-        };
+        let left = value_from_bits(&left);
+        let right = value_from_bits(&right);
         if mode == Equality::Value as u8 {
             return u8::from(left == right);
         }
@@ -10794,13 +10648,8 @@ fn plain_dense_array_length(array: &ErasedObject, array_shape: usize) -> Option<
     (array.properties().indexed_properties.dense_len()? == length).then_some(length)
 }
 
-extern "C" fn array_push(
-    receiver_bits: u64,
-    bits: u64,
-    owner: *const JsValue,
-    meta: *const ArrayProtoMeta,
-) -> u64 {
-    // SAFETY: live receiver_bits, non-null owner, and boxed meta stay live for the call.
+extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoMeta) -> u64 {
+    // SAFETY: live receiver_bits, value bits, and boxed meta stay live for the call.
     let meta = unsafe { &*meta };
     let Some(object) =
         (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
@@ -10860,10 +10709,9 @@ extern "C" fn array_push(
         return JsValue::null().jit_bits();
     }
     // SAFETY: the source is live throughout the push. Clone before mutating
-    // `indexed_properties` so a transient owner pointing into the same array
-    // cannot dangle across reallocation, and never dereference `owner` for
-    // primitives whose bits are already unboxed.
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    // `indexed_properties` so a transient value pointing into the same array
+    // cannot dangle across reallocation.
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     let properties = array.properties_mut();
     let pushed = properties.indexed_properties.push_dense(&value);
     debug_assert!(pushed, "dense storage always accepts a push");
@@ -10871,17 +10719,12 @@ extern "C" fn array_push(
     JsValue::new(new_length).jit_bits()
 }
 
-extern "C" fn array_push_dense_grow(
-    receiver_bits: u64,
-    bits: u64,
-    owner: *const JsValue,
-    new_len_bits: u64,
-) -> u64 {
+extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits: u64) -> u64 {
     // SAFETY: Caller already verified receiver is an unborrowed extensible plain
     // dense array with clean prototype chain and `len == dense_len < i32::MAX`.
-    // Clone before mutating `indexed_properties` so a transient owner pointing
+    // Clone before mutating `indexed_properties` so a transient value pointing
     // into the same array cannot dangle across reallocation.
-    let value = unsafe { Value { bits, owner }.clone_value() };
+    let value = unsafe { Value::from_bits(bits).clone_value() };
     let Some(object) =
         (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
     else {
@@ -10922,10 +10765,7 @@ extern "C" fn array_pop(
     if length == 0 {
         // SAFETY: caller provides a valid writable Value slot.
         unsafe {
-            out.write(Value {
-                bits: JsValue::undefined().jit_bits(),
-                owner: ptr::null(),
-            });
+            out.write(Value::from_bits(JsValue::undefined().jit_bits()));
         }
         return 1;
     }
@@ -10944,25 +10784,20 @@ extern "C" fn array_pop(
     };
     properties.storage[0] = JsValue::new(length as i32 - 1);
     let bits = element.jit_bits();
-    let owner = if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+    if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
         // SAFETY: activation is live and checked to have root capacity above.
-        unsafe { (*activation).push_root(element) }
-    } else {
-        ptr::null()
-    };
-    debug_assert!(
-        !needs_root
-            || owner.is_null() == (bits & JsValue::JIT_KIND_MASK < JsValue::JIT_FIRST_POINTER_TAG)
-    );
+        let owner = unsafe { (*activation).push_root(element) };
+        debug_assert!(!needs_root || !owner.is_null());
+    }
     // SAFETY: caller provides a valid writable Value slot.
     unsafe {
-        out.write(Value { bits, owner });
+        out.write(Value::from_bits(bits));
     }
     1
 }
 
-fn string_index(bits: u64, owner: *const JsValue) -> Option<IntegerOrInfinity> {
-    if !owner.is_null() || (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
+fn string_index(bits: u64) -> Option<IntegerOrInfinity> {
+    if (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
         return None;
     }
     // SAFETY: checked non-owning primitive tag above.
@@ -10974,17 +10809,12 @@ fn string_index(bits: u64, owner: *const JsValue) -> Option<IntegerOrInfinity> {
     }
 }
 
-extern "C" fn string_char_code_at(
-    receiver_owner: *const JsValue,
-    arg_bits: u64,
-    arg_owner: *const JsValue,
-) -> u64 {
-    // SAFETY: receiver_owner points to a live rooted JsValue when non-null.
-    let Some(string) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_string_borrowed)
-    else {
+extern "C" fn string_char_code_at(receiver_bits: u64, arg_bits: u64) -> u64 {
+    // SAFETY: receiver_bits is a live `JsValue` word.
+    let Some(string) = (unsafe { value_from_bits(&receiver_bits) }).as_string_borrowed() else {
         return JsValue::null().jit_bits();
     };
-    let Some(position) = string_index(arg_bits, arg_owner) else {
+    let Some(position) = string_index(arg_bits) else {
         return JsValue::null().jit_bits();
     };
     match position {
@@ -11005,16 +10835,14 @@ extern "C" fn string_char_code_at(
 
 extern "C" fn string_char_at(
     activation: *mut Activation,
-    receiver_owner: *const JsValue,
+    receiver_bits: u64,
     arg_bits: u64,
-    arg_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: receiver_owner points to a live rooted JsValue when non-null.
-    let Some(string) = (unsafe { receiver_owner.as_ref() }).and_then(JsValue::as_string_borrowed)
-    else {
+    // SAFETY: receiver_bits is a live `JsValue` word.
+    let Some(string) = (unsafe { value_from_bits(&receiver_bits) }).as_string_borrowed() else {
         return ptr::null();
     };
-    let Some(position) = string_index(arg_bits, arg_owner) else {
+    let Some(position) = string_index(arg_bits) else {
         return ptr::null();
     };
     let result: JsValue = match position {
@@ -11031,13 +10859,14 @@ extern "C" fn string_char_at(
 extern "C" fn construct_ordinary_receiver(
     activation: *mut Activation,
     meta: *const DirectConstructMeta,
-    callee: *const JsValue,
+    callee_bits: u64,
 ) -> *const JsValue {
-    // SAFETY: activation, boxed metadata, and callee owner stay live for the native call.
+    // SAFETY: activation, boxed metadata, and callee word stay live for the native call.
     if unsafe { (*activation).objects_is_full() } {
         return ptr::null();
     }
-    let Some(callee_obj) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed)
+    let Some(callee_obj) =
+        (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
     else {
         return ptr::null();
     };
@@ -11404,28 +11233,28 @@ fn build_final_shape(base_shape: &Shape, keys: &[PropertyKey]) -> Option<Shape> 
 extern "C" fn construct_initialized_direct_2(
     activation: *mut Activation,
     meta: *const DirectInitConstructMeta,
-    callee: *const JsValue,
+    callee_bits: u64,
     v0_bits: u64,
     v1_bits: u64,
 ) -> *const JsValue {
     // The emitter selects this ABI only for exactly two staged fields.
     debug_assert_eq!(unsafe { &*meta }.keys.len(), 2);
     let staged = [v0_bits, v1_bits];
-    construct_initialized_direct(activation, meta, callee, staged.as_ptr().cast())
+    construct_initialized_direct(activation, meta, callee_bits, staged.as_ptr().cast())
 }
 
 extern "C" fn construct_initialized_direct(
     activation: *mut Activation,
     meta: *const DirectInitConstructMeta,
-    callee: *const JsValue,
+    callee_bits: u64,
     values: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: activation, boxed metadata, callee owner, and staged value slots
+    // SAFETY: activation, boxed metadata, callee word, and staged value slots
     // stay live for the duration of the helper call.
     if unsafe { (*activation).objects_is_full() } {
         return ptr::null();
     }
-    let Some(callee_val) = (unsafe { callee.as_ref() }) else {
+    let Some(callee_val) = (unsafe { object_value_from_bits(&callee_bits) }) else {
         return ptr::null();
     };
     let Some(callee_obj) = callee_val.as_object_borrowed() else {

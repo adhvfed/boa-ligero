@@ -320,9 +320,7 @@ impl Emitter<'_, '_> {
         } else {
             value
         };
-        self.builder
-            .ins()
-            .jump(returns, &[value.bits.into(), value.owner.into()]);
+        self.builder.ins().jump(returns, &[value.bits.into()]);
     }
 
     pub(super) fn release_call_roots(
@@ -354,27 +352,22 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, combined, BATCH as i64);
         let done = self.builder.create_block();
-        self.builder.append_block_param(done, WORD);
         let check_reclaim = self.builder.create_block();
         self.builder.set_cold_block(check_reclaim);
         self.builder
             .ins()
-            .brif(any_high, check_reclaim, &[], done, &[value.owner.into()]);
+            .brif(any_high, check_reclaim, &[], done, &[]);
 
         self.builder.switch_to_block(check_reclaim);
-        let new_owner = self.helper(
+        self.invoke(
             self.signatures.release_call_roots,
             runtime::release_call_roots as *const () as usize,
-            &[self.activation, object_base, owned_base, value.owner],
+            &[self.activation, object_base, owned_base, value.bits],
         );
-        self.builder.ins().jump(done, &[new_owner.into()]);
+        self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(done);
-        let final_owner = self.builder.block_params(done)[0];
-        Pair {
-            bits: value.bits,
-            owner: final_owner,
-        }
+        value
     }
 
     pub(super) fn failed(&mut self) {

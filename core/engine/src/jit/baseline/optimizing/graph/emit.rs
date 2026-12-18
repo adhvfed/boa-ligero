@@ -460,7 +460,6 @@ pub(in super::super) fn compile(
     };
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
-    builder.append_block_param(returns, WORD);
     let mut emitter = Emitter {
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,

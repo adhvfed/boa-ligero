@@ -38,9 +38,9 @@ impl Emitter<'_, '_> {
                     debug_assert_eq!(argc, 1);
                     let first_arg = frame.operands[first + 2].get(self.builder);
                     self.helper(
-                        self.signatures.read,
+                        self.signatures.construct_receiver,
                         new_array_one as *const () as usize,
-                        &[self.activation, function, first_arg.bits, first_arg.owner],
+                        &[self.activation, function, first_arg.bits],
                     )
                 };
                 self.require_nonzero(owner, miss);
@@ -121,7 +121,6 @@ impl Emitter<'_, '_> {
                 input_types.push(frame.types.operand(op_index, first + 2 + index));
             }
             let ctor_returned = self.builder.create_block();
-            self.builder.append_block_param(ctor_returned, WORD);
             self.builder.append_block_param(ctor_returned, WORD);
             self.dependencies.inlined_callers.push(ctor_fn.key);
             self.event(0);
@@ -259,7 +258,6 @@ impl Emitter<'_, '_> {
                 input_types.push(frame.types.operand(op_index, first + 2 + index));
             }
             let ctor_returned = self.builder.create_block();
-            self.builder.append_block_param(ctor_returned, WORD);
             self.builder.append_block_param(ctor_returned, WORD);
             self.dependencies.inlined_callers.push(ctor_fn.key);
             self.event(0);
@@ -451,7 +449,6 @@ impl Emitter<'_, '_> {
             }
             let ctor_returned = self.builder.create_block();
             self.builder.append_block_param(ctor_returned, WORD);
-            self.builder.append_block_param(ctor_returned, WORD);
             self.dependencies.inlined_callers.push(ctor_fn.key);
             self.event(0);
             let mut saved_cache = std::mem::take(&mut self.slot_cache);
@@ -507,16 +504,16 @@ impl Emitter<'_, '_> {
                     let a = a.get(this.builder).bits;
                     let b = b.get(this.builder).bits;
                     this.helper(
-                        this.signatures.global,
+                        this.signatures.fetch_captured_batch,
                         construct_initialized_direct_2 as *const () as usize,
-                        &[this.activation, meta_ptr, callee.owner, a, b],
+                        &[this.activation, meta_ptr, callee.bits, a, b],
                     )
                 } else {
                     let values = this.spill_borrowed_values(&staged_slots, Slot::get);
                     this.helper(
                         this.signatures.read,
                         construct_initialized_direct as *const () as usize,
-                        &[this.activation, meta_ptr, callee.owner, values],
+                        &[this.activation, meta_ptr, callee.bits, values],
                     )
                 }
             };
@@ -648,7 +645,7 @@ impl Emitter<'_, '_> {
                 let this_owner = self.helper(
                     self.signatures.construct_receiver,
                     construct_ordinary_receiver as *const () as usize,
-                    &[self.activation, meta_ptr, callee.owner],
+                    &[self.activation, meta_ptr, callee.bits],
                 );
                 self.require_nonzero(this_owner, miss);
                 (self.root_value(this_owner), callee)
@@ -713,7 +710,6 @@ impl Emitter<'_, '_> {
         });
 
         let ctor_returned = self.builder.create_block();
-        self.builder.append_block_param(ctor_returned, WORD);
         self.builder.append_block_param(ctor_returned, WORD);
         match (target, native_dispatch) {
             (Call::Inline(ctor_fn, ctor_selected), None) => {
@@ -854,9 +850,7 @@ impl Emitter<'_, '_> {
                 }
                 self.builder.switch_to_block(complete);
                 let value = Pair::load(self.builder, result, 0);
-                self.builder
-                    .ins()
-                    .jump(ctor_returned, &[value.bits.into(), value.owner.into()]);
+                self.builder.ins().jump(ctor_returned, &[value.bits.into()]);
             }
             _ => unreachable!("mismatched construct dispatch"),
         }
@@ -878,10 +872,6 @@ impl Emitter<'_, '_> {
                     .builder
                     .ins()
                     .select(is_object, returned.bits, this_pair.bits),
-                owner: self
-                    .builder
-                    .ins()
-                    .select(is_object, returned.owner, this_pair.owner),
             }
         } else {
             this_pair

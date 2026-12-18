@@ -30,20 +30,17 @@ impl Emitter<'_, '_> {
             let fast = self.primitive_or_object(bits);
             let clone = self.builder.create_block();
             self.builder.set_cold_block(clone);
-            let none = self.word(0);
             self.builder
                 .ins()
-                .brif(fast, joined, &[bits.into(), none.into()], clone, &[]);
+                .brif(fast, joined, &[bits.into()], clone, &[]);
             self.builder.switch_to_block(clone);
-            let owner = self.helper(
+            let ok = self.helper(
                 self.signatures.clone,
                 runtime::clone_root as *const () as usize,
-                &[self.activation, slot],
+                &[self.activation, bits],
             );
-            self.require_nonzero(owner, miss);
-            self.builder
-                .ins()
-                .jump(joined, &[bits.into(), owner.into()]);
+            self.require_nonzero(ok, miss);
+            self.builder.ins().jump(joined, &[bits.into()]);
             return;
         }
         let owns = is_owning(self.builder, bits);
@@ -51,10 +48,9 @@ impl Emitter<'_, '_> {
         if cold {
             self.builder.set_cold_block(root);
         }
-        let none = self.word(0);
         self.builder
             .ins()
-            .brif(owns, root, &[], joined, &[bits.into(), none.into()]);
+            .brif(owns, root, &[], joined, &[bits.into()]);
         self.builder.switch_to_block(root);
         let is_object = self.primitive_or_object(bits);
         let borrowed = self.builder.create_block();
@@ -67,21 +63,17 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(is_object, borrowed, &[], clone, &[]);
         self.builder.switch_to_block(borrowed);
-        let owner = self.borrow_object(bits, miss);
+        self.borrow_object(bits, miss);
         self.event(5);
-        self.builder
-            .ins()
-            .jump(joined, &[bits.into(), owner.into()]);
+        self.builder.ins().jump(joined, &[bits.into()]);
         self.builder.switch_to_block(clone);
-        let owner = self.helper(
+        let ok = self.helper(
             self.signatures.clone,
             runtime::clone_root as *const () as usize,
-            &[self.activation, slot],
+            &[self.activation, bits],
         );
-        self.require_nonzero(owner, miss);
-        self.builder
-            .ins()
-            .jump(joined, &[bits.into(), owner.into()]);
+        self.require_nonzero(ok, miss);
+        self.builder.ins().jump(joined, &[bits.into()]);
     }
 
     pub(super) fn retain_cached_pair(
@@ -91,36 +83,25 @@ impl Emitter<'_, '_> {
         miss: Block,
     ) -> Pair {
         let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
         if self.no_gc || no_gc_object {
             let fast = self.primitive_or_object(cached.bits);
             let clone = self.builder.create_block();
             self.builder.set_cold_block(clone);
-            let none = self.word(0);
-            self.builder
-                .ins()
-                .brif(fast, joined, &[cached.bits.into(), none.into()], clone, &[]);
+            self.builder.ins().brif(fast, joined, &[], clone, &[]);
             self.builder.switch_to_block(clone);
-            self.require_nonzero(cached.owner, miss);
-            let owner = self.helper(
+            let ok = self.helper(
                 self.signatures.clone,
                 runtime::clone_root as *const () as usize,
-                &[self.activation, cached.owner],
+                &[self.activation, cached.bits],
             );
-            self.require_nonzero(owner, miss);
-            self.builder
-                .ins()
-                .jump(joined, &[cached.bits.into(), owner.into()]);
+            self.require_nonzero(ok, miss);
+            self.builder.ins().jump(joined, &[]);
             self.builder.switch_to_block(joined);
-            return Pair::block_params(self.builder, joined);
+            return cached;
         }
         let owns = is_owning(self.builder, cached.bits);
         let root = self.builder.create_block();
-        let none = self.word(0);
-        self.builder
-            .ins()
-            .brif(owns, root, &[], joined, &[cached.bits.into(), none.into()]);
+        self.builder.ins().brif(owns, root, &[], joined, &[]);
         self.builder.switch_to_block(root);
         let is_object = self.primitive_or_object(cached.bits);
         let borrowed = self.builder.create_block();
@@ -130,24 +111,19 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(is_object, borrowed, &[], clone, &[]);
         self.builder.switch_to_block(borrowed);
-        let owner = self.borrow_object(cached.bits, miss);
+        self.borrow_object(cached.bits, miss);
         self.event(5);
-        self.builder
-            .ins()
-            .jump(joined, &[cached.bits.into(), owner.into()]);
+        self.builder.ins().jump(joined, &[]);
         self.builder.switch_to_block(clone);
-        self.require_nonzero(cached.owner, miss);
-        let owner = self.helper(
+        let ok = self.helper(
             self.signatures.clone,
             runtime::clone_root as *const () as usize,
-            &[self.activation, cached.owner],
+            &[self.activation, cached.bits],
         );
-        self.require_nonzero(owner, miss);
-        self.builder
-            .ins()
-            .jump(joined, &[cached.bits.into(), owner.into()]);
+        self.require_nonzero(ok, miss);
+        self.builder.ins().jump(joined, &[]);
         self.builder.switch_to_block(joined);
-        Pair::block_params(self.builder, joined)
+        cached
     }
 
     pub(super) fn object_roots_ptr(&mut self) -> Value {
@@ -345,48 +321,48 @@ impl Emitter<'_, '_> {
             return;
         }
         // Compaction finishes before execution continues or captures an exit.
-        // Size from the actual owner list, including virtual inputs and lazy environments.
+        // Size from the actual live-value list, including virtual inputs and lazy environments.
         let buf = self
             .frame_state
-            .address(self.builder, total_owners * size_of::<*const JsValue>());
+            .address(self.builder, total_owners * size_of::<u64>());
         for (index, slot) in slots.iter().enumerate() {
-            let owner = self.builder.use_var(slot.1);
+            let bits = self.builder.use_var(slot.0);
             self.builder.ins().store(
                 MemFlags::trusted(),
-                owner,
+                bits,
                 buf,
-                (index * size_of::<*const JsValue>()) as i32,
+                (index * size_of::<u64>()) as i32,
             );
         }
         let mut cursor = slots.len();
         if let Some(ref lazy) = frame.lazy_vm_env {
             for bidx in 0..lazy.own_count {
-                let owner = self.builder.ins().stack_load(
+                let bits = self.builder.ins().stack_load(
                     WORD,
                     lazy.values_slot,
-                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                    (bidx * size_of::<NativeValue>()) as i32,
                 );
                 self.builder.ins().store(
                     MemFlags::trusted(),
-                    owner,
+                    bits,
                     buf,
-                    (cursor * size_of::<*const JsValue>()) as i32,
+                    (cursor * size_of::<u64>()) as i32,
                 );
                 cursor += 1;
             }
         }
         for lazy in &ancestor_lazies {
             for bidx in 0..lazy.own_count {
-                let owner = self.builder.ins().stack_load(
+                let bits = self.builder.ins().stack_load(
                     WORD,
                     lazy.values_slot,
-                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                    (bidx * size_of::<NativeValue>()) as i32,
                 );
                 self.builder.ins().store(
                     MemFlags::trusted(),
-                    owner,
+                    bits,
                     buf,
-                    (cursor * size_of::<*const JsValue>()) as i32,
+                    (cursor * size_of::<u64>()) as i32,
                 );
                 cursor += 1;
             }
@@ -398,48 +374,6 @@ impl Emitter<'_, '_> {
             runtime::compact_loop_roots as *const () as usize,
             &[self.activation, object_base, owned_base, buf, len],
         );
-        for (index, slot) in slots.iter().enumerate() {
-            let updated = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                buf,
-                (index * size_of::<*const JsValue>()) as i32,
-            );
-            self.builder.def_var(slot.1, updated);
-        }
-        let mut cursor = slots.len();
-        if let Some(ref lazy) = frame.lazy_vm_env {
-            for bidx in 0..lazy.own_count {
-                let updated = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    buf,
-                    (cursor * size_of::<*const JsValue>()) as i32,
-                );
-                self.builder.ins().stack_store(
-                    updated,
-                    lazy.values_slot,
-                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
-                );
-                cursor += 1;
-            }
-        }
-        for lazy in &ancestor_lazies {
-            for bidx in 0..lazy.own_count {
-                let updated = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    buf,
-                    (cursor * size_of::<*const JsValue>()) as i32,
-                );
-                self.builder.ins().stack_store(
-                    updated,
-                    lazy.values_slot,
-                    (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
-                );
-                cursor += 1;
-            }
-        }
         self.clobber_global_value_slots();
         self.builder.ins().jump(done, &[]);
         self.builder.switch_to_block(done);

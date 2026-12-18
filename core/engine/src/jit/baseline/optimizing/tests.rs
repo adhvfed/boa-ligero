@@ -2607,7 +2607,7 @@ fn global_writes_edge_cases_deopt_and_restore_binding_stack() {
 
 #[test]
 fn call_root_reclamation_keeps_only_the_returned_slot() {
-    use std::{cell::UnsafeCell, mem::MaybeUninit, ptr};
+    use std::{cell::UnsafeCell, mem::MaybeUninit};
 
     for result in [None, Some(0), Some(1), Some(2), Some(3)] {
         let roots = super::RootSlots {
@@ -2617,18 +2617,17 @@ fn call_root_reclamation_keeps_only_the_returned_slot() {
         let values = ["caller", "first", "middle", "last"]
             .map(|label| JsValue::from(js_string!(label.repeat(20))));
         let owners = values.each_ref().map(|value| roots.push(value.clone()));
-        let mut owner = result.map_or(ptr::null(), |i| owners[i]);
+        let result_bits = result.map_or(JsValue::undefined().jit_bits(), |i| values[i].jit_bits());
         // SAFETY: All four roots are initialized. Root zero belongs to the
-        // caller and only the returned owner can survive in the suffix.
-        let kept = unsafe { super::retain_returned_root(&roots.slots[1..4], &mut owner) };
+        // caller and only the returned value can survive in the suffix.
+        let kept = unsafe { super::retain_returned_root_bits(&roots.slots[1..4], result_bits) };
         roots.truncate(1 + kept);
         assert_eq!(kept, usize::from(result.is_some_and(|i| i > 0)));
-        if let Some(i) = result {
-            assert_eq!(owner, owners[i.min(1)]);
-            // SAFETY: The owner now points into the initialized prefix.
-            assert_eq!(unsafe { &*owner }, &values[i]);
-        } else {
-            assert!(owner.is_null());
+        if let Some(i) = result
+            && i > 0
+        {
+            // SAFETY: The kept slot now lives at index 1.
+            assert_eq!(unsafe { &*owners[1] }, &values[i]);
         }
         // SAFETY: Callee cleanup cannot touch a caller slot.
         assert_eq!(unsafe { &*owners[0] }, &values[0]);

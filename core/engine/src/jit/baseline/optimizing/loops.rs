@@ -1214,12 +1214,8 @@ impl Kind {
             }
             Self::Undefined => (value.bits == JsValue::undefined().jit_bits()).then_some(0),
             Self::Null => (value.bits == JsValue::null().jit_bits()).then_some(0),
-            Self::Object(_) => {
-                (kind == JsValue::JIT_FIRST_POINTER_TAG && !value.owner.is_null()).then_some(0)
-            }
-            Self::String(_) => {
-                (kind == JsValue::JIT_STRING_TAG && !value.owner.is_null()).then_some(0)
-            }
+            Self::Object(_) => (kind == JsValue::JIT_FIRST_POINTER_TAG).then_some(0),
+            Self::String(_) => (kind == JsValue::JIT_STRING_TAG).then_some(0),
         }
     }
 
@@ -1227,26 +1223,11 @@ impl Kind {
     #[inline]
     fn decode_native(self, raw: u64, inputs: &[NativeValue]) -> NativeValue {
         match self {
-            Self::Int => NativeValue {
-                bits: JsValue::JIT_INT32_TAG | u64::from(raw as u32),
-                owner: ptr::null(),
-            },
-            Self::Double => NativeValue {
-                bits: JsValue::new(f64::from_bits(raw)).jit_bits(),
-                owner: ptr::null(),
-            },
-            Self::Bool => NativeValue {
-                bits: JsValue::from(raw != 0).jit_bits(),
-                owner: ptr::null(),
-            },
-            Self::Undefined => NativeValue {
-                bits: JsValue::undefined().jit_bits(),
-                owner: ptr::null(),
-            },
-            Self::Null => NativeValue {
-                bits: JsValue::null().jit_bits(),
-                owner: ptr::null(),
-            },
+            Self::Int => NativeValue::from_bits(JsValue::JIT_INT32_TAG | u64::from(raw as u32)),
+            Self::Double => NativeValue::from_bits(JsValue::new(f64::from_bits(raw)).jit_bits()),
+            Self::Bool => NativeValue::from_bits(JsValue::from(raw != 0).jit_bits()),
+            Self::Undefined => NativeValue::from_bits(JsValue::undefined().jit_bits()),
+            Self::Null => NativeValue::from_bits(JsValue::null().jit_bits()),
             Self::Object(input) | Self::String(input) => inputs[usize::from(input)],
         }
     }
@@ -1348,13 +1329,8 @@ impl OptimizedLoopEnv<'_> {
             if owner.is_null() {
                 return None;
             }
-            Some(NativeValue { bits, owner })
-        } else {
-            Some(NativeValue {
-                bits,
-                owner: ptr::null(),
-            })
         }
+        Some(NativeValue::from_bits(bits))
     }
 }
 
@@ -1746,11 +1722,12 @@ impl Source {
             }
             Self::This => {
                 if !env.function.code().strict()
-                    && !unsafe { env.receiver.owner.as_ref() }.is_some_and(JsValue::is_object)
+                    && (env.receiver.bits & JsValue::JIT_KIND_MASK)
+                        != JsValue::JIT_FIRST_POINTER_TAG
                 {
                     return None;
                 }
-                // SAFETY: receiver owner remains live for the activation.
+                // SAFETY: receiver stays live for the activation.
                 Some(unsafe { env.receiver.clone_value() })
             }
             Self::Binding(index) => {
@@ -1806,7 +1783,8 @@ impl Source {
             Self::Register(register) => Some(env.registers[usize::from(register)]),
             Self::This => {
                 if !env.function.code().strict()
-                    && !unsafe { env.receiver.owner.as_ref() }.is_some_and(JsValue::is_object)
+                    && (env.receiver.bits & JsValue::JIT_KIND_MASK)
+                        != JsValue::JIT_FIRST_POINTER_TAG
                 {
                     return None;
                 }
@@ -1836,8 +1814,8 @@ impl Source {
                 ic,
                 length,
             } => {
-                // SAFETY: earlier input owners stay live for the entire activation.
-                let object = (unsafe { inputs[usize::from(object)].owner.as_ref() })?
+                // SAFETY: earlier inputs stay live for the entire activation.
+                let object = unsafe { inputs[usize::from(object)].as_js_value_ref() }
                     .as_object_borrowed()?;
                 env.root_value(read_named_in_code(
                     Some(context),
@@ -3210,6 +3188,12 @@ impl Site {
         let realm_id = context.vm.frame().realm.jit_identity();
         let receiver_val = This::try_read(context).unwrap_or_else(JsValue::undefined);
         let receiver_native = NativeValue::borrowed(&receiver_val);
+        let receiver_owner =
+            if receiver_native.bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+                ptr::from_ref(&receiver_val)
+            } else {
+                ptr::null()
+            };
 
         // SAFETY: `vm.stack` is not modified while `FastEntry` executes.
         let callee_val = ManuallyDrop::new(unsafe {
@@ -3316,7 +3300,7 @@ impl Site {
                     ptr::from_mut(activation),
                     native_regs.as_mut_ptr().cast::<NativeValue>(),
                     receiver_native.bits,
-                    receiver_native.owner,
+                    receiver_owner,
                     callee_owner,
                     &raw mut loop_iterations,
                 )
@@ -3397,7 +3381,7 @@ impl Site {
                     ptr::from_mut(activation),
                     native_regs.as_mut_ptr().cast::<NativeValue>(),
                     receiver_native.bits,
-                    receiver_native.owner,
+                    receiver_owner,
                     callee_owner,
                     &raw mut loop_iterations,
                 )
@@ -4350,10 +4334,7 @@ fn clear_dead_unspilled_registers(site: &Site, live: u64, registers: *mut Native
     if dead == 0 {
         return;
     }
-    let undef = NativeValue {
-        bits: JsValue::undefined().jit_bits(),
-        owner: ptr::null(),
-    };
+    let undef = NativeValue::from_bits(JsValue::undefined().jit_bits());
     while dead != 0 {
         let reg = dead.trailing_zeros() as usize;
         // SAFETY: `registers` points to the caller's register buffer of length
@@ -4749,10 +4730,7 @@ pub(super) extern "C" fn enter_optimized_loop(
             activation: unsafe { &*activation_ptr },
             function: &fast_fn,
             registers: registers_slice,
-            receiver: NativeValue {
-                bits: receiver_bits,
-                owner: receiver_owner,
-            },
+            receiver: NativeValue::from_bits(receiver_bits),
             callee: callee_owner,
         };
         let matched = if site.has_calls || site.use_deopt {
@@ -5234,9 +5212,8 @@ impl Kernel {
         };
 
         let exit = self.run_with_views(entry, &mut activation, |input| {
-            let owner = inputs[usize::from(input)].owner;
-            // SAFETY: input owners stay live for the entire optimizing activation.
-            unsafe { owner.as_ref() }?.as_object_borrowed()
+            // SAFETY: inputs stay live for the entire optimizing activation.
+            unsafe { inputs[usize::from(input)].as_js_value_ref() }.as_object_borrowed()
         })?;
 
         // SAFETY: every exit initializes the dirty bits, the iteration count,

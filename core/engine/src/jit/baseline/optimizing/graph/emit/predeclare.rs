@@ -320,16 +320,13 @@ impl Emitter<'_, '_> {
             let _ = holder;
             let valid = self.builder.declare_var(WORD);
             let bits = self.builder.declare_var(WORD);
-            let owner = self.builder.declare_var(WORD);
             self.builder.def_var(valid, zero);
             self.builder.def_var(bits, zero);
-            self.builder.def_var(owner, zero);
             self.global_values.insert(
                 key,
                 GlobalValueCache {
                     valid,
                     bits,
-                    owner,
                     shape_tag: hkey.1,
                 },
             );

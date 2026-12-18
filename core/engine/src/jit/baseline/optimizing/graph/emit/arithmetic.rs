@@ -51,9 +51,9 @@ impl Emitter<'_, '_> {
         let lhs = lhs_slot.get_pair(self.builder);
         let rhs = rhs_slot.get_pair(self.builder);
         let owner = self.helper(
-            self.signatures.global,
+            self.signatures.construct_receiver,
             concat_strings as *const () as usize,
-            &[self.activation, lhs.bits, lhs.owner, rhs.bits, rhs.owner],
+            &[self.activation, lhs.bits, rhs.bits],
         );
         self.require_nonzero(owner, miss);
         self.invalidate_slot_cache_gc();
@@ -95,7 +95,6 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(string);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
         let sum = if lhs_ty.is_float() || rhs_ty.is_float() {
             let (left, right) = self.read_f64_pair(lhs_slot, lhs_ty, rhs_slot, rhs_ty, string);
             let result = self.builder.ins().fadd(left, right);
@@ -103,14 +102,11 @@ impl Emitter<'_, '_> {
         } else {
             self.boxed_arithmetic_bits(Binary::Add, lhs_slot, lhs_ty, rhs_slot, rhs_ty, string)
         };
-        let zero = self.word(0);
-        self.builder.ins().jump(joined, &[sum.into(), zero.into()]);
+        self.builder.ins().jump(joined, &[sum.into()]);
 
         self.builder.switch_to_block(string);
         let value = self.concat_string_operands(lhs_slot, rhs_slot, miss);
-        self.builder
-            .ins()
-            .jump(joined, &[value.bits.into(), value.owner.into()]);
+        self.builder.ins().jump(joined, &[value.bits.into()]);
 
         self.builder.switch_to_block(joined);
         let pair = Pair::block_params(self.builder, joined);
@@ -188,8 +184,7 @@ impl Emitter<'_, '_> {
             return;
         }
         let bits = self.boxed_arithmetic_bits(operation, lhs_slot, lhs_ty, rhs_slot, rhs_ty, miss);
-        let owner = self.word(0);
-        dst.set_pair(self.builder, Pair { bits, owner });
+        dst.set_pair(self.builder, Pair { bits });
     }
 
     fn boxed_arithmetic_bits(
@@ -326,7 +321,7 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(joined);
-        Pair::block_params_with_primitive(self.builder, joined)
+        Pair::block_params(self.builder, joined)
     }
 
     #[allow(clippy::too_many_arguments)]

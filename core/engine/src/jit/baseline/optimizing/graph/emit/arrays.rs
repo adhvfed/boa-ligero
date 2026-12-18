@@ -108,7 +108,6 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
 
         let object = self.guard_array_access::<false>(
             receiver.bits,
@@ -134,29 +133,21 @@ impl Emitter<'_, '_> {
         let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
         self.check(empty, slow);
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
-        let no_owner = self.word(0);
-        self.builder
-            .ins()
-            .jump(joined, &[bits.into(), no_owner.into()]);
+        self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(slow);
         let bits = self.helper(
             self.signatures.length,
             length as *const () as usize,
-            &[receiver.bits, receiver.owner],
+            &[receiver.bits],
         );
         let missing =
             self.builder
                 .ins()
                 .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
-        let no_owner = self.word(0);
-        self.builder.ins().brif(
-            missing,
-            fallback,
-            &[],
-            joined,
-            &[bits.into(), no_owner.into()],
-        );
+        self.builder
+            .ins()
+            .brif(missing, fallback, &[], joined, &[bits.into()]);
         self.builder.switch_to_block(fallback);
         let prev_cold = std::mem::replace(&mut self.cold, true);
         let value = self.load(
@@ -173,9 +164,7 @@ impl Emitter<'_, '_> {
             miss,
         );
         self.cold = prev_cold;
-        self.builder
-            .ins()
-            .jump(joined, &[value.bits.into(), value.owner.into()]);
+        self.builder.ins().jump(joined, &[value.bits.into()]);
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
     }
@@ -206,7 +195,7 @@ impl Emitter<'_, '_> {
             let bits = self.helper(
                 self.signatures.array_push,
                 array_push as *const () as usize,
-                &[receiver.bits, argument.bits, argument.owner, meta_ptr],
+                &[receiver.bits, argument.bits, meta_ptr],
             );
             let failed =
                 self.builder
@@ -214,10 +203,7 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
             self.check(failed, miss);
             self.clobber_array_proto_clean();
-            return Pair {
-                bits,
-                owner: self.word(0),
-            };
+            return Pair { bits };
         };
 
         let fallback = self.builder.create_block();
@@ -493,7 +479,7 @@ impl Emitter<'_, '_> {
         let grow_bits = self.helper(
             self.signatures.array_push,
             array_push_dense_grow as *const () as usize,
-            &[receiver.bits, argument.bits, argument.owner, new_len_bits],
+            &[receiver.bits, argument.bits, new_len_bits],
         );
         let grow_failed =
             self.builder
@@ -507,7 +493,7 @@ impl Emitter<'_, '_> {
         let bits = self.helper(
             self.signatures.array_push,
             array_push as *const () as usize,
-            &[receiver.bits, argument.bits, argument.owner, meta_ptr],
+            &[receiver.bits, argument.bits, meta_ptr],
         );
         let failed =
             self.builder
@@ -519,10 +505,7 @@ impl Emitter<'_, '_> {
 
         self.builder.switch_to_block(done);
         let bits = self.builder.block_params(done)[0];
-        Pair {
-            bits,
-            owner: self.word(0),
-        }
+        Pair { bits }
     }
 
     pub(super) fn emit_array_pop(
@@ -547,7 +530,6 @@ impl Emitter<'_, '_> {
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
-        self.builder.append_block_param(done, WORD);
         self.builder.append_block_param(done, WORD);
 
         let obj_ptr = self.guard_array_access::<false>(
@@ -621,14 +603,9 @@ impl Emitter<'_, '_> {
         let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, len64, 0);
         let non_empty = self.builder.create_block();
         let undef = self.word(JsValue::undefined().jit_bits() as usize);
-        let no_owner = self.word(0);
-        self.builder.ins().brif(
-            is_empty,
-            done,
-            &[undef.into(), no_owner.into()],
-            non_empty,
-            &[],
-        );
+        self.builder
+            .ins()
+            .brif(is_empty, done, &[undef.into()], non_empty, &[]);
 
         self.builder.switch_to_block(non_empty);
         let new_len32 = self.builder.ins().iadd_imm(len32, -1);
@@ -698,9 +675,7 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
-        self.builder
-            .ins()
-            .jump(done, &[elem_bits.into(), root_slot.into()]);
+        self.builder.ins().jump(done, &[elem_bits.into()]);
 
         self.builder.switch_to_block(prim_elem);
         self.builder.ins().store(
@@ -712,9 +687,7 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
-        self.builder
-            .ins()
-            .jump(done, &[elem_bits.into(), no_owner.into()]);
+        self.builder.ins().jump(done, &[elem_bits.into()]);
 
         self.builder.switch_to_block(check_i32);
         let is_i32 =
@@ -745,9 +718,7 @@ impl Emitter<'_, '_> {
             .ins()
             .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
         let boxed = self.integer_value(elem32);
-        self.builder
-            .ins()
-            .jump(done, &[boxed.bits.into(), boxed.owner.into()]);
+        self.builder.ins().jump(done, &[boxed.bits.into()]);
 
         self.builder.switch_to_block(fallback);
         let array_shape = self.word(array_shape_addr);
@@ -759,9 +730,7 @@ impl Emitter<'_, '_> {
         );
         self.require_nonzero(ok, miss);
         let pair = Pair::load(self.builder, out, 0);
-        self.builder
-            .ins()
-            .jump(done, &[pair.bits.into(), pair.owner.into()]);
+        self.builder.ins().jump(done, &[pair.bits.into()]);
 
         self.builder.switch_to_block(done);
         Pair::block_params(self.builder, done)
@@ -849,7 +818,6 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
 
         let (tag, hdr, idx64) = self.dense_index::<true>(
             object.bits,
@@ -880,9 +848,7 @@ impl Emitter<'_, '_> {
             IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
         );
         let boxed = self.integer_value(value);
-        self.builder
-            .ins()
-            .jump(joined, &[boxed.bits.into(), boxed.owner.into()]);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
 
         self.builder.switch_to_block(not_i32);
         // Writable and read-only elements have identical boxed storage.
@@ -906,7 +872,7 @@ impl Emitter<'_, '_> {
             .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
         if transient {
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+            self.builder.ins().jump(joined, &[bits.into()]);
         } else {
             self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
         }
@@ -921,10 +887,7 @@ impl Emitter<'_, '_> {
             IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
         );
         let bits = self.float_bits(value);
-        let no_owner = self.word(0);
-        self.builder
-            .ins()
-            .jump(joined, &[bits.into(), no_owner.into()]);
+        self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(fallback);
         let out = self.call_result.values(self.builder, 1);
@@ -935,9 +898,7 @@ impl Emitter<'_, '_> {
         );
         self.require_nonzero(ok, miss);
         let value = Pair::load(self.builder, out, 0);
-        self.builder
-            .ins()
-            .jump(joined, &[value.bits.into(), value.owner.into()]);
+        self.builder.ins().jump(joined, &[value.bits.into()]);
 
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
@@ -1047,7 +1008,6 @@ impl Emitter<'_, '_> {
                 object.bits,
                 index,
                 src_fallback.bits,
-                src_fallback.owner,
                 meta_ptr,
             ],
         );

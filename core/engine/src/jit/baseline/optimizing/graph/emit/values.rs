@@ -3,7 +3,7 @@
 use super::*;
 
 impl Emitter<'_, '_> {
-    pub(super) fn borrow_object(&mut self, bits: Value, miss: Block) -> Value {
+    pub(super) fn borrow_object(&mut self, bits: Value, miss: Block) {
         self.roots_emitted = self.roots_emitted.wrapping_add(1);
         let index = self.root_count::<true>();
         let full = self.builder.ins().icmp_imm(
@@ -12,19 +12,15 @@ impl Emitter<'_, '_> {
             runtime::MAX_ROOTS as i64,
         );
         self.check(full, miss);
-        let owner = self.object_root_slot(index);
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), bits, owner, 0);
+        let slot = self.object_root_slot(index);
+        self.builder.ins().store(MemFlags::trusted(), bits, slot, 0);
         let count = self.builder.ins().iadd_imm(index, 1);
         self.set_object_count(count);
-        owner
     }
 
     pub(super) fn root_value(&mut self, owner: Value) -> Pair {
         Pair {
             bits: self.builder.ins().load(WORD, MemFlags::trusted(), owner, 0),
-            owner,
         }
     }
 
@@ -381,7 +377,7 @@ impl Emitter<'_, '_> {
             let bits = self.builder.ins().bitcast(WORD, MemFlags::new(), neg_zero);
             self.builder.ins().jump(joined, &[bits.into()]);
             self.builder.switch_to_block(joined);
-            let pair = Pair::block_params_with_primitive(self.builder, joined);
+            let pair = Pair::block_params(self.builder, joined);
             dst.set_pair(self.builder, pair);
             return;
         }
@@ -411,7 +407,7 @@ impl Emitter<'_, '_> {
         let bits = self.float_bits(negated);
         self.builder.ins().jump(joined, &[bits.into()]);
         self.builder.switch_to_block(joined);
-        Pair::block_params_with_primitive(self.builder, joined)
+        Pair::block_params(self.builder, joined)
     }
 
     pub(super) fn integer_value(&mut self, value: Value) -> Pair {
@@ -420,10 +416,7 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .bor_imm(payload, JsValue::JIT_INT32_TAG as i64);
-        Pair {
-            bits,
-            owner: self.word(0),
-        }
+        Pair { bits }
     }
 
     /// Loads `object.vtable().is_html_dda` (`0` or `1` as `I8`) from a known-object NaN-boxed word.
@@ -576,7 +569,7 @@ impl Emitter<'_, '_> {
         let value = self.helper(
             self.signatures.truth,
             truthy as *const () as usize,
-            &[value.bits, value.owner],
+            &[value.bits],
         );
         self.builder.ins().jump(joined, &[value.into()]);
         self.builder.switch_to_block(joined);

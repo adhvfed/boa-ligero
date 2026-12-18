@@ -1905,19 +1905,13 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
-    fn store_native_value(&mut self, base_ptr: Value, index: usize, bits: Value, owner: Value) {
+    fn store_native_value(&mut self, base_ptr: Value, index: usize, bits: Value, _owner: Value) {
         let base = (index * size_of::<NativeValue>()) as i32;
         self.builder.ins().store(
             MemFlags::trusted(),
             bits,
             base_ptr,
             base + offset_of!(NativeValue, bits) as i32,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            owner,
-            base_ptr,
-            base + offset_of!(NativeValue, owner) as i32,
         );
     }
 
@@ -3003,17 +2997,12 @@ impl<'a> Emitter<'a, '_> {
             frame_ptr,
             offset_of!(CalleeDeoptFrame, callee_operands) as i32,
         );
+        let _ = acc_owner;
         self.builder.ins().store(
             flags,
             acc_bits,
             frame_ptr,
             (offset_of!(CalleeDeoptFrame, callee_acc) + offset_of!(NativeValue, bits)) as i32,
-        );
-        self.builder.ins().store(
-            flags,
-            acc_owner,
-            frame_ptr,
-            (offset_of!(CalleeDeoptFrame, callee_acc) + offset_of!(NativeValue, owner)) as i32,
         );
 
         let is_leaf = self
@@ -6396,12 +6385,7 @@ impl<'a> Emitter<'a, '_> {
                         base + offset_of!(NativeValue, bits) as i32,
                     );
                     let owner = if matches!(input.kind, Kind::Object(_) | Kind::String(_)) {
-                        self.builder.ins().load(
-                            types::I64,
-                            MemFlags::trusted(),
-                            registers,
-                            base + offset_of!(NativeValue, owner) as i32,
-                        )
+                        self.builder.ins().iadd_imm(registers, i64::from(base))
                     } else {
                         zero
                     };

@@ -162,19 +162,16 @@ impl Emitter<'_, '_> {
             LeafOperand::Reg(r) => frame.registers[usize::from(r)].get_pair(self.builder),
             LeafOperand::Literal(lit_idx) => {
                 let literal = &frame.function.literals[&lit_idx];
-                let (bits, owner) = if let Some(name_idx) = type_name_index(literal) {
+                let bits = if let Some(name_idx) = type_name_index(literal) {
                     let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
                     // SAFETY: `self.type_names` points into `Tier::type_names: Box<[JsValue; 8]>`,
                     // which remains pinned and GC-traced for the tier's lifetime.
                     let bits = unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
-                    (self.word(bits), self.word(owner_ptr))
+                    self.word(bits)
                 } else {
-                    (
-                        self.word(literal.jit_bits() as usize),
-                        self.word(std::ptr::from_ref(&**literal) as usize),
-                    )
+                    self.word(literal.jit_bits() as usize)
                 };
-                Pair { bits, owner }
+                Pair { bits }
             }
             LeafOperand::ConstBits(bits) => self.immediate(bits),
         }
@@ -222,11 +219,8 @@ impl Emitter<'_, '_> {
                 function,
                 meta_ptr,
                 first.bits,
-                first.owner,
                 second.bits,
-                second.owner,
                 third.bits,
-                third.owner,
             ],
         );
         self.require_nonzero(owner, miss);
@@ -298,34 +292,23 @@ impl Emitter<'_, '_> {
                     }
                     ConcatThird::Literal(c, lit_idx) => {
                         let literal = &frame.function.literals[&lit_idx];
-                        let (bits, owner) = if let Some(name_idx) = type_name_index(literal) {
+                        let bits = if let Some(name_idx) = type_name_index(literal) {
                             let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
                             // SAFETY: `self.type_names` points into `Tier::type_names: Box<[JsValue; 8]>`,
                             // which remains pinned and GC-traced for the tier's lifetime.
                             let bits =
                                 unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
-                            (self.word(bits), self.word(owner_ptr))
+                            self.word(bits)
                         } else {
-                            (
-                                self.word(literal.jit_bits() as usize),
-                                self.word(std::ptr::from_ref(&**literal) as usize),
-                            )
+                            self.word(literal.jit_bits() as usize)
                         };
-                        (Pair { bits, owner }, Some(c))
+                        (Pair { bits }, Some(c))
                     }
                 };
                 let ok = self.helper(
-                    self.signatures.call,
+                    self.signatures.write_captured,
                     concat_strings_3_into_slot as *const () as usize,
-                    &[
-                        slot_ptr,
-                        first.bits,
-                        first.owner,
-                        second.bits,
-                        second.owner,
-                        third_pair.bits,
-                        third_pair.owner,
-                    ],
+                    &[slot_ptr, first.bits, second.bits, third_pair.bits],
                 );
                 self.require_nonzero(ok, miss);
                 self.invalidate_slot_cache_gc();
@@ -526,10 +509,7 @@ impl Emitter<'_, '_> {
         let receiver = frame.registers[usize::from(src)].get_pair(self.builder);
         let known_object = frame.reg_type(load_index, src).is_object();
         let facts = frame.receivers.get(&load_op.pc).copied();
-        let zero_pair = Pair {
-            bits: self.word(0),
-            owner: self.word(0),
-        };
+        let zero_pair = Pair { bits: self.word(0) };
         for op in &ops[(load_index + 1)..call_index] {
             match op.step {
                 Step::Push(r) => {
@@ -677,12 +657,6 @@ impl Emitter<'_, '_> {
                         items_ptr,
                         base_off + offset_of!(FrameBindingInit, bits) as i32,
                     );
-                    self.builder.ins().store(
-                        MemFlags::trusted(),
-                        value.owner,
-                        items_ptr,
-                        base_off + offset_of!(FrameBindingInit, owner) as i32,
-                    );
                     init_bindings.push((item_idx, binding));
                     item_idx += 1;
                 }
@@ -708,12 +682,6 @@ impl Emitter<'_, '_> {
                         items_ptr,
                         base_off + offset_of!(FrameBindingInit, bits) as i32,
                     );
-                    self.builder.ins().store(
-                        MemFlags::trusted(),
-                        zero,
-                        items_ptr,
-                        base_off + offset_of!(FrameBindingInit, owner) as i32,
-                    );
                     init_bindings.push((item_idx, binding));
                     item_idx += 1;
                 }
@@ -724,7 +692,7 @@ impl Emitter<'_, '_> {
         let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
         let count_word = self.word(init_count);
         let wrote = self.helper(
-            self.signatures.write_global,
+            self.signatures.write_captured,
             init_frame_bindings_batch as *const () as usize,
             &[self.activation, function, items_ptr, count_word],
         );
@@ -739,7 +707,7 @@ impl Emitter<'_, '_> {
                     WORD,
                     MemFlags::trusted(),
                     items_ptr,
-                    base_off + offset_of!(FrameBindingInit, owner) as i32,
+                    base_off + offset_of!(FrameBindingInit, slot_out) as i32,
                 );
                 self.builder.def_var(var, slot);
                 self.nonzero.push(slot);

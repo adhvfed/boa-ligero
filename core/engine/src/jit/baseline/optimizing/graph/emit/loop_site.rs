@@ -24,16 +24,25 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), fast_slot, 0);
-        self.builder
-            .ins()
-            .brif(fast_entry, fast_call, &[], check_countdown, &[]);
-
         let regs_slot = frame
             .loop_regs
             .expect("loop_regs allocated whenever loop_sites is non-empty");
         let spill_mask = site.spill_registers();
         let receiver = frame.input(self.builder, 0).expect("receiver input");
         let callee = frame.inputs[1];
+        let meta_slot = self.stack(2 * size_of::<NativeValue>());
+        let receiver_owner = self.builder.ins().stack_addr(WORD, meta_slot, 0);
+        let callee_owner =
+            self.builder
+                .ins()
+                .stack_addr(WORD, meta_slot, size_of::<NativeValue>() as i32);
+        self.builder.ins().stack_store(receiver.bits, meta_slot, 0);
+        self.builder
+            .ins()
+            .stack_store(callee.bits, meta_slot, size_of::<NativeValue>() as i32);
+        self.builder
+            .ins()
+            .brif(fast_entry, fast_call, &[], check_countdown, &[]);
 
         // Hot path: direct Cranelift fast-entry when a compiled kernel is active.
         self.builder.switch_to_block(fast_call);
@@ -65,8 +74,8 @@ impl Emitter<'_, '_> {
                 self.activation,
                 fast_regs_ptr,
                 receiver.bits,
-                receiver.owner,
-                callee.owner,
+                receiver_owner,
+                callee_owner,
                 fast_iters_ptr,
             ],
         );
@@ -144,8 +153,8 @@ impl Emitter<'_, '_> {
                 function_ptr,
                 regs_ptr,
                 receiver.bits,
-                receiver.owner,
-                callee.owner,
+                receiver_owner,
+                callee_owner,
                 iters_ptr,
             ],
         );

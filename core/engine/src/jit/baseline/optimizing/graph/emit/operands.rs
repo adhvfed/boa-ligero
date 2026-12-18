@@ -84,7 +84,6 @@ impl Emitter<'_, '_> {
     pub(super) fn immediate(&mut self, value: u64) -> Pair {
         Pair {
             bits: self.word(value as usize),
-            owner: self.word(0),
         }
     }
 

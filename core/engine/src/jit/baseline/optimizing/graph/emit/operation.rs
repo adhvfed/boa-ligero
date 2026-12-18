@@ -288,15 +288,7 @@ impl Emitter<'_, '_> {
                             (existing, None) => existing,
                         };
                         if direct_ok {
-                            let cached_pair = if cached.non_owning || is_unboxed_primitive {
-                                Pair {
-                                    bits: cached.value.bits,
-                                    owner: self.word(0),
-                                }
-                            } else {
-                                cached.value
-                            };
-                            reg(dst).set_pair(self.builder, cached_pair);
+                            reg(dst).set_pair(self.builder, cached.value);
                             let upgrade_facts = match (cached.source_facts, next_source_facts) {
                                 (None, Some(_)) => true,
                                 (Some(old_f), Some(new_f)) => {
@@ -356,13 +348,7 @@ impl Emitter<'_, '_> {
                         reg(dst).set_pair(self.builder, value);
                         if src_alias != 0 && method.is_none_or(|m| !m.has_elided()) {
                             let (cached_value, kind) = if is_unboxed_primitive {
-                                (
-                                    Pair {
-                                        bits: value.bits,
-                                        owner: self.word(0),
-                                    },
-                                    SlotCacheKind::Rooted,
-                                )
+                                (value, SlotCacheKind::Rooted)
                             } else if !transient && !transient_shared {
                                 (
                                     value,
@@ -424,15 +410,7 @@ impl Emitter<'_, '_> {
                         None
                     };
                     if let Some(cached) = cached_len {
-                        let cached_pair = if cached.non_owning {
-                            Pair {
-                                bits: cached.value.bits,
-                                owner: self.word(0),
-                            }
-                        } else {
-                            cached.value
-                        };
-                        reg(dst).set_pair(self.builder, cached_pair);
+                        reg(dst).set_pair(self.builder, cached.value);
                     } else {
                         let receiver = reg(src).get_pair(self.builder);
                         let known_array = (src_alias != 0)
@@ -632,24 +610,10 @@ impl Emitter<'_, '_> {
                             && (!is_len || !entry.is_index_or_length)
                     });
                     if target_alias != 0 && (src_rooted || stored_slot.is_some()) {
-                        let (forwarded, kind) = if src_rooted {
-                            let forwarded = if src_non_owning {
-                                Pair {
-                                    bits: src_pair.bits,
-                                    owner: self.word(0),
-                                }
-                            } else {
-                                src_pair
-                            };
-                            (forwarded, SlotCacheKind::Rooted)
+                        let kind = if src_rooted {
+                            SlotCacheKind::Rooted
                         } else {
-                            (
-                                Pair {
-                                    bits: src_pair.bits,
-                                    owner: stored_slot.expect("speculative store returns slot"),
-                                },
-                                SlotCacheKind::TransientShared,
-                            )
+                            SlotCacheKind::TransientShared
                         };
                         let is_index_or_length = is_len
                             || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
@@ -659,7 +623,7 @@ impl Emitter<'_, '_> {
                         self.slot_cache.insert(
                             (target_alias, name.clone()),
                             CachedSlot {
-                                value: forwarded,
+                                value: src_pair,
                                 kind,
                                 is_index_or_length,
                                 source_facts,
@@ -721,16 +685,9 @@ impl Emitter<'_, '_> {
                     let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
                     let index = self.word(index);
                     let defined = self.helper(
-                        self.signatures.write,
+                        self.signatures.runtime_call,
                         define_own_property as *const () as usize,
-                        &[
-                            self.activation,
-                            function,
-                            index,
-                            target.owner,
-                            src.bits,
-                            src.owner,
-                        ],
+                        &[self.activation, function, index, target.bits, src.bits],
                     );
                     self.require_nonzero(defined, miss);
                     self.clobber_global_values();
@@ -789,7 +746,7 @@ impl Emitter<'_, '_> {
                 let values = self.spill_borrowed_values(inputs, RegSlot::get_pair);
                 let count = self.word(inputs.len());
                 let owner = self.helper(
-                    self.signatures.type_of,
+                    self.signatures.construct_receiver,
                     concat_string_range as *const () as usize,
                     &[self.activation, values, count],
                 );
@@ -805,34 +762,23 @@ impl Emitter<'_, '_> {
                     ConcatThird::Register(c) => (reg(c).get_pair(self.builder), None),
                     ConcatThird::Literal(c, lit_idx) => {
                         let literal = &frame.function.literals[&lit_idx];
-                        let (bits, owner) = if let Some(name_idx) = type_name_index(literal) {
+                        let bits = if let Some(name_idx) = type_name_index(literal) {
                             let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
                             // SAFETY: `self.type_names` points into `Tier::type_names: Box<[JsValue; 8]>`,
                             // which remains pinned and GC-traced for the tier's lifetime.
                             let bits =
                                 unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
-                            (self.word(bits), self.word(owner_ptr))
+                            self.word(bits)
                         } else {
-                            (
-                                self.word(literal.jit_bits() as usize),
-                                self.word(std::ptr::from_ref(&**literal) as usize),
-                            )
+                            self.word(literal.jit_bits() as usize)
                         };
-                        (Pair { bits, owner }, Some(c))
+                        (Pair { bits }, Some(c))
                     }
                 };
                 let owner = self.helper(
-                    self.signatures.concat_strings_3,
+                    self.signatures.read,
                     concat_strings_3 as *const () as usize,
-                    &[
-                        self.activation,
-                        first.bits,
-                        first.owner,
-                        second.bits,
-                        second.owner,
-                        third_pair.bits,
-                        third_pair.owner,
-                    ],
+                    &[self.activation, first.bits, second.bits, third_pair.bits],
                 );
                 self.require_nonzero(owner, miss);
                 self.invalidate_slot_cache_gc();
@@ -848,9 +794,9 @@ impl Emitter<'_, '_> {
                 let array = reg(array).get_pair(self.builder);
                 let src = reg(src).get_pair(self.builder);
                 let pushed = self.helper(
-                    self.signatures.instance_of,
+                    self.signatures.push_array,
                     push_array as *const () as usize,
-                    &[array.owner, src.bits, src.owner],
+                    &[array.bits, src.bits],
                 );
                 self.require_nonzero(pushed, miss);
                 self.slot_cache_mutated.record_index_or_length();
@@ -1204,19 +1150,16 @@ impl Emitter<'_, '_> {
             }
             S::Literal(dst, index) => {
                 let literal = &frame.function.literals[&index];
-                let (bits, owner) = if let Some(name_idx) = type_name_index(literal) {
+                let bits = if let Some(name_idx) = type_name_index(literal) {
                     let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
                     // SAFETY: `self.type_names` points into `Tier::type_names: Box<[JsValue; 8]>`,
                     // which remains pinned and GC-traced for the tier's lifetime.
                     let bits = unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
-                    (self.word(bits), self.word(owner_ptr))
+                    self.word(bits)
                 } else {
-                    (
-                        self.word(literal.jit_bits() as usize),
-                        self.word(std::ptr::from_ref(&**literal) as usize),
-                    )
+                    self.word(literal.jit_bits() as usize)
                 };
-                reg(dst).set_pair(self.builder, Pair { bits, owner });
+                reg(dst).set_pair(self.builder, Pair { bits });
             }
             S::TypeOf(dst) => {
                 const _: () = assert!(size_of::<JsValue>() == 8);
@@ -1235,15 +1178,14 @@ impl Emitter<'_, '_> {
                     let owner_ptr = self.type_names + name_idx * size_of::<JsValue>();
                     let bits = unsafe { (*(owner_ptr as *const JsValue)).jit_bits() } as usize;
                     let bits = self.word(bits);
-                    let owner = self.word(owner_ptr);
-                    reg(dst).set_pair(self.builder, Pair { bits, owner });
+                    reg(dst).set_pair(self.builder, Pair { bits });
                 } else if src_ty.is_object() {
                     let value = reg(dst).get_pair(self.builder);
                     let names = self.word(self.type_names);
                     let owner = self.helper(
-                        self.signatures.type_of,
+                        self.signatures.clone,
                         type_of as *const () as usize,
-                        &[value.bits, value.owner, names],
+                        &[value.bits, names],
                     );
                     let value = self.root_value(owner);
                     reg(dst).set_pair(self.builder, value);
@@ -1316,9 +1258,9 @@ impl Emitter<'_, '_> {
                     self.builder.switch_to_block(obj_block);
                     let names = self.word(self.type_names);
                     let slow_owner = self.helper(
-                        self.signatures.type_of,
+                        self.signatures.clone,
                         type_of as *const () as usize,
-                        &[value.bits, value.owner, names],
+                        &[value.bits, names],
                     );
                     self.builder.ins().jump(done, &[slow_owner.into()]);
 
@@ -1525,7 +1467,7 @@ impl Emitter<'_, '_> {
                 } else {
                     frame.accumulator.get(self.builder)
                 };
-                let value = if self.no_gc
+                if self.no_gc
                     && callers.is_empty()
                     && frame.return_virtual.is_none()
                     && !frame.types.return_type().is_non_owning()
@@ -1536,26 +1478,15 @@ impl Emitter<'_, '_> {
                         kind,
                         JsValue::JIT_FIRST_POINTER_TAG as i64,
                     );
-                    let is_null_owner = self.builder.ins().icmp_imm(IntCC::Equal, value.owner, 0);
-                    let needs_root = self.builder.ins().band(is_obj, is_null_owner);
                     let root_blk = self.builder.create_block();
                     let done = self.builder.create_block();
-                    self.builder.append_block_param(done, WORD);
-                    self.builder
-                        .ins()
-                        .brif(needs_root, root_blk, &[], done, &[value.owner.into()]);
+                    self.builder.ins().brif(is_obj, root_blk, &[], done, &[]);
                     self.builder.switch_to_block(root_blk);
-                    let owner = self.borrow_object(value.bits, miss);
+                    self.borrow_object(value.bits, miss);
                     self.event(5);
-                    self.builder.ins().jump(done, &[owner.into()]);
+                    self.builder.ins().jump(done, &[]);
                     self.builder.switch_to_block(done);
-                    Pair {
-                        bits: value.bits,
-                        owner: self.builder.block_params(done)[0],
-                    }
-                } else {
-                    value
-                };
+                }
                 if frame
                     .lazy_vm_env
                     .as_ref()
@@ -1566,9 +1497,7 @@ impl Emitter<'_, '_> {
                 self.record_return_slot_cache();
                 self.record_return_known_arrays();
                 self.record_return_known_masks();
-                self.builder
-                    .ins()
-                    .jump(frame.returns, &[value.bits.into(), value.owner.into()]);
+                self.builder.ins().jump(frame.returns, &[value.bits.into()]);
                 next = None;
             }
             S::Interpret => next = Some(miss),

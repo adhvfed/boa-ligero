@@ -75,7 +75,7 @@ impl Emitter<'_, '_> {
             self.invoke(
                 self.signatures.boundary,
                 runtime::profile_boundary as *const () as usize,
-                &[self.activation, callee.owner],
+                &[self.activation, callee.bits],
             );
         }
         if !callers.is_empty() {
@@ -124,7 +124,7 @@ impl Emitter<'_, '_> {
         let status = self.helper(
             self.signatures.runtime_call,
             helper,
-            &[self.activation, record, callee.owner, argc, result],
+            &[self.activation, record, callee.bits, argc, result],
         );
         self.restore_remaining_stack(saved_remaining);
         self.require_nonzero(status, miss);
@@ -224,13 +224,17 @@ impl Emitter<'_, '_> {
                     .builder
                     .ins()
                     .stack_addr(WORD, def.materialized_slot, 0);
-                let existing_owner = self.builder.ins().load(
+                let existing_bits = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
                     mat_ptr,
-                    offset_of!(NativeValue, owner) as i32,
+                    offset_of!(NativeValue, bits) as i32,
                 );
-                let not_mat = self.builder.ins().icmp_imm(IntCC::Equal, existing_owner, 0);
+                let not_mat = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    existing_bits,
+                    JsValue::undefined().jit_bits() as i64,
+                );
                 let def_nz = self.builder.ins().icmp_imm(IntCC::NotEqual, defined, 0);
                 let need_mat = self.builder.ins().band(def_nz, not_mat);
                 let mat_block = self.builder.create_block();
@@ -259,7 +263,7 @@ impl Emitter<'_, '_> {
                         self.activation,
                         fn_ptr,
                         fn_idx,
-                        vf.captured_callee.owner,
+                        vf.captured_callee.bits,
                         own_binding,
                     ],
                 );
@@ -313,7 +317,7 @@ impl Emitter<'_, '_> {
             self.failed();
             return;
         };
-        let mut args = Vec::with_capacity(exit.shared_virtuals.len() * 2);
+        let mut args = Vec::with_capacity(exit.shared_virtuals.len());
         for (id, vobj) in &exit.shared_virtuals {
             let pair = if let Some(&pair) = materialized.get(id) {
                 pair
@@ -321,7 +325,6 @@ impl Emitter<'_, '_> {
                 self.materialize_snapshot_value(&vobj.to_snapshot_value(), materialized, None)
             };
             args.push(pair.bits.into());
-            args.push(pair.owner.into());
         }
         self.builder.ins().jump(exit.block, &args);
     }
@@ -344,8 +347,7 @@ impl Emitter<'_, '_> {
             materialized.insert(
                 *id,
                 Pair {
-                    bits: params[index * 2],
-                    owner: params[index * 2 + 1],
+                    bits: params[index],
                 },
             );
         }
@@ -429,10 +431,6 @@ impl Emitter<'_, '_> {
                         .builder
                         .ins()
                         .select(is_zero, args[0].bits, args[1].bits),
-                    owner: self
-                        .builder
-                        .ins()
-                        .select(is_zero, args[0].owner, args[1].owner),
                 }
             }
             _ => {
@@ -451,7 +449,6 @@ impl Emitter<'_, '_> {
                         let matches = self.builder.ins().icmp_imm(IntCC::Equal, index, i as i64);
                         acc = Pair {
                             bits: self.builder.ins().select(matches, args[i].bits, acc.bits),
-                            owner: self.builder.ins().select(matches, args[i].owner, acc.owner),
                         };
                     }
                     acc
@@ -481,7 +478,6 @@ impl Emitter<'_, '_> {
                     let merge_block = self.builder.create_block();
                     self.builder.set_cold_block(merge_block);
                     self.builder.append_block_param(merge_block, WORD);
-                    self.builder.append_block_param(merge_block, WORD);
                     self.builder
                         .ins()
                         .brif(is_active, mat_block, &[], keep_block, &[]);
@@ -507,16 +503,15 @@ impl Emitter<'_, '_> {
                         ],
                     );
                     let child_pair = self.root_value(child_owner);
-                    self.builder.ins().jump(
-                        merge_block,
-                        &[child_pair.bits.into(), child_pair.owner.into()],
-                    );
+                    self.builder
+                        .ins()
+                        .jump(merge_block, &[child_pair.bits.into()]);
 
                     self.builder.switch_to_block(keep_block);
                     let existing = v.fields[def.field_idx].get_pair(self.builder);
                     self.builder
                         .ins()
-                        .jump(merge_block, &[existing.bits.into(), existing.owner.into()]);
+                        .jump(merge_block, &[existing.bits.into()]);
 
                     self.builder.switch_to_block(merge_block);
                     (def.field_idx, Pair::block_params(self.builder, merge_block))

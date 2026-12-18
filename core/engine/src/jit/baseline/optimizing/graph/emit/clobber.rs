@@ -204,9 +204,7 @@ impl Emitter<'_, '_> {
                 return false;
             };
             let both_non_owning = prev.non_owning && cur.non_owning;
-            if cur.value.bits != prev.value.bits
-                || (!both_non_owning && cur.value.owner != prev.value.owner)
-            {
+            if cur.value.bits != prev.value.bits {
                 return false;
             }
             let Some(kind) = prev.kind.weaken(cur.kind) else {

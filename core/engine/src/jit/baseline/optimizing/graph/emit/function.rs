@@ -74,7 +74,8 @@ impl Emitter<'_, '_> {
         let accumulator = Slot::new(self.builder, undefined);
         let loop_iterations = function.plan.has_loop_count.then(|| {
             let count = self.builder.declare_var(WORD);
-            self.builder.def_var(count, undefined.owner);
+            let zero = self.word(0);
+            self.builder.def_var(count, zero);
             count
         });
         let self_tail_call_pcs: FxHashSet<u32> = if callers.is_empty()
@@ -479,7 +480,8 @@ impl Emitter<'_, '_> {
             .filter_map(|site| {
                 let load = site.method?;
                 let variable = self.builder.declare_var(WORD);
-                self.builder.def_var(variable, undefined.owner);
+                let zero = self.word(0);
+                self.builder.def_var(variable, zero);
                 let inherited = function.code().ic[load.index].native_inherited_slots();
                 let arm_shapes = site
                     .targets

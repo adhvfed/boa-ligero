@@ -214,14 +214,12 @@ impl Emitter<'_, '_> {
         let saved = frame.snapshot(self.builder, op_index, op.next, first);
         let returned = self.builder.create_block();
         self.builder.append_block_param(returned, WORD);
-        self.builder.append_block_param(returned, WORD);
         let exit_block = self.builder.create_block();
         self.builder.set_cold_block(exit_block);
         let mut shared_virtuals: Vec<(u32, VirtualObject)> = Vec::new();
         for vobj in input_virtuals.iter().flatten() {
             if !shared_virtuals.iter().any(|(id, _)| *id == vobj.id) {
                 shared_virtuals.push((vobj.id, vobj.clone()));
-                self.builder.append_block_param(exit_block, WORD);
                 self.builder.append_block_param(exit_block, WORD);
             }
         }
@@ -574,11 +572,10 @@ impl Emitter<'_, '_> {
                 input_types: arm_input_types_override.as_deref().unwrap_or(&input_types),
                 ..entry
             };
-            if let Some((entry_bits, owner_ptr)) = method_dispatch.and_then(|m| m.elided[index]) {
+            if let Some((entry_bits, _)) = method_dispatch.and_then(|m| m.elided[index]) {
                 let mut arm_inputs = inputs.clone();
                 arm_inputs[1] = Pair {
                     bits: self.word(entry_bits as usize),
-                    owner: self.word(owner_ptr),
                 };
                 let arm_miss = self.builder.create_block();
                 self.builder.set_cold_block(arm_miss);
@@ -592,7 +589,6 @@ impl Emitter<'_, '_> {
                 arm_miss_snap.state[frame.registers.len() + first + 1] =
                     Some(SnapshotValue::Concrete(Pair {
                         bits: self.word(entry_bits as usize),
-                        owner: self.word(owner_ptr),
                     }));
                 self.capture_exit_for_frame(frame, op.pc, &arm_miss_snap);
             } else {
@@ -668,9 +664,7 @@ impl Emitter<'_, '_> {
                 miss,
             );
             let result = frame.operands[first].get(self.builder);
-            self.builder
-                .ins()
-                .jump(returned, &[result.bits.into(), result.owner.into()]);
+            self.builder.ins().jump(returned, &[result.bits.into()]);
         }
         self.builder.switch_to_block(returned);
         saved_mutated.merge(&any_mutated);
@@ -827,8 +821,6 @@ impl Emitter<'_, '_> {
                 .expect("direct method dispatch verified target match");
             arm_reachable[target_idx] = true;
             let entry_bits = entry.value_bits();
-            let entry_owning =
-                (entry_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG;
             let elide_callee = method.elided_target(target_idx, entry_bits);
             let bit_mask = self.inherited_values[&inherited_value_key(entry)];
             if (self.known_valid_masks.inherited & bit_mask) == 0 {
@@ -852,18 +844,7 @@ impl Emitter<'_, '_> {
             self.event(7);
             if !elide_callee {
                 let expected = self.word(entry_bits as usize);
-                let owner = if entry_owning {
-                    self.word(std::ptr::from_ref(&*entry.value) as usize)
-                } else {
-                    self.word(0)
-                };
-                frame.operands[callee_slot].set(
-                    self.builder,
-                    Pair {
-                        bits: expected,
-                        owner,
-                    },
-                );
+                frame.operands[callee_slot].set(self.builder, Pair { bits: expected });
             }
             self.builder.ins().jump(arms[target_idx], &[]);
             self.builder.switch_to_block(other);
@@ -1009,17 +990,17 @@ impl Emitter<'_, '_> {
 
             self.builder.switch_to_block(compact);
             let buf = self.builder.ins().stack_addr(WORD, tco.compact_buf, 0);
-            let this_owner = self.builder.use_var(tco.input_slots[0].1);
+            let this_bits = self.builder.use_var(tco.input_slots[0].0);
             self.builder
                 .ins()
-                .store(MemFlags::trusted(), this_owner, buf, 0);
+                .store(MemFlags::trusted(), this_bits, buf, 0);
             for (idx, slot) in tco.input_slots[2..].iter().enumerate() {
-                let owner = self.builder.use_var(slot.1);
+                let bits = self.builder.use_var(slot.0);
                 self.builder.ins().store(
                     MemFlags::trusted(),
-                    owner,
+                    bits,
                     buf,
-                    ((idx + 1) * size_of::<*const JsValue>()) as i32,
+                    ((idx + 1) * size_of::<u64>()) as i32,
                 );
             }
             let len = self.word(tco.input_slots.len() - 1);
@@ -1028,17 +1009,6 @@ impl Emitter<'_, '_> {
                 runtime::compact_loop_roots as *const () as usize,
                 &[self.activation, object_base, owned_base, buf, len],
             );
-            let new_this_owner = self.builder.ins().load(WORD, MemFlags::trusted(), buf, 0);
-            self.builder.def_var(tco.input_slots[0].1, new_this_owner);
-            for (idx, slot) in tco.input_slots[2..].iter().enumerate() {
-                let updated = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted(),
-                    buf,
-                    ((idx + 1) * size_of::<*const JsValue>()) as i32,
-                );
-                self.builder.def_var(slot.1, updated);
-            }
             self.clobber_global_value_slots();
             self.builder.ins().jump(done, &[]);
             self.builder.switch_to_block(done);
@@ -1114,7 +1084,6 @@ impl Emitter<'_, '_> {
         next_callers.push(&saved);
 
         let returned = self.builder.create_block();
-        self.builder.append_block_param(returned, WORD);
         self.builder.append_block_param(returned, WORD);
         let exit_block = self.builder.create_block();
         self.builder.set_cold_block(exit_block);
@@ -1324,33 +1293,33 @@ impl Emitter<'_, '_> {
 
                 self.builder.switch_to_block(compact);
                 let buf = self.builder.ins().stack_addr(WORD, compact_buf, 0);
-                let this_owner = self.builder.use_var(input_slots[0].1);
+                let this_bits = self.builder.use_var(input_slots[0].0);
                 self.builder
                     .ins()
-                    .store(MemFlags::trusted(), this_owner, buf, 0);
+                    .store(MemFlags::trusted(), this_bits, buf, 0);
                 let mut cursor = 1usize;
                 for slot in &input_slots[2..] {
-                    let owner = self.builder.use_var(slot.1);
+                    let bits = self.builder.use_var(slot.0);
                     self.builder.ins().store(
                         MemFlags::trusted(),
-                        owner,
+                        bits,
                         buf,
-                        (cursor * size_of::<*const JsValue>()) as i32,
+                        (cursor * size_of::<u64>()) as i32,
                     );
                     cursor += 1;
                 }
                 for lazy in &ancestor_lazies {
                     for bidx in 0..lazy.own_count {
-                        let owner = self.builder.ins().stack_load(
+                        let bits = self.builder.ins().stack_load(
                             WORD,
                             lazy.values_slot,
-                            (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
+                            (bidx * size_of::<NativeValue>()) as i32,
                         );
                         self.builder.ins().store(
                             MemFlags::trusted(),
-                            owner,
+                            bits,
                             buf,
-                            (cursor * size_of::<*const JsValue>()) as i32,
+                            (cursor * size_of::<u64>()) as i32,
                         );
                         cursor += 1;
                     }
@@ -1362,35 +1331,6 @@ impl Emitter<'_, '_> {
                     runtime::compact_loop_roots as *const () as usize,
                     &[self.activation, object_base, owned_base, buf, len],
                 );
-                let new_this_owner = self.builder.ins().load(WORD, MemFlags::trusted(), buf, 0);
-                self.builder.def_var(input_slots[0].1, new_this_owner);
-                let mut cursor = 1usize;
-                for slot in &input_slots[2..] {
-                    let updated = self.builder.ins().load(
-                        WORD,
-                        MemFlags::trusted(),
-                        buf,
-                        (cursor * size_of::<*const JsValue>()) as i32,
-                    );
-                    self.builder.def_var(slot.1, updated);
-                    cursor += 1;
-                }
-                for lazy in &ancestor_lazies {
-                    for bidx in 0..lazy.own_count {
-                        let updated = self.builder.ins().load(
-                            WORD,
-                            MemFlags::trusted(),
-                            buf,
-                            (cursor * size_of::<*const JsValue>()) as i32,
-                        );
-                        self.builder.ins().stack_store(
-                            updated,
-                            lazy.values_slot,
-                            (bidx * size_of::<NativeValue>() + size_of::<u64>()) as i32,
-                        );
-                        cursor += 1;
-                    }
-                }
                 self.clobber_global_value_slots();
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(done);

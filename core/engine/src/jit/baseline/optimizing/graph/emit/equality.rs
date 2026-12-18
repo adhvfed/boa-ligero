@@ -148,7 +148,6 @@ impl Emitter<'_, '_> {
                         bits: builder
                             .ins()
                             .iconst(WORD, JsValue::from(value).jit_bits() as i64),
-                        owner: builder.ins().iconst(WORD, 0),
                     }
                 } else {
                     slot.get_pair(builder)
@@ -328,7 +327,6 @@ impl Emitter<'_, '_> {
                                 bits: builder
                                     .ins()
                                     .iconst(WORD, JsValue::from(value).jit_bits() as i64),
-                                owner: builder.ins().iconst(WORD, 0),
                             }
                         } else {
                             slot.get_pair(builder)
@@ -727,7 +725,7 @@ impl Emitter<'_, '_> {
         let result = self.helper(
             self.signatures.equal,
             equal as *const () as usize,
-            &[left.bits, left.owner, right.bits, right.owner, mode],
+            &[left.bits, right.bits, mode],
         );
         let coercion = self.builder.ins().icmp_imm(IntCC::Equal, result, 2);
         self.check(coercion, miss);

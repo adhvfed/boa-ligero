@@ -16,15 +16,15 @@ pub(super) struct Signatures {
     pub(super) write: SigRef,
     pub(super) write_slot: SigRef,
     pub(super) write_global: SigRef,
+    pub(super) write_captured: SigRef,
     pub(super) env_poison_flag: SigRef,
-    pub(super) global: SigRef,
     pub(super) captured: SigRef,
     pub(super) fetch_captured_batch: SigRef,
     pub(super) materialize_lazy_vm_env: SigRef,
     pub(super) materialize_virtual_closure: SigRef,
     pub(super) drop_lazy_vm_env: SigRef,
-    pub(super) type_of: SigRef,
     pub(super) instance_of: SigRef,
+    pub(super) push_array: SigRef,
     pub(super) float_rem: SigRef,
     pub(super) read_indexed: SigRef,
     pub(super) write_indexed: SigRef,
@@ -32,9 +32,7 @@ pub(super) struct Signatures {
     pub(super) equal: SigRef,
     pub(super) call: SigRef,
     pub(super) call_native_vm_frame: SigRef,
-    pub(super) concat_strings_3: SigRef,
     pub(super) new_object_literal_leaf: SigRef,
-    pub(super) read_unique: SigRef,
     pub(super) runtime_call: SigRef,
     pub(super) event: SigRef,
     pub(super) boundary: SigRef,
@@ -62,47 +60,45 @@ impl Signatures {
             restore_boundary: signature(&[WORD; 2], None),
             mark_construct: signature(&[WORD], None),
             clone: signature(&[WORD; 2], Some(WORD)),
-            release_call_roots: signature(&[WORD; 4], Some(WORD)),
+            release_call_roots: signature(&[WORD; 4], None),
             construct_receiver: signature(&[WORD; 3], Some(WORD)),
             compact_roots: signature(&[WORD; 5], None),
             rollback_construct: signature(&[WORD; 3], None),
             read: signature(&[WORD; 4], Some(WORD)),
-            length: signature(&[WORD; 2], Some(WORD)),
+            length: signature(&[WORD], Some(WORD)),
             write: signature(&[WORD; 6], Some(types::I8)),
-            write_slot: signature(&[WORD; 3], None),
-            write_global: signature(&[WORD; 4], Some(types::I8)),
+            write_slot: signature(&[WORD; 2], None),
+            write_global: signature(&[WORD; 3], Some(types::I8)),
+            write_captured: signature(&[WORD; 4], Some(types::I8)),
             env_poison_flag: signature(&[WORD; 2], Some(WORD)),
-            global: signature(&[WORD; 5], Some(WORD)),
             captured: signature(&[WORD; 3], Some(WORD)),
-            fetch_captured_batch: signature(&[WORD; 6], Some(WORD)),
+            fetch_captured_batch: signature(&[WORD; 5], Some(WORD)),
             materialize_lazy_vm_env: signature(&[WORD; 4], None),
             materialize_virtual_closure: signature(
                 &[WORD, WORD, WORD, WORD, types::I32],
                 Some(WORD),
             ),
             drop_lazy_vm_env: signature(&[WORD; 2], None),
-            type_of: signature(&[WORD; 3], Some(WORD)),
             instance_of: signature(&[WORD; 3], Some(types::I8)),
+            push_array: signature(&[WORD; 2], Some(types::I8)),
             float_rem: signature(&[types::F64, types::F64], Some(types::F64)),
             read_indexed: signature(&[WORD, WORD, types::I32, WORD], Some(types::I8)),
-            write_indexed: signature(&[WORD, WORD, types::I32, WORD, WORD, WORD], Some(types::I8)),
-            truth: signature(&[WORD; 2], Some(types::I8)),
-            equal: signature(&[WORD, WORD, WORD, WORD, types::I8], Some(types::I8)),
+            write_indexed: signature(&[WORD, WORD, types::I32, WORD, WORD], Some(types::I8)),
+            truth: signature(&[WORD], Some(types::I8)),
+            equal: signature(&[WORD, WORD, types::I8], Some(types::I8)),
             call: signature(&[WORD; 7], Some(types::I8)),
             call_native_vm_frame: signature(&[WORD; 6], Some(types::I8)),
-            concat_strings_3: signature(&[WORD; 7], Some(WORD)),
-            new_object_literal_leaf: signature(&[WORD; 9], Some(WORD)),
-            read_unique: signature(&[WORD; 6], Some(WORD)),
+            new_object_literal_leaf: signature(&[WORD; 6], Some(WORD)),
             runtime_call: signature(&[WORD; 5], Some(types::I8)),
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
             preemption: signature(&[WORD], Some(types::I8)),
             math_random: signature(&[], Some(types::F64)),
             math_pow: signature(&[types::F64, types::F64], Some(types::F64)),
-            array_push: signature(&[WORD; 4], Some(WORD)),
+            array_push: signature(&[WORD; 3], Some(WORD)),
             array_pop: signature(&[WORD; 4], Some(types::I8)),
-            string_char_code_at: signature(&[WORD; 3], Some(WORD)),
-            string_char_at: signature(&[WORD; 4], Some(WORD)),
+            string_char_code_at: signature(&[WORD; 2], Some(WORD)),
+            string_char_at: signature(&[WORD; 3], Some(WORD)),
             enter_loop: signature(&[WORD; 8], Some(types::I32)),
             fast_loop: signature(&[WORD; 6], Some(types::I32)),
         }
@@ -112,25 +108,13 @@ impl Signatures {
 #[derive(Clone, Copy)]
 pub(super) struct Pair {
     pub(super) bits: Value,
-    pub(super) owner: Value,
 }
 
 impl Pair {
     pub(super) fn block_params(builder: &FunctionBuilder<'_>, block: Block) -> Self {
-        let arguments = builder.block_params(block);
         Self {
-            bits: arguments[0],
-            owner: arguments[1],
+            bits: builder.block_params(block)[0],
         }
-    }
-
-    pub(super) fn block_params_with_primitive(
-        builder: &mut FunctionBuilder<'_>,
-        block: Block,
-    ) -> Self {
-        let bits = builder.block_params(block)[0];
-        let owner = builder.ins().iconst(WORD, 0);
-        Self { bits, owner }
     }
 
     /// Spill one borrowed NaN-boxed value for a synchronous helper call.
@@ -156,12 +140,6 @@ impl Pair {
             address,
             offset + offset_of!(NativeValue, bits) as i32,
         );
-        builder.ins().store(
-            MemFlags::trusted(),
-            self.owner,
-            address,
-            offset + offset_of!(NativeValue, owner) as i32,
-        );
     }
 
     pub(super) fn load(builder: &mut FunctionBuilder<'_>, address: Value, index: usize) -> Self {
@@ -176,37 +154,35 @@ impl Pair {
         fast_bits: Option<Value>,
     ) -> Self {
         let offset = (index * size_of::<NativeValue>()) as i32;
-        let mut load = |field: usize| {
-            builder
-                .ins()
-                .load(WORD, flags, address, offset + field as i32)
-        };
-        Self {
-            bits: fast_bits.unwrap_or_else(|| load(offset_of!(NativeValue, bits))),
-            owner: load(offset_of!(NativeValue, owner)),
-        }
+        let bits = fast_bits.unwrap_or_else(|| {
+            builder.ins().load(
+                WORD,
+                flags,
+                address,
+                offset + offset_of!(NativeValue, bits) as i32,
+            )
+        });
+        Self { bits }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Slot(pub(super) Variable, pub(super) Variable);
+pub(super) struct Slot(pub(super) Variable);
 
 impl Slot {
     pub(super) fn new(builder: &mut FunctionBuilder<'_>, value: Pair) -> Self {
-        let slot = Self(builder.declare_var(WORD), builder.declare_var(WORD));
+        let slot = Self(builder.declare_var(WORD));
         slot.set(builder, value);
         slot
     }
 
     pub(super) fn set(self, builder: &mut FunctionBuilder<'_>, value: Pair) {
         builder.def_var(self.0, value.bits);
-        builder.def_var(self.1, value.owner);
     }
 
     pub(super) fn get(self, builder: &mut FunctionBuilder<'_>) -> Pair {
         Pair {
             bits: builder.use_var(self.0),
-            owner: builder.use_var(self.1),
         }
     }
 }
@@ -260,8 +236,7 @@ impl RegSlot {
                 let bits = builder
                     .ins()
                     .bor_imm(payload, JsValue::JIT_INT32_TAG as i64);
-                let owner = builder.ins().iconst(WORD, 0);
-                Pair { bits, owner }
+                Pair { bits }
             }
             Self::F64(var) => {
                 let value = builder.use_var(var);
@@ -269,8 +244,7 @@ impl RegSlot {
                 let raw = builder.ins().bitcast(WORD, MemFlags::new(), value);
                 let canonical = builder.ins().iconst(WORD, JsValue::nan().jit_bits() as i64);
                 let bits = builder.ins().select(nan, canonical, raw);
-                let owner = builder.ins().iconst(WORD, 0);
-                Pair { bits, owner }
+                Pair { bits }
             }
             Self::Bool(var) => {
                 let value = builder.use_var(var);
@@ -278,8 +252,7 @@ impl RegSlot {
                 let bits = builder
                     .ins()
                     .bor_imm(ext, JsValue::from(false).jit_bits() as i64);
-                let owner = builder.ins().iconst(WORD, 0);
-                Pair { bits, owner }
+                Pair { bits }
             }
         }
     }
@@ -312,8 +285,7 @@ impl RegSlot {
                 let bits = builder
                     .ins()
                     .bor_imm(payload, JsValue::JIT_INT32_TAG as i64);
-                let owner = builder.ins().iconst(WORD, 0);
-                slot.set(builder, Pair { bits, owner });
+                slot.set(builder, Pair { bits });
             }
             Self::F64(_) | Self::Bool(_) => unreachable!("set_i32 on non-i32 register"),
         }
@@ -327,8 +299,7 @@ impl RegSlot {
                 let raw = builder.ins().bitcast(WORD, MemFlags::new(), value);
                 let canonical = builder.ins().iconst(WORD, JsValue::nan().jit_bits() as i64);
                 let bits = builder.ins().select(nan, canonical, raw);
-                let owner = builder.ins().iconst(WORD, 0);
-                slot.set(builder, Pair { bits, owner });
+                slot.set(builder, Pair { bits });
             }
             Self::I32(_) | Self::Bool(_) => unreachable!("set_f64 on non-f64 register"),
         }
@@ -342,8 +313,7 @@ impl RegSlot {
                 let bits = builder
                     .ins()
                     .bor_imm(ext, JsValue::from(false).jit_bits() as i64);
-                let owner = builder.ins().iconst(WORD, 0);
-                slot.set(builder, Pair { bits, owner });
+                slot.set(builder, Pair { bits });
             }
             Self::I32(_) | Self::F64(_) => unreachable!("set_bool on non-bool register"),
         }
@@ -371,8 +341,7 @@ impl RegSlot {
         match self {
             Self::Boxed(slot) => {
                 let bits = builder.ins().iconst(WORD, bits as i64);
-                let owner = builder.ins().iconst(WORD, 0);
-                slot.set(builder, Pair { bits, owner });
+                slot.set(builder, Pair { bits });
             }
             Self::I32(var) => {
                 let raw = builder
@@ -439,8 +408,7 @@ impl FieldSlot {
                 let raw = builder.ins().bitcast(WORD, MemFlags::new(), value);
                 let canonical = builder.ins().iconst(WORD, JsValue::nan().jit_bits() as i64);
                 let bits = builder.ins().select(nan, canonical, raw);
-                let owner = builder.ins().iconst(WORD, 0);
-                Pair { bits, owner }
+                Pair { bits }
             }
         }
     }
@@ -527,7 +495,6 @@ pub(super) fn inherited_value_key(entry: &NativeInheritedSlot) -> InheritedValue
 pub(super) struct GlobalValueCache {
     pub(super) valid: Variable,
     pub(super) bits: Variable,
-    pub(super) owner: Variable,
     pub(super) shape_tag: i64,
 }
 

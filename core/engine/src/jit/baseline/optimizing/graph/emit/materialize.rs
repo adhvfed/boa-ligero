@@ -107,7 +107,6 @@ impl Emitter<'_, '_> {
             let cur_state = self.builder.use_var(layout.state_var);
             let done = self.builder.create_block();
             self.builder.append_block_param(done, WORD);
-            self.builder.append_block_param(done, WORD);
             for &s in &cached_missing {
                 let hit = self.builder.create_block();
                 let next = self.builder.create_block();
@@ -124,9 +123,7 @@ impl Emitter<'_, '_> {
                     method,
                     miss,
                 );
-                self.builder
-                    .ins()
-                    .jump(done, &[val.bits.into(), val.owner.into()]);
+                self.builder.ins().jump(done, &[val.bits.into()]);
                 self.builder.switch_to_block(next);
             }
             self.builder.ins().jump(miss, &[]);
@@ -147,7 +144,6 @@ impl Emitter<'_, '_> {
             self.builder.set_cold_block(missing_block);
         }
         let done = self.builder.create_block();
-        self.builder.append_block_param(done, WORD);
         self.builder.append_block_param(done, WORD);
 
         if missing_states.len() == 1 {
@@ -185,9 +181,7 @@ impl Emitter<'_, '_> {
             self.ensure_deferred_materialized(vobj, miss);
         }
         let own_val = vobj.fields.borrow()[slot_idx].get_pair(self.builder);
-        self.builder
-            .ins()
-            .jump(done, &[own_val.bits.into(), own_val.owner.into()]);
+        self.builder.ins().jump(done, &[own_val.bits.into()]);
 
         self.builder.switch_to_block(missing_block);
         if cached_missing.len() == 1 && !has_uncached_missing {
@@ -198,9 +192,7 @@ impl Emitter<'_, '_> {
                 method,
                 miss,
             );
-            self.builder
-                .ins()
-                .jump(done, &[val.bits.into(), val.owner.into()]);
+            self.builder.ins().jump(done, &[val.bits.into()]);
         } else {
             for &s in &cached_missing {
                 let hit = self.builder.create_block();
@@ -218,9 +210,7 @@ impl Emitter<'_, '_> {
                     method,
                     miss,
                 );
-                self.builder
-                    .ins()
-                    .jump(done, &[val.bits.into(), val.owner.into()]);
+                self.builder.ins().jump(done, &[val.bits.into()]);
                 self.builder.switch_to_block(next);
             }
             self.builder.ins().jump(miss, &[]);
@@ -285,7 +275,7 @@ impl Emitter<'_, '_> {
                     materialize_live_virtual_object_3 as *const () as usize
                 };
                 self.helper(
-                    self.signatures.global,
+                    self.signatures.fetch_captured_batch,
                     helper,
                     &[self.activation, template, a, b, c],
                 )
@@ -426,8 +416,7 @@ impl Emitter<'_, '_> {
                     (FieldSlot::Boxed(d), CopyVal::Pair(p)) => d.set(self.builder, p),
                     (FieldSlot::Boxed(d), CopyVal::F64(v)) => {
                         let bits = self.float_bits(v);
-                        let zero = self.word(0);
-                        d.set(self.builder, Pair { bits, owner: zero });
+                        d.set(self.builder, Pair { bits });
                     }
                     (FieldSlot::F64(d), CopyVal::F64(v)) => self.builder.def_var(d, v),
                     (FieldSlot::F64(d), CopyVal::Pair(p)) => {

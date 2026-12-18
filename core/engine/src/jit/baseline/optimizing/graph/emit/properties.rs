@@ -27,11 +27,10 @@ impl Emitter<'_, '_> {
                 .global_values
                 .push(Box::new(JsValue::from(const_obj.clone())));
         }
-        let (expected_bits, owner_ptr, next_const_obj, method_index) = match const_val {
-            ConstSlotValue::Primitive(bits) => (bits, 0, None, None),
+        let (expected_bits, next_const_obj, method_index) = match const_val {
+            ConstSlotValue::Primitive(bits) => (bits, None, None),
             ConstSlotValue::Snapshot(snapshot) => {
                 let bits = snapshot.jit_bits();
-                let owner = std::ptr::from_ref(&*snapshot) as usize;
                 let next_obj = snapshot.as_object();
                 let m_idx = method.and_then(|method| {
                     method.targets.iter().enumerate().find_map(|(idx, target)| {
@@ -48,7 +47,7 @@ impl Emitter<'_, '_> {
                     })
                 });
                 self.dependencies.global_values.push(snapshot);
-                (bits, owner, next_obj, m_idx)
+                (bits, next_obj, m_idx)
             }
         };
         let hkey = holder_key(obj_addr, &access.field, 0);
@@ -72,7 +71,6 @@ impl Emitter<'_, '_> {
             return (
                 Pair {
                     bits: self.word(expected_bits as usize),
-                    owner: self.word(owner_ptr),
                 },
                 next_const_obj,
             );
@@ -172,10 +170,8 @@ impl Emitter<'_, '_> {
         } else if let Some(cached) = cached {
             let one = self.word(1);
             let bits_const = self.word(expected_bits as usize);
-            let owner_const = self.word(owner_ptr);
             self.builder.def_var(cached.valid, one);
             self.builder.def_var(cached.bits, bits_const);
-            self.builder.def_var(cached.owner, owner_const);
         }
         self.builder.ins().jump(done, &[]);
 
@@ -199,7 +195,6 @@ impl Emitter<'_, '_> {
         (
             Pair {
                 bits: self.word(expected_bits as usize),
-                owner: self.word(owner_ptr),
             },
             next_const_obj,
         )
@@ -227,7 +222,6 @@ impl Emitter<'_, '_> {
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let joined = self.create_block();
-        self.builder.append_block_param(joined, WORD);
         self.builder.append_block_param(joined, WORD);
         let ic = &function.code().ic[index];
         let cache = ic.native_own_slot();
@@ -298,7 +292,6 @@ impl Emitter<'_, '_> {
             self.event(6);
             if let Some(snapshot) = snapshot {
                 let expected_bits = snapshot.jit_bits();
-                let owner_ptr = std::ptr::from_ref(&*snapshot) as usize;
                 self.dependencies.global_values.push(snapshot);
                 let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
                 let changed =
@@ -307,14 +300,9 @@ impl Emitter<'_, '_> {
                         .icmp_imm(IntCC::NotEqual, bits, expected_bits as i64);
                 let replaced = self.builder.create_block();
                 self.builder.set_cold_block(replaced);
-                let owner = self.word(owner_ptr);
-                self.builder.ins().brif(
-                    changed,
-                    replaced,
-                    &[],
-                    joined,
-                    &[bits.into(), owner.into()],
-                );
+                self.builder
+                    .ins()
+                    .brif(changed, replaced, &[], joined, &[bits.into()]);
                 self.builder.switch_to_block(replaced);
             }
             self.builder.ins().jump(slots, &[slot.into()]);
@@ -449,17 +437,10 @@ impl Emitter<'_, '_> {
                     }
                     if elide_callee {
                         let zero = self.word(0);
-                        self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                        self.builder.ins().jump(joined, &[zero.into()]);
                     } else {
                         let expected = self.word(entry_bits as usize);
-                        let owner = if entry_owning {
-                            self.word(std::ptr::from_ref(&*entry.value) as usize)
-                        } else {
-                            self.word(0)
-                        };
-                        self.builder
-                            .ins()
-                            .jump(joined, &[expected.into(), owner.into()]);
+                        self.builder.ins().jump(joined, &[expected.into()]);
                     }
                 } else {
                     if inherited_only
@@ -499,17 +480,10 @@ impl Emitter<'_, '_> {
                     }
                     if elide_callee {
                         let zero = self.word(0);
-                        self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                        self.builder.ins().jump(joined, &[zero.into()]);
                     } else {
                         let expected = self.word(entry_bits as usize);
-                        let owner = if entry_owning {
-                            self.word(std::ptr::from_ref(&*entry.value) as usize)
-                        } else {
-                            self.word(0)
-                        };
-                        self.builder
-                            .ins()
-                            .jump(joined, &[expected.into(), owner.into()]);
+                        self.builder.ins().jump(joined, &[expected.into()]);
                     }
                 }
             } else {
@@ -544,16 +518,9 @@ impl Emitter<'_, '_> {
                     }
                     if elide_callee {
                         let zero = self.word(0);
-                        self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                        self.builder.ins().jump(joined, &[zero.into()]);
                     } else {
-                        let owner = if entry_owning {
-                            self.word(std::ptr::from_ref(&*entry.value) as usize)
-                        } else {
-                            self.word(0)
-                        };
-                        self.builder
-                            .ins()
-                            .jump(joined, &[bits.into(), owner.into()]);
+                        self.builder.ins().jump(joined, &[bits.into()]);
                     }
                     self.builder.switch_to_block(replaced);
                     if method_all_selected {
@@ -631,7 +598,7 @@ impl Emitter<'_, '_> {
         let slot = self.builder.block_params(slots)[0];
         if transient {
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+            self.builder.ins().jump(joined, &[bits.into()]);
         } else {
             self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
         }
@@ -639,7 +606,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(own_slots);
             let slot = self.builder.block_params(own_slots)[0];
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            self.builder.ins().jump(joined, &[bits.into(), slot.into()]);
+            self.builder.ins().jump(joined, &[bits.into()]);
         }
         self.builder.switch_to_block(fallback);
         if speculate_ic {
@@ -662,35 +629,26 @@ impl Emitter<'_, '_> {
             let owner = if let Some((cache_ptr, _, _)) = unique_cache {
                 let unique_cache_word = self.word(cache_ptr);
                 self.helper(
-                    self.signatures.read_unique,
+                    self.signatures.fetch_captured_batch,
                     read_unique as *const () as usize,
                     &[
                         self.activation,
                         function,
                         index,
                         receiver.bits,
-                        receiver.owner,
                         unique_cache_word,
                     ],
                 )
             } else {
                 self.helper(
-                    self.signatures.global,
+                    self.signatures.read,
                     read as *const () as usize,
-                    &[
-                        self.activation,
-                        function,
-                        index,
-                        receiver.bits,
-                        receiver.owner,
-                    ],
+                    &[self.activation, function, index, receiver.bits],
                 )
             };
             self.require_nonzero(owner, miss);
             let found = self.root_value(owner);
-            self.builder
-                .ins()
-                .jump(joined, &[found.bits.into(), found.owner.into()]);
+            self.builder.ins().jump(joined, &[found.bits.into()]);
         }
         self.builder.switch_to_block(joined);
         if let Some(bit_mask) = single_inherited_bit {
@@ -968,7 +926,6 @@ impl Emitter<'_, '_> {
             .is_some_and(|m| method_index.is_some_and(|idx| m.elided_target(idx, entry_bits)));
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
-        self.builder.append_block_param(joined, WORD);
         let cached_bit = if method_index.is_some() || entry_owning {
             self.inherited_values
                 .get(&inherited_value_key(&entry))
@@ -985,17 +942,10 @@ impl Emitter<'_, '_> {
                 }
                 if elide_callee {
                     let zero = self.word(0);
-                    self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                    self.builder.ins().jump(joined, &[zero.into()]);
                 } else {
                     let expected = self.word(entry_bits as usize);
-                    let owner = if entry_owning {
-                        self.word(std::ptr::from_ref(&*entry.value) as usize)
-                    } else {
-                        self.word(0)
-                    };
-                    self.builder
-                        .ins()
-                        .jump(joined, &[expected.into(), owner.into()]);
+                    self.builder.ins().jump(joined, &[expected.into()]);
                 }
             } else {
                 let verified = self.builder.create_block();
@@ -1023,17 +973,10 @@ impl Emitter<'_, '_> {
                 }
                 if elide_callee {
                     let zero = self.word(0);
-                    self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                    self.builder.ins().jump(joined, &[zero.into()]);
                 } else {
                     let expected = self.word(entry_bits as usize);
-                    let owner = if entry_owning {
-                        self.word(std::ptr::from_ref(&*entry.value) as usize)
-                    } else {
-                        self.word(0)
-                    };
-                    self.builder
-                        .ins()
-                        .jump(joined, &[expected.into(), owner.into()]);
+                    self.builder.ins().jump(joined, &[expected.into()]);
                 }
             }
         } else {
@@ -1065,16 +1008,9 @@ impl Emitter<'_, '_> {
                 }
                 if elide_callee {
                     let zero = self.word(0);
-                    self.builder.ins().jump(joined, &[zero.into(), zero.into()]);
+                    self.builder.ins().jump(joined, &[zero.into()]);
                 } else {
-                    let owner = if entry_owning {
-                        self.word(std::ptr::from_ref(&*entry.value) as usize)
-                    } else {
-                        self.word(0)
-                    };
-                    self.builder
-                        .ins()
-                        .jump(joined, &[bits.into(), owner.into()]);
+                    self.builder.ins().jump(joined, &[bits.into()]);
                 }
                 self.builder.switch_to_block(replaced);
             }
@@ -1250,7 +1186,7 @@ impl Emitter<'_, '_> {
         self.invoke(
             self.signatures.write_slot,
             write_slot as *const () as usize,
-            &[slot, src.bits, src.owner],
+            &[slot, src.bits],
         );
         self.builder.ins().jump(done, &[]);
     }
@@ -1342,16 +1278,15 @@ impl Emitter<'_, '_> {
             let function = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
             let index = self.word(index);
             let wrote = self.helper(
-                self.signatures.call,
+                self.signatures.write,
                 write as *const () as usize,
                 &[
                     self.activation,
                     cache_ptr,
                     function,
                     index,
-                    target.owner,
+                    target.bits,
                     src.bits,
-                    src.owner,
                 ],
             );
             self.require_nonzero(wrote, miss);
