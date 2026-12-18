@@ -372,9 +372,33 @@ impl Emitter<'_, '_> {
         snapshot: &Snapshot,
         materialized: &mut FxHashMap<u32, Pair>,
     ) {
-        let (inputs, state) = self.spill_state(snapshot, true, materialized);
+        // Virtual arguments consume full input pairs. Other inline frames
+        // need only the borrowed words, copied before the activation unwinds.
+        let packed_inputs = matches!(snapshot.inputs, SnapshotInputs::Ssa(_))
+            && !snapshot
+                .state
+                .iter()
+                .any(|value| matches!(value, Some(SnapshotValue::VirtualArguments(..))));
+        let inputs = self.spill_inputs(snapshot, materialized, packed_inputs);
+        let varg_ctx = (!packed_inputs).then_some((snapshot.function, inputs));
+
+        // Pack live registers, operands and the accumulator in order. Loop
+        // kernels supply every register because their resume PC is dynamic.
+        let words = snapshot.state.iter().flatten().count();
+        let state = self
+            .frame_state
+            .address(self.builder, words * size_of::<JsValue>());
+        for (index, value) in snapshot.state.iter().flatten().enumerate() {
+            let pair = self.materialize_snapshot_value(value, materialized, varg_ctx);
+            pair.store_bits(self.builder, state, index);
+        }
         let function = self.word(snapshot.function as usize);
-        let site = runtime::ExitSite::new(snapshot.pc, snapshot.operands, snapshot.is_construct);
+        let site = runtime::ExitSite::new(
+            snapshot.pc,
+            snapshot.operands,
+            snapshot.is_construct,
+            packed_inputs,
+        );
         let site = self.builder.ins().iconst(WORD, site.0.cast_signed());
         let iterations = snapshot.loop_iterations.unwrap_or_else(|| self.word(0));
         self.invoke(
@@ -442,7 +466,7 @@ impl Emitter<'_, '_> {
         &mut self,
         value: &SnapshotValue,
         materialized: &mut FxHashMap<u32, Pair>,
-        varg_context: Option<(*const Function, Value, usize)>,
+        varg_context: Option<(*const Function, Value)>,
     ) -> Pair {
         match value {
             SnapshotValue::Concrete(pair) => *pair,
@@ -536,15 +560,14 @@ impl Emitter<'_, '_> {
                 if let Some(&pair) = materialized.get(&id) {
                     return pair;
                 }
-                let (function, inputs_ptr, argc) = varg_context
+                let (function, inputs_ptr) = varg_context
                     .expect("virtual arguments can only appear in frame state, not inputs");
                 let fn_word = self.word(function as usize);
-                let argc_word = self.word(argc);
                 let mapped_word = self.word(usize::from(mapped));
                 let owner = self.helper(
-                    self.signatures.global,
+                    self.signatures.read,
                     materialize_virtual_arguments as *const () as usize,
-                    &[self.activation, fn_word, inputs_ptr, argc_word, mapped_word],
+                    &[self.activation, fn_word, inputs_ptr, mapped_word],
                 );
                 let pair = self.root_value(owner);
                 materialized.insert(id, pair);
@@ -561,39 +584,32 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn spill_state(
+    fn spill_inputs(
         &mut self,
         snapshot: &Snapshot,
-        include_registers: bool,
         materialized: &mut FxHashMap<u32, Pair>,
-    ) -> (Value, Value) {
-        let inputs = match &snapshot.inputs {
+        packed: bool,
+    ) -> Value {
+        match &snapshot.inputs {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => {
-                let ptr = self.exit_inputs.values(self.builder, values.len());
+                let ptr = if packed {
+                    self.exit_inputs
+                        .address(self.builder, values.len() * size_of::<JsValue>())
+                } else {
+                    self.exit_inputs.values(self.builder, values.len())
+                };
                 for (index, input) in values.iter().enumerate() {
                     let value = self.materialize_snapshot_value(input, materialized, None);
-                    value.store(self.builder, ptr, index);
+                    if packed {
+                        value.store_bits(self.builder, ptr, index);
+                    } else {
+                        value.store(self.builder, ptr, index);
+                    }
                 }
                 ptr
             }
-        };
-        let state = self.frame_state.values(self.builder, snapshot.state.len());
-        let first = if include_registers {
-            0
-        } else {
-            snapshot.state.len() - snapshot.operands - 1
-        };
-        // SAFETY: `snapshot.function` stays live for the duration of compilation.
-        let argc = unsafe { &*snapshot.function }.key.arguments;
-        let varg_ctx = Some((snapshot.function, inputs, argc));
-        for (index, value) in snapshot.state.iter().enumerate().skip(first) {
-            if let Some(value) = value {
-                let pair = self.materialize_snapshot_value(value, materialized, varg_ctx);
-                pair.store(self.builder, state, index);
-            }
         }
-        (inputs, state)
     }
 
     // Only VM boundaries need a mutable record. Cold deoptimization calls
@@ -605,7 +621,22 @@ impl Emitter<'_, '_> {
         materialized: &mut FxHashMap<u32, Pair>,
         fast_cache: usize,
     ) -> Value {
-        let (inputs, state) = self.spill_state(snapshot, include_registers, materialized);
+        // A suspended frame can forward the original owners to a nested
+        // callee, and register restoration uses the original slot indices.
+        let inputs = self.spill_inputs(snapshot, materialized, false);
+        let state = self.frame_state.values(self.builder, snapshot.state.len());
+        let first = if include_registers {
+            0
+        } else {
+            snapshot.state.len() - snapshot.operands - 1
+        };
+        let varg_ctx = Some((snapshot.function, inputs));
+        for (index, value) in snapshot.state.iter().enumerate().skip(first) {
+            if let Some(value) = value {
+                self.materialize_snapshot_value(value, materialized, varg_ctx)
+                    .store(self.builder, state, index);
+            }
+        }
         let record = self
             .saved_frame
             .address(self.builder, size_of::<SavedFrame>());

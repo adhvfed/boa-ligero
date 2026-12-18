@@ -135,6 +135,21 @@ impl Pair {
         Self { bits, owner }
     }
 
+    /// Spill one borrowed NaN-boxed value for synchronous exit capture.
+    pub(super) fn store_bits(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        address: Value,
+        index: usize,
+    ) {
+        builder.ins().store(
+            MemFlags::trusted(),
+            self.bits,
+            address,
+            (index * size_of::<JsValue>()) as i32,
+        );
+    }
+
     pub(super) fn store(self, builder: &mut FunctionBuilder<'_>, address: Value, index: usize) {
         let offset = (index * size_of::<NativeValue>()) as i32;
         builder.ins().store(

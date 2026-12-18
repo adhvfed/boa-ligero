@@ -512,7 +512,9 @@ impl NanBoxedValue {
 
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) fn jit_bits(&self) -> u64 {
-        self.value()
+        // Native code may round-trip a live tagged pointer through an integer
+        // register and spill it back into a borrowed JsValue on deoptimization.
+        self.ptr.expose_provenance() as u64
     }
 
     /// # Safety

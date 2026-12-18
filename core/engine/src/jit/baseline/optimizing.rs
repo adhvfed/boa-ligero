@@ -1367,7 +1367,7 @@ extern "C" fn rollback_pure_construct_exit(
 }
 
 /// Static exit information passed as one machine word. The low half is the
-/// bytecode PC, the high half holds the operand count and constructor bit.
+/// bytecode PC, the high half holds the operand count and frame flags.
 /// A suspended caller can have fewer operands than the resumed instruction
 /// expects because its callee has not supplied a result yet.
 #[repr(transparent)]
@@ -1377,10 +1377,17 @@ struct ExitSite(u64);
 impl ExitSite {
     const CONSTRUCT: u64 = 1 << 63;
 
-    fn new(pc: u32, operands: usize, construct: bool) -> Self {
-        const { assert!(graph::MAX_OPERANDS <= i32::MAX as usize) };
+    const PACKED_INPUTS: u64 = 1 << 62;
+
+    fn new(pc: u32, operands: usize, construct: bool, packed_inputs: bool) -> Self {
+        const { assert!(graph::MAX_OPERANDS < 1 << 30) };
         assert!(operands <= graph::MAX_OPERANDS);
-        let flags = if construct { Self::CONSTRUCT } else { 0 };
+        let flags = if construct { Self::CONSTRUCT } else { 0 }
+            | if packed_inputs {
+                Self::PACKED_INPUTS
+            } else {
+                0
+            };
         Self(u64::from(pc) | ((operands as u64) << 32) | flags)
     }
 
@@ -1389,7 +1396,11 @@ impl ExitSite {
     }
 
     const fn operands(self) -> usize {
-        ((self.0 & !Self::CONSTRUCT) >> 32) as usize
+        ((self.0 & !(Self::CONSTRUCT | Self::PACKED_INPUTS)) >> 32) as usize
+    }
+
+    const fn packed_inputs(self) -> bool {
+        self.0 & Self::PACKED_INPUTS != 0
     }
 
     const fn is_construct(self) -> bool {
@@ -1401,7 +1412,7 @@ extern "C" fn capture_exit_frame<const LOOP_DEOPT: bool>(
     activation: *mut Activation,
     function: *const Function,
     inputs: *const Value,
-    state: *const MaybeUninit<Value>,
+    state: *const JsValue,
     site: ExitSite,
     loop_iterations: u64,
 ) {
@@ -1502,38 +1513,53 @@ impl Snapshot {
     unsafe fn capture(
         function: &Function,
         inputs: *const Value,
-        state: *const MaybeUninit<Value>,
+        state: *const JsValue,
         site: ExitSite,
         loop_iterations: u64,
         deopt: Option<LoopDeopt>,
     ) -> Self {
         let registers = function.code().register_count as usize;
-        let owned = |values: &[Value]| {
-            values
+        let count = function.key.arguments + 2;
+        let inputs = if site.packed_inputs() {
+            // SAFETY: The emitter spilled exactly one borrowed word per input.
+            unsafe { std::slice::from_raw_parts(inputs.cast::<JsValue>(), count) }.to_vec()
+        } else {
+            // SAFETY: Existing call records and virtual arguments use full pairs.
+            unsafe { std::slice::from_raw_parts(inputs, count) }
                 .iter()
                 .map(|value| unsafe { value.clone_value() })
                 .collect()
         };
-        // SAFETY: The caller supplies all inputs. Only ordinary exits spill
-        // operands and an accumulator after the register file.
-        let inputs =
-            owned(unsafe { std::slice::from_raw_parts(inputs, function.key.arguments + 2) });
-        let (pc, operands, accumulator) = if let Some(deopt) = deopt {
-            (deopt.pc, deopt.operands, JsValue::undefined())
-        } else {
-            let base = unsafe { state.add(registers) };
-            let operands =
-                owned(unsafe { std::slice::from_raw_parts(base.cast(), site.operands()) });
-            let accumulator = unsafe { (*base.add(site.operands())).assume_init().clone_value() };
-            (site.pc(), operands, accumulator)
-        };
-        // The same plan determines which registers the emitter initialized.
+        let pc = deopt.as_ref().map_or_else(|| site.pc(), |deopt| deopt.pc);
         let (live, bindings) = function.plan.exit_layout(pc);
+        // Loop kernels determine the resume PC at runtime and spill all
+        // registers. Ordinary exits know the mask and omit dead registers.
+        let mut packed = 0;
+        let registers = (0..registers)
+            .map(|index| {
+                if live & (1_u64 << index) == 0 {
+                    return JsValue::undefined();
+                }
+                let slot = if deopt.is_some() { index } else { packed };
+                packed += 1;
+                // SAFETY: The emitter uses this same mask for the packed layout.
+                // The activation holds each value live until we finish cloning.
+                unsafe { (&*state.add(slot)).clone() }
+            })
+            .collect();
+        let (operands, accumulator) = if let Some(deopt) = deopt {
+            (deopt.operands, JsValue::undefined())
+        } else {
+            // SAFETY: Ordinary exits spill the contiguous operand stack and
+            // accumulator immediately after the packed register words.
+            let base = unsafe { state.add(packed) };
+            let operands = unsafe { std::slice::from_raw_parts(base, site.operands()) }.to_vec();
+            let accumulator = unsafe { (&*base.add(site.operands())).clone() };
+            (operands, accumulator)
+        };
         Self {
             inputs,
-            registers: (0..registers)
-                .map(|index| unsafe { clone_register(state, live, index) })
-                .collect(),
+            registers,
             operands,
             bindings: binding_references(function, bindings),
             accumulator,
@@ -1611,18 +1637,14 @@ fn prepare_frame(
     }
 }
 
-unsafe fn clone_register(state: *const MaybeUninit<Value>, live: u64, index: usize) -> JsValue {
-    if live & (1_u64 << index) == 0 {
-        return JsValue::undefined();
-    }
-    // SAFETY: The emitter initialized each register in the mask and its
-    // original owner remains live while the frame is suspended.
-    unsafe { (*state.add(index)).assume_init().clone_value() }
-}
-
 impl SavedFrame {
     unsafe fn register(&self, index: usize) -> JsValue {
-        unsafe { clone_register(self.state, self.live_registers, index) }
+        if self.live_registers & (1_u64 << index) == 0 {
+            return JsValue::undefined();
+        }
+        // SAFETY: The emitter initialized each register in the mask and its
+        // original owner remains live while the frame is suspended.
+        unsafe { (*self.state.add(index)).assume_init().clone_value() }
     }
 
     unsafe fn install_boundary(&self, ctx: &mut Context) -> CallRecord {

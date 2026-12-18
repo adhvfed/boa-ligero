@@ -12648,14 +12648,13 @@ pub(super) extern "C" fn materialize_virtual_arguments(
     activation: *mut Activation,
     function: *const Function,
     inputs: *const Value,
-    argc: usize,
     mapped: usize,
 ) -> *const JsValue {
     // SAFETY: called only on cold deopt exit; activation, function, and
     // spilled inputs stay live for the duration of the call.
     let function = unsafe { &*function };
     let ctx = unsafe { &mut *(*activation).context };
-    let values: Vec<JsValue> = (0..argc)
+    let values: Vec<JsValue> = (0..function.key.arguments)
         .map(|index| unsafe { inputs.add(index + 2).read().clone_value() })
         .collect();
     let obj = if mapped != 0 {
