@@ -52,6 +52,15 @@ pub struct MarkCursor<'a> {
 }
 
 impl MarkCursor<'_> {
+    /// Returns `true` when tracing a full collection, or `false` during a young-only collection
+    /// (where every old-generation box is already marked in the current epoch).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub fn is_full_gc(&self) -> bool {
+        self.tracer.prefetch
+    }
+
     /// Schedules a strong edge for marking, prefetching the target before checking its header.
     ///
     /// # Safety

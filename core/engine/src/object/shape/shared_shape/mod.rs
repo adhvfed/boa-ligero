@@ -272,8 +272,10 @@ impl SharedShape {
     /// Create a new [`SharedShape`].
     fn new(inner: Inner) -> Self {
         Self {
-            // SAFETY: `Inner` contains only `Gc`/`WeakGc`/primitive fields with no custom `Finalize`.
-            inner: unsafe { Gc::new_non_resurrecting(inner) },
+            // SAFETY: `Inner` contains only `Gc`/`WeakGc`/primitive fields with no custom `Finalize`,
+            // and uncounted `ObjectShape` edges live only inside GC-traced `Object`s that trace them
+            // during full GC.
+            inner: unsafe { Gc::new_non_resurrecting_old_no_zero_rc_drop(inner) },
         }
     }
 

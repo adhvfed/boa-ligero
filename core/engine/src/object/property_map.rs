@@ -1798,7 +1798,7 @@ pub struct PropertyMap {
     /// Properties stored with integers as keys.
     pub(crate) indexed_properties: IndexedProperties,
 
-    pub(crate) shape: Shape,
+    pub(crate) shape: crate::object::shape::ObjectShape,
     pub(crate) storage: ObjectStorage,
 }
 
@@ -1846,7 +1846,7 @@ impl PropertyMap {
     pub fn new(shape: Shape, indexed_properties: IndexedProperties) -> Self {
         Self {
             indexed_properties,
-            shape,
+            shape: crate::object::shape::ObjectShape::from_shape(shape),
             storage: ObjectStorage::default(),
         }
     }
@@ -1857,7 +1857,9 @@ impl PropertyMap {
     pub fn from_prototype_unique_shape(prototype: JsPrototype) -> Self {
         Self {
             indexed_properties: IndexedProperties::default(),
-            shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
+            shape: crate::object::shape::ObjectShape::from_shape(
+                UniqueShape::new(prototype, PropertyTableInner::default()).into(),
+            ),
             storage: ObjectStorage::default(),
         }
     }
@@ -1882,7 +1884,7 @@ impl PropertyMap {
         let shape = root.change_prototype_transition(prototype);
         Self {
             indexed_properties: IndexedProperties::default(),
-            shape: shape.into(),
+            shape: crate::object::shape::ObjectShape::from_shape(shape.into()),
             storage: ObjectStorage::default(),
         }
     }
@@ -1995,7 +1997,7 @@ impl PropertyMap {
                     attributes,
                 };
                 let transition = self.shape.change_attributes_transition(key);
-                self.shape = transition.shape;
+                self.shape = crate::object::shape::ObjectShape::from_shape(transition.shape);
                 match transition.action {
                     ChangeTransitionAction::Nothing => {}
                     ChangeTransitionAction::Remove => {
@@ -2100,7 +2102,9 @@ impl PropertyMap {
             }
             self.storage.remove(slot.index as usize);
 
-            self.shape = self.shape.remove_property_transition(key);
+            self.shape = crate::object::shape::ObjectShape::from_shape(
+                self.shape.remove_property_transition(key),
+            );
             return true;
         }
 

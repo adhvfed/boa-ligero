@@ -160,7 +160,7 @@ fn make_unique(object: &JsObject) -> Option<()> {
     if properties.shape.to_addr_usize() != shared.to_addr_usize() {
         return None;
     }
-    properties.shape = unique;
+    properties.shape = super::ObjectShape::from_shape(unique);
     Some(())
 }
 

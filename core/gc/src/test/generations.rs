@@ -873,3 +873,72 @@ fn resurrecting_finalizer_inside_dead_dag_survives_pre_sweep() {
         drop(anchor);
     });
 }
+
+#[test]
+fn old_no_zero_rc_drop_survives_uncounted_edges_and_collects_when_unreachable() {
+    #[derive(Finalize)]
+    struct UncountedHolder {
+        // Raw pointer to an `old_no_zero_rc_drop` target; traced in full GC only,
+        // without contributing to `ref_count`, `non_root_count`, or sweep RC decrements.
+        target: std::mem::ManuallyDrop<Gc<Probe>>,
+    }
+
+    unsafe impl Trace for UncountedHolder {
+        fn needs_finalize_resurrection_check() -> bool {
+            false
+        }
+
+        unsafe fn trace(&self, tracer: &mut crate::Tracer) {
+            unsafe { Trace::trace(&*self.target, tracer) };
+        }
+
+        unsafe fn trace_non_roots(&self) {}
+
+        fn run_finalizer(&self) {}
+    }
+
+    run_test(|| {
+        let dropped = Rc::new(Cell::new(false));
+        let target = unsafe {
+            Gc::new_non_resurrecting_old_no_zero_rc_drop(Probe {
+                name: "old_uncounted_target",
+                _dropped: DropFlag(dropped.clone()),
+            })
+        };
+        let weak = WeakGc::new(&target);
+        // Copy the raw Gc handle without incrementing ref_count, then drop the original
+        // stack handle so `target`'s counted `ref_count` drops to 0.
+        let holder = {
+            let raw = unsafe { std::ptr::read(&raw const target) };
+            let holder = Gc::new(UncountedHolder {
+                target: std::mem::ManuallyDrop::new(raw),
+            });
+            drop(target);
+            holder
+        };
+
+        // 1. Minor GC must keep `target` alive (allocated in old gen).
+        force_collect_young();
+        assert!(!dropped.get());
+        assert!(weak.upgrade().is_some());
+
+        // 2. Full GC with `holder` rooted only via stack `ref_count` (NOT `with_roots`)
+        //    must NOT drop `target` in Phase 0.5 zero-RC pre-sweep, and must mark it in Phase 2.
+        let anchor = Gc::new(7_u32);
+        let roots = [anchor.clone()];
+        crate::with_roots(&roots, || {
+            force_collect();
+        });
+        assert!(!dropped.get());
+        assert!(weak.upgrade().is_some());
+
+        // 3. Dropping `holder` makes `target` unreachable; full GC must collect and drop it.
+        drop(holder);
+        crate::with_roots(&roots, || {
+            force_collect();
+        });
+        assert!(dropped.get());
+        assert!(weak.upgrade().is_none());
+        drop(anchor);
+    });
+}

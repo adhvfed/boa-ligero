@@ -398,9 +398,9 @@ impl<T> Object<T> {
     ///
     /// `dst` must point to properly aligned, writable memory for `Object<T>`.
     #[inline]
-    pub(super) unsafe fn write_in_place(
+    pub(super) unsafe fn write_in_place_object_shape(
         dst: *mut Self,
-        shape: Shape,
+        shape: shape::ObjectShape,
         mut storage: ObjectStorage,
         indexed_properties: IndexedProperties,
         extensible: bool,
@@ -860,7 +860,7 @@ impl<T: ?Sized> Object<T> {
     #[inline]
     #[must_use]
     pub const fn shape(&self) -> &Shape {
-        &self.properties.shape
+        self.properties.shape.as_shape()
     }
 
     /// Returns the data of the object.
@@ -906,7 +906,9 @@ impl<T: ?Sized> Object<T> {
     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
         let prototype = prototype.into();
         if self.extensible() {
-            self.properties.shape = self.properties.shape.change_prototype_transition(prototype);
+            self.properties.shape = shape::ObjectShape::from_shape(
+                self.properties.shape.change_prototype_transition(prototype),
+            );
             true
         } else {
             // If target is non-extensible, [[SetPrototypeOf]] must return false
