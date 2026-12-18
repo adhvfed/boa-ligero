@@ -169,7 +169,7 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(restore);
         let record = self.spill_frame(&snapshot, true, &mut materialized, 0);
         self.invoke(
-            self.signatures.capture,
+            self.signatures.restore_boundary,
             runtime::restore_boundary_registers as *const () as usize,
             &[self.activation, record],
         );
@@ -364,13 +364,24 @@ impl Emitter<'_, '_> {
         snapshot: &Snapshot,
         materialized: &mut FxHashMap<u32, Pair>,
     ) {
-        let record = self.spill_frame(snapshot, true, materialized, 0);
-        let helper = if snapshot.is_construct {
-            runtime::capture_exit_frame_construct as *const () as usize
-        } else {
-            runtime::capture_exit_frame as *const () as usize
-        };
-        self.invoke(self.signatures.capture, helper, &[self.activation, record]);
+        self.emit_capture::<false>(snapshot, materialized);
+    }
+
+    pub(super) fn emit_capture<const LOOP_DEOPT: bool>(
+        &mut self,
+        snapshot: &Snapshot,
+        materialized: &mut FxHashMap<u32, Pair>,
+    ) {
+        let (inputs, state) = self.spill_state(snapshot, true, materialized);
+        let function = self.word(snapshot.function as usize);
+        let site = runtime::ExitSite::new(snapshot.pc, snapshot.operands, snapshot.is_construct);
+        let site = self.builder.ins().iconst(WORD, site.0.cast_signed());
+        let iterations = snapshot.loop_iterations.unwrap_or_else(|| self.word(0));
+        self.invoke(
+            self.signatures.capture,
+            runtime::capture_exit_frame::<LOOP_DEOPT> as *const () as usize,
+            &[self.activation, function, inputs, state, site, iterations],
+        );
     }
 
     pub(super) fn load_virtual_argument(
@@ -550,13 +561,12 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn spill_frame(
+    fn spill_state(
         &mut self,
         snapshot: &Snapshot,
         include_registers: bool,
         materialized: &mut FxHashMap<u32, Pair>,
-        fast_cache: usize,
-    ) -> Value {
+    ) -> (Value, Value) {
         let inputs = match &snapshot.inputs {
             SnapshotInputs::Stack(address) => *address,
             SnapshotInputs::Ssa(values) => {
@@ -583,6 +593,19 @@ impl Emitter<'_, '_> {
                 pair.store(self.builder, state, index);
             }
         }
+        (inputs, state)
+    }
+
+    // Only VM boundaries need a mutable record. Cold deoptimization calls
+    // pass the two spill pointers and site information directly.
+    fn spill_frame(
+        &mut self,
+        snapshot: &Snapshot,
+        include_registers: bool,
+        materialized: &mut FxHashMap<u32, Pair>,
+        fast_cache: usize,
+    ) -> Value {
+        let (inputs, state) = self.spill_state(snapshot, include_registers, materialized);
         let record = self
             .saved_frame
             .address(self.builder, size_of::<SavedFrame>());

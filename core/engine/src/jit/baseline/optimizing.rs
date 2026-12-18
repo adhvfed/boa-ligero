@@ -1352,21 +1352,72 @@ extern "C" fn rollback_pure_construct_exit(
     }
 }
 
-extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const SavedFrame) {
-    // SAFETY: the frame still has its native inputs and spill slots. Capture
-    // owning copies before returning to the next enclosing machine caller.
+/// Static exit information passed as one machine word. The low half is the
+/// bytecode PC, the high half holds the operand count and constructor bit.
+/// A suspended caller can have fewer operands than the resumed instruction
+/// expects because its callee has not supplied a result yet.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct ExitSite(u64);
+
+impl ExitSite {
+    const CONSTRUCT: u64 = 1 << 63;
+
+    fn new(pc: u32, operands: usize, construct: bool) -> Self {
+        const { assert!(graph::MAX_OPERANDS <= i32::MAX as usize) };
+        assert!(operands <= graph::MAX_OPERANDS);
+        let flags = if construct { Self::CONSTRUCT } else { 0 };
+        Self(u64::from(pc) | ((operands as u64) << 32) | flags)
+    }
+
+    const fn pc(self) -> u32 {
+        self.0 as u32
+    }
+
+    const fn operands(self) -> usize {
+        ((self.0 & !Self::CONSTRUCT) >> 32) as usize
+    }
+
+    const fn is_construct(self) -> bool {
+        self.0 & Self::CONSTRUCT != 0
+    }
+}
+
+extern "C" fn capture_exit_frame<const LOOP_DEOPT: bool>(
+    activation: *mut Activation,
+    function: *const Function,
+    inputs: *const Value,
+    state: *const MaybeUninit<Value>,
+    site: ExitSite,
+    loop_iterations: u64,
+) {
+    // SAFETY: The emitter keeps the function, inputs and spilled values
+    // live until this helper has copied the frame into owning storage.
     let activation = unsafe { &mut *activation };
-    if let Some(boundary) = unsafe { activation.boundary.as_ref() }
+    if !LOOP_DEOPT
+        && let Some(boundary) = unsafe { activation.boundary.as_ref() }
         && boundary.outcome.is_some()
         && !boundary.resumed_nested
     {
         return;
     }
-    let frame = unsafe { &*frame };
-    let function = unsafe { &*frame.function };
-    let snapshot = unsafe { Snapshot::capture(frame) };
-    if !activation.preempted && !activation.tail_call_bounced && activation.exit_frames.is_empty() {
-        let site = function
+    let function = unsafe { &*function };
+    let deopt = LOOP_DEOPT.then(|| {
+        activation
+            .loop_deopt
+            .take()
+            .expect("loop deopt metadata set before DEOPT_RESUME_CODE")
+    });
+    // SAFETY: Ordinary exits spill live registers and the operand stack.
+    // Loop exits spill every register and supply the stack in `deopt`.
+    let snapshot =
+        unsafe { Snapshot::capture(function, inputs, state, site, loop_iterations, deopt) };
+    if !LOOP_DEOPT
+        && !activation.preempted
+        && !activation.tail_call_bounced
+        && activation.exit_frames.is_empty()
+    {
+        let call = function
             .plan
             .call_argument_count(snapshot.pc)
             .map(|argc| (argc, false))
@@ -1376,7 +1427,7 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
                     .construct_argument_count(snapshot.pc)
                     .map(|argc| (argc, true))
             });
-        if let Some((arguments, is_construct)) = site {
+        if let Some((arguments, is_construct)) = call {
             let receiver = &snapshot.operands[snapshot.operands.len() - arguments - 2];
             let callee = &snapshot.operands[snapshot.operands.len() - arguments - 1];
             if callee.is_object() {
@@ -1394,19 +1445,17 @@ extern "C" fn capture_exit_frame(activation: *mut Activation, frame: *const Save
     }
     let idx = activation.exit_frames.len();
     if function.plan.needs_vm_frame
-        && !(function.plan.lazy_vm_env && snapshot.pc == 0)
+        && (LOOP_DEOPT || !(function.plan.lazy_vm_env && snapshot.pc == 0))
         && let Some(environments) = unsafe { activation.active_environments.as_ref() }
     {
         activation
             .exit_environments
             .push((idx, environments.clone()));
     }
+    if site.is_construct() {
+        activation.construct_exit_indices.push(idx);
+    }
     activation.exit_frames.push(snapshot);
-}
-
-extern "C" fn capture_exit_frame_construct(activation: *mut Activation, frame: *const SavedFrame) {
-    capture_exit_frame(activation, frame);
-    mark_top_exit_frame_construct(activation);
 }
 
 extern "C" fn mark_top_exit_frame_construct(activation: *mut Activation) {
@@ -1418,74 +1467,12 @@ extern "C" fn mark_top_exit_frame_construct(activation: *mut Activation) {
     }
 }
 
-extern "C" fn capture_loop_deopt_frame(activation: *mut Activation, frame: *const SavedFrame) {
-    // SAFETY: the loop kernel's deopt helper stored the exact outer `pc` and
-    // operand stack values in `activation.loop_deopt`, and `emit_loop_site`
-    // spilled every live outer register into `frame`.
-    unsafe {
-        let activation = &mut *activation;
-        let deopt = activation
-            .loop_deopt
-            .take()
-            .expect("loop deopt metadata set before DEOPT_RESUME_CODE");
-        let frame = &*frame;
-        let function = &*frame.function;
-        let live = function.plan.live_registers(deopt.pc);
-        let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 2)
-            .iter()
-            .map(|value| value.clone_value())
-            .collect();
-        let register_count = function.code().register_count as usize;
-        let registers = (0..register_count)
-            .map(|index| {
-                if live & (1_u64 << index) == 0 {
-                    JsValue::undefined()
-                } else {
-                    (*frame.state.add(index)).assume_init().clone_value()
-                }
-            })
-            .collect();
-        let loop_iterations = if function.plan.has_loop_count {
-            frame.loop_iterations.assume_init()
-        } else {
-            0
-        };
-        let idx = activation.exit_frames.len();
-        if function.plan.needs_vm_frame
-            && let Some(environments) = activation.active_environments.as_ref()
-        {
-            activation
-                .exit_environments
-                .push((idx, environments.clone()));
-        }
-        activation.exit_frames.push(Snapshot {
-            inputs,
-            registers,
-            operands: deopt.operands,
-            bindings: binding_references(function, deopt.pc),
-            accumulator: JsValue::undefined(),
-            loop_iterations,
-            pc: deopt.pc,
-        });
-    }
-}
-
-extern "C" fn capture_loop_deopt_frame_construct(
-    activation: *mut Activation,
-    frame: *const SavedFrame,
-) {
-    capture_loop_deopt_frame(activation, frame);
-    mark_top_exit_frame_construct(activation);
-}
-
 fn binding_references(
     function: &Function,
-    pc: u32,
+    bindings: &[graph::BindingRef],
 ) -> ArrayVec<BindingReference, { graph::MAX_BINDINGS }> {
     let code = function.code();
-    function
-        .plan
-        .bindings_at(pc)
+    bindings
         .iter()
         .map(|binding| match *binding {
             graph::BindingRef::Global { ic_index } => BindingReference::Global { ic_index },
@@ -1498,31 +1485,46 @@ fn binding_references(
 }
 
 impl Snapshot {
-    unsafe fn capture(frame: &SavedFrame) -> Self {
-        // SAFETY: the emitter initialized these spill ranges and all raw
-        // owners refer to slots in the still-live activation.
-        unsafe {
-            let function = &*frame.function;
-            let pc = frame.pc as u32;
-            let inputs = std::slice::from_raw_parts(frame.inputs, function.key.arguments + 2);
-            let registers = function.code().register_count as usize;
-            let end = registers + frame.operands;
+    unsafe fn capture(
+        function: &Function,
+        inputs: *const Value,
+        state: *const MaybeUninit<Value>,
+        site: ExitSite,
+        loop_iterations: u64,
+        deopt: Option<LoopDeopt>,
+    ) -> Self {
+        let registers = function.code().register_count as usize;
+        let owned = |values: &[Value]| {
+            values
+                .iter()
+                .map(|value| unsafe { value.clone_value() })
+                .collect()
+        };
+        // SAFETY: The caller supplies all inputs. Only ordinary exits spill
+        // operands and an accumulator after the register file.
+        let inputs =
+            owned(unsafe { std::slice::from_raw_parts(inputs, function.key.arguments + 2) });
+        let (pc, operands, accumulator) = if let Some(deopt) = deopt {
+            (deopt.pc, deopt.operands, JsValue::undefined())
+        } else {
+            let base = unsafe { state.add(registers) };
             let operands =
-                std::slice::from_raw_parts(frame.state.add(registers).cast(), frame.operands);
-            let owned = |values: &[Value]| values.iter().map(|value| value.clone_value()).collect();
-            Self {
-                inputs: owned(inputs),
-                registers: (0..registers).map(|index| frame.register(index)).collect(),
-                operands: owned(operands),
-                bindings: binding_references(function, pc),
-                accumulator: (*frame.state.add(end)).assume_init().clone_value(),
-                loop_iterations: if function.plan.has_loop_count {
-                    frame.loop_iterations.assume_init()
-                } else {
-                    0
-                },
-                pc,
-            }
+                owned(unsafe { std::slice::from_raw_parts(base.cast(), site.operands()) });
+            let accumulator = unsafe { (*base.add(site.operands())).assume_init().clone_value() };
+            (site.pc(), operands, accumulator)
+        };
+        // The same plan determines which registers the emitter initialized.
+        let (live, bindings) = function.plan.exit_layout(pc);
+        Self {
+            inputs,
+            registers: (0..registers)
+                .map(|index| unsafe { clone_register(state, live, index) })
+                .collect(),
+            operands,
+            bindings: binding_references(function, bindings),
+            accumulator,
+            loop_iterations,
+            pc,
         }
     }
 
@@ -1595,14 +1597,18 @@ fn prepare_frame(
     }
 }
 
+unsafe fn clone_register(state: *const MaybeUninit<Value>, live: u64, index: usize) -> JsValue {
+    if live & (1_u64 << index) == 0 {
+        return JsValue::undefined();
+    }
+    // SAFETY: The emitter initialized each register in the mask and its
+    // original owner remains live while the frame is suspended.
+    unsafe { (*state.add(index)).assume_init().clone_value() }
+}
+
 impl SavedFrame {
     unsafe fn register(&self, index: usize) -> JsValue {
-        if self.live_registers & (1_u64 << index) == 0 {
-            return JsValue::undefined();
-        }
-        // SAFETY: the emitter initialized each register listed in the mask.
-        // Its original owner is still live while the frame is suspended.
-        unsafe { (*self.state.add(index)).assume_init().clone_value() }
+        unsafe { clone_register(self.state, self.live_registers, index) }
     }
 
     unsafe fn install_boundary(&self, ctx: &mut Context) -> CallRecord {
@@ -1634,7 +1640,8 @@ impl SavedFrame {
                 frame.loop_iteration_count = self.loop_iterations.assume_init();
             }
             frame.clear_binding_stack();
-            for binding in binding_references(function, pc) {
+            let (_, bindings) = function.plan.exit_layout(pc);
+            for binding in binding_references(function, bindings) {
                 frame.push_binding_reference(binding);
             }
             let registers = function.code().register_count as usize;

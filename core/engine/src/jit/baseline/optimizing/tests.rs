@@ -627,6 +627,45 @@ fn constructor_boundary_preserves_inputs_effects_and_exceptions() {
 }
 
 #[test]
+fn exit_site_preserves_pc_operand_count_and_constructor_mode() {
+    for pc in [0, 1, u32::MAX] {
+        for count in [0, 1, super::graph::MAX_OPERANDS] {
+            for construct in [false, true] {
+                let site = super::ExitSite::new(pc, count, construct);
+                assert_eq!(site.pc(), pc);
+                assert_eq!(site.operands(), count);
+                assert_eq!(site.is_construct(), construct);
+            }
+        }
+    }
+}
+
+#[test]
+fn constructor_exit_preserves_pending_operands_and_the_constructed_receiver() {
+    let stats = differential(
+        r#"
+        function Item(state) {
+            state.writes++;
+            this.value = state.bias + state.input.value;
+            return 17;
+        }
+        function make(state) { return 100 + new Item(state).value; }
+        function drive(state) { try { return make(state); } finally {} }
+        const state = { writes: 0, bias: 4, input: { value: 5 } };
+        let warm;
+        for (let i = 0; i < 96; ++i) warm = drive(state);
+        let reads = 0;
+        Object.defineProperty(state.input, "value", {
+            get() { ++reads; state.bias = 80; return 11; }
+        });
+        [warm, drive(state), state.writes, reads, state.bias].join(",");
+        "#,
+        "109,115,97,1,80",
+    );
+    assert!(stats.constructor_calls > 64 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
 fn later_constructor_exit_resumes_after_the_first_constructor() {
     let stats = differential(
         r#"

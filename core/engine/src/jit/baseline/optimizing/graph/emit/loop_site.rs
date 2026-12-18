@@ -262,17 +262,7 @@ impl Emitter<'_, '_> {
                 is_construct: frame.is_construct,
             };
             let mut materialized = FxHashMap::default();
-            let record = self.spill_frame(&snapshot, true, &mut materialized, 0);
-            let capture_helper = if snapshot.is_construct {
-                runtime::capture_loop_deopt_frame_construct as *const () as usize
-            } else {
-                runtime::capture_loop_deopt_frame as *const () as usize
-            };
-            self.invoke(
-                self.signatures.capture,
-                capture_helper,
-                &[self.activation, record],
-            );
+            self.emit_capture::<true>(&snapshot, &mut materialized);
             for caller in callers.iter().rev().copied() {
                 self.capture_frame(caller, &mut materialized);
             }

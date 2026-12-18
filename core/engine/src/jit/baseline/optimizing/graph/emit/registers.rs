@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Signatures {
     pub(super) capture: SigRef,
+    pub(super) restore_boundary: SigRef,
     pub(super) mark_construct: SigRef,
     pub(super) clone: SigRef,
     pub(super) release_call_roots: SigRef,
@@ -57,7 +58,8 @@ impl Signatures {
             builder.import_signature(sig)
         };
         Self {
-            capture: signature(&[WORD, WORD], None),
+            capture: signature(&[WORD; 6], None),
+            restore_boundary: signature(&[WORD; 2], None),
             mark_construct: signature(&[WORD], None),
             clone: signature(&[WORD; 2], Some(WORD)),
             release_call_roots: signature(&[WORD; 3], Some(WORD)),

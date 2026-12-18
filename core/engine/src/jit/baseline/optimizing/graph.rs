@@ -2423,20 +2423,17 @@ impl Plan {
             })
     }
 
-    pub(super) fn bindings_at(&self, pc: u32) -> &[BindingRef] {
+    pub(super) fn exit_layout(&self, pc: u32) -> (u64, &[BindingRef]) {
         let index = self
             .operations
             .binary_search_by_key(&pc, |op| op.pc)
             .expect("reachable snapshot PC");
-        &self.operations[index].bindings
+        let op = &self.operations[index];
+        (op.live, &op.bindings)
     }
 
     pub(super) fn live_registers(&self, pc: u32) -> u64 {
-        let index = self
-            .operations
-            .binary_search_by_key(&pc, |op| op.pc)
-            .expect("reachable snapshot PC");
-        self.operations[index].live
+        self.exit_layout(pc).0
     }
 
     fn compute_liveness(&mut self, register_count: usize) {
