@@ -51,17 +51,6 @@ impl<T: Trace> GcBox<T> {
         }
     }
 
-    /// Returns a new old-generation `GcBox` that is non-resurrecting and opted out of
-    /// Phase 0.5 zero-RC pre-sweep (allowing uncounted heap edges that still trace in full GC).
-    #[inline]
-    pub(crate) fn new_old_no_zero_rc_drop(mark_bit: u32, value: T) -> Self {
-        Self {
-            header: GcHeader::new_old_no_zero_rc_drop(mark_bit),
-            vtable: vtable_of_non_resurrecting::<T>(),
-            value,
-        }
-    }
-
     /// Initializes an uninitialized arena slot with an arena-backed `GcBox<T>` in place.
     ///
     /// # Safety
@@ -91,28 +80,6 @@ impl<T: Trace> GcBox<T> {
         // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
         unsafe {
             std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new());
-            std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of_non_resurrecting::<T>());
-            std::ptr::addr_of_mut!((*raw).value).write(value);
-        }
-    }
-
-    /// Initializes an uninitialized arena slot with an old-generation non-resurrecting
-    /// `GcBox<T>` opted out of Phase 0.5 zero-RC pre-sweep.
-    ///
-    /// # Safety
-    ///
-    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
-    #[inline]
-    pub(crate) unsafe fn write_in_arena_old_no_zero_rc_drop(
-        slot: std::ptr::NonNull<Self>,
-        mark_bit: u32,
-        value: T,
-    ) {
-        let raw = slot.as_ptr();
-        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
-        unsafe {
-            std::ptr::addr_of_mut!((*raw).header)
-                .write(GcHeader::new_old_no_zero_rc_drop(mark_bit));
             std::ptr::addr_of_mut!((*raw).vtable).write(arena_vtable_of_non_resurrecting::<T>());
             std::ptr::addr_of_mut!((*raw).value).write(value);
         }

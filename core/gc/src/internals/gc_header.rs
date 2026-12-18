@@ -16,16 +16,11 @@ pub(crate) const DROPPED_BOXED_MASK: u32 = DROPPED_MASK | 1;
 
 /// Bit 30 of `ref_count`: set iff this box's vtable has `can_resurrect() == true`.
 ///
-/// Bit 29 of `ref_count` (`NO_ZERO_RC_DROP_BIT`): set for allocations that may also be
-/// referenced by uncounted heap edges (traced in full GC but not reflected in `ref_count`),
-/// so Phase 0.5 zero-RC pre-sweep and cascade never drop them prematurely before full mark.
-///
 /// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
-/// increments, while ensuring `raw_ref_count() == 0` holds iff
-/// `ref_count == 0 && !can_resurrect() && !no_zero_rc_drop`.
+/// increments (whose overflow guard triggers at `new_rc <= 0`, i.e., `0x7fff_ffff -> 0x8000_0000`),
+/// while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect()`.
 pub(crate) const CAN_RESURRECT_BIT: u32 = 1 << (u32::BITS - 2);
-pub(crate) const NO_ZERO_RC_DROP_BIT: u32 = 1 << (u32::BITS - 3);
-pub(crate) const REF_COUNT_MASK: u32 = NO_ZERO_RC_DROP_BIT - 1;
+pub(crate) const REF_COUNT_MASK: u32 = CAN_RESURRECT_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,16 +75,6 @@ impl GcHeader {
         Self {
             ref_count: Cell::new(0),
             non_root_count: Cell::new(0),
-        }
-    }
-
-    /// Creates a new non-resurrecting old-generation [`GcHeader`] with a ref count of 1,
-    /// `NO_ZERO_RC_DROP_BIT` set, and `mark_bit` already marked in the current epoch.
-    #[inline]
-    pub(crate) const fn new_old_no_zero_rc_drop(mark_bit: u32) -> Self {
-        Self {
-            ref_count: Cell::new(NO_ZERO_RC_DROP_BIT | 1),
-            non_root_count: Cell::new(mark_bit),
         }
     }
 

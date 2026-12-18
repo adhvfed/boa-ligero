@@ -432,7 +432,7 @@ impl Initializer {
                 let properties = object.properties_mut();
                 properties.storage.init_empty_from_slice_cloned(&writes);
                 if let Some(shape) = shape {
-                    properties.shape = crate::object::shape::ObjectShape::from_shape(shape);
+                    properties.shape = shape;
                 }
                 Some(executed)
             }
@@ -487,8 +487,7 @@ impl Initializer {
                             let properties = object.properties_mut();
                             properties.storage.init_empty_from_slice_cloned(&writes);
                             if let Some(shape) = shape {
-                                properties.shape =
-                                    crate::object::shape::ObjectShape::from_shape(shape);
+                                properties.shape = shape;
                             }
                             return Some(executed);
                         }

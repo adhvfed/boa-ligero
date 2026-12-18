@@ -255,37 +255,12 @@ impl<T: NativeObject> VTableObject<T> {
         extensible: bool,
         data: T,
     ) {
-        // SAFETY: Forwarded to `write_parts_in_place_object_shape`.
-        unsafe {
-            Self::write_parts_in_place_object_shape(
-                dst,
-                vtable,
-                super::shape::ObjectShape::from_shape(shape),
-                storage,
-                indexed_properties,
-                extensible,
-                data,
-            );
-        }
-    }
-
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    unsafe fn write_parts_in_place_object_shape(
-        dst: *mut Self,
-        vtable: &'static InternalObjectMethods,
-        shape: super::shape::ObjectShape,
-        storage: ObjectStorage,
-        indexed_properties: IndexedProperties,
-        extensible: bool,
-        data: T,
-    ) {
         // SAFETY: Caller guarantees `dst` is valid for writes of `VTableObject<T>`.
         unsafe {
             (&raw mut (*dst).vtable).write(Cell::new(vtable));
             let cell_ptr = (&raw mut (*dst).object).cast::<GcRefCell<Object<T>>>();
             let obj_ptr = GcRefCell::init_borrow_and_value_ptr(cell_ptr);
-            Object::write_in_place_object_shape(
+            Object::write_in_place(
                 obj_ptr,
                 shape,
                 storage,
@@ -667,6 +642,7 @@ impl JsObject {
 ))]
 pub(crate) struct JitInlineTemplate<T: NativeObject> {
     pub(super) layout: boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
+    shape_gc_ptr: usize,
     pub(super) words: [u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()],
 }
 
@@ -716,25 +692,28 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         let mut words = [0u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()];
         let base = NonNull::from(&mut words).cast::<u8>();
         // SAFETY: The aligned buffer holds exactly the extended header. Plain
-        // ZSTs share the erased layout and GC semantics. The uncounted shared
-        // shape edge needs no RC updates and the default indexed storage owns
-        // no allocation.
+        // ZSTs share the erased layout and GC semantics. The raw shape copy is
+        // never dropped and the default indexed storage owns no allocation.
         unsafe {
             let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
                 VTableObject<T>,
                 ErasedVTableObject,
             >(base);
-            VTableObject::write_parts_in_place_object_shape(
+            VTableObject::write_parts_in_place(
                 dst,
                 vtable,
-                super::shape::ObjectShape::from_shared_uncounted(shape),
+                std::ptr::read(shape),
                 ObjectStorage::jit_inline_prototype_with_capacity(initial_slots, inline_capacity),
                 IndexedProperties::default(),
                 true,
                 data,
             );
         }
-        Some(Self { layout, words })
+        Some(Self {
+            layout,
+            shape_gc_ptr,
+            words,
+        })
     }
 
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
@@ -747,10 +726,17 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         if gc.is_null() {
             return None;
         }
+        let rc = (self.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
+        // SAFETY: The enclosing metadata keeps the shared shape alive.
+        let count = unsafe { *rc };
+        if (count & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
+            return None;
+        }
         // SAFETY: The caller supplies the thread's unborrowed collector. The
         // reservation cannot trigger GC, and the layout includes the payload.
         unsafe {
             let slot = boa_gc::jit::try_alloc_fast_slot(gc, layout)?;
+            *rc = count + 1;
             let base = slot.as_ptr();
             std::ptr::copy_nonoverlapping(
                 self.words.as_ptr().cast::<u8>(),
@@ -880,8 +866,7 @@ impl JsObject {
                 false,
                 "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
             );
-            object.properties.shape =
-                super::shape::ObjectShape::from_shape(shared.to_unique().into());
+            object.properties.shape = shared.to_unique().into();
         }
         let inner = VTableObject::alloc_gc(object, vtable);
 
@@ -2212,17 +2197,15 @@ impl<T: NativeObject> JsObject<T> {
     /// ```
     pub fn new<O: Into<Option<JsObject>>>(root_shape: &RootShape, prototype: O, data: T) -> Self {
         let internal_methods = data.internal_methods();
-        let shape = root_shape
-            .shape_for_vtable(internal_methods)
-            .change_prototype_transition(prototype.into())
-            .into();
-        let inner = VTableObject::alloc_parts_gc(
+        let inner = VTableObject::alloc_gc(
+            Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::from_prototype_with_shared_shape_root(
+                    root_shape.shape_for_vtable(internal_methods),
+                    prototype.into(),
+                ),
+            },
             internal_methods,
-            shape,
-            ObjectStorage::default(),
-            IndexedProperties::default(),
-            true,
-            data,
         );
 
         Self { inner }

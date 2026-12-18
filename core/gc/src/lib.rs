@@ -1316,34 +1316,6 @@ impl Allocator {
         }
     }
 
-    /// Allocate a non-resurrecting value directly in the old generation with `NO_ZERO_RC_DROP_BIT`
-    /// set so uncounted heap edges (that still trace in full GC) stay live across minor GCs and
-    /// Phase 0.5 zero-RC pre-sweeps.
-    fn alloc_gc_value_non_resurrecting_old_no_zero_rc_drop<T: Trace>(
-        value: T,
-    ) -> NonNull<GcBox<T>> {
-        let element_size = size_of::<GcBox<T>>();
-        with_gc(|st| {
-            let mut gc = st.borrow_mut();
-            Self::manage_state(&mut gc);
-            let mark_bit = gc.mark_bit;
-            let ptr: NonNull<GcBox<T>> = if Arena::fits::<T>() {
-                let slot = gc.arena.reserve_box_class(Arena::class_of::<T>()).cast();
-                // SAFETY: `slot` is an exclusive, aligned arena slot for `GcBox<T>`.
-                unsafe { GcBox::write_in_arena_old_no_zero_rc_drop(slot, mark_bit, value) };
-                slot
-            } else {
-                NonNull::new(Box::into_raw(Box::new(GcBox::new_old_no_zero_rc_drop(
-                    mark_bit, value,
-                ))))
-                .expect("Box pointers are non-null")
-            };
-            gc.old_strongs.push(ptr.cast());
-            gc.runtime.bytes_allocated += element_size;
-            ptr
-        })
-    }
-
     /// Allocates a `GcBox<T>` and initializes `T` directly into its value slot.
     ///
     /// # Safety

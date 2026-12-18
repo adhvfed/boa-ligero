@@ -68,7 +68,7 @@ impl DefinitionCache {
         };
         let properties = object.properties_mut();
         properties.storage.push(value.clone());
-        properties.shape = crate::object::shape::ObjectShape::from_shape(shape);
+        properties.shape = shape;
         #[cfg(test)]
         CACHED_FIELD_DEFINITIONS.with(|count| count.set(count.get() + 1));
         true
@@ -923,7 +923,7 @@ impl InlineCache {
         self.observe_write_value(&value);
         let properties = object.properties_mut();
         properties.storage.push(value);
-        properties.shape = crate::object::shape::ObjectShape::from_shape(shape);
+        properties.shape = shape;
         Ok(())
     }
 
@@ -960,7 +960,7 @@ impl InlineCache {
 
         let properties = object.properties_mut();
         properties.storage.push(value.clone());
-        properties.shape = crate::object::shape::ObjectShape::from_shape(shape);
+        properties.shape = shape;
         true
     }
 

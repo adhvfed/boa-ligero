@@ -227,29 +227,6 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
     }
 
-    /// Constructs a new non-resurrecting `Gc<T>` allocated directly in the old generation with
-    /// `NO_ZERO_RC_DROP_BIT` set so uncounted heap edges (that still trace in full GC) remain
-    /// sound across minor GCs and Phase 0.5 zero-RC pre-sweeps.
-    ///
-    /// # Safety
-    ///
-    /// `T`'s finalizer must never resurrect dead allocations, and any uncounted edge to the
-    /// returned box must live inside a GC-traced allocation that traces it during full GC.
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub unsafe fn new_non_resurrecting_old_no_zero_rc_drop(value: T) -> Self
-    where
-        T: Sized,
-    {
-        let inner_ptr = Allocator::alloc_gc_value_non_resurrecting_old_no_zero_rc_drop(value);
-
-        Self {
-            inner_ptr,
-            marker: PhantomData,
-        }
-    }
-
     /// Allocates a value and uninitialized trailing storage in a single arena slot.
     ///
     /// The trailing storage stays allocated until both the box and the lease are gone.

@@ -8252,8 +8252,7 @@ extern "C" fn write(
                         && entry.chain_cell.as_ref().is_none_or(|c| c.is_valid())
                     {
                         let properties = borrowed.properties_mut();
-                        properties.shape =
-                            crate::object::shape::ObjectShape::from_shape_ref(&entry.after_shape);
+                        properties.shape = entry.after_shape.clone();
                         properties.storage.push(value);
                         let epoch = watch.epoch();
                         let invalidates = if entry.checked_epoch.get() == epoch {
@@ -8436,7 +8435,7 @@ extern "C" fn write(
             return 0;
         };
         let properties = obj_mut.properties_mut();
-        properties.shape = crate::object::shape::ObjectShape::from_shape_ref(&after);
+        properties.shape = after.clone();
         properties.storage.push(value);
         drop(obj_mut);
         let (_, shape_identity) = before.jit_identity();
@@ -9027,7 +9026,7 @@ extern "C" fn define_own_property(
             return 0;
         };
         let properties = obj_mut.properties_mut();
-        properties.shape = crate::object::shape::ObjectShape::from_shape(after);
+        properties.shape = after;
         properties.storage.push(value);
         drop(obj_mut);
         if let Ok(obj_ref) = object_ref.try_borrow() {
@@ -11509,7 +11508,7 @@ extern "C" fn construct_initialized_direct(
             let mut this_ref = this_obj.try_borrow_mut().ok()?;
             let properties = this_ref.properties_mut();
             properties.storage = storage;
-            properties.shape = crate::object::shape::ObjectShape::from_shape_ref(&final_shape);
+            properties.shape = final_shape.clone();
         }
         if meta.fast_cache.get().is_none()
             && let Some(chain_cell) = chain_cell
@@ -11680,7 +11679,7 @@ extern "C" fn construct_initialized_apply_forward(
             let mut this_ref = this_obj.try_borrow_mut().ok()?;
             let properties = this_ref.properties_mut();
             properties.storage = storage;
-            properties.shape = crate::object::shape::ObjectShape::from_shape_ref(&final_shape);
+            properties.shape = final_shape.clone();
         }
 
         if meta.fast_cache.get().is_none()

@@ -696,9 +696,7 @@ impl JsObject {
             let indexes: Vec<u32> = {
                 let mut object = self.borrow_mut();
                 let properties = object.properties_mut();
-                properties.shape = crate::object::shape::ObjectShape::from_shape(
-                    properties.shape.integrity_transition(level),
-                );
+                properties.shape = properties.shape.integrity_transition(level);
                 properties.index_property_keys().collect()
             };
             for index in indexes {
