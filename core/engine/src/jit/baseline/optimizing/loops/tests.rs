@@ -499,6 +499,46 @@ fn bare_global_calls_respect_later_lexical_shadowing() {
 }
 
 #[test]
+fn bare_global_calls_recheck_the_target_and_implicit_receiver() {
+    let stats = differential(
+        r#"
+        function step(x) { return x + 1; }
+        function sum() {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += step(i);
+            return total;
+        }
+        const first = sum();
+        step = function(x) { "use strict"; return this === undefined ? x + 2 : -1; };
+        const strict = sum();
+        globalThis.offset = 3;
+        step = function(x) { return x + this.offset; };
+        [first, strict, sum()].join();
+        "#,
+        "8256,8384,8512",
+    );
+    assert!(stats.loop_iterations >= 120, "{stats:?}");
+}
+
+#[test]
+fn bare_parameter_calls_guard_closures_with_the_same_code() {
+    let stats = differential(
+        r#"
+        function step(x) { return x + 1; }
+        function make(n) { return function(x) { return x + n; }; }
+        function sum(add) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += add(i);
+            return total;
+        }
+        [sum(step), sum(make(2)), sum(make(3)), sum(step)].join();
+        "#,
+        "8256,8384,8512,8256",
+    );
+    assert!(stats.loop_iterations >= 120, "{stats:?}");
+}
+
+#[test]
 fn int32_truncation_after_inlined_calls() {
     let stats = differential(
         r#"

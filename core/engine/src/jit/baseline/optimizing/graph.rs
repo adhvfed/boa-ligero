@@ -6305,6 +6305,13 @@ pub(super) fn site_skipped_for_calls(site: &super::loops::Site, selected: &Selec
             if let Some(c) = selected.calls.get(&pc) {
                 !c.targets.is_empty()
                     && c.targets.iter().all(|t| match t {
+                        // Keep direct calls to functions with their own loop kernels
+                        // when the caller has no indexed accesses to optimize.
+                        Call::Native(callee, ..)
+                            if !callee.plan.loops.is_empty() && !site.has_indexed_access() =>
+                        {
+                            true
+                        }
                         Call::Inline(callee, ..) | Call::Native(callee, ..) => {
                             !super::loops::is_inlinable_callee(callee.code())
                         }

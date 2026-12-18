@@ -1,10 +1,10 @@
 //! On-stack entry into loops over numbers and numeric arrays.
 //!
 //! A kernel runs a whole loop, including its inner loops, on unboxed values.
-//! It cannot call, allocate, collect, or write anything but existing numeric
-//! array elements. Its entry can therefore read bindings, named properties
-//! and array lengths once, and borrow each array until the kernel returns.
-//! Inside the loop, only bounds and arithmetic representations need checks.
+//! It can inline guarded calls but cannot re-enter JavaScript or trigger GC.
+//! Its entry can therefore read bindings, named properties and array lengths
+//! once, and borrow each array until the kernel returns. Writes to tracked
+//! numeric properties are reflected in subsequent reads within the kernel.
 //!
 //! A check that fails comes before any effect of its bytecode. The kernel
 //! then returns that bytecode, and the boxed code resumes there.
@@ -2232,8 +2232,6 @@ impl Site {
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Producer {
-            Unknown,
-            Undefined,
             Binding,
             Global,
             Named(u32),
@@ -2408,7 +2406,7 @@ impl Site {
         let count = self.operations.len();
         let mut reg_in: Vec<Option<[Producer; MAX_REGISTERS]>> = vec![None; count];
         let mut stack_in: Vec<Option<ArrayVec<Producer, MAX_LOOP_OPERANDS>>> = vec![None; count];
-        reg_in[0] = Some([Producer::Unknown; MAX_REGISTERS]);
+        reg_in[0] = Some([Producer::Other; MAX_REGISTERS]);
         stack_in[0] = Some(ArrayVec::new());
         let mut work = vec![0_usize];
         let mut reached_backedge = false;
@@ -2419,9 +2417,6 @@ impl Site {
             let op = &self.operations[index];
             match op.step {
                 Step::ColdDeopt => continue,
-                Step::Constant(dst, Kind::Undefined, _) => {
-                    regs[usize::from(dst)] = Producer::Undefined;
-                }
                 Step::Hoisted(dst, Source::Binding(_)) => {
                     regs[usize::from(dst)] = Producer::Binding;
                 }
@@ -2502,13 +2497,9 @@ impl Site {
                     ) {
                         return false;
                     }
-                    if !code.strict()
-                        && (recv == Producer::Undefined
-                            || (callee == Producer::Global && recv == Producer::Unknown))
-                        && !(callee == Producer::Global && (has_load || has_store))
-                    {
-                        return false;
-                    }
+                    // A bare call may be inlinable in either caller mode. Layout
+                    // analysis checks the actual callee's strictness and uses of
+                    // `this` before accepting an undefined receiver.
                     let is_void = match op.next {
                         Target::Inside(next_idx) => match self.operations[next_idx].step {
                             Step::Pop(None) => true,
@@ -2677,6 +2668,12 @@ impl Site {
 
     pub(super) const fn has_js_calls(&self) -> bool {
         self.has_calls
+    }
+
+    pub(super) fn has_indexed_access(&self) -> bool {
+        self.operations
+            .iter()
+            .any(|op| matches!(op.step, Step::Load(..) | Step::Store(..)))
     }
 
     pub(super) fn call_pcs(&self) -> impl Iterator<Item = u32> + '_ {
