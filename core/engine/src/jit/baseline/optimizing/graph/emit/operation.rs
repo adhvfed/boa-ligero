@@ -35,12 +35,38 @@ impl Emitter<'_, '_> {
         loop_site: Option<&runtime::loops::Site>,
         next_override: Option<Block>,
     ) -> (bool, bool) {
+        self.operation_with_overrides(
+            frame,
+            op_index,
+            op,
+            callers,
+            check_preemption,
+            loop_site,
+            next_override,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn operation_with_overrides(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        op: &Operation,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+        next_override: Option<Block>,
+        miss_override: Option<Block>,
+    ) -> (bool, bool) {
         use Step as S;
         // The cold block owns the pre-bytecode register and operand map. All
         // guards precede their effects, so a successful write is never replayed.
         // Inside an inlined pure constructor, any guard miss rewinds directly
         // to the enclosing `Step::Construct` miss block.
-        let miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
+        let miss = miss_override
+            .or(frame.construct_miss)
+            .unwrap_or_else(|| frame.misses[&op.pc]);
         if !frame.can_return[op_index] {
             self.builder.ins().jump(miss, &[]);
             return (false, false);

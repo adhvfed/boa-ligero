@@ -1461,8 +1461,26 @@ impl Emitter<'_, '_> {
             } else {
                 None
             };
+            let deferred_object_literal_fusion = if init_count < 2
+                && leaf_object_literal_fusion.is_none()
+                && frame.can_return[op_index]
+                && operation.target.is_none()
+                && matches!(operation.step, Step::EmptyObject(_))
+            {
+                self.find_deferred_object_literal_fusion(
+                    &frame,
+                    op_index,
+                    &pred_count,
+                    &backward_targets,
+                    &opaque,
+                    &loop_sites,
+                )
+            } else {
+                None
+            };
             let literal_slot_fusion = if init_count < 2
                 && leaf_object_literal_fusion.is_none()
+                && deferred_object_literal_fusion.is_none()
                 && frame.can_return[op_index]
                 && operation.target.is_none()
                 && op_index + 1 < ops.len()
@@ -1512,6 +1530,7 @@ impl Emitter<'_, '_> {
             };
             let direct_method_fusion = if init_count < 2
                 && leaf_object_literal_fusion.is_none()
+                && deferred_object_literal_fusion.is_none()
                 && literal_slot_fusion.is_none()
                 && frame.can_return[op_index]
                 && operation.target.is_none()
@@ -1542,6 +1561,7 @@ impl Emitter<'_, '_> {
             };
             let equal_branch_fusion = if init_count < 2
                 && leaf_object_literal_fusion.is_none()
+                && deferred_object_literal_fusion.is_none()
                 && literal_slot_fusion.is_none()
                 && direct_method_fusion.is_none()
                 && !for_loop_peels.contains_key(&op_index)
@@ -1573,6 +1593,18 @@ impl Emitter<'_, '_> {
                 let end_idx = fusion.end_index;
                 skip_until = end_idx + 1;
                 let fell = self.emit_leaf_object_literal_fusion(
+                    &frame,
+                    op_index,
+                    &fusion,
+                    callers,
+                    check_preemption,
+                    loop_site,
+                );
+                (end_idx, &ops[end_idx], false, fell)
+            } else if let Some(fusion) = deferred_object_literal_fusion {
+                let end_idx = fusion.def1_index;
+                skip_until = end_idx + 1;
+                let fell = self.emit_deferred_object_literal_fusion(
                     &frame,
                     op_index,
                     &fusion,

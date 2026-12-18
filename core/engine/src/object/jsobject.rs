@@ -643,7 +643,7 @@ impl JsObject {
 pub(crate) struct JitInlineTemplate<T: NativeObject> {
     pub(super) layout: boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
     shape_gc_ptr: usize,
-    pub(super) words: Box<[u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()]>,
+    pub(super) words: [u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()],
 }
 
 #[cfg(all(
@@ -689,8 +689,8 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         if layout.payload_offset() != JsObject::JIT_PAYLOAD_OFFSET {
             return None;
         }
-        let mut words = Box::new([0u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()]);
-        let base = NonNull::from(&mut *words).cast::<u8>();
+        let mut words = [0u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()];
+        let base = NonNull::from(&mut words).cast::<u8>();
         // SAFETY: The aligned buffer holds exactly the extended header. Plain
         // ZSTs share the erased layout and GC semantics. The raw shape copy is
         // never dropped and the default indexed storage owns no allocation.
@@ -716,17 +716,13 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         })
     }
 
-    /// Reserves an unrooted object and returns its base and uninitialized property slots.
-    /// Failure leaves the collector and shape reference count untouched.
-    ///
-    /// # Safety
-    ///
-    /// The template's shape must be live. A non-null `gc` must be this thread's
-    /// unborrowed fast GC pointer. Initialize all live slots and root the object
-    /// before any operation that could collect or unwind.
-    #[inline]
-    #[allow(clippy::cast_ptr_alignment)]
-    pub(crate) unsafe fn try_allocate(&self, gc: *mut u8) -> Option<(NonNull<u8>, *mut JsValue)> {
+    #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+    #[inline(always)]
+    unsafe fn try_allocate_with_layout(
+        &self,
+        gc: *mut u8,
+        layout: &boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
+    ) -> Option<(NonNull<u8>, *mut JsValue)> {
         if gc.is_null() {
             return None;
         }
@@ -739,7 +735,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         // SAFETY: The caller supplies the thread's unborrowed collector. The
         // reservation cannot trigger GC, and the layout includes the payload.
         unsafe {
-            let slot = boa_gc::jit::try_alloc_fast_slot(gc, &self.layout)?;
+            let slot = boa_gc::jit::try_alloc_fast_slot(gc, layout)?;
             *rc = count + 1;
             let base = slot.as_ptr();
             std::ptr::copy_nonoverlapping(
@@ -753,6 +749,51 @@ impl<T: NativeObject> JitInlineTemplate<T> {
                 .write(payload);
             Some((slot, payload))
         }
+    }
+
+    /// Reserves an unrooted object and returns its base and uninitialized property slots.
+    /// Failure leaves the collector and shape reference count untouched.
+    ///
+    /// # Safety
+    ///
+    /// The template's shape must be live. A non-null `gc` must be this thread's
+    /// unborrowed fast GC pointer. Initialize all live slots and root the object
+    /// before any operation that could collect or unwind.
+    #[inline]
+    pub(crate) unsafe fn try_allocate(&self, gc: *mut u8) -> Option<(NonNull<u8>, *mut JsValue)> {
+        // SAFETY: Forwarded to caller's contract using `self.layout`.
+        unsafe { self.try_allocate_with_layout(gc, &self.layout) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn try_allocate_dynamic(&self, gc: *mut u8) -> Option<(NonNull<u8>, *mut JsValue)> {
+        // SAFETY: Forwarded to caller's contract using `self.layout`.
+        unsafe { self.try_allocate_with_layout(gc, &self.layout) }
+    }
+
+    /// Reserves an unrooted object specializing for exact `SLOTS` trailing capacity so
+    /// the arena size class folds to a compile-time constant in hot helpers, falling
+    /// back to `self.layout` when the template carries slack inline capacity.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`Self::try_allocate`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_allocate_exact<const SLOTS: usize>(
+        &self,
+        gc: *mut u8,
+    ) -> Option<(NonNull<u8>, *mut JsValue)> {
+        if let Some(exact) = const {
+            boa_gc::jit::extended_box_layout::<VTableObject<T>>(SLOTS * size_of::<JsValue>())
+        } && self.layout.class() == exact.class()
+        {
+            // SAFETY: `self.layout == exact`, so `exact` matches the template's exact capacity.
+            return unsafe { self.try_allocate_with_layout(gc, &exact) };
+        }
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.try_allocate_dynamic(gc) }
     }
 }
 

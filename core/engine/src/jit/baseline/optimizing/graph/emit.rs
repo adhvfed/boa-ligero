@@ -75,9 +75,10 @@ use super::{
     materialize_virtual_arguments, materialize_virtual_closure, materialize_virtual_object,
     materialize_virtual_object_state, math_pow, math_random, new_array, new_array_one,
     new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
-    new_object_literal_i32_array_concat3, push_array, read, read_indexed, read_unique,
-    string_char_at, string_char_code_at, to_string_primitive, truthy, type_name_index, type_of,
-    write, write_captured, write_global, write_global_declarative, write_indexed, write_slot,
+    new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
+    push_array, read, read_indexed, read_unique, string_char_at, string_char_code_at,
+    to_string_primitive, truthy, type_name_index, type_of, write, write_captured, write_global,
+    write_global_declarative, write_indexed, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -555,6 +556,7 @@ pub(in super::super) fn compile(
         vclosure_frames: Vec::new(),
         vclosure_defs: FxHashMap::default(),
         vclosure_targets: FxHashMap::default(),
+        deferred_literal_exit: None,
     };
     emitter.predeclare_global_values(function, selected);
     let self_return_type = {
@@ -1008,4 +1010,6 @@ struct Emitter<'a, 'b> {
     vclosure_defs: FxHashMap<u32, VClosureDefState>,
     /// Tail-jump targets for active virtual closures with `has_tail_calls == true`.
     vclosure_targets: FxHashMap<u32, VClosureTailTarget>,
+    /// Active deferred 2-field object literal state, materialized on cold caller exits.
+    deferred_literal_exit: Option<DeferredLiteralExit>,
 }

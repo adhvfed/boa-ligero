@@ -46,6 +46,8 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         get_function as *const () as usize,
         new_empty_object as *const () as usize,
         new_object_literal as *const () as usize,
+        new_object_literal_2 as *const () as usize,
+        new_object_literal_2_deopt as *const () as usize,
         new_object_literal_i32_array_concat3 as *const () as usize,
         new_array as *const () as usize,
         new_array_one as *const () as usize,

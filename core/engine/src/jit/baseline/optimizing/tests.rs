@@ -7892,3 +7892,55 @@ fn virtual_closure_host_virtualizes_when_inner_closure_compiles_first() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 1 && stats.entries >= 30, "{stats:?}");
 }
+
+#[test]
+fn deferred_two_field_object_literal_handles_recursion_deopts_and_gc() {
+    // Exercises deferred 2-field object literal fusion across:
+    // 1. Self-recursive tree construction (`{ left: build(d-1), right: build(d-1) }`),
+    // 2. Cold deopt inside `e1` (after slot 0 is computed) and inside a recursive callee,
+    // 3. Preserving `v0` across GC / root compaction during `e1`,
+    // 4. Symbol and BigInt slow paths in `new_object_literal_2`.
+    const SOURCE: &str = r#"
+        let calls = 0;
+        function build(depth, tag, trigger) {
+            calls++;
+            if (depth === 0) {
+                if (trigger) {
+                    return { a: Symbol(tag), b: 9007199254740993n };
+                }
+                return { a: tag, b: "leaf-" + tag };
+            }
+            return {
+                left: build(depth - 1, tag + 1, false),
+                right: build(depth - 1, tag + 2, trigger && depth === 1),
+            };
+        }
+        function sumTree(n) {
+            if ("a" in n) {
+                return typeof n.a === "symbol" ? Number(n.b - 9007199254740990n) : n.a + n.b.length;
+            }
+            return sumTree(n.left) + sumTree(n.right);
+        }
+        let acc = 0;
+        for (let i = 0; i < 80; i++) {
+            const t = build(3, i, i === 70);
+            acc += sumTree(t);
+            if (i === 75) {
+                collect();
+            }
+        }
+        const pair = { x: Symbol("s"), y: 123n };
+        const keys = Object.keys(build(1, 0, false)).join(",");
+        [calls, acc, keys, pair.x.description, String(pair.y)].join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

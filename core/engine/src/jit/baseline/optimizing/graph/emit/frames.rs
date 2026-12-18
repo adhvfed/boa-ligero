@@ -367,6 +367,24 @@ pub(super) struct LeafObjectLiteralFusion {
     pub(super) post_writes: Vec<(crate::vm::opcode::RegisterOperand, LeafOperand)>,
 }
 
+pub(super) struct DeferredObjectLiteralFusion {
+    pub(super) obj_reg: crate::vm::opcode::RegisterOperand,
+    pub(super) def0_index: usize,
+    pub(super) def1_index: usize,
+    pub(super) src0: crate::vm::opcode::RegisterOperand,
+    pub(super) src1: crate::vm::opcode::RegisterOperand,
+    pub(super) slot0: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DeferredLiteralExit {
+    pub(super) obj_reg: u32,
+    pub(super) meta_ptr: usize,
+    pub(super) function_ptr: usize,
+    pub(super) slot0: u8,
+    pub(super) has_v0: bool,
+}
+
 impl MethodDispatch<'_> {
     pub(super) fn has_elided(&self) -> bool {
         self.elided.iter().any(Option::is_some)

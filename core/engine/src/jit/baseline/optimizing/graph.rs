@@ -8627,7 +8627,7 @@ unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
     if let Some(tpl) = template
         // SAFETY: The metadata pins the shape. The activation supplies this
         // thread's collector. All clones precede the reservation.
-        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation.fast_gc) }
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate_exact::<N>(activation.fast_gc) }
     {
         // SAFETY: Initialize the N reserved slots and root the object without
         // any intervening allocation or possible unwind.
@@ -8668,7 +8668,7 @@ unsafe fn alloc_fixed_ordinary<const N: usize>(
     if let Some(tpl) = template
         // SAFETY: The metadata pins the shape. The activation supplies this
         // thread's collector. All clones precede the reservation.
-        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation.fast_gc) }
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate_exact::<N>(activation.fast_gc) }
     {
         // SAFETY: Initialize the N reserved slots and root the object without
         // any intervening allocation or possible unwind.
@@ -8745,6 +8745,107 @@ extern "C" fn new_object_literal(
     new_object_literal_slow(activation, function, meta)
 }
 
+#[cold]
+#[inline(never)]
+extern "C" fn new_object_literal_2_slow(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let meta_ref = unsafe { &*meta };
+    let func = unsafe { &*function };
+    let Some((shape, _)) = meta_ref.get_or_init(func) else {
+        return 0;
+    };
+    unsafe { alloc_owned_ordinary_bits(activation_ref, shape, [clone_field(a), clone_field(b)]) }
+}
+
+/// Creates a 2-property object literal initialized directly with `a` and `b`,
+/// returning the tagged `JsObject` bits (`0` if `ObjectRoots` is full or
+/// initialization fails).
+extern "C" fn new_object_literal_2(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return 0;
+    }
+    let max_ab = (a as i64).max(b as i64);
+    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return new_object_literal_2_slow(activation, function, meta, a, b);
+    }
+    let meta_ref = unsafe { &*meta };
+    if let Some((_, Some(tpl))) = meta_ref.cached.get()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
+                retain_fast_obj_or_str(a);
+                retain_fast_obj_or_str(b);
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+        }
+    }
+    new_object_literal_2_slow(activation, function, meta, a, b)
+}
+
+/// Cold infallible deopt materializer for a deferred 2-property object literal.
+/// Keeps the materialized object rooted in `Activation.exit_virtuals` even when
+/// `ObjectRoots` and `RootSlots` are full.
+#[cold]
+#[inline(never)]
+extern "C" fn new_object_literal_2_deopt(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &mut *activation };
+    let meta_ref = unsafe { &*meta };
+    let func = unsafe { &*function };
+    let object = if let Some((shape, _)) = meta_ref.get_or_init(func) {
+        unsafe {
+            JsObject::from_shape_and_values(
+                shape.clone(),
+                [clone_field(a), clone_field(b)].into_iter(),
+                OrdinaryObject,
+            )
+        }
+    } else {
+        let obj = JsObject::with_object_proto(func.realm.intrinsics());
+        for (key, word) in meta_ref.keys.iter().zip([a, b]) {
+            let value = unsafe { clone_field(word) };
+            let _ = obj.insert_property(
+                key.clone(),
+                PropertyDescriptor::builder()
+                    .value(value)
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true)
+                    .build(),
+            );
+        }
+        obj
+    };
+    let boxed = Box::new(JsValue::from(object));
+    let bits = boxed.jit_bits();
+    activation_ref.exit_virtuals.push(boxed);
+    bits
+}
+
 /// Fast-path allocation of a 1-slot (`length`) `Array` with `DenseI32` indexed storage using
 /// the activation's `fast_gc` pointer and `Function.array_alloc`.
 ///
@@ -8762,7 +8863,7 @@ unsafe fn try_alloc_array_fast_raw(
 ) -> Result<ptr::NonNull<u8>, IndexedProperties> {
     // SAFETY: The metadata pins the shape. The activation supplies this thread's
     // collector and we initialize the payload immediately, without a GC point.
-    let Some((slot, payload)) = (unsafe { tpl.try_allocate(activation.fast_gc) }) else {
+    let Some((slot, payload)) = (unsafe { tpl.try_allocate_exact::<1>(activation.fast_gc) }) else {
         return Err(dense);
     };
     // SAFETY: The template reserves space for the caller's inline values.
@@ -12242,12 +12343,10 @@ fn retain_rc_overflow() -> ! {
 #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
 #[inline(always)]
 unsafe fn retain_fast_obj_or_str(bits: u64) {
-    if (bits as i64) < (JsValue::JIT_FIRST_POINTER_TAG as i64) {
-        return;
-    }
-    let ptr = (bits & JsValue::JIT_POINTER_MASK) as *mut u8;
-    if (bits as i64) < (JsValue::JIT_STRING_TAG as i64) {
-        // SAFETY: `bits` is a live Object tag; GcHeader refcount sits at JIT_REF_COUNT_OFFSET.
+    let off = bits.wrapping_sub(JsValue::JIT_FIRST_POINTER_TAG);
+    if off <= JsValue::JIT_POINTER_MASK {
+        // SAFETY: `bits` has `JIT_FIRST_POINTER_TAG`, so `off` is the exact `GcBox` pointer.
+        let ptr = off as *mut u8;
         unsafe {
             let rc = ptr.add(JsObject::JIT_REF_COUNT_OFFSET).cast::<u32>();
             let next = (*rc).wrapping_add(1);
@@ -12256,8 +12355,9 @@ unsafe fn retain_fast_obj_or_str(bits: u64) {
             }
             *rc = next;
         }
-    } else {
+    } else if (bits as i64) >= (JsValue::JIT_STRING_TAG as i64) {
         // SAFETY: `bits` is a live String tag; StringHeader sits at offset 0.
+        let ptr = bits.wrapping_sub(JsValue::JIT_STRING_TAG) as *mut u8;
         unsafe {
             let hdr = *ptr.cast::<u64>();
             if hdr & JsString::JIT_STATIC_FLAG == 0 {
@@ -12363,7 +12463,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     }
     let tpl_ref = unsafe { &*template };
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
         unsafe {
             if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
@@ -12414,7 +12515,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
     }
     let tpl_ref = unsafe { &*template };
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
         unsafe {
             let dst = payload.cast::<u64>();
@@ -12464,7 +12566,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
     }
     let tpl_ref = unsafe { &*template };
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
         unsafe {
             if max_abc >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
@@ -12520,7 +12623,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
     }
     let tpl_ref = unsafe { &*template };
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
         unsafe {
             let dst = payload.cast::<u64>();

@@ -242,6 +242,281 @@ impl Emitter<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn find_deferred_object_literal_fusion(
+        &self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        pred_count: &[u32],
+        backward_targets: &FxHashSet<u32>,
+        opaque: &FxHashSet<u32>,
+        loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
+    ) -> Option<DeferredObjectLiteralFusion> {
+        if frame.construct_miss.is_some() || self.deferred_literal_exit.is_some() {
+            return None;
+        }
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        let Step::EmptyObject(obj_reg) = op.step else {
+            return None;
+        };
+        if !matches!(frame.registers[usize::from(obj_reg)], RegSlot::Boxed(_)) {
+            return None;
+        }
+        let keys = frame.function.plan.literals.get(&op.pc)?;
+        if keys.len() != 2 {
+            return None;
+        }
+        if frame.virtual_edges.contains_key(&(op_index, op.next))
+            || frame.merge_resets.contains_key(&op.next)
+        {
+            return None;
+        }
+        let obj_bit = 1_u64 << u32::from(obj_reg);
+        let mut def0: Option<(usize, crate::vm::opcode::RegisterOperand, u8)> = None;
+        let mut def1: Option<(usize, crate::vm::opcode::RegisterOperand)> = None;
+        let limit = (op_index + 24).min(ops.len());
+        for scan in (op_index + 1)..limit {
+            let cur = &ops[scan];
+            if !frame.can_return[scan]
+                || ops[scan - 1].next != cur.pc
+                || cur.target.is_some()
+                || pred_count[scan] != 1
+                || backward_targets.contains(&cur.pc)
+                || opaque.contains(&cur.pc)
+                || loop_sites.contains_key(&cur.pc)
+                || frame.virtual_edges.contains_key(&(scan - 1, cur.pc))
+                || frame.merge_resets.contains_key(&cur.pc)
+            {
+                return None;
+            }
+            if let Step::DefineOwnProperty(target, src, _) = cur.step
+                && u32::from(target) == u32::from(obj_reg)
+            {
+                let &slot_index = frame.function.plan.literal_slots.get(&cur.pc)?;
+                if slot_index >= 2 || u32::from(src) == u32::from(obj_reg) {
+                    return None;
+                }
+                if let Some((_, _, slot0)) = def0 {
+                    if slot_index as u8 == slot0 {
+                        return None;
+                    }
+                    def1 = Some((scan, src));
+                    break;
+                }
+                def0 = Some((scan, src, slot_index as u8));
+                continue;
+            }
+            if ((cur.reads | cur.writes) & obj_bit) != 0 {
+                return None;
+            }
+            match cur.step {
+                Step::Return
+                | Step::Jump
+                | Step::Interpret
+                | Step::CaseBranch(..)
+                | Step::EmptyObject(..)
+                | Step::Construct(..) => return None,
+                Step::Call(_) => {
+                    if frame.selected.boundary_calls.contains(&cur.pc)
+                        || frame.selected.virtual_closures.contains_key(&cur.pc)
+                        || frame.selected.vclosure_tail_calls.contains_key(&cur.pc)
+                    {
+                        return None;
+                    }
+                    if frame.selected.intrinsics.contains_key(&cur.pc) {
+                        continue;
+                    }
+                    let site = frame.selected.calls.get(&cur.pc)?;
+                    if site.boundary || site.targets.is_empty() {
+                        return None;
+                    }
+                    let all_safe = site.targets.iter().all(|target| match target {
+                        Call::SelfRecursive(_) => !self.self_materializes,
+                        Call::Native(_, _, false, ..) => true,
+                        _ => false,
+                    });
+                    if !all_safe {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (def0_index, src0, slot0) = def0?;
+        let (def1_index, src1) = def1?;
+        if !frame.blocks.contains_key(&ops[def1_index].next) {
+            return None;
+        }
+        Some(DeferredObjectLiteralFusion {
+            obj_reg,
+            def0_index,
+            def1_index,
+            src0,
+            src1,
+            slot0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_deferred_object_literal_fusion(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        fusion: &DeferredObjectLiteralFusion,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+    ) -> bool {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        let def1_op = &ops[fusion.def1_index];
+        let entry_miss = frame.misses[&op.pc];
+        if check_preemption {
+            self.emit_preemption_check(entry_miss);
+        }
+        if let Some(site) = loop_site {
+            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+            self.clobber();
+            self.emit_loop_site(frame, site, callers);
+        }
+        let keys = &frame.function.plan.literals[&op.pc];
+        let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
+        let _ = meta.get_or_init(frame.function);
+        let meta_ptr = std::ptr::from_ref(&*meta) as usize;
+        self.dependencies.object_literals.push(meta);
+        let function_ptr = std::ptr::from_ref(&**frame.function) as usize;
+
+        let undef = self.immediate(JsValue::undefined().jit_bits());
+        let obj_slot = frame.registers[usize::from(fusion.obj_reg)];
+        obj_slot.set_pair(self.builder, undef);
+        self.forget(frame.result_resets.get(&op.pc));
+
+        let prev_deferred = self.deferred_literal_exit.replace(DeferredLiteralExit {
+            obj_reg: u32::from(fusion.obj_reg),
+            meta_ptr,
+            function_ptr,
+            slot0: fusion.slot0,
+            has_v0: false,
+        });
+
+        let mut cold_misses: Vec<(Block, Block, bool)> = Vec::new();
+        for (k, step_op) in ops
+            .iter()
+            .enumerate()
+            .take(fusion.def0_index)
+            .skip(op_index + 1)
+        {
+            let deferred_miss = self.builder.create_block();
+            self.builder.set_cold_block(deferred_miss);
+            let step_next = self.create_block();
+            let (_, fell) = self.operation_with_overrides(
+                frame,
+                k,
+                step_op,
+                callers,
+                false,
+                None,
+                Some(step_next),
+                Some(deferred_miss),
+            );
+            cold_misses.push((deferred_miss, frame.misses[&step_op.pc], false));
+            debug_assert!(fell, "straight-line deferred literal op must fall through");
+            self.builder.switch_to_block(step_next);
+        }
+
+        // Record slot0's value into `obj_reg` so it stays GC-rooted across `e1`.
+        let v0 = frame.registers[usize::from(fusion.src0)].get_pair(self.builder);
+        obj_slot.set_pair(self.builder, v0);
+        self.forget(frame.result_resets.get(&ops[fusion.def0_index].pc));
+
+        if let Some(def) = self.deferred_literal_exit.as_mut() {
+            def.has_v0 = true;
+        }
+        for (k, step_op) in ops
+            .iter()
+            .enumerate()
+            .take(fusion.def1_index)
+            .skip(fusion.def0_index + 1)
+        {
+            let deferred_miss = self.builder.create_block();
+            self.builder.set_cold_block(deferred_miss);
+            let step_next = self.create_block();
+            let (_, fell) = self.operation_with_overrides(
+                frame,
+                k,
+                step_op,
+                callers,
+                false,
+                None,
+                Some(step_next),
+                Some(deferred_miss),
+            );
+            cold_misses.push((deferred_miss, frame.misses[&step_op.pc], true));
+            debug_assert!(fell, "straight-line deferred literal op must fall through");
+            self.builder.switch_to_block(step_next);
+        }
+        self.deferred_literal_exit = prev_deferred;
+
+        // Materialize the completed 2-field object literal in a single allocation.
+        let v0_live = obj_slot.get_pair(self.builder);
+        let v1_live = frame.registers[usize::from(fusion.src1)].get_pair(self.builder);
+        let (a, b) = if fusion.slot0 == 0 {
+            (v0_live.bits, v1_live.bits)
+        } else {
+            (v1_live.bits, v0_live.bits)
+        };
+        let func_val = self.word(function_ptr);
+        let meta_val = self.word(meta_ptr);
+        let bits = self.helper(
+            self.signatures.fetch_captured_batch,
+            new_object_literal_2 as *const () as usize,
+            &[self.activation, func_val, meta_val, a, b],
+        );
+        let def1_miss = self.builder.create_block();
+        self.builder.set_cold_block(def1_miss);
+        self.require_nonzero(bits, def1_miss);
+        cold_misses.push((def1_miss, frame.misses[&def1_op.pc], true));
+
+        self.invalidate_slot_cache_gc();
+        obj_slot.set_pair(self.builder, Pair { bits });
+        self.forget(frame.result_resets.get(&def1_op.pc));
+        let next = frame.blocks[&def1_op.next];
+        self.emit_edge_actions(
+            frame,
+            fusion.def1_index,
+            def1_op.next,
+            frame.misses[&def1_op.pc],
+        );
+        self.builder.ins().jump(next, &[]);
+
+        // Emit cold deopt materializers; each has a single dominating predecessor.
+        for (deferred_miss, target_miss, has_v0) in cold_misses {
+            self.builder.switch_to_block(deferred_miss);
+            let undef_bits = self.word(JsValue::undefined().jit_bits() as usize);
+            let (ma, mb) = if has_v0 {
+                let saved_v0 = obj_slot.get_pair(self.builder).bits;
+                if fusion.slot0 == 0 {
+                    (saved_v0, undef_bits)
+                } else {
+                    (undef_bits, saved_v0)
+                }
+            } else {
+                (undef_bits, undef_bits)
+            };
+            let func_v = self.word(function_ptr);
+            let meta_v = self.word(meta_ptr);
+            let mat_bits = self.helper(
+                self.signatures.fetch_captured_batch,
+                new_object_literal_2_deopt as *const () as usize,
+                &[self.activation, func_v, meta_v, ma, mb],
+            );
+            obj_slot.set_pair(self.builder, Pair { bits: mat_bits });
+            self.builder.ins().jump(target_miss, &[]);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_literal_slot_fusion(
         &mut self,
         frame: &Frame<'_>,

@@ -351,6 +351,54 @@ impl Emitter<'_, '_> {
                 },
             );
         }
+        let patched_saved;
+        let saved = if let Some(def) = self.deferred_literal_exit
+            && def.function_ptr == saved.function as usize
+            && saved
+                .state
+                .get(def.obj_reg as usize)
+                .is_some_and(Option::is_some)
+        {
+            let undef = self.word(JsValue::undefined().jit_bits() as usize);
+            let (a, b) = if def.has_v0 {
+                let v0 = match saved.state[def.obj_reg as usize] {
+                    Some(SnapshotValue::Concrete(pair)) => pair.bits,
+                    _ => unreachable!("deferred literal register must be concrete"),
+                };
+                if def.slot0 == 0 {
+                    (v0, undef)
+                } else {
+                    (undef, v0)
+                }
+            } else {
+                (undef, undef)
+            };
+            let func_val = self.word(def.function_ptr);
+            let meta_val = self.word(def.meta_ptr);
+            let bits = self.helper(
+                self.signatures.fetch_captured_batch,
+                new_object_literal_2_deopt as *const () as usize,
+                &[self.activation, func_val, meta_val, a, b],
+            );
+            let mut state = saved.state.clone();
+            state[def.obj_reg as usize] = Some(SnapshotValue::Concrete(Pair { bits }));
+            patched_saved = Snapshot {
+                function: saved.function,
+                inputs: match &saved.inputs {
+                    SnapshotInputs::Stack(v) => SnapshotInputs::Stack(*v),
+                    SnapshotInputs::Ssa(v) => SnapshotInputs::Ssa(v.clone()),
+                },
+                pc: saved.pc,
+                operands: saved.operands,
+                loop_iterations: saved.loop_iterations,
+                live_registers: saved.live_registers,
+                state,
+                is_construct: saved.is_construct,
+            };
+            &patched_saved
+        } else {
+            saved
+        };
         if frame.lazy_vm_env.is_some() {
             self.emit_ensure_lazy_vm_env_materialized(frame, false, false);
             self.capture_frame(saved, &mut materialized);
