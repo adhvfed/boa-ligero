@@ -8187,3 +8187,80 @@ fn loop_hoisted_dense_array_handles_element_i32_f64_sparse_and_mutation() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn inline_shape_transition_stores_polymorphic_setters_non_extensible_and_gc() {
+    const SOURCE: &str = r#"
+        function Base(strength, label) {
+            this.strength = strength;
+            this.label = label;
+        }
+        function SubA(a, b, strength, label) {
+            Base.call(this, strength, label);
+            this.v1 = a;
+            this.v2 = b;
+            this.dir = 0;
+        }
+        SubA.prototype = Object.create(Base.prototype);
+        function SubB(a, b, scale, offset, strength, label) {
+            this.dir = 0;
+            this.scale = scale;
+            this.offset = offset;
+            Base.call(this, strength, label);
+            this.v1 = a;
+            this.v2 = b;
+            this.dir = 1;
+        }
+        SubB.prototype = Object.create(Base.prototype);
+
+        function buildPair(i, tag) {
+            var a = new SubA(i, i + 1, { s: i }, "a" + i);
+            var b = new SubB(i + 2, i + 3, 10, 100, { s: i + 1 }, tag);
+            return a.v1 + a.v2 + a.strength.s + a.label.length + a.dir
+                 + b.v1 + b.v2 + b.scale + b.offset + b.strength.s + b.dir;
+        }
+
+        function attachDynamic(obj, val) {
+            obj.dyn = val;
+            return obj.dyn;
+        }
+
+        var sum = 0;
+        var sym = Symbol("s");
+        for (var i = 0; i < 90; i++) {
+            sum += buildPair(i, i % 3 === 0 ? sym : (i % 3 === 1 ? 10n : "b" + i));
+            var d = new SubA(1, 2, { s: 3 }, "x");
+            attachDynamic(d, i % 2 === 0 ? { k: i } : "v" + i);
+            if (i === 60) collect();
+        }
+
+        // Non-extensible receiver must NOT append via inline transition.
+        var frozen = Object.preventExtensions(new SubA(1, 2, { s: 4 }, "f"));
+        var resFrozen = attachDynamic(frozen, 99);
+        var hasDynOnFrozen = Object.prototype.hasOwnProperty.call(frozen, "dyn");
+
+        // Installing a setter on the prototype must invalidate the transition ChainCell.
+        var setterHits = 0;
+        Object.defineProperty(SubA.prototype, "dyn", {
+            set: function (v) { setterHits += v; },
+            get: function () { return setterHits; },
+            configurable: true,
+        });
+        var withSetter = new SubA(1, 2, { s: 5 }, "s");
+        var resSetter = attachDynamic(withSetter, 42);
+        var hasOwnAfterSetter = Object.prototype.hasOwnProperty.call(withSetter, "dyn");
+
+        collect();
+        [sum, String(resFrozen), hasDynOnFrozen, setterHits, resSetter, hasOwnAfterSetter].join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

@@ -20,7 +20,7 @@ use crate::{
 };
 
 mod write;
-use write::WriteTransition;
+use write::{WriteTransition, WriteTransitions};
 
 #[cfg(all(
     feature = "jit",
@@ -36,6 +36,7 @@ mod native;
 pub(crate) use native::{
     NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
+    NativeWriteTransition,
 };
 
 #[cfg(test)]
@@ -355,8 +356,8 @@ pub(crate) struct InlineCache {
     /// Multiple cached shape-to-slot entries.
     pub(crate) entries: GcRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
 
-    /// The last observed named-property addition at this site.
-    transition: GcRefCell<Option<Box<WriteTransition>>>,
+    /// Observed named-property additions at this site (up to `PIC_CAPACITY`).
+    transition: GcRefCell<Option<Box<WriteTransitions>>>,
 
     /// Reads that the prototype chain serves beyond the first prototype, and properties that the
     /// chain does not have. They stay out of `entries`, whose readers, the compiled code among
@@ -940,7 +941,12 @@ impl InlineCache {
 
     pub(crate) fn cache_addition(&self, key: &PropertyKey, before: &Shape, object: &ErasedObject) {
         if let Some(transition) = WriteTransition::new(key, before, object) {
-            *self.transition.borrow_mut() = Some(Box::new(transition));
+            let mut slot = self.transition.borrow_mut();
+            if let Some(existing) = slot.as_deref_mut() {
+                existing.record(transition);
+            } else {
+                *slot = Some(Box::new(WriteTransitions::from_first(transition)));
+            }
         }
     }
 
@@ -973,7 +979,12 @@ impl InlineCache {
         object: &ErasedObject,
     ) {
         if let Some(transition) = WriteTransition::new_definition(key, before, object) {
-            *self.transition.borrow_mut() = Some(Box::new(transition));
+            let mut slot = self.transition.borrow_mut();
+            if let Some(existing) = slot.as_deref_mut() {
+                existing.record(transition);
+            } else {
+                *slot = Some(Box::new(WriteTransitions::from_first(transition)));
+            }
         }
     }
 

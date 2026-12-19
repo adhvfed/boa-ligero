@@ -80,6 +80,7 @@ pub(crate) use inline_cache::read_data_through_chain;
 pub(crate) use inline_cache::{
     NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
+    NativeWriteTransition,
 };
 mod native_work;
 pub(crate) use native_work::NATIVE_WORK_CHUNK;

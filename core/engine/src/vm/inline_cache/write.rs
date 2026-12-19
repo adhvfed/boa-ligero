@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Trace};
 
 use crate::{
@@ -11,6 +12,8 @@ use crate::{
     property::PropertyKey,
 };
 
+use super::PIC_CAPACITY;
+
 #[cfg(test)]
 thread_local! {
     /// How many additions a transition that depends on the prototype chain served on this thread.
@@ -20,15 +23,22 @@ thread_local! {
 /// A shared layout transition for an ordinary own property addition.
 #[derive(Debug, Clone, Trace, Finalize)]
 pub(super) struct WriteTransition {
-    before: WeakShape,
-    after: WeakShape,
+    pub(super) before: WeakShape,
+    pub(super) after: WeakShape,
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(super) index: u32,
     /// Whether the prototype chain of `before` still has the layouts that it had when the
     /// transition was made. Then no object on it has gained a setter or a read-only property
     /// of the name. `None` when the addition does not depend on the chain: for a definition,
     /// and for a layout without a prototype.
     // SAFETY: A cell holds no garbage collected values.
     #[unsafe_ignore_trace]
-    chain: Option<Rc<ChainCell>>,
+    pub(super) chain: Option<Rc<ChainCell>>,
 }
 
 impl WriteTransition {
@@ -77,6 +87,12 @@ impl WriteTransition {
         Some(Self {
             before: before.into(),
             after: after.into(),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            index: slot.index,
             chain,
         })
     }
@@ -125,5 +141,58 @@ impl WriteTransition {
             CHAIN_ADDITIONS.with(|count| count.set(count.get() + 1));
         }
         self.after.upgrade()
+    }
+}
+
+/// Polymorphic set of up to `PIC_CAPACITY` shared layout transitions observed at one store site.
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(super) struct WriteTransitions {
+    entries: ArrayVec<WriteTransition, PIC_CAPACITY>,
+}
+
+impl WriteTransitions {
+    pub(super) fn from_first(first: WriteTransition) -> Self {
+        let mut entries = ArrayVec::new();
+        entries.push(first);
+        Self { entries }
+    }
+
+    pub(super) fn record(&mut self, next: WriteTransition) {
+        self.entries.retain(|entry| {
+            entry.before != next.before
+                && entry.chain.as_ref().is_none_or(|c| c.is_valid())
+                && entry.before.upgrade().is_some()
+                && entry.after.upgrade().is_some()
+        });
+        if self.entries.is_full() {
+            drop(self.entries.pop());
+        }
+        self.entries.push(next);
+    }
+
+    pub(super) fn destination(&self, object: &ErasedObject) -> Option<Shape> {
+        if !object.extensible() {
+            return None;
+        }
+        self.destination_for_shape(object.shape())
+    }
+
+    #[inline]
+    pub(super) fn destination_for_shape(&self, shape: &Shape) -> Option<Shape> {
+        for entry in &self.entries {
+            if let Some(after) = entry.destination_for_shape(shape) {
+                return Some(after);
+            }
+        }
+        None
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(super) fn entries(&self) -> &[WriteTransition] {
+        &self.entries
     }
 }

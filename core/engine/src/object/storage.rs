@@ -60,6 +60,12 @@ impl ObjectStorage {
         not(feature = "jsvalue-enum")
     ))]
     pub(crate) const JIT_NON_EXTENSIBLE_TAG: u32 = Self::NON_EXTENSIBLE_TAG;
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_CAPACITY_MASK: u32 = Self::CAPACITY_MASK;
 
     /// Constructs a prototype inline `ObjectStorage` header for JIT inline allocation templates
     /// with `initial_len` populated slots and `inline_capacity` total inline slots.

@@ -70,6 +70,50 @@ impl NativeOwnSnapshot {
     }
 }
 
+/// A snapshot of an ordinary own-property shape transition (`before -> after`)
+/// appending a writable/enumerable/configurable data property at `index`.
+/// Pinning both `before` and `after` keeps their `GcBox` addresses and refcounts
+/// live (`ref_count >= 2` while held by an object) for the lifetime of the artifact.
+#[derive(Trace, Finalize)]
+pub(crate) struct NativeWriteTransition {
+    before: SharedShape,
+    after: SharedShape,
+    #[unsafe_ignore_trace]
+    pub(crate) index: u32,
+    #[unsafe_ignore_trace]
+    chain: Option<Rc<ChainCell>>,
+}
+
+impl NativeWriteTransition {
+    /// Raw `Shape` bits (and `GcBox<SharedShape>` header address) of the source layout.
+    pub(crate) fn before_shape(&self) -> usize {
+        self.before.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    /// Raw `Shape` bits (and `GcBox<SharedShape>` header address) of the destination layout.
+    pub(crate) fn after_shape(&self) -> usize {
+        self.after.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    /// `SharedShape` identity used by `ConstWatch` / `const_shared_shapes`.
+    pub(crate) fn before_identity(&self) -> usize {
+        self.before.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    /// `SharedShape` identity of the destination layout.
+    pub(crate) fn after_identity(&self) -> usize {
+        self.after.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    pub(crate) fn is_ordinary_vtable(&self) -> bool {
+        self.before.is_ordinary_vtable() && self.after.is_ordinary_vtable()
+    }
+
+    pub(crate) fn chain_valid_ptr(&self) -> Option<*const bool> {
+        self.chain.as_ref().map(|cell| cell.valid_ptr())
+    }
+}
+
 /// A fixed data slot guarded by its layout. Unique layouts also carry a
 /// revision because they can be edited in place.
 #[derive(Trace, Finalize)]
@@ -446,6 +490,56 @@ impl InlineCache {
             ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
         }
         ranked.into_iter().map(|(_, slot)| slot).collect()
+    }
+
+    /// Snapshots valid shared-shape property-addition transitions observed at this site
+    /// so generated code can append ordinary properties inline without calling `graph::write`.
+    pub(crate) fn native_write_transitions(
+        &self,
+    ) -> ArrayVec<NativeWriteTransition, NATIVE_PIC_CAPACITY> {
+        let mut out = ArrayVec::new();
+        let transitions = self.transition.borrow();
+        let Some(list) = transitions.as_deref() else {
+            return out;
+        };
+        for entry in list.entries() {
+            if out.is_full() {
+                break;
+            }
+            if entry.chain.as_ref().is_some_and(|c| !c.is_valid()) {
+                continue;
+            }
+            let Some(before_shape) = entry.before.upgrade() else {
+                continue;
+            };
+            let Some(after_shape) = entry.after.upgrade() else {
+                continue;
+            };
+            if !after_shape.appends_to(&before_shape) {
+                continue;
+            }
+            let (Some(before), Some(after)) = (before_shape.as_shared(), after_shape.as_shared())
+            else {
+                continue;
+            };
+            if !before.is_ordinary_vtable() || !after.is_ordinary_vtable() {
+                continue;
+            }
+            let before_addr = before.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+            if out
+                .iter()
+                .any(|t: &NativeWriteTransition| t.before_shape() == before_addr)
+            {
+                continue;
+            }
+            out.push(NativeWriteTransition {
+                before: before.clone(),
+                after: after.clone(),
+                index: entry.index,
+                chain: entry.chain.clone(),
+            });
+        }
+        out
     }
 
     pub(crate) fn native_own_slot(&self) -> Gc<NativeOwnCache> {

@@ -5289,6 +5289,8 @@ struct DirectConstructFastCache {
     expected_proto_bits: u64,
     _expected_proto: JsObject,
     instance_shape: Shape,
+    #[unsafe_ignore_trace]
+    inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
 }
 
 #[derive(Default)]
@@ -9396,6 +9398,16 @@ extern "C" fn write_slot(slot: *mut JsValue, bits: u64) {
     }
 }
 
+extern "C" fn write_new_slot(slot: *mut JsValue, bits: u64) {
+    // SAFETY: the guards verified an ordinary unborrowed object with spare
+    // storage capacity at `slot` (index == length < capacity). Initialize the
+    // uninitialized slot with a cloned value before bumping `storage.length`.
+    unsafe {
+        let value = Value::from_bits(bits).clone_value();
+        slot.write(value);
+    }
+}
+
 pub(super) fn binding_env_unpoisoned_ref(
     callee: *const JsValue,
     global_env: &Gc<DeclarativeEnvironment>,
@@ -11092,10 +11104,17 @@ extern "C" fn construct_ordinary_receiver(
                     .is_some_and(|slot| slot.jit_bits() == cache.expected_proto_bits)
         });
         if hit {
+            let activation_ref = unsafe { &*activation };
+            if let Some(ref tpl) = cache.inline_alloc
+                && let Some((slot, _payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+            {
+                let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                return unsafe { activation_ref.push_object_bits_unrooted(obj_bits) };
+            }
             let this_obj =
                 JsObject::from_shape_and_data(cache.instance_shape.clone(), OrdinaryObject)
                     .upcast();
-            return unsafe { (&*activation).push_object(this_obj) };
+            return activation_ref.push_object(this_obj);
         }
     }
 
@@ -11124,6 +11143,8 @@ extern "C" fn construct_ordinary_receiver(
                 }
                 shape.clone()
             };
+            let inline_alloc =
+                JsObject::jit_inline_ordinary_template_for_constructor(&instance_shape, 0);
             Some(DirectConstructFastCache {
                 ctor_shape_addr: ctor_shape.to_addr_usize(),
                 _ctor_shape: ctor_shape,
@@ -11131,6 +11152,7 @@ extern "C" fn construct_ordinary_receiver(
                 expected_proto_bits,
                 _expected_proto: proto_obj,
                 instance_shape,
+                inline_alloc,
             })
         })();
         if let Some(entry) = cached {

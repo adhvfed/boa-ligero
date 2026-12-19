@@ -38,7 +38,7 @@ use crate::{
     string::StaticJsStrings,
     vm::{
         NativeInheritedCache, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache,
-        NativeOwnSnapshot,
+        NativeOwnSnapshot, NativeWriteTransition,
     },
 };
 
@@ -80,7 +80,7 @@ use super::{
     new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
     push_array, read, read_indexed, read_unique, string_char_at, string_char_code_at,
     to_string_primitive, truthy, type_name_index, type_of, write, write_captured, write_global,
-    write_global_declarative, write_indexed, write_slot,
+    write_global_declarative, write_indexed, write_new_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -165,6 +165,7 @@ pub(in super::super) struct Dependencies {
     inherited_caches: Vec<Gc<NativeInheritedCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
+    write_transitions: Vec<NativeWriteTransition>,
     global_slots: Vec<NativeNamedSlot>,
     #[allow(
         clippy::vec_box,

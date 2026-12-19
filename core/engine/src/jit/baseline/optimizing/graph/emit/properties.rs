@@ -1031,11 +1031,7 @@ impl Emitter<'_, '_> {
 
     /// Retain a known object before publishing a new owning slot. The
     /// fallback must see unchanged counts and the original slot on overflow.
-    pub(super) fn retain_object(&mut self, bits: Value, overflow: Block) {
-        let ptr = self
-            .builder
-            .ins()
-            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+    fn retain_gc_box(&mut self, ptr: Value, overflow: Block) {
         let offset = JsObject::JIT_REF_COUNT_OFFSET as i32;
         let rc = self
             .builder
@@ -1053,11 +1049,7 @@ impl Emitter<'_, '_> {
             .store(MemFlags::trusted(), next, ptr, offset);
     }
 
-    fn release_object(&mut self, bits: Value) {
-        let ptr = self
-            .builder
-            .ins()
-            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+    fn release_gc_box(&mut self, ptr: Value) {
         let offset = JsObject::JIT_REF_COUNT_OFFSET as i32;
         let rc = self
             .builder
@@ -1067,6 +1059,87 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .store(MemFlags::trusted(), next, ptr, offset);
+    }
+
+    pub(super) fn retain_object(&mut self, bits: Value, overflow: Block) {
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        self.retain_gc_box(ptr, overflow);
+    }
+
+    fn release_object(&mut self, bits: Value) {
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        self.release_gc_box(ptr);
+    }
+
+    /// Initializes a brand-new (uninitialized) property slot during an inline
+    /// shape transition, retaining `src` if owning without loading or dropping
+    /// any previous slot value.
+    fn emit_write_new_slot(
+        &mut self,
+        slot: Value,
+        src: Pair,
+        src_kind: WriteSrcKind,
+        cold_rc: bool,
+        done: Block,
+    ) {
+        if matches!(src_kind, WriteSrcKind::NonOwning | WriteSrcKind::Nullish) {
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), src.bits, slot, 0);
+            self.builder.ins().jump(done, &[]);
+            return;
+        }
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        if src_kind == WriteSrcKind::Any {
+            let owns = is_owning(self.builder, src.bits);
+            let owned = self.create_block();
+            if cold_rc {
+                self.builder.set_cold_block(owned);
+            }
+            let primitive = self.create_block();
+            self.builder.ins().brif(owns, owned, &[], primitive, &[]);
+            self.builder.switch_to_block(primitive);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), src.bits, slot, 0);
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(owned);
+
+            let is_obj = self.primitive_or_object(src.bits);
+            let obj_block = self.create_block();
+            if cold_rc {
+                self.builder.set_cold_block(obj_block);
+            }
+            self.builder
+                .ins()
+                .brif(is_obj, obj_block, &[], fallback, &[]);
+            self.builder.switch_to_block(obj_block);
+        }
+        let prev_cold = self.cold;
+        if cold_rc {
+            self.cold = true;
+        }
+        self.retain_object(src.bits, fallback);
+        self.cold = prev_cold;
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, slot, 0);
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(fallback);
+        self.invoke(
+            self.signatures.write_slot,
+            write_new_slot as *const () as usize,
+            &[slot, src.bits],
+        );
+        self.builder.ins().jump(done, &[]);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1215,14 +1288,29 @@ impl Emitter<'_, '_> {
             .into_iter()
             .filter(|entry| entry.writable)
             .collect();
+        let transitions: Vec<_> = if ic.megamorphic.get() {
+            Vec::new()
+        } else {
+            ic.native_write_transitions().into_iter().collect()
+        };
         let speculate_ic = self.allow_speculate_ic
             && is_speculative_store_ic(&self.ic_fallback_sites, function, pc, index);
-        let mono_shape = (speculate_ic && own.len() == 1).then(|| own[0].shape());
-        let slots = self.builder.create_block();
-        self.builder.append_block_param(slots, WORD);
+        let has_transitions = !transitions.is_empty();
+        let mono_shape =
+            (speculate_ic && own.len() == 1 && !has_transitions).then(|| own[0].shape());
+        let cold_rc = !ic.observed_owning_write();
+        let needs_own_slots = !own.is_empty() || !speculate_ic;
+        let slots = needs_own_slots.then(|| {
+            let block = self.builder.create_block();
+            self.builder.append_block_param(block, WORD);
+            block
+        });
         let proven_ordinary_by_shape = speculate_ic
-            && !own.is_empty()
-            && own.iter().all(NativeOwnSnapshot::is_ordinary_vtable);
+            && (!own.is_empty() || has_transitions)
+            && own.iter().all(NativeOwnSnapshot::is_ordinary_vtable)
+            && transitions
+                .iter()
+                .all(NativeWriteTransition::is_ordinary_vtable);
         let prepared = self.write_receiver(
             fallback,
             target.bits,
@@ -1250,8 +1338,128 @@ impl Emitter<'_, '_> {
             } else {
                 self.spec_written_shapes.push(entry.shape());
             }
-            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.ins().jump(
+                slots.expect("own snapshots require slots block"),
+                &[slot.into()],
+            );
             self.builder.switch_to_block(other);
+        }
+        if !transitions.is_empty() {
+            const SHAPE_OFFSET: i32 =
+                (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+            const LENGTH_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                + offset_of!(PropertyMap, storage)
+                + ObjectStorage::LENGTH_OFFSET) as i32;
+            const CAPACITY_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                + offset_of!(PropertyMap, storage)
+                + ObjectStorage::CAPACITY_OFFSET) as i32;
+
+            let object = self
+                .builder
+                .ins()
+                .band_imm(target.bits, JsValue::JIT_POINTER_MASK as i64);
+            for (idx, tr) in transitions.iter().enumerate() {
+                let tr_hit = self.create_block();
+                let tr_other = self.create_block();
+                if idx + 1 == transitions.len() {
+                    self.builder.set_cold_block(tr_other);
+                }
+                let matches = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    prepared.shape,
+                    tr.before_shape() as i64,
+                );
+                self.builder.ins().brif(matches, tr_hit, &[], tr_other, &[]);
+                self.builder.switch_to_block(tr_hit);
+
+                if let Some(chain_ptr) = tr.chain_valid_ptr() {
+                    let cell_addr = self.word(chain_ptr as usize);
+                    let valid =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), cell_addr, 0);
+                    let invalid = self.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
+                    self.check(invalid, fallback);
+                }
+                let cur_len =
+                    self.builder
+                        .ins()
+                        .load(types::I32, MemFlags::trusted(), object, LENGTH_OFFSET);
+                let wrong_len =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, cur_len, i64::from(tr.index));
+                self.check(wrong_len, fallback);
+
+                let raw_cap = self.builder.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    object,
+                    CAPACITY_OFFSET,
+                );
+                let non_ext = self
+                    .builder
+                    .ins()
+                    .band_imm(raw_cap, i64::from(ObjectStorage::JIT_NON_EXTENSIBLE_TAG));
+                self.check(non_ext, fallback);
+                let cap = self
+                    .builder
+                    .ins()
+                    .band_imm(raw_cap, i64::from(ObjectStorage::JIT_CAPACITY_MASK));
+                let full = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    cap,
+                    i64::from(tr.index),
+                );
+                self.check(full, fallback);
+
+                // Retain destination shape before any mutation so refcount overflow
+                // falls back cleanly without leaving partial state.
+                let after_shape = self.word(tr.after_shape());
+                self.retain_gc_box(after_shape, fallback);
+
+                let slot = prepared.indexed_slot(self.builder, tr.index);
+                let tr_commit = self.create_block();
+                self.emit_write_new_slot(slot, src, src_kind, cold_rc, tr_commit);
+                self.builder.switch_to_block(tr_commit);
+
+                let before_shape = self.word(tr.before_shape());
+                self.release_gc_box(before_shape);
+                let next_len = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(tr.index + 1));
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), next_len, object, LENGTH_OFFSET);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), after_shape, object, SHAPE_OFFSET);
+                self.event(9);
+
+                let invalidates_const = ic.name == PROTOTYPE
+                    || self.const_shared_shapes.contains(&tr.before_identity())
+                    || self.const_shared_shapes.contains(&tr.after_identity());
+                if invalidates_const {
+                    self.bump_const_gen();
+                    self.clobber_after_dirty_write();
+                } else {
+                    self.spec_written_shapes.push(tr.before_identity());
+                    self.spec_written_shapes.push(tr.after_identity());
+                    self.clobber_after_clean_shared_write();
+                }
+                if let Some(f) = facts {
+                    self.nonzero.push(after_shape);
+                    self.builder.def_var(f.shape, after_shape);
+                    self.builder.def_var(f.data, prepared.data);
+                    if let Some(ws) = f.write_shape {
+                        self.builder.def_var(ws, after_shape);
+                    }
+                }
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(tr_other);
+            }
+            self.dependencies.write_transitions.extend(transitions);
         }
         if speculate_ic {
             self.builder.ins().jump(fallback, &[]);
@@ -1259,15 +1467,20 @@ impl Emitter<'_, '_> {
             let slot = prepared.slot(self.builder, fallback, &cache);
             self.clobber_shared_global_values();
             self.bump_const_gen();
-            self.builder.ins().jump(slots, &[slot.into()]);
+            self.builder.ins().jump(
+                slots.expect("non-speculative store requires slots block"),
+                &[slot.into()],
+            );
             self.dependencies.caches.push(cache);
         }
         self.dependencies.own_snapshots.extend(own);
-        self.builder.switch_to_block(slots);
-        let slot = self.builder.block_params(slots)[0];
-        self.event(9);
-        let cold_rc = !ic.observed_owning_write();
-        self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
+        let own_slot_val = slots.map(|slots_block| {
+            self.builder.switch_to_block(slots_block);
+            let slot = self.builder.block_params(slots_block)[0];
+            self.event(9);
+            self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
+            slot
+        });
         self.builder.switch_to_block(fallback);
         self.with_cold(|this| {
             if speculate_ic {
@@ -1314,6 +1527,10 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(ws, shape_const);
             }
         }
-        speculate_ic.then_some(slot)
+        if speculate_ic && !has_transitions {
+            own_slot_val
+        } else {
+            None
+        }
     }
 }
