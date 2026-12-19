@@ -301,6 +301,16 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
+fn dense_slice_stops_and_charges_the_bytes_it_copies() {
+    assert_stops_at_limits("var a = Array(2 ** 20).fill(1);", "a.slice()");
+    assert_charges(
+        "var a = [1]; var b = Array(4096).fill(1);",
+        ("a.slice()", 4),
+        ("b.slice()", 4096 * 4),
+    );
+}
+
+#[test]
 fn keyed_collection_compaction_stops_before_changing_the_collection() {
     for (constructor, insert) in [("Map", "set(i, i)"), ("Set", "add(i)")] {
         let mut context = Context::default();

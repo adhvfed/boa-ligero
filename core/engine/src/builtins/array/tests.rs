@@ -943,6 +943,67 @@ fn slice() {
 }
 
 #[test]
+fn slice_copies_dense_values_without_losing_observable_fallbacks() {
+    run_test_actions([
+        TestAction::assert(indoc! {r#"
+            (function () {
+                const object = {};
+                const numbers = [0.5, -0, NaN, Infinity];
+                const copied = numbers.slice(1, 4);
+                const references = [0, object, 2];
+                const copy = references.slice(1);
+                const shallow = copy[0] === object;
+                copy[0] = 99;
+                numbers[1] = 1;
+                return shallow && references[1] === object && Object.is(copied[0], -0)
+                    && Number.isNaN(copied[1]) && copied[2] === Infinity;
+            })()
+        "#}),
+        TestAction::assert(indoc! {r#"
+            (function () {
+                const input = [1, 2, 3, 4];
+                const trace = [];
+                const species = {
+                    get [Symbol.species]() {
+                        trace.push("species");
+                        input[1] = 7;
+                        return function (length) { this.observedLength = length; };
+                    }
+                };
+                const result = input.slice({ valueOf() {
+                    trace.push("start");
+                    input.constructor = species;
+                    return 1;
+                } }, { valueOf() {
+                    trace.push("end");
+                    return 3;
+                } });
+                return trace.join() === "start,end,species" && !Array.isArray(result)
+                    && result.observedLength === 2 && result.length === 2 && result[0] === 7;
+            })()
+        "#}),
+        TestAction::assert(indoc! {r#"
+            (function () {
+                const input = [1, 2, 3, 4];
+                let reads = 0;
+                Object.defineProperty(Array.prototype, 2, {
+                    configurable: true,
+                    get() { reads++; return 9; }
+                });
+                try {
+                    const full = input.slice(1, 3);
+                    const shrink = input.slice(1, { valueOf() { input.length = 2; return 4; } });
+                    return full[1] === 3 && shrink[0] === 2 && shrink[1] === 9
+                        && !Object.hasOwn(shrink, 2) && reads === 1;
+                } finally {
+                    delete Array.prototype[2];
+                }
+            })()
+        "#}),
+    ]);
+}
+
+#[test]
 fn for_each() {
     run_test_actions([
         TestAction::run(indoc! {r#"

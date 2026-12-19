@@ -11,6 +11,7 @@
 
 use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Trace};
+use thin_vec::ThinVec;
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString,
@@ -19,7 +20,8 @@ use crate::{
     error::JsNativeError,
     js_string,
     object::{
-        CONSTRUCTOR, IndexedProperties, IndexedPropertiesRef, JsData, JsObject,
+        CONSTRUCTOR, DenseElementVec, DenseI32Vec, IndexedProperties, IndexedPropertiesRef, JsData,
+        JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor, ordinary_define_own_property,
@@ -474,7 +476,7 @@ impl Array {
     /// Create an array whose indexed storage is already populated.
     #[inline]
     pub(crate) fn create_array_from_dense_elements(
-        elements: crate::object::DenseElementVec,
+        elements: DenseElementVec,
         context: &Context,
     ) -> JsObject {
         let length = elements.len();
@@ -1691,7 +1693,7 @@ impl Array {
         // and become its elements at the end, so that the array never has holes to fill in. The
         // first missing element of `O` ends that, and the values collected so far move to `A`.
         let pristine = u32::try_from(len).is_ok() && Self::has_pristine_species(&o, context);
-        let mut collected = crate::object::DenseElementVec::new();
+        let mut collected = DenseElementVec::new();
         let mut a = if pristine {
             None
         } else {
@@ -2611,6 +2613,12 @@ impl Array {
         // 11. Let count be max(final - k, 0).
         let count = final_.saturating_sub(k);
 
+        if count != 0
+            && let Some(array) = Self::slice_dense(&o, k as usize, final_ as usize, context)?
+        {
+            return Ok(array.into());
+        }
+
         // 12. Let A be ? ArraySpeciesCreate(O, count).
         let a = Self::array_species_create(&o, count, context)?;
 
@@ -2639,6 +2647,93 @@ impl Array {
 
         // 16. Return A.
         Ok(a.into())
+    }
+
+    /// Copies a fully occupied range from a plain array into a fresh array.
+    /// The caller has completed index coercion. Any missing own element must
+    /// fall back so inherited reads stay observable.
+    fn slice_dense(
+        source: &JsObject,
+        start: usize,
+        end: usize,
+        context: &mut Context,
+    ) -> JsResult<Option<JsObject>> {
+        if !source.is_array() {
+            return Ok(None);
+        }
+        let elements = source.borrow();
+        let indexed = &elements.properties().indexed_properties;
+        if indexed.dense_len().is_none_or(|len| end > len)
+            || !Self::has_pristine_species(source, context)
+        {
+            return Ok(None);
+        }
+
+        let range = start..end;
+        let result = match indexed.as_ref() {
+            IndexedPropertiesRef::DenseI32(values) => {
+                IndexedProperties::dense_i32(Self::copy_dense_elements(
+                    &values[range],
+                    context,
+                    DenseI32Vec::with_capacity,
+                    DenseI32Vec::extend_from_slice,
+                )?)
+            }
+            IndexedPropertiesRef::DenseF64(values) => {
+                IndexedProperties::dense_f64(Self::copy_dense_elements(
+                    &values[range],
+                    context,
+                    ThinVec::with_capacity,
+                    ThinVec::extend_from_slice,
+                )?)
+            }
+            IndexedPropertiesRef::DenseElement(values)
+            | IndexedPropertiesRef::DenseReadOnlyElement(values) => {
+                IndexedProperties::dense_element(Self::copy_dense_elements(
+                    &values[range],
+                    context,
+                    DenseElementVec::with_capacity,
+                    DenseElementVec::extend_from_slice,
+                )?)
+            }
+            _ => unreachable!("the range was checked against dense storage"),
+        };
+        drop(elements);
+
+        Ok(Some(
+            context
+                .intrinsics()
+                .templates()
+                .array()
+                .create_with_indexed_properties(Array, [JsValue::new(end - start)], result),
+        ))
+    }
+
+    fn copy_dense_elements<T, V>(
+        elements: &[T],
+        context: &mut Context,
+        with_capacity: impl FnOnce(usize) -> V,
+        mut extend: impl FnMut(&mut V, &[T]),
+    ) -> JsResult<V> {
+        let len = elements.len();
+        let element_size = size_of::<T>();
+        context.consume_loop_iterations(len as u64)?;
+        context.charge_native_work((len as u64).saturating_mul(element_size as u64))?;
+        let mut result = with_capacity(len);
+        if context.requires_execution_checkpoints() {
+            for (i, chunk) in elements
+                .chunks(NATIVE_WORK_CHUNK / element_size)
+                .enumerate()
+            {
+                if i != 0 {
+                    context.check_deadline_and_interrupt()?;
+                }
+                extend(&mut result, chunk);
+            }
+        } else {
+            extend(&mut result, elements);
+        }
+        Ok(result)
     }
 
     /// [`Array.prototype.toLocaleString ( [ locales [ , options ] ] )`][spec].
@@ -3031,7 +3126,7 @@ impl Array {
         } else {
             Some(Self::array_species_create(&o, 0, context)?)
         };
-        let mut collected = crate::object::DenseElementVec::new();
+        let mut collected = DenseElementVec::new();
 
         // 5. Let k be 0.
         // 6. Let to be 0.
