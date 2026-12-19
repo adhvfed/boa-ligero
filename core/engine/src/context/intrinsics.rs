@@ -148,6 +148,12 @@ impl StandardConstructor {
         &self.prototype
     }
 
+    /// Borrow the constructor object.
+    #[inline]
+    pub(crate) fn constructor_ref(&self) -> &JsObject {
+        &self.constructor
+    }
+
     /// Return the constructor object.
     ///
     /// This is the same as `Object`, `Array`, etc.

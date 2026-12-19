@@ -549,15 +549,15 @@ impl Array {
         }
         let constructors = context.intrinsics().constructors();
         let array = constructors.array();
-        let array_constructor = array.constructor();
+        let array_constructor = array.constructor_ref();
         let Ok(prototype) = array.prototype_ref().try_borrow() else {
             return false;
         };
         let constructor_is_array = prototype
             .properties()
-            .get(&PropertyKey::from(CONSTRUCTOR))
-            .and_then(|descriptor| descriptor.value().and_then(JsValue::as_object))
-            .is_some_and(|value| JsObject::equals(&value, &array_constructor));
+            .get_own_named_data_property_value(&PropertyKey::from(CONSTRUCTOR))
+            .and_then(JsValue::as_object_borrowed)
+            .is_some_and(|value| JsObject::equals(&value, array_constructor));
         drop(prototype);
         if !constructor_is_array {
             return false;
@@ -567,8 +567,8 @@ impl Array {
         };
         let pristine = constructor
             .properties()
-            .get(&PropertyKey::from(JsSymbol::species()))
-            .and_then(|descriptor| descriptor.get().and_then(JsValue::as_object))
+            .get_own_named_getter(&PropertyKey::from(JsSymbol::species()))
+            .and_then(JsValue::as_object_borrowed)
             .is_some_and(|getter| {
                 getter
                     .downcast_ref::<crate::native_function::NativeFunctionObject>()

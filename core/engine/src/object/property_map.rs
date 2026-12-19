@@ -2149,6 +2149,19 @@ impl PropertyMap {
             .get(self.get_own_named_data_property_index(key)? as usize)
     }
 
+    /// Borrow an own named accessor property's getter without reading its setter.
+    #[inline]
+    pub(crate) fn get_own_named_getter(&self, key: &PropertyKey) -> Option<&JsValue> {
+        if matches!(key, PropertyKey::Index(_)) {
+            return None;
+        }
+        let slot = self.shape.lookup(key)?;
+        if !slot.attributes.has_get() {
+            return None;
+        }
+        self.storage.get(slot.index as usize)
+    }
+
     /// Find the storage index of an own named data property.
     #[inline]
     pub(crate) fn get_own_named_data_property_index(&self, key: &PropertyKey) -> Option<SlotIndex> {

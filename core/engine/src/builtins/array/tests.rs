@@ -1985,6 +1985,40 @@ fn a_plain_array_builds_the_result_of_map_and_filter_without_species_lookups() {
 }
 
 #[test]
+fn pristine_species_checks_the_current_constructor_and_getter() {
+    run_test_actions([
+        TestAction::run(indoc! {r"
+            const constructorDescriptor = Object.getOwnPropertyDescriptor(Array.prototype, 'constructor');
+            const speciesDescriptor = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+            let constructorReads = 0;
+            Object.defineProperty(Array.prototype, 'constructor', {
+                configurable: true,
+                get() { constructorReads++; return Array; },
+            });
+            [1].map(value => value);
+            [1].filter(() => true);
+            Object.defineProperty(Array.prototype, 'constructor', constructorDescriptor);
+        "}),
+        TestAction::assert("constructorReads === 2"),
+        TestAction::assert_context(|context| context.vm.pristine_species_results.get() == 0),
+        TestAction::run(indoc! {r"
+            delete Array[Symbol.species];
+            function setSpecies() { throw new Error('species setter'); }
+            Object.defineProperty(Array, Symbol.species, { configurable: true, set: setSpecies });
+            [1].map(value => value);
+            [1].filter(() => true);
+        "}),
+        TestAction::assert_context(|context| context.vm.pristine_species_results.get() == 0),
+        TestAction::run(indoc! {r"
+            Object.defineProperty(Array, Symbol.species, { get: speciesDescriptor.get });
+            [1].map(value => value);
+            [1].filter(() => true);
+        "}),
+        TestAction::assert_context(|context| context.vm.pristine_species_results.get() == 2),
+    ]);
+}
+
+#[test]
 fn map_keeps_its_prefix_and_reads_inherited_elements_after_a_late_hole() {
     run_test_actions([TestAction::assert(indoc! {r"
         (() => {
