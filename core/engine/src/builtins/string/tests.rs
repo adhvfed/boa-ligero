@@ -78,6 +78,37 @@ fn generic_concat() {
 }
 
 #[test]
+fn concat_coerces_arguments_in_order() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const seen = [];
+        const part = (name, text) => ({ toString() { seen.push(name); return text; } });
+        const receiver = part('receiver', 'é');
+        const first = part('first', '\ud800');
+        const last = part('last', 'Ω');
+        String.prototype.concat.call(receiver, first, last) === 'é\ud800Ω'
+            && seen.join(',') === 'receiver,first,last'
+    "#})]);
+}
+
+#[test]
+fn concat_overflow_stops_before_coercing_later_arguments() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const part = 'x'.repeat(2 ** 22);
+        const args = Array(1024).fill(part);
+        const seen = [];
+        args[1023] = { toString() { seen.push('overflow'); return part; } };
+        args.push({ toString() { seen.push('late'); return ''; } });
+        let error;
+        try {
+            ''.concat(...args);
+        } catch (thrown) {
+            error = thrown;
+        }
+        error instanceof RangeError && seen.join(',') === 'overflow'
+    "#})]);
+}
+
+#[test]
 /// Test the correct type is returned from call and construct
 fn construct_and_call() {
     run_test_actions([

@@ -41,7 +41,7 @@ macro_rules! implement_bin_ops {
                 }
 
                 $(
-                // Fast path: try numeric operation without cloning.
+                // Fast path: try the operation without cloning or coercion.
                 if let Some(value) = JsValue::$fast_fn(lhs, rhs) {
                     context.vm.set_register(dst.into(), value.into());
                     return Ok(());
@@ -75,7 +75,7 @@ implement_bin_ops!(
     Add,
     |x: i32, y: i32| x.checked_add(y).is_none(),
     "Binary `+` operator.",
-    add_fast
+    add_primitive
 );
 implement_bin_ops!(
     Sub,

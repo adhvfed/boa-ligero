@@ -1,5 +1,5 @@
 use crate::{
-    Context, JsBigInt, JsResult, JsValue, JsVariant,
+    Context, JsBigInt, JsResult, JsString, JsValue, JsVariant,
     builtins::{
         Number,
         number::{f64_to_int32, f64_to_uint32},
@@ -712,6 +712,22 @@ impl JsValue {
         let x = self.as_number()?;
         let y = other.as_number()?;
         Some(Self::new(x + y))
+    }
+
+    /// Handles primitive string pairs in the ordinary addition handler.
+    #[inline]
+    pub(crate) fn add_primitive(&self, other: &Self) -> Option<Self> {
+        if let Some(result) = self.add_fast(other) {
+            return Some(result);
+        }
+        let x = self.as_string_borrowed()?;
+        let y = other.as_string_borrowed()?;
+        Some(Self::concat_primitive_strings(&x, &y))
+    }
+
+    #[inline(never)]
+    fn concat_primitive_strings(left: &JsString, right: &JsString) -> Self {
+        Self::from(JsString::concat(left.as_str(), right.as_str()))
     }
 
     /// Fast path for the binary `-` operator.

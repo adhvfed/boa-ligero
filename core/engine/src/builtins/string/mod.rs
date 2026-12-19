@@ -27,6 +27,7 @@ use crate::{
     vm::NATIVE_WORK_CHUNK,
 };
 
+use arrayvec::ArrayVec;
 #[cfg(feature = "annex-b")]
 use boa_macros::utf16;
 use cow_utils::CowUtils;
@@ -722,22 +723,72 @@ impl String {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        const INLINE: usize = 8;
+
         // 1. Let O be ? RequireObjectCoercible(this value).
         let this = this.require_object_coercible()?;
 
         // 2. Let S be ? ToString(O).
-        let mut string = this.to_string(context)?;
-
-        // 3. Let R be S.
-        // 4. For each element next of args, do
-        for arg in args {
-            // a. Let nextString be ? ToString(next).
-            // b. Set R to the string-concatenation of R and nextString.
-            string = js_string!(&string, &arg.to_string(context)?);
+        let string = this.to_string(context)?;
+        if args.is_empty() {
+            return Ok(string.into());
         }
 
-        // 5. Return R.
-        Ok(JsValue::new(string))
+        // Coerce and validate each argument before examining the next one,
+        // then copy all of the code units into one output allocation.
+        let mut length = string.len();
+        let mut convert = |arg: &JsValue| -> JsResult<JsString> {
+            let part = arg.to_string(context)?;
+            length = length
+                .checked_add(part.len())
+                .filter(|&len| len <= Self::MAX_STRING_LENGTH)
+                .ok_or_else(|| JsNativeError::range().with_message("Invalid string length"))?;
+            context.charge_native_work(1)?;
+            Ok(part)
+        };
+
+        match args {
+            [first] => {
+                let first = convert(first)?;
+                let pieces = [string.as_str(), first.as_str()];
+                return Self::concat_slices(&pieces, length, context).map(JsValue::from);
+            }
+            [first, second] => {
+                let first = convert(first)?;
+                let second = convert(second)?;
+                let pieces = [string.as_str(), first.as_str(), second.as_str()];
+                return Self::concat_slices(&pieces, length, context).map(JsValue::from);
+            }
+            _ => {}
+        }
+
+        let strings = std::iter::once(Ok(string)).chain(args.iter().map(convert));
+        if args.len() < INLINE {
+            let strings = strings.collect::<JsResult<ArrayVec<_, INLINE>>>()?;
+            let pieces: ArrayVec<_, INLINE> = strings.iter().map(JsString::as_str).collect();
+            return Self::concat_slices(&pieces, length, context).map(JsValue::from);
+        }
+
+        let strings = strings.collect::<JsResult<Vec<_>>>()?;
+        let pieces: Vec<_> = strings.iter().map(JsString::as_str).collect();
+        Self::concat_slices(&pieces, length, context).map(JsValue::from)
+    }
+
+    fn concat_slices(
+        pieces: &[StrSlice<'_>],
+        length: usize,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        if !context.requires_execution_checkpoints() {
+            return Ok(JsString::concat_array(pieces));
+        }
+        context.charge_native_work(length as u64 + pieces.len() as u64)?;
+        Self::build_string_parts(
+            pieces.iter().copied(),
+            length,
+            pieces.iter().all(StrSlice::is_latin1),
+            context,
+        )
     }
 
     /// `String.prototype.repeat( count )`
@@ -1417,17 +1468,31 @@ impl String {
             })
             .chain([string.get_expect(tail_start..)]);
 
-        if string.is_latin1() && replacement.is_latin1() {
-            let mut result = Latin1JsStringBuilder::with_capacity(result_len);
-            Self::copy_replacement_pieces(pieces, context, |piece| {
+        Self::build_string_parts(
+            pieces,
+            result_len,
+            string.is_latin1() && replacement.is_latin1(),
+            context,
+        )
+    }
+
+    fn build_string_parts<'a>(
+        pieces: impl Iterator<Item = StrSlice<'a>>,
+        length: usize,
+        latin1: bool,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        if latin1 {
+            let mut result = Latin1JsStringBuilder::with_capacity(length);
+            Self::copy_string_parts(pieces, context, |piece| {
                 result.extend_from_slice(piece.as_latin1().expect("all pieces are Latin-1"));
             })?;
             // SAFETY: The result only contains code units from Latin-1 inputs.
             return Ok(unsafe { result.build_as_latin1() });
         }
 
-        let mut result = Utf16JsStringBuilder::with_capacity(result_len);
-        Self::copy_replacement_pieces(pieces, context, |piece| match piece.variant() {
+        let mut result = Utf16JsStringBuilder::with_capacity(length);
+        Self::copy_string_parts(pieces, context, |piece| match piece.variant() {
             JsStrVariant::Latin1(bytes) => result.extend(bytes.iter().copied().map(u16::from)),
             JsStrVariant::Utf16(units) => result.extend_from_slice(units),
         })?;
@@ -1435,7 +1500,7 @@ impl String {
     }
 
     /// Copies output that has already been charged, polling during large copies.
-    fn copy_replacement_pieces<'a>(
+    fn copy_string_parts<'a>(
         pieces: impl Iterator<Item = StrSlice<'a>>,
         context: &mut Context,
         mut append: impl FnMut(StrSlice<'a>),
