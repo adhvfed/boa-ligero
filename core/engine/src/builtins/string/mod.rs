@@ -277,6 +277,53 @@ fn search_string_windows(
     }
 }
 
+/// Reuses the Latin-1 delimiter preparation across a series of searches.
+struct PreparedLatin1Search<'a> {
+    text: &'a [u8],
+    finder: memchr::memmem::Finder<'a>,
+    needle_len: usize,
+}
+
+impl<'a> PreparedLatin1Search<'a> {
+    fn new(text: StrSlice<'a>, needle: StrSlice<'a>) -> Option<Self> {
+        // memmem uses a lighter one-shot search below 64 bytes. A needle
+        // longer than half the input cannot have multiple disjoint matches.
+        let needle_len = needle.len();
+        if text.len() < 64
+            || needle_len <= 1
+            || needle_len > text.len() / 2
+            || needle_len > NATIVE_WORK_CHUNK
+        {
+            return None;
+        }
+
+        let (JsStrVariant::Latin1(text), JsStrVariant::Latin1(needle)) =
+            (text.variant(), needle.variant())
+        else {
+            return None;
+        };
+        Some(Self {
+            text,
+            finder: memchr::memmem::Finder::new(needle),
+            needle_len,
+        })
+    }
+
+    fn find(&self, from: usize, context: &mut Context) -> JsResult<Option<usize>> {
+        search_string_windows(
+            self.text.len(),
+            self.needle_len,
+            from,
+            context,
+            |start, end| {
+                self.finder
+                    .find(self.text.get(start..end)?)
+                    .map(|index| start + index)
+            },
+        )
+    }
+}
+
 fn replacement_has_dollar(replacement: &JsString, context: &mut Context) -> JsResult<bool> {
     Ok(string_index_of(replacement.as_str(), StrSlice::latin1(b"$"), 0, context)?.is_some())
 }
@@ -1374,14 +1421,17 @@ impl String {
         let search = search_string.as_str();
 
         // 9-11. Collect the non-overlapping match positions before producing replacements.
-        let mut position = string_index_of(input, search, 0, context)?;
-        if position.is_none() {
+        let match_positions = if let Some(finder) = PreparedLatin1Search::new(input, search) {
+            Self::replace_match_positions(advance_by, context, |start, context| {
+                finder.find(start, context)
+            })?
+        } else {
+            Self::replace_match_positions(advance_by, context, |start, context| {
+                string_index_of(input, search, start, context)
+            })?
+        };
+        if match_positions.is_empty() {
             return Ok(string.into());
-        }
-        let mut match_positions = Vec::new();
-        while let Some(current) = position {
-            match_positions.push(current);
-            position = string_index_of(input, search, current + advance_by, context)?;
         }
 
         if let Err(replacement) = &replace
@@ -1456,6 +1506,20 @@ impl String {
 
         // 16. Return result.
         Ok(js_string!(&result[..]).into())
+    }
+
+    fn replace_match_positions(
+        advance_by: usize,
+        context: &mut Context,
+        find: impl Fn(usize, &mut Context) -> JsResult<Option<usize>>,
+    ) -> JsResult<Vec<usize>> {
+        let mut positions = Vec::new();
+        let mut start = 0;
+        while let Some(position) = find(start, context)? {
+            positions.push(position);
+            start = position + advance_by;
+        }
+        Ok(positions)
     }
 
     /// Copies the preserved spans and a fixed replacement into one string allocation.
@@ -2328,20 +2392,11 @@ impl String {
         }
 
         let separator_len = separator.len();
-        // memmem uses a lighter one-shot search below 64 bytes. For longer text,
-        // keep the finder so each match can reuse the separator's preprocessing.
-        let elements = if separator_len > 1
-            && lim > 1
-            && let (Some(bytes), Some(needle)) = (text.as_latin1(), separator.as_latin1())
-            && bytes.len() >= 64
-            && separator_len <= bytes.len() / 2
-            && separator_len <= NATIVE_WORK_CHUNK
+        let elements = if lim > 1
+            && let Some(finder) = PreparedLatin1Search::new(text, separator)
         {
-            let finder = memchr::memmem::Finder::new(needle);
             Self::split_at_matches(&this_str, separator_len, lim, context, |start, context| {
-                search_string_windows(bytes.len(), separator_len, start, context, |start, end| {
-                    finder.find(&bytes[start..end]).map(|index| start + index)
-                })
+                finder.find(start, context)
             })?
         } else {
             Self::split_at_matches(&this_str, separator_len, lim, context, |start, context| {

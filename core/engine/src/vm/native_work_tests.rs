@@ -302,6 +302,7 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
     assert_stops_at_limits(setup, "s.split('y')");
     assert_stops_at_limits(setup, "s.replace('y', 'z')");
     assert_stops_at_limits(setup, "s.replaceAll('y', 'z')");
+    assert_stops_at_limits(setup, "s.replaceAll('xy', 'z')");
     let setup = "var s = 'x'.repeat(5000);";
     // The search for `x` scans one code unit, and each search charges one more.
     assert_charges(setup, ("s.indexOf('x')", 2), ("s.indexOf('y')", 5001));

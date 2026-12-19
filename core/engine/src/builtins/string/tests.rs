@@ -270,6 +270,21 @@ fn replace_all_literal_code_units() {
 }
 
 #[test]
+fn replace_all_handles_repeated_literal_matches_with_a_callback() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const input = 'a:::'.repeat(24) + 'z';
+        const positions = [];
+        const output = input.replaceAll('::', function (match, index, source) {
+            if (match !== '::' || source !== input) throw new Error('Unexpected match');
+            positions.push(index);
+            return String(index);
+        });
+        positions.length === 24 && positions.every((index, i) => index === 4 * i + 1) &&
+            output === positions.map(index => 'a' + index + ':').join('') + 'z'
+    "#})]);
+}
+
+#[test]
 fn replace_all_literal_rejects_oversized_result() {
     run_test_actions([TestAction::assert_native_error(
         "'x'.repeat(2 ** 16).replaceAll('x', 'y'.repeat(2 ** 16))",
