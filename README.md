@@ -20,8 +20,8 @@
 - **Garbage Collector & RegExp**
   - **Alternating 2-bit mark epochs**, zero-RC reclamation fast paths, and packed resurrection/trace flags in `boa_gc`.
   - **Specialized RegExp fast paths** for fixed-width, literal, and boolean matching.
-- **Zero-Compromise Conformance**
-  - Every JIT tier and runtime optimization is validated against the full `test262` suite across `jit`, `jit1` (immediate tier-up), and `nojit` — in both normal and GC-stress modes — matching interpreter pass/fail results with zero panics or crashes.
+- **ECMAScript conformance**
+  - The [Test262 runner](#ecmascript-conformance-test262) supports the interpreter, both JIT thresholds and optional GC stress testing.
 
 ---
 
@@ -86,16 +86,11 @@ node tools/bench-compare/v8-suite.mjs crypto --rounds 3
 
 ## ECMAScript Conformance (`test262`)
 
-Verified on commit `796132544` across all 6 execution modes (**99.53%** — `+877` newly passing tests across Conformance Sprints 1–6, cutting failures from `365` to `54` and ignored tests from `761` to `195`, shipping ES2023 `symbols-as-weakmap-keys`, `Intl-enumeration`, ES2025 `Intl.DurationFormat`, ES2025 `Intl.Locale-info`, UTS #35 locale canonicalization, exact portable `Float16`, `immutable-arraybuffer`, `import-bytes`, `AbstractModuleSource`, Stage 3 `import-defer`, `ShadowRealm`, and zero-allocation `legacy-regexp`):
+On Linux x86-64 with Rust 1.100, the interpreter, default JIT and immediate JIT each passed **54,118 of 54,118** tests with zero ignored tests and zero panics.
 
-| Mode | Passed | Ignored | Failed | Panics / Segfaults |
-| :--- | ---: | ---: | ---: | ---: |
-| `nojit` (interpreter) | 52,876 | 195 | 54 | 0 |
-| `jit` (default tier-up) | 52,876 | 195 | 54 | 0 |
-| `jit1` (threshold = 1) | 52,876 | 195 | 54 | 0 |
-| `nojit` + `GC_STRESS` | 52,876 | 195 | 54 | 0 |
-| `jit` + `GC_STRESS` | 52,876 | 195 | 54 | 0 |
-| `jit1` + `GC_STRESS` | 52,876 | 195 | 54 | 0 |
+The [suite configuration](test262_config.toml) combines [Test262 `2d7b22ad52`](https://github.com/tc39/test262/commit/2d7b22ad527737bf5017469aacffb5fa7ba19c60) with the [upstream Unicode 18 tests](https://github.com/tc39/test262/pull/5141) at `f4b28e1194`. The update refreshes case mappings, regular expressions and identifiers, and adds eight tests. The runner verifies the combined Git tree and records both revisions in its JSON output.
+
+Running the base revision alone gives 54,109 passes out of 54,110. Its `string-upper-lower-mapping.js` still expects Unicode 17. See [running Test262](CONTRIBUTING.md) for commands to reproduce either run.
 
 ---
 

@@ -41,6 +41,7 @@ use self::{
 
 mod edition;
 mod exec;
+mod fixtures;
 mod read;
 mod results;
 
@@ -112,6 +113,7 @@ fn resolve_execution_mode(force_jit: bool, force_interpreter: bool) -> Result<Ex
 struct Config {
     #[serde(default)]
     commit: String,
+    fixture_update: Option<fixtures::Update>,
     #[serde(default)]
     ignored: Ignored,
 }
@@ -298,20 +300,12 @@ fn main() -> Result<()> {
                     .wrap_err_with(|| eyre!("invalid config file `{}`", config_path.display()))?
             };
 
-            let test262_commit = test262_commit
-                .as_deref()
-                .or_else(|| Some(config.commit()))
-                .filter(|s| !["", "latest"].contains(s));
-
-            let test262_path = if let Some(path) = test262_path.as_deref() {
-                path
-            } else {
-                clone_test262(test262_commit, verbose)?;
-
-                Path::new(DEFAULT_TEST262_DIRECTORY)
-            }
-            .canonicalize();
-            let test262_path = &test262_path.wrap_err("could not get the Test262 path")?;
+            let checkout = fixtures::Checkout::prepare(
+                &config,
+                test262_path.as_deref(),
+                test262_commit.as_deref(),
+                verbose,
+            )?;
 
             let execution_options = ExecutionOptions {
                 optimizer_options: if optimize {
@@ -329,7 +323,7 @@ fn main() -> Result<()> {
                 &config,
                 verbose,
                 !disable_parallelism,
-                test262_path,
+                &checkout,
                 suite.as_path(),
                 feature.as_deref(),
                 max_panics,
@@ -478,7 +472,7 @@ fn run_test_suite(
     config: &Config,
     verbose: u8,
     parallel: bool,
-    test262_path: &Path,
+    checkout: &fixtures::Checkout,
     suite: &Path,
     selected_feature: Option<&str>,
     max_panics: Option<usize>,
@@ -494,6 +488,7 @@ fn run_test_suite(
     // retain control over the threads on which Boa runs.
     const TEST262_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+    let test262_path = checkout.path();
     if let Some(path) = output {
         if path.exists() {
             if !path.is_dir() {
@@ -632,14 +627,8 @@ fn run_test_suite(
 
         let panic_count = results.stats.panic;
         if let Some(output) = output {
-            write_json(
-                results,
-                output,
-                verbose,
-                test262_path,
-                execution_options.mode,
-            )
-            .wrap_err("could not write the results to the output JSON file")?;
+            write_json(results, output, verbose, checkout, execution_options.mode)
+                .wrap_err("could not write the results to the output JSON file")?;
         }
         enforce_panic_limit(panic_count, max_panics)?;
     }

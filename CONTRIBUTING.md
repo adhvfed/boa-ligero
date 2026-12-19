@@ -81,6 +81,23 @@ cargo run --release --bin boa_tester -- run --jit -o ./test-results-jit
 cargo run --release --bin boa_tester -- run --no-jit -o ./test-results-interpreter
 ```
 
+The default run uses the revisions in [test262_config.toml](test262_config.toml).
+While an upstream fixture update is pending, the runner combines its tests with
+the main revision in a temporary directory. It checks the resulting Git tree
+against the configured ID before running any tests. Local edits in an existing
+checkout stay untouched. Use an explicit path to run those edits, or specify
+a commit to run that revision alone. Both options bypass the fixture update.
+
+```shell
+cargo run --release --bin boa_tester -- run --test262-path ./test262
+cargo run --release --bin boa_tester -- run --test262-commit 2d7b22ad527737bf5017469aacffb5fa7ba19c60
+```
+
+When updating the main revision, remove `[fixture_update]` if the upstream
+changes have landed. Otherwise review the merged tests and update `tree`.
+The JSON results record the base suite revision in `u` and any additional
+revision and combined tree in `fixture_update`.
+
 The selected mode is printed in the summary and stored in the result JSON.
 `$262.agent` workers inherit it, so the interpreter arm does not create a JIT
 backend on worker threads.

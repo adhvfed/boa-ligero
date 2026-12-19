@@ -27,6 +27,7 @@ color-eyre.workspace = true
 phf = { workspace = true, features = ["macros"] }
 comfy-table.workspace = true
 serde_repr.workspace = true
+tempfile = "3.27.0"
 cow-utils.workspace = true
 
 [features]

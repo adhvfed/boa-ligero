@@ -1,9 +1,13 @@
 commit = "2d7b22ad527737bf5017469aacffb5fa7ba19c60"
 
+# Include the Unicode 18 tests from tc39/test262#5141 on top of the current
+# suite. Remove this section once the pinned upstream revision includes them.
+[fixture_update]
+base = "2a1ade303f72d3de80565c921d685222405c32ce"
+commit = "f4b28e11948f9f45bf1e429ed192c945089ddabd"
+tree = "fce78354d1826301198a562ff84713747824c58d"
+
 [ignored]
-# Not implemented yet:
 flags = []
-
 features = []
-
 tests = []

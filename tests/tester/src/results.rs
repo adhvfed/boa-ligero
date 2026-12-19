@@ -15,8 +15,8 @@ use std::{
 struct ResultInfo {
     #[serde(rename = "c")]
     commit: Box<str>,
-    #[serde(rename = "u")]
-    test262_commit: Box<str>,
+    #[serde(flatten)]
+    source: crate::fixtures::Source,
     #[serde(rename = "m", default)]
     mode: ExecutionMode,
     #[serde(rename = "r")]
@@ -28,8 +28,8 @@ struct ResultInfo {
 struct ReducedResultInfo {
     #[serde(rename = "c")]
     commit: Box<str>,
-    #[serde(rename = "u")]
-    test262_commit: Box<str>,
+    #[serde(flatten)]
+    source: crate::fixtures::Source,
     #[serde(rename = "m", default)]
     mode: ExecutionMode,
     #[serde(rename = "a")]
@@ -43,7 +43,7 @@ impl From<ResultInfo> for ReducedResultInfo {
     fn from(info: ResultInfo) -> Self {
         Self {
             commit: info.commit,
-            test262_commit: info.test262_commit,
+            source: info.source,
             mode: info.mode,
             stats: info.results.stats,
             versioned_stats: info.results.versioned_stats,
@@ -55,8 +55,8 @@ impl From<ResultInfo> for ReducedResultInfo {
 struct FeaturesInfo {
     #[serde(rename = "c")]
     commit: Box<str>,
-    #[serde(rename = "u")]
-    test262_commit: Box<str>,
+    #[serde(flatten)]
+    source: crate::fixtures::Source,
     #[serde(rename = "m", default)]
     mode: ExecutionMode,
     #[serde(rename = "n")]
@@ -69,7 +69,7 @@ impl From<ResultInfo> for FeaturesInfo {
     fn from(info: ResultInfo) -> Self {
         Self {
             commit: info.commit,
-            test262_commit: info.test262_commit,
+            source: info.source,
             mode: info.mode,
             suite_name: info.results.name,
             features: info.results.features,
@@ -93,7 +93,7 @@ pub(crate) fn write_json(
     results: SuiteResult,
     output_dir: &Path,
     verbose: u8,
-    test262_path: &Path,
+    checkout: &crate::fixtures::Checkout,
     mode: ExecutionMode,
 ) -> Result<()> {
     let mut branch = env::var("GITHUB_REF").unwrap_or_default();
@@ -119,9 +119,7 @@ pub(crate) fn write_json(
 
     let new_results = ResultInfo {
         commit: env::var("GITHUB_SHA").unwrap_or_default().into_boxed_str(),
-        test262_commit: super::test262_revision(test262_path, "HEAD", verbose)?
-            .0
-            .into_boxed_str(),
+        source: checkout.source(verbose)?,
         mode,
         results,
     };
