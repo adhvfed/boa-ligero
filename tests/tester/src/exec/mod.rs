@@ -114,20 +114,18 @@ impl TestSuite {
 
         if verbose != 0 {
             println!(
-                "Suite {} results: total: {}, passed: {}, ignored: {}, failed: {} {}, conformance: {:.2}%",
+                "Suite {} results: total: {}, passed: {}, ignored: {}, failed: {} {}, conformance: {}",
                 self.path.display(),
                 es_next.total,
                 es_next.passed.to_string().green(),
                 es_next.ignored.to_string().yellow(),
-                (es_next.total - es_next.passed - es_next.ignored)
-                    .to_string()
-                    .red(),
+                es_next.failed().to_string().red(),
                 if es_next.panic == 0 {
                     String::new()
                 } else {
                     format!("({})", format!("{} panics", es_next.panic).red())
                 },
-                (es_next.passed as f64 / es_next.total as f64) * 100.0
+                es_next.conformance_text()
             );
         }
         SuiteResult {

@@ -19,19 +19,29 @@ use tempfile::TempDir;
 
 use super::{Config, DEFAULT_TEST262_DIRECTORY, clone_test262, test262_revision};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Update {
     base: String,
     commit: String,
     tree: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Source {
     #[serde(rename = "u")]
     commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_update: Option<Update>,
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.commit)?;
+        if let Some(update) = &self.fixture_update {
+            write!(f, " + {} (tree {})", update.commit, update.tree)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Checkout {

@@ -570,7 +570,13 @@ fn run_test_suite(
             let mut table = comfy_table::Table::new();
             table.load_preset(comfy_table::presets::UTF8_HORIZONTAL_ONLY);
             table.set_header(vec![
-                "Edition", "Total", "Passed", "Ignored", "Failed", "Panics", "%",
+                "Edition",
+                "Total",
+                "Passed",
+                "Ignored",
+                "Failed",
+                "Panics",
+                "Conformance",
             ]);
             for column in table.column_iter_mut().skip(1) {
                 column.set_cell_alignment(comfy_table::CellAlignment::Right);
@@ -588,9 +594,7 @@ fn run_test_suite(
                     ignored,
                     panic,
                 } = stats;
-                let failed = total - passed - ignored;
-                let conformance = (passed as f64 / total as f64) * 100.0;
-                let conformance = format!("{conformance:.2}");
+                let failed = stats.failed();
                 table.add_row(vec![
                     v.to_string(),
                     total.to_string(),
@@ -598,7 +602,7 @@ fn run_test_suite(
                     ignored.to_string(),
                     failed.to_string(),
                     panic.to_string(),
-                    conformance,
+                    stats.conformance_text(),
                 ]);
             }
             println!("\n\nResults\n");
@@ -616,13 +620,10 @@ fn run_test_suite(
             println!("Ignored tests: {}", ignored.to_string().yellow());
             println!(
                 "Failed tests: {} ({})",
-                (total - passed - ignored).to_string().red(),
+                results.stats.failed().to_string().red(),
                 format!("{panic} panics").red()
             );
-            println!(
-                "Conformance: {:.2}%",
-                (passed as f64 / total as f64) * 100.0
-            );
+            println!("Conformance: {}", results.stats.conformance_text());
         }
 
         let panic_count = results.stats.panic;
@@ -653,6 +654,17 @@ mod tests {
     #[cfg(feature = "jit")]
     use boa_engine::{Context, optimizer::OptimizerOptions};
     use clap::Parser;
+
+    #[test]
+    fn conformance_distinguishes_one_failure_from_a_perfect_run() {
+        let mut stats = super::Statistics::default();
+        assert_eq!(stats.conformance_text(), "n/a");
+        stats.total = 54_110;
+        stats.passed = stats.total - 1;
+        assert_eq!(stats.conformance_text(), "99.998%");
+        stats.passed += 1;
+        assert_eq!(stats.conformance_text(), "100.000%");
+    }
 
     #[test]
     fn panic_limit_is_optional_and_inclusive() {
@@ -754,6 +766,29 @@ struct Statistics {
     ignored: usize,
     #[serde(rename = "p")]
     panic: usize,
+}
+
+impl Statistics {
+    fn failed(self) -> usize {
+        self.total - self.passed - self.ignored
+    }
+
+    fn conformance(self) -> Option<f64> {
+        (self.total != 0).then(|| self.passed as f64 / self.total as f64 * 100.0)
+    }
+
+    /// Use enough decimal places to distinguish a single failing test from a
+    /// perfect score, including in the full Test262 suite.
+    fn precision(self) -> usize {
+        self.total.max(1).ilog10().saturating_sub(1).max(2) as usize
+    }
+
+    fn conformance_text(self) -> String {
+        self.conformance().map_or_else(
+            || "n/a".to_owned(),
+            |percent| format!("{percent:.*}%", self.precision()),
+        )
+    }
 }
 
 impl Add for Statistics {
