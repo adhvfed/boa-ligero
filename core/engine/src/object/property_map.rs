@@ -852,6 +852,64 @@ impl IndexedProperties {
         Self::dense_element(elements)
     }
 
+    /// Take a dense prefix, retaining the compact storage used by numeric property writes.
+    pub(crate) fn from_dense_prefix(
+        elements: DenseElementVec,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let element_size = size_of::<JsValue>();
+        let mut integers = true;
+        for chunk in elements.chunks(NATIVE_WORK_CHUNK / element_size) {
+            for (index, value) in chunk.iter().enumerate() {
+                if integers && value.as_i32().is_some() {
+                    continue;
+                }
+                if !value.is_number() {
+                    context.charge_native_work(((index + 1) * element_size) as u64)?;
+                    return Ok(Self::dense_element(elements));
+                }
+                integers = false;
+            }
+            context.charge_native_work((chunk.len() * element_size) as u64)?;
+        }
+
+        // Keep the existing spare capacity for values after the hole.
+        let capacity = elements.capacity();
+        if integers {
+            let numbers = Self::collect_numeric_prefix(
+                elements,
+                DenseI32Vec::with_capacity(capacity),
+                |value| value.as_i32().expect("i32 prefix"),
+                context,
+            )?;
+            Ok(Self::dense_i32(numbers))
+        } else {
+            let numbers = Self::collect_numeric_prefix(
+                elements,
+                ThinVec::with_capacity(capacity),
+                |value| value.as_number().expect("numeric prefix"),
+                context,
+            )?;
+            Ok(Self::dense_f64(numbers))
+        }
+    }
+
+    fn collect_numeric_prefix<T, V: Extend<T>>(
+        elements: DenseElementVec,
+        mut result: V,
+        unbox: impl Fn(&JsValue) -> T,
+        context: &mut Context,
+    ) -> JsResult<V> {
+        let element_size = size_of::<JsValue>();
+        let mut values = elements.into_iter();
+        while values.len() != 0 {
+            let count = values.len().min(NATIVE_WORK_CHUNK / element_size);
+            context.charge_native_work((count * element_size) as u64)?;
+            result.extend((&mut values).take(count).map(|value| unbox(&value)));
+        }
+        Ok(result)
+    }
+
     /// Copy indexed data in `start..end` into a fresh zero-based store.
     /// The caller must exclude accessor descriptors and inherited reads.
     pub(crate) fn slice_data(

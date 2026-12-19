@@ -1718,11 +1718,15 @@ impl Array {
                     }
                 }
             } else if a.is_none() {
-                let array = Self::array_create(len, None, context)?;
-                for (index, value) in std::mem::take(&mut collected).into_iter().enumerate() {
-                    array.create_data_property_or_throw(index, value, context)?;
-                }
-                a = Some(array);
+                let prefix =
+                    IndexedProperties::from_dense_prefix(std::mem::take(&mut collected), context)?;
+                a = Some(
+                    context
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .create_with_indexed_properties(Array, [JsValue::new(len)], prefix),
+                );
             }
             // d. Set k to k + 1.
         }

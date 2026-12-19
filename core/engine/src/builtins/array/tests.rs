@@ -1985,6 +1985,67 @@ fn a_plain_array_builds_the_result_of_map_and_filter_without_species_lookups() {
 }
 
 #[test]
+fn map_keeps_its_prefix_and_reads_inherited_elements_after_a_late_hole() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const source = Array.from({ length: 1024 }, (_, index) => index);
+            const prototypeLength = Array.prototype.length;
+            let inheritedReads = 0;
+            try {
+                const result = source.map((value, index) => {
+                    if (index === 0) {
+                        delete source[1019];
+                        delete source[1020];
+                        Object.defineProperty(Array.prototype, '1020', {
+                            configurable: true,
+                            get() { inheritedReads++; return 7; },
+                        });
+                    }
+                    return value * 2;
+                });
+                const inheritedResult = Object.getOwnPropertyDescriptor(result, '1020');
+                return result.length === 1024 && result[1018] === 2036 &&
+                    !Object.hasOwn(result, 1019) && inheritedReads === 1 &&
+                    inheritedResult.value === 14 && inheritedResult.writable &&
+                    inheritedResult.enumerable && inheritedResult.configurable && result[1023] === 2046;
+            } finally {
+                delete Array.prototype[1020];
+                Array.prototype.length = prototypeLength;
+            }
+        })()
+    "})]);
+}
+
+#[test]
+fn map_transfers_mixed_values_and_preserves_trailing_holes() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const marker = Symbol();
+            const object = {};
+            const source = [0, 1, 2, 3, 4, 5, , ,];
+            const values = [1, marker, object, 3n, undefined, null];
+            const result = source.map(index => values[index]);
+            return result.length === 8 && Object.hasOwn(result, 4) &&
+                !Object.hasOwn(result, 6) && !Object.hasOwn(result, 7) &&
+                values.every((value, index) => Object.is(value, result[index]));
+        })()
+    "})]);
+}
+
+#[test]
+fn map_preserves_numeric_prefix_values_when_the_result_has_holes() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const source = [1, -0, NaN, 2 ** 32, , Infinity];
+            const result = source.map(value => value);
+            return result.length === 6 && result[0] === 1 && Object.is(result[1], -0) &&
+                Number.isNaN(result[2]) && result[3] === 2 ** 32 &&
+                !Object.hasOwn(result, 4) && result[5] === Infinity;
+        })()
+    "})]);
+}
+
+#[test]
 fn array_iterator_getters_can_advance_the_same_iterator() {
     run_test_actions([
         TestAction::run(indoc! {r#"
