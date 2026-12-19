@@ -3977,6 +3977,28 @@ fn compare_array_elements(
         return Ok(v.partial_cmp(&0.0).unwrap_or(Ordering::Equal));
     }
 
+    // String pairs already have their comparison keys. Numeric pairs can use
+    // the same decimal formatters as ToString without allocating JsStrings.
+    if let Some(x) = x.as_string_borrowed()
+        && let Some(y) = y.as_string_borrowed()
+    {
+        return Ok(x.as_str().cmp(&y.as_str()));
+    }
+    if let Some(x) = x.as_integer32()
+        && let Some(y) = y.as_integer32()
+    {
+        return Ok(itoa::Buffer::new()
+            .format(x)
+            .cmp(itoa::Buffer::new().format(y)));
+    }
+    if let Some(x) = x.as_number()
+        && let Some(y) = y.as_number()
+    {
+        return Ok(ryu_js::Buffer::new()
+            .format(x)
+            .cmp(ryu_js::Buffer::new().format(y)));
+    }
+
     // 5. Let xString be ? ToString(x).
     let x_str = x.to_string(context)?;
 

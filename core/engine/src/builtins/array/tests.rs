@@ -1713,6 +1713,71 @@ fn array_sort() {
 }
 
 #[test]
+fn default_sort_uses_utf16_and_javascript_numeric_string_order() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const inputs = [
+                [5, -31, 107, 10, 0, -3, -2147483648, 2147483647, 1],
+                [-0, 0, -1e25, Infinity, -Infinity, NaN, 1e21, 1e20, 1e-7, 1e-6, 0.03, 0.3],
+                ['z', 'å', '𐐀', '\udc00', '\ud800', '\u0000', '界', '¼', '¯', 'Ā', 'ÿ'],
+                [true, 32, '300', 5, 3e16, '5', undefined, null, 5n],
+            ];
+            return inputs.every(input => {
+                const keys = input.map((value, index) => ({ value, index, key: String(value) }));
+                keys.sort((left, right) => {
+                    const undefinedOrder = Number(left.value === undefined) - Number(right.value === undefined);
+                    if (undefinedOrder !== 0) return undefinedOrder;
+                    return left.key < right.key ? -1 : left.key > right.key ? 1 : left.index - right.index;
+                });
+                const copy = input.toSorted();
+                const inPlace = input.slice().sort();
+                return keys.every(({ value }, index) =>
+                    Object.is(value, copy[index]) && Object.is(value, inPlace[index]));
+            });
+        })()
+    "})]);
+}
+
+#[test]
+fn default_sort_observes_the_first_coercion_before_the_second() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            for (const method of ['sort', 'toSorted']) {
+                const events = [];
+                const left = {
+                    toString() {
+                        events.push('left');
+                        right.toString = () => { events.push('updated right'); return 'b'; };
+                        return 'a';
+                    },
+                };
+                const right = {
+                    toString() {
+                        events.push('right');
+                        left.toString = () => { events.push('updated left'); return 'a'; };
+                        return 'b';
+                    },
+                };
+                const result = [right, left][method]();
+                if (result[0] !== left || result[1] !== right) return false;
+                const trace = events.join();
+                if (trace !== 'left,updated right' && trace !== 'right,updated left') return false;
+
+                const symbol = Symbol();
+                if ([undefined, symbol][method]()[0] !== symbol) return false;
+                try {
+                    [symbol, 1][method]();
+                    return false;
+                } catch (error) {
+                    if (!(error instanceof TypeError)) return false;
+                }
+            }
+            return true;
+        })()
+    "})]);
+}
+
+#[test]
 fn array_sort_writes_the_sorted_prefix_after_callback_mutation() {
     run_test_actions([TestAction::assert(indoc! {r"
         (() => {
