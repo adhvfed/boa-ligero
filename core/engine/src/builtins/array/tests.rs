@@ -1865,6 +1865,51 @@ fn array_sort_and_to_sorted_preserve_their_distinct_hole_behavior() {
 }
 
 #[test]
+fn array_sort_reads_the_receiver_after_a_prototype_has_trap() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const array = [, 0, 1];
+            const events = [];
+            Object.setPrototypeOf(array, new Proxy(Array.prototype, {
+                has(target, key) {
+                    events.push('has ' + key);
+                    if (key === '0') {
+                        Object.defineProperty(array, key, {
+                            value: 'created by has', writable: true, enumerable: true, configurable: true,
+                        });
+                        return true;
+                    }
+                    return Reflect.has(target, key);
+                },
+                get(target, key, receiver) {
+                    events.push('get ' + key);
+                    return key === '0' ? 'wrong receiver' : Reflect.get(target, key, receiver);
+                },
+            }));
+            Array.prototype.sort.call(array);
+            return array[0] === 0 && array[1] === 1 && array[2] === 'created by has' &&
+                events.join() === 'has 0';
+        })()
+    "})]);
+}
+
+#[test]
+fn array_sort_packed_reads_preserve_native_limit_error_order() {
+    for sort in [Array::sort, Array::to_sorted] {
+        let mut context = Context::default();
+        let array = Array::create_array_from_list([3, 2, 1].map(JsValue::new), &context);
+        context.runtime_limits_mut().set_loop_iteration_limit(1);
+        context.set_instruction_budget(0);
+        let error = sort(&array.into(), &[], &mut context)
+            .expect_err("the instruction budget runs out before the loop limit");
+        assert_eq!(
+            error.as_engine(),
+            Some(&crate::error::EngineError::NoInstructionsRemain)
+        );
+    }
+}
+
+#[test]
 fn array_sort_and_to_sorted_keep_the_same_native_comparison_budget() {
     for sort in [Array::sort, Array::to_sorted] {
         let mut context = Context::default();

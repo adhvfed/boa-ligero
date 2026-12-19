@@ -3203,30 +3203,34 @@ impl Array {
         // hostile lengths before an enormous allocation is attempted.
         let mut items = Vec::with_capacity(len.min(1024) as usize);
 
-        // 2. Let k be 0.
-        // 3. Repeat, while k < len,
-        for i in 0..len {
-            context.consume_native_loop_iterations(1)?;
-            // a. Let Pk be ! ToString(𝔽(k)).
-            // b. If holes is skip-holes, then
-            let read = if skip_holes {
-                // i. Let kRead be ? HasProperty(obj, Pk).
-                obj.has_property(i, context)?
+        // Steps 2 and 3 collect the indexed values. Every read in a packed array's
+        // dense prefix finds its own data property and cannot run user code.
+        if obj.is_array()
+            && let Ok(length) = u32::try_from(len)
+            && let Ok(array) = obj.try_borrow()
+            && array
+                .properties()
+                .indexed_properties
+                .dense_len()
+                .is_some_and(|dense_len| length as usize <= dense_len)
+        {
+            let properties = array.properties();
+            for i in 0..length {
+                context.consume_native_loop_iterations(1)?;
+                items.push(
+                    properties
+                        .get_indexed_data_property(i)
+                        .expect("packed arrays have their own elements"),
+                );
             }
-            // c. Else,
-            else {
-                // i. Assert: holes is read-through-holes.
-                // ii. Let kRead be true.
-                true
-            };
-
-            // d. If kRead is true, then
-            if read {
-                // i. Let kValue be ? Get(obj, Pk).
-                // ii. Append kValue to items.
-                items.push(obj.get(i, context)?);
+        } else {
+            for i in 0..len {
+                context.consume_native_loop_iterations(1)?;
+                // HasProperty can run a trap that changes what Get finds on the receiver.
+                if !skip_holes || obj.has_property(i, context)? {
+                    items.push(obj.get(i, context)?);
+                }
             }
-            // e. Set k to k + 1.
         }
         // 4. Sort items using an implementation-defined sequence of calls to SortCompare. If any such call returns an abrupt completion, stop before performing any further calls to SortCompare and return that Completion Record.
         // A comparison costs an instruction, so that a long sort stops at the
