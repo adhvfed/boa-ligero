@@ -33,7 +33,7 @@ use crate::{
     symbol::JsSymbol,
     value::JsValue,
 };
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use rustc_hash::FxHasher;
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
@@ -43,12 +43,8 @@ static GLOBAL_SYMBOL_REGISTRY: LazyLock<GlobalSymbolRegistry> =
 
 type FxDashMap<K, V> = DashMap<K, V, BuildHasherDefault<FxHasher>>;
 
-// We previously used `JsString` instead of `Box<[u16]>` for this, but since the glocal symbol
-// registry needed to be global, we had to either make `JsString` thread-safe or directly store
-// its info into the registry. `JsSymbol` is already a pretty niche feature of JS, and we expect only
-// advanced users to utilize it. On the other hand, almost every JS programmer uses `JsString`s, and
-// the first option would impact performance for all `JsString`s in general. For those reasons, we
-// opted for the second option, but we should try to optimize this in the future.
+// JsString is thread-local. Keep registry keys as UTF-16 code units so
+// all threads can look them up without losing unpaired surrogates.
 struct GlobalSymbolRegistry {
     keys: FxDashMap<Box<[u16]>, JsSymbol>,
     symbols: FxDashMap<JsSymbol, Box<[u16]>>,
@@ -68,14 +64,20 @@ impl GlobalSymbolRegistry {
             return Ok(symbol.clone());
         }
 
+        // Concurrent first lookups can both miss the read above. Recheck
+        // under the shard's write lock before allocating a symbol.
+        let entry = match self.keys.entry(slice.into_boxed_slice()) {
+            Entry::Occupied(entry) => return Ok(entry.get().clone()),
+            Entry::Vacant(entry) => entry,
+        };
         let symbol = JsSymbol::new(Some(key.clone())).ok_or_else(|| {
             JsNativeError::range()
                 .with_message("reached the maximum number of symbols that can be created")
         })?;
-        self.keys
-            .insert(slice.clone().into_boxed_slice(), symbol.clone());
-        self.symbols
-            .insert(symbol.clone(), slice.into_boxed_slice());
+        // Publish the reverse mapping before another thread can obtain
+        // the symbol through Symbol.for and call Symbol.keyFor on it.
+        self.symbols.insert(symbol.clone(), entry.key().clone());
+        entry.insert(symbol.clone());
         Ok(symbol)
     }
 
