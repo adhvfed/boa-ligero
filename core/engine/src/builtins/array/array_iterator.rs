@@ -111,7 +111,7 @@ impl ArrayIterator {
             ));
         };
 
-        let len = if let Some(f) = array.downcast_ref::<TypedArray>() {
+        let (len, own_value) = if let Some(f) = array.downcast_ref::<TypedArray>() {
             let buf = f.viewed_array_buffer().as_buffer();
             let Some(buf) = buf
                 .bytes(std::sync::atomic::Ordering::SeqCst)
@@ -122,9 +122,11 @@ impl ArrayIterator {
                     .into());
             };
 
-            f.array_length(buf.len())
+            (f.array_length(buf.len()), None)
+        } else if array.is_array() {
+            Self::array_element(&array, index, kind)
         } else {
-            array.length_of_array_like(context)?
+            (array.length_of_array_like(context)?, None)
         };
 
         if index >= len {
@@ -136,17 +138,45 @@ impl ArrayIterator {
             ));
         }
         iterator.borrow_mut().data_mut().next_index = index + 1;
-        match kind {
-            PropertyNameKind::Key => Ok(create_iter_result_object(index.into(), false, context)),
-            PropertyNameKind::Value => {
-                let element_value = array.get(index, context)?;
-                Ok(create_iter_result_object(element_value, false, context))
-            }
-            PropertyNameKind::KeyAndValue => {
-                let element_value = array.get(index, context)?;
-                let result = Array::create_array_from_list([index.into(), element_value], context);
-                Ok(create_iter_result_object(result.into(), false, context))
-            }
+        if matches!(kind, PropertyNameKind::Key) {
+            return Ok(create_iter_result_object(index.into(), false, context));
         }
+
+        // A hole can be inherited, and an accessor can re-enter next().
+        let element_value = match own_value {
+            Some(value) => value,
+            None => array.get(index, context)?,
+        };
+        let value = if matches!(kind, PropertyNameKind::KeyAndValue) {
+            Array::create_array_from_list([index.into(), element_value], context).into()
+        } else {
+            element_value
+        };
+        Ok(create_iter_result_object(value, false, context))
+    }
+
+    /// Read the live length and own indexed value of a genuine array together.
+    #[inline]
+    fn array_element(
+        array: &JsObject,
+        index: u64,
+        kind: PropertyNameKind,
+    ) -> (u64, Option<JsValue>) {
+        let array = array.borrow();
+        let properties = array.properties();
+        let length = Array::length_slot(properties);
+        let len = length.as_integer32().map_or_else(
+            || length.as_number().expect("array length is a number") as u64,
+            |length| u64::from(length.cast_unsigned()),
+        );
+        let value = if index < len && !matches!(kind, PropertyNameKind::Key) {
+            properties
+                .indexed_properties
+                .get_simple_value(u32::try_from(index).expect("index is below array length"))
+                .flatten()
+        } else {
+            None
+        };
+        (len, value)
     }
 }

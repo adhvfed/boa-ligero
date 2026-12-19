@@ -2080,6 +2080,89 @@ fn map_preserves_numeric_prefix_values_when_the_result_has_holes() {
 }
 
 #[test]
+fn array_iterator_observes_live_length_and_advances_before_element_getters() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const source = [11, , 33];
+            const entries = source.entries();
+            let nested;
+            const parent = Object.create(Array.prototype);
+            Object.defineProperty(parent, '1', {
+                get() { nested = entries.next(); return 22; },
+            });
+            Object.setPrototypeOf(source, parent);
+            if (entries.next().value.join() !== '0,11' || entries.next().value.join() !== '1,22' ||
+                nested.done || nested.value.join() !== '2,33' || !entries.next().done) {
+                return false;
+            }
+
+            const throwing = [1, 2];
+            Object.defineProperty(throwing, '0', { get() { throw 42; } });
+            const values = throwing.values();
+            try {
+                values.next();
+                return false;
+            } catch (error) {
+                if (error !== 42 || values.next().value !== 2) return false;
+            }
+
+            const resizing = [0];
+            const keys = resizing.keys();
+            resizing.length = 2 ** 32 - 1;
+            if (keys.next().value !== 0 || keys.next().value !== 1) return false;
+            resizing.length = 0;
+            if (!keys.next().done) return false;
+            resizing.push('later');
+            return keys.next().done;
+        })()
+    "})]);
+}
+
+#[test]
+fn array_iterator_keeps_yielded_objects_live_across_gc_and_reentry() {
+    run_test_actions([
+        TestAction::assert_context(|context| {
+            context
+                .register_global_builtin_callable(
+                    js_string!("collectForIteratorTest"),
+                    0,
+                    crate::NativeFunction::from_fn_ptr(|_, _, _| {
+                        boa_gc::force_collect();
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .is_ok()
+        }),
+        TestAction::assert(indoc! {r"
+            (() => {
+                const source = [{ label: 'first' }, , { label: 'nested' }];
+                const entries = source.entries();
+                let nested;
+                const parent = Object.create(Array.prototype);
+                Object.defineProperty(parent, '1', {
+                    get() {
+                        collectForIteratorTest();
+                        nested = entries.next();
+                        source[2] = null;
+                        collectForIteratorTest();
+                        return { label: 'getter' };
+                    },
+                });
+                Object.setPrototypeOf(source, parent);
+                const first = entries.next();
+                source[0] = null;
+                const second = entries.next();
+                collectForIteratorTest();
+                return first.value[0] === 0 && first.value[1].label === 'first' &&
+                    second.value[0] === 1 && second.value[1].label === 'getter' &&
+                    nested.value[0] === 2 && nested.value[1].label === 'nested' &&
+                    entries.next().done;
+            })()
+        "}),
+    ]);
+}
+
+#[test]
 fn array_iterator_getters_can_advance_the_same_iterator() {
     run_test_actions([
         TestAction::run(indoc! {r#"
@@ -2106,6 +2189,46 @@ fn array_iterator_getters_can_advance_the_same_iterator() {
         TestAction::assert_eq("nestedEntry.join()", js_str!("1,second")),
         TestAction::assert("entries.next().done"),
     ]);
+}
+
+#[test]
+fn typed_array_iterator_checks_live_bounds_without_advancing_on_error() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const buffer = new ArrayBuffer(4, { maxByteLength: 8 });
+            const view = new Uint8Array(buffer, 0, 4);
+            const entries = view.entries();
+            view.set([10, 20, 30, 40]);
+            if (entries.next().value.join() !== '0,10') return false;
+
+            buffer.resize(2);
+            try {
+                entries.next();
+                return false;
+            } catch (error) {
+                if (!(error instanceof TypeError)) return false;
+            }
+            buffer.resize(4);
+            if (entries.next().value.join() !== '1,20') return false;
+            buffer.transfer();
+            try {
+                entries.next();
+                return false;
+            } catch (error) {
+                if (!(error instanceof TypeError)) return false;
+            }
+
+            const trackingBuffer = new ArrayBuffer(1, { maxByteLength: 4 });
+            const keys = new Uint8Array(trackingBuffer).keys();
+            if (keys.next().value !== 0) return false;
+            trackingBuffer.resize(3);
+            if (keys.next().value !== 1) return false;
+            trackingBuffer.resize(0);
+            if (!keys.next().done) return false;
+            trackingBuffer.resize(3);
+            return keys.next().done;
+        })()
+    "})]);
 }
 
 #[test]

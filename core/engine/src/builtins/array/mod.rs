@@ -20,6 +20,7 @@ use crate::{
     js_string,
     object::{
         CONSTRUCTOR, DenseElementVec, IndexedProperties, IndexedPropertiesRef, JsData, JsObject,
+        PropertyMap,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor, ordinary_define_own_property,
@@ -340,6 +341,12 @@ impl BuiltInConstructor for Array {
 }
 
 impl Array {
+    /// Read the length data slot of a genuine Array without a property lookup.
+    #[inline]
+    fn length_slot(properties: &PropertyMap) -> &JsValue {
+        &properties.storage[0]
+    }
+
     /// Assign a validated length to an array with the original writable
     /// length slot. A miss leaves the array untouched for ordinary assignment.
     #[inline]
@@ -354,7 +361,7 @@ impl Array {
             return false;
         }
         let properties = array.properties_mut();
-        let Some(old_len) = properties.storage[0].as_number() else {
+        let Some(old_len) = Self::length_slot(properties).as_number() else {
             return false;
         };
         // A constructor or callback may have installed elements beyond the
