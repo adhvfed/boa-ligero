@@ -2,6 +2,102 @@
 
 use crate::{JsNativeErrorKind, JsValue, TestAction, run_test_actions};
 use boa_macros::js_str;
+use indoc::indoc;
+
+#[test]
+fn iteration_reads_live_result_values_and_preserves_get_order() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const log = [];
+            const result = ['initial'].values().next();
+            result.value = 'updated';
+            result.done = 0;
+
+            const accessor = ['initial'].values().next();
+            Object.defineProperty(accessor, 'done', {
+                get() {
+                    log.push('done getter');
+                    Object.defineProperty(accessor, 'value', {
+                        get() { log.push('value getter'); return 'changed'; },
+                    });
+                    return false;
+                },
+            });
+
+            const proxy = new Proxy(['initial'].values().next(), {
+                get(target, key) {
+                    log.push('proxy ' + key);
+                    return key === 'value' ? 'trapped' : Reflect.get(target, key);
+                },
+            });
+            const done = {
+                done: {},
+                get value() { throw new Error('value read after done'); },
+            };
+
+            const results = [result, accessor, proxy, { done: null, value: 'plain' }, done];
+            let index = 0;
+            const iterable = {
+                [Symbol.iterator]() { return { next() { return results[index++]; } }; },
+            };
+            return [...iterable].join(',') === 'updated,changed,trapped,plain' &&
+                log.join(',') === 'done getter,value getter,proxy done,proxy value';
+        })()
+    "})]);
+}
+
+#[test]
+fn reverse_order_iterator_result_observes_overwrites_and_accessors() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const result = { done: false, value: 'first' };
+            let steps = 0;
+            let getters = 0;
+            const iterator = {
+                [Symbol.iterator]() { return this; },
+                next() {
+                    switch (steps++) {
+                        case 0:
+                            return result;
+                        case 1:
+                            result.done = 0;
+                            result.value = 'overwritten';
+                            return result;
+                        case 2:
+                            Object.defineProperty(result, 'done', {
+                                get() {
+                                    getters++;
+                                    result.value = 'changed by getter';
+                                    return false;
+                                },
+                            });
+                            return result;
+                        default:
+                            return { done: true };
+                    }
+                },
+            };
+            return [...iterator].join(',') === 'first,overwritten,changed by getter' &&
+                getters === 1;
+        })()
+    "})]);
+}
+
+#[test]
+fn iteration_reads_a_result_from_another_realm() {
+    run_test_actions([TestAction::assert_context(|context| {
+        let realm = context.create_realm().expect("create another realm");
+        let previous = context.enter_realm(realm);
+        let object = super::create_iter_result_object(JsValue::new(42), false, context);
+        context.enter_realm(previous);
+
+        let result = super::IteratorResult::from_value(object).expect("result is an object");
+        result.complete(context).is_ok_and(|done| !done)
+            && result
+                .value(context)
+                .is_ok_and(|value| value.as_i32() == Some(42))
+    })]);
+}
 
 // ── Iterator Constructor ──────────────────────────────────────────────────────
 

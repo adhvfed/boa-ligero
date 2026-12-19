@@ -8,7 +8,7 @@ use crate::{
     JsSymbol,
     builtins::{
         Array, OrdinaryObject,
-        iterable::IteratorPrototypes,
+        iterable::{IteratorPrototypes, IteratorResultTemplate},
         regexp::{LegacyRegExpStatics, RegExpPrototypeSlots},
         uri::UriFunctions,
     },
@@ -1559,7 +1559,7 @@ impl IntrinsicObjects {
 /// Contains commonly used [`ObjectTemplate`]s.
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct ObjectTemplates {
-    iterator_result: ObjectTemplate,
+    iterator_result: IteratorResultTemplate,
     ordinary_object: ObjectTemplate,
     array: ObjectTemplate,
     regexp_match_array: ObjectTemplate,
@@ -1714,15 +1714,7 @@ impl ObjectTemplates {
             Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
         );
 
-        let mut iterator_result = ordinary_object.clone();
-        iterator_result.property(
-            js_string!("value").into(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        );
-        iterator_result.property(
-            js_string!("done").into(),
-            Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
-        );
+        let iterator_result = IteratorResultTemplate::new(ordinary_object.clone());
 
         let mut namespace = ObjectTemplate::new(exotic_root);
         namespace.property(JsSymbol::to_string_tag().into(), Attribute::empty());
@@ -1778,14 +1770,10 @@ impl ObjectTemplates {
         }
     }
 
-    /// Cached iterator result template.
+    /// Cached iterator result templates.
     ///
-    /// Transitions:
-    ///
-    /// 1. `__proto__`: `Object.prototype`
-    /// 2. `"done"`: (`WRITABLE`, `CONFIGURABLE`, `ENUMERABLE`)
-    /// 3. `"value"`: (`WRITABLE`, `CONFIGURABLE`, `ENUMERABLE`)
-    pub(crate) const fn iterator_result(&self) -> &ObjectTemplate {
+    /// Both use `Object.prototype` and ordinary `value` and `done` data properties.
+    pub(crate) const fn iterator_result(&self) -> &IteratorResultTemplate {
         &self.iterator_result
     }
 

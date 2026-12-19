@@ -11,9 +11,10 @@ use crate::{
     js_error, js_string,
     native_function::{CoroutineBranch, CoroutineState},
     object::{
-        FunctionObjectBuilder, JsObject,
+        FunctionObjectBuilder, JsObject, PropertyMap,
         shape::{RootShape, shared_shape::template::ObjectTemplate},
     },
+    property::Attribute,
     realm::Realm,
     symbol::JsSymbol,
     vm::CompletionRecord,
@@ -293,6 +294,49 @@ impl AsyncIterator {
     }
 }
 
+/// The intrinsic iterator result layout and the other order for its two data properties.
+#[derive(Debug, Trace, Finalize)]
+pub(crate) struct IteratorResultTemplate {
+    canonical: ObjectTemplate,
+    reversed: ObjectTemplate,
+}
+
+impl IteratorResultTemplate {
+    const VALUE_SLOT: usize = 0;
+    const DONE_SLOT: usize = 1;
+
+    pub(crate) fn new(mut reversed: ObjectTemplate) -> Self {
+        let mut canonical = reversed.clone();
+        canonical
+            .property(js_string!("value").into(), Attribute::all())
+            .property(js_string!("done").into(), Attribute::all());
+        reversed
+            .property(js_string!("done").into(), Attribute::all())
+            .property(js_string!("value").into(), Attribute::all());
+        Self {
+            canonical,
+            reversed,
+        }
+    }
+
+    #[inline]
+    fn property<'a>(&self, properties: &'a PropertyMap, slot: usize) -> Option<&'a JsValue> {
+        let address = properties.shape.as_shared()?.to_addr_usize();
+        let slot = if address == self.canonical.shape().to_addr_usize() {
+            slot
+        } else if address == self.reversed.shape().to_addr_usize() {
+            if slot == Self::VALUE_SLOT {
+                Self::DONE_SLOT
+            } else {
+                Self::VALUE_SLOT
+            }
+        } else {
+            return None;
+        };
+        Some(&properties.storage[slot])
+    }
+}
+
 /// `CreateIterResultObject( value, done )`
 ///
 /// Generates an object supporting the `IteratorResult` interface.
@@ -305,6 +349,7 @@ pub fn create_iter_result_object(value: JsValue, done: bool, context: &mut Conte
         .intrinsics()
         .templates()
         .iterator_result()
+        .canonical
         .create(OrdinaryObject, [value, done.into()]);
 
     // 5. Return obj.
@@ -491,6 +536,27 @@ impl IteratorResult {
         &self.object
     }
 
+    /// Read the live slot of an ordinary object with the iterator result template.
+    #[inline]
+    fn read_template_slot<T>(
+        &self,
+        slot: usize,
+        context: &Context,
+        read: impl FnOnce(&JsValue) -> T,
+    ) -> Option<T> {
+        if !self.object.has_ordinary_internal_methods() {
+            return None;
+        }
+        let object = self.object.try_borrow().ok()?;
+        let properties = object.properties();
+        let value = context
+            .intrinsics()
+            .templates()
+            .iterator_result()
+            .property(properties, slot)?;
+        Some(read(value))
+    }
+
     /// `IteratorComplete ( iterResult )`
     ///
     /// The abstract operation `IteratorComplete` takes argument `iterResult` (an `Object`) and
@@ -503,6 +569,13 @@ impl IteratorResult {
     #[inline]
     pub fn complete(&self, context: &mut Context) -> JsResult<bool> {
         // 1. Return ToBoolean(? Get(iterResult, "done")).
+        if let Some(done) = self.read_template_slot(
+            IteratorResultTemplate::DONE_SLOT,
+            context,
+            JsValue::to_boolean,
+        ) {
+            return Ok(done);
+        }
         Ok(self.object.get(js_string!("done"), context)?.to_boolean())
     }
 
@@ -519,6 +592,11 @@ impl IteratorResult {
     #[inline]
     pub fn value(&self, context: &mut Context) -> JsResult<JsValue> {
         // 1. Return ? Get(iterResult, "value").
+        if let Some(value) =
+            self.read_template_slot(IteratorResultTemplate::VALUE_SLOT, context, JsValue::clone)
+        {
+            return Ok(value);
+        }
         self.object.get(js_string!("value"), context)
     }
 }
