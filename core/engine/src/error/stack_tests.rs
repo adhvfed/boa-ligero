@@ -26,7 +26,10 @@ pub(crate) fn stack_without_rust_positions(stack: &str) -> String {
                 assert!(number > 0, "{line}");
             }
             assert!(
-                parts.next().is_some_and(|path| path.ends_with(".rs")),
+                parts
+                    .next()
+                    .and_then(|path| Path::new(path).extension())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("rs")),
                 "{line}"
             );
             result.push_str(name);
