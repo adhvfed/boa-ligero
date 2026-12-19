@@ -870,7 +870,7 @@ impl IndexedProperties {
                 }
                 integers = false;
             }
-            context.charge_native_work((chunk.len() * element_size) as u64)?;
+            context.charge_native_work(size_of_val(chunk) as u64)?;
         }
 
         // Keep the existing spare capacity for values after the hole.
