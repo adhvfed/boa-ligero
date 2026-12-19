@@ -773,13 +773,6 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         unsafe { self.try_allocate_with_layout(gc, &self.layout) }
     }
 
-    #[cold]
-    #[inline(never)]
-    unsafe fn try_allocate_dynamic(&self, gc: *mut u8) -> Option<(NonNull<u8>, *mut JsValue)> {
-        // SAFETY: Forwarded to caller's contract using `self.layout`.
-        unsafe { self.try_allocate_with_layout(gc, &self.layout) }
-    }
-
     /// Reserves an unrooted object specializing for exact `SLOTS` trailing capacity so
     /// the arena size class folds to a compile-time constant in hot helpers, falling
     /// back to `self.layout` when the template carries slack inline capacity.
@@ -801,7 +794,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
             return unsafe { self.try_allocate_with_layout(gc, &exact) };
         }
         // SAFETY: Forwarded to caller's contract.
-        unsafe { self.try_allocate_dynamic(gc) }
+        unsafe { self.try_allocate_with_layout(gc, &self.layout) }
     }
 }
 
