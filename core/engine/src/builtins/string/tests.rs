@@ -564,6 +564,33 @@ fn test_match() {
 }
 
 #[test]
+fn default_case_mappings_preserve_context_and_code_units() {
+    run_test_actions([
+        TestAction::assert(r#""aßµÿ".toUpperCase() === "ASSΜŸ""#),
+        TestAction::assert(r#""DÉJÀ VU 123".toLowerCase() === "déjà vu 123""#),
+        TestAction::assert(r#""İAΣ\u0301".toLowerCase() === "i\u0307aς\u0301""#),
+        TestAction::assert(r#""AΣ\u0301B".toLowerCase() === "aσ\u0301b""#),
+        TestAction::assert(r#""AΣ\uD800B".toLowerCase() === "aς\uD800b""#),
+        TestAction::assert(
+            r#""a\uD800\u{10428}é\uDC00".toUpperCase() === "A\uD800\u{10400}É\uDC00""#,
+        ),
+        TestAction::assert(r#""\u03a3".toLowerCase() === "\u03c3""#),
+    ]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn locale_case_mappings_preserve_context_and_lone_surrogates() {
+    run_test_actions([
+        TestAction::assert(r#""IİI\u0307\uD800I".toLocaleLowerCase("tr") === "ıii\uD800ı""#),
+        TestAction::assert(
+            r#""J\u0301I\u0300".toLocaleLowerCase("lt") === "j\u0307\u0301i\u0307\u0300""#,
+        ),
+        TestAction::assert(r#""άέήίόύώ".toLocaleUpperCase("el") === "ΑΕΗΪΟΫΩ""#),
+    ]);
+}
+
+#[test]
 fn trim() {
     run_test_actions([
         TestAction::assert_eq(r"'Hello'.trim()", js_str!("Hello")),

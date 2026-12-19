@@ -30,15 +30,12 @@ use crate::{
 use arrayvec::ArrayVec;
 #[cfg(feature = "annex-b")]
 use boa_macros::utf16;
-use cow_utils::CowUtils;
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
-use std::{
-    borrow::Cow,
-    cmp::{max, min},
-};
+use std::cmp::{max, min};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
+mod case;
 mod leaves;
 mod string_iterator;
 pub(crate) use string_iterator::StringIterator;
@@ -2063,24 +2060,7 @@ impl String {
         // 2. Let S be ? ToString(O).
         let string = this.to_string(context)?;
 
-        // 3. Let sText be ! StringToCodePoints(S).
-        // 4. Let upperText be the result of toUppercase(sText), according to
-        // the Unicode Default Case Conversion algorithm.
-        let text = string.map_valid_segments(|s| {
-            let cow_str = if UPPER {
-                s.cow_to_uppercase()
-            } else {
-                s.cow_to_lowercase()
-            };
-            match cow_str {
-                Cow::Borrowed(_) => s,
-                Cow::Owned(replaced_str) => replaced_str,
-            }
-        });
-
-        // 5. Let L be ! CodePointsToString(upperText).
-        // 6. Return L.
-        Ok(text.into())
+        Ok(case::default_case::<UPPER>(string, context)?.into())
     }
 
     /// [`String.prototype.toLocaleLowerCase ( [ locales ] )`][lower] and
@@ -2130,30 +2110,14 @@ impl String {
             // 6. Let match be LookupMatchingLocaleByPrefix(availableLocales, noExtensionsLocale).
             // 7. If match is not undefined, let locale be match.[[locale]]; else let locale be "und".
             // ICU4X already handles locales in the correct way.
-            let casemapper = context.intl_provider().case_mapper()?;
-
-            // 8. Let codePoints be StringToCodePoints(S).
-            let result = string.map_valid_segments(|segment| {
-                if UPPER {
-                    // 10. Else,
-                    //     a. Assert: targetCase is upper.
-                    //     b. Let newCodePoints be a List whose elements are the result of an uppercase transformation of codePoints according to an implementation-derived algorithm using locale or the Unicode Default Case Conversion algorithm.
-                    casemapper
-                        .as_borrowed()
-                        .uppercase_to_string(&segment, &requested_locale.id)
-                        .into()
-                } else {
-                    // 9. If targetCase is lower, then
-                    //     a. Let newCodePoints be a List whose elements are the result of a lowercase transformation of codePoints according to an implementation-derived algorithm using locale or the Unicode Default Case Conversion algorithm.
-                    casemapper
-                        .as_borrowed()
-                        .lowercase_to_string(&segment, &requested_locale.id)
-                        .into()
-                }
-            });
-
-            // 11. Return CodePointsToString(newCodePoints).
-            Ok(result.into())
+            let casemapper = context.intl_provider().case_mapper()?.clone();
+            Ok(case::locale_case::<UPPER>(
+                string.as_str(),
+                casemapper.as_borrowed(),
+                &requested_locale.id,
+                context,
+            )?
+            .into())
         }
 
         #[cfg(not(feature = "intl"))]

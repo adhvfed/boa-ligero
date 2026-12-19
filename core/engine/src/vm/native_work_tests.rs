@@ -301,6 +301,31 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
+fn case_conversion_stops_and_charges_a_scan_even_for_unchanged_text() {
+    assert_stops_at_limits("var s = 'x'.repeat(2 ** 22);", "s.toLowerCase()");
+    assert_stops_at_limits("var s = 'ΣΑ'.repeat(2 ** 21);", "s.toLowerCase()");
+    assert_charges(
+        "var a = 'x'; var b = 'X'.repeat(1024);",
+        ("a.toLowerCase()", 1),
+        ("b.toLowerCase()", 2048),
+    );
+}
+
+#[test]
+fn metered_lowercasing_preserves_sigma_context_across_a_long_combining_sequence() {
+    let mut context = Context::default();
+    eval(
+        &mut context,
+        r"var marks = '\u0301'.repeat(2 ** 18); var s = 'AΣ' + marks + 'B';",
+    );
+    context.set_instruction_budget(1_000_000);
+    assert_eq!(
+        eval(&mut context, r"s.toLowerCase() === 'aσ' + marks + 'b'"),
+        JsValue::new(true)
+    );
+}
+
+#[test]
 fn replace_all_charges_literal_output() {
     assert_stops_at_limits(
         "var s = 'x'.repeat(16); var replacement = 'z'.repeat(512);",
