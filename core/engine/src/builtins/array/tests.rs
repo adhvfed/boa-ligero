@@ -1713,6 +1713,118 @@ fn array_sort() {
 }
 
 #[test]
+fn array_sort_writes_the_sorted_prefix_after_callback_mutation() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const array = [3, 2, 1];
+            array.sort((left, right) => {
+                if (array.length === 3) array.push(99);
+                return left - right;
+            });
+            if (array.join() !== '1,2,3,99') return false;
+
+            const live = [3, 2, 1];
+            let setterCalls = 0;
+            let installed = false;
+            try {
+                live.sort((left, right) => {
+                    if (!installed) {
+                        installed = true;
+                        Object.defineProperty(live, '1', {
+                            set(value) {
+                                if (live[0] === 1 && value === 2) setterCalls++;
+                                Object.defineProperty(live, '2', { value: 99, writable: false });
+                            },
+                        });
+                    }
+                    return left - right;
+                });
+                return false;
+            } catch (error) {
+                return error instanceof TypeError && setterCalls === 1 && live[0] === 1 && live[2] === 99;
+            }
+        })()
+    "})]);
+}
+
+#[test]
+fn array_sort_retains_snapshot_values_across_gc_and_receiver_changes() {
+    run_test_actions([
+        TestAction::assert_context(|context| {
+            context
+                .register_global_builtin_callable(
+                    js_string!("collectDuringSort"),
+                    0,
+                    crate::NativeFunction::from_fn_ptr(|_, _, _| {
+                        boa_gc::force_collect();
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .is_ok()
+        }),
+        TestAction::assert(indoc! {r"
+            (() => {
+                const source = [{ key: 2, id: 'a' }, { key: 1, id: 'b' }, { key: 2, id: 'c' }];
+                const result = source.sort((left, right) => {
+                    source.fill(0);
+                    collectDuringSort();
+                    return left.key - right.key;
+                });
+                collectDuringSort();
+                return result === source && result.map(item => item.id).join() === 'b,a,c';
+            })()
+        "}),
+    ]);
+}
+
+#[test]
+fn array_sort_and_to_sorted_preserve_their_distinct_hole_behavior() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const source = [, undefined, 2, , 1];
+            let reads = 0;
+            Object.setPrototypeOf(source, Object.create(Array.prototype, {
+                0: { get() { reads++; return 3; } },
+            }));
+            const copy = source.toSorted();
+            const desc = Object.getOwnPropertyDescriptor(copy, 4);
+            if (reads !== 1 || copy.join() !== '1,2,3,,' || !Object.hasOwn(copy, 3) ||
+                desc.value !== undefined || !desc.writable || !desc.enumerable || !desc.configurable ||
+                Object.hasOwn(source, 0) || Object.hasOwn(source, 3)) return false;
+
+            const sorted = [, undefined, 'b', , 'a'].sort();
+            return sorted.join() === 'a,b,,,' && Object.hasOwn(sorted, 2) &&
+                !Object.hasOwn(sorted, 3) && !Object.hasOwn(sorted, 4);
+        })()
+    "})]);
+}
+
+#[test]
+fn array_sort_and_to_sorted_keep_the_same_native_comparison_budget() {
+    for sort in [Array::sort, Array::to_sorted] {
+        let mut context = Context::default();
+        let array = Array::create_array_from_list([3, 2, 1].map(JsValue::new), &context);
+        let receiver = array.clone().into();
+
+        context.set_instruction_budget(4);
+        let error = sort(&receiver, &[], &mut context).expect_err("one comparison must still run");
+        assert_eq!(
+            error.as_engine(),
+            Some(&crate::error::EngineError::NoInstructionsRemain)
+        );
+        assert_eq!(array.get(0, &mut context).unwrap(), JsValue::new(3));
+
+        context.set_instruction_budget(5);
+        let sorted = sort(&receiver, &[], &mut context).expect("three reads and two comparisons");
+        assert_eq!(context.instruction_budget_remaining(), Some(0));
+        assert_eq!(
+            sorted.as_object().unwrap().get(0, &mut context).unwrap(),
+            JsValue::new(1)
+        );
+    }
+}
+
+#[test]
 fn array_of_neg_zero() {
     run_test_actions([
         TestAction::run("let arr = [-0, -0, -0, -0];"),

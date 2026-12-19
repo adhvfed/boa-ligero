@@ -3294,11 +3294,13 @@ impl Array {
         // 7. Let itemCount be the number of elements in sortedList.
         // 8. Let j be 0.
         // 9. Repeat, while j < itemCount,
-        for (j, item) in sorted.into_iter().enumerate() {
-            // a. Perform ? Set(obj, ! ToString(𝔽(j)), sortedList[j], true).
-            obj.set(j, item, true, context)?;
-
-            // b. Set j to j + 1.
+        if Self::write_sorted_dense(&obj, &sorted, context)? {
+            drop(sorted);
+        } else {
+            for (j, item) in sorted.into_iter().enumerate() {
+                // a. Perform ? Set(obj, ! ToString(𝔽(j)), sortedList[j], true).
+                obj.set(j, item, true, context)?;
+            }
         }
 
         // 10. NOTE: The call to SortIndexedProperties in step 6 uses skip-holes. The remaining indices
@@ -3313,6 +3315,44 @@ impl Array {
 
         // 12. Return obj.
         Ok(obj.into())
+    }
+
+    /// Replace a live dense prefix of existing writable own elements. A comparison
+    /// can change the array, so the storage check is performed after sorting.
+    fn write_sorted_dense(
+        array: &JsObject,
+        sorted: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<bool> {
+        if !array.is_array() {
+            return Ok(false);
+        }
+        let Ok(mut array) = array.try_borrow_mut() else {
+            return Ok(false);
+        };
+        let properties = array.properties_mut();
+        if properties
+            .indexed_properties
+            .dense_len()
+            .is_none_or(|len| len < sorted.len())
+        {
+            return Ok(false);
+        }
+
+        // Existing own data elements shadow inherited setters. These replacements
+        // can widen the indexed storage without changing its length or attributes.
+        let mut index = 0;
+        for chunk in sorted.chunks(NATIVE_WORK_CHUNK / size_of::<JsValue>()) {
+            if index != 0 {
+                context.check_deadline_and_interrupt()?;
+            }
+            for value in chunk {
+                let replaced = properties.replace_element(index, value);
+                debug_assert!(replaced, "the target remains dense and writable");
+                index += 1;
+            }
+        }
+        Ok(true)
     }
 
     /// [`Array.prototype.toSorted ( comparefn )`][spec]
@@ -3355,15 +3395,22 @@ impl Array {
         // 6. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
         let sorted = Self::sort_indexed_properties(&o, len, sort_compare, false, context)?;
 
-        // 7. Let j be 0.
-        // 8. Repeat, while j < len,
-        for (i, item) in sorted.into_iter().enumerate() {
-            //     a. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(j)), sortedList[j]).
-            arr.create_data_property_or_throw(i, item, context)
-                .js_expect("cannot fail for a newly created array")?;
-
-            //     b. Set j to j + 1.
+        // Steps 7 and 8 create own data properties on the fresh array. Build its
+        // indexed storage directly, keeping undefined entries for read-through holes.
+        let mut indexed = IndexedProperties::default();
+        for (batch, chunk) in sorted
+            .chunks(NATIVE_WORK_CHUNK / size_of::<JsValue>())
+            .enumerate()
+        {
+            if batch != 0 {
+                context.check_deadline_and_interrupt()?;
+            }
+            for value in chunk {
+                let pushed = indexed.push_dense(value);
+                debug_assert!(pushed, "the result storage remains dense and writable");
+            }
         }
+        arr.borrow_mut().properties_mut().indexed_properties = indexed;
 
         // 9. Return A.
         Ok(arr.into())
