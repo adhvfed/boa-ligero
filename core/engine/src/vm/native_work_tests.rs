@@ -437,6 +437,23 @@ fn metered_lowercasing_preserves_sigma_context_across_a_long_combining_sequence(
 }
 
 #[test]
+fn named_own_enumeration_charges_scan_and_entry_construction() {
+    let setup = "var a = {}; var b = {}; for (let i = 0; i < 1024; i++) b['key' + i] = i;";
+    assert_stops_at_limits(setup, "Object.keys(b)");
+    assert_charges(setup, ("Object.keys(a)", 0), ("Object.keys(b)", 16 * 1024));
+    assert_charges(
+        setup,
+        ("Object.values(a)", 0),
+        ("Object.values(b)", 16 * 1024),
+    );
+    assert_charges(
+        setup,
+        ("Object.entries(a)", 0),
+        ("Object.entries(b)", 80 * 1024),
+    );
+}
+
+#[test]
 fn replace_all_charges_literal_output() {
     assert_stops_at_limits(
         "var s = 'x'.repeat(16); var replacement = 'z'.repeat(512);",

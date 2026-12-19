@@ -18,8 +18,8 @@ use crate::{
 use self::forward_transition::ForwardTransition;
 
 use super::{
-    ChangeTransition, ChangeTransitionAction, Slot, UniqueShape, property_table::PropertyTable,
-    slot::SlotAttributes,
+    ChangeTransition, ChangeTransitionAction, NamedSlots, Slot, UniqueShape,
+    property_table::PropertyTable, slot::SlotAttributes,
 };
 
 /// Represent a [`SharedShape`] property transition.
@@ -725,6 +725,14 @@ impl SharedShape {
     pub(crate) fn keys(&self) -> Vec<PropertyKey> {
         let property_table = self.property_table().inner().borrow();
         property_table.keys_cloned_n(self.property_count())
+    }
+
+    pub(super) fn with_named_slots<R>(&self, read: impl FnOnce(NamedSlots<'_>) -> R) -> R {
+        let table = self.property_table().inner().borrow();
+        read(NamedSlots::new(
+            &table.keys[..self.property_count() as usize],
+            self.inner.attributes.as_deref().unwrap_or_default(),
+        ))
     }
 
     /// Returns a new [`UniqueShape`] with the properties of the [`SharedShape`].

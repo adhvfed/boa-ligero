@@ -2,7 +2,7 @@ use super::internal_methods::InternalMethodPropertyContext;
 use crate::js_error;
 use crate::value::JsVariant;
 use crate::{
-    Context, JsError, JsExpect, JsResult, JsSymbol, JsValue,
+    Context, JsError, JsExpect, JsResult, JsString, JsSymbol, JsValue,
     builtins::{
         Array, Proxy,
         function::{
@@ -17,12 +17,15 @@ use crate::{
         NativeFunctionObject, is_native_function_without_leaf, leaf_of, run_leaf,
         run_native_function,
     },
-    object::{CONSTRUCTOR, IndexedPropertiesRef, JsObject, PROTOTYPE, PrivateSlot},
+    object::{
+        CONSTRUCTOR, IndexedPropertiesRef, JsObject, PROTOTYPE, PrivateSlot,
+        shape::slot::SlotAttributes,
+    },
     property::{PropertyDescriptor, PropertyDescriptorBuilder, PropertyKey, PropertyNameKind},
     realm::Realm,
     string::StaticJsStrings,
     value::Type,
-    vm::source_info::NativeSourceInfo,
+    vm::{NATIVE_WORK_CHUNK, source_info::NativeSourceInfo},
 };
 
 /// Object integrity level.
@@ -924,6 +927,12 @@ impl JsObject {
         kind: PropertyNameKind,
         context: &mut Context,
     ) -> JsResult<Vec<JsValue>> {
+        if self.is_ordinary()
+            && let Some(properties) = self.enumerate_ordinary_named_properties(kind, context)?
+        {
+            return Ok(properties);
+        }
+
         // 1. Assert: Type(O) is Object.
         // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
         let own_keys =
@@ -975,6 +984,102 @@ impl JsObject {
 
         // 5. Return properties.
         Ok(properties)
+    }
+
+    fn enumerate_ordinary_named_properties(
+        &self,
+        kind: PropertyNameKind,
+        context: &mut Context,
+    ) -> JsResult<Option<Vec<JsValue>>> {
+        match kind {
+            PropertyNameKind::Key => {
+                self.collect_named_enumerable::<false, _>(context, |key, _| key.clone().into())
+            }
+            PropertyNameKind::Value => self
+                .collect_named_enumerable::<true, _>(context, |_, value| {
+                    value.expect("a data slot has a value").clone()
+                }),
+            PropertyNameKind::KeyAndValue => {
+                let Some(entries) =
+                    self.collect_named_enumerable::<true, _>(context, |key, value| {
+                        [
+                            key.clone().into(),
+                            value.expect("a data slot has a value").clone(),
+                        ]
+                    })?
+                else {
+                    return Ok(None);
+                };
+
+                // Array allocation can collect. The source and its shape are no longer borrowed.
+                const ENTRY_WORK: usize = 64;
+                const ENTRIES_PER_CHECK: usize = NATIVE_WORK_CHUNK / ENTRY_WORK;
+                context
+                    .charge_native_work((entries.len() as u64).saturating_mul(ENTRY_WORK as u64))?;
+                let check =
+                    context.requires_execution_checkpoints() && entries.len() > ENTRIES_PER_CHECK;
+                let mut result = Vec::with_capacity(entries.len());
+                for (index, entry) in entries.into_iter().enumerate() {
+                    if check && index != 0 && index.is_multiple_of(ENTRIES_PER_CHECK) {
+                        context.check_deadline_and_interrupt()?;
+                    }
+                    result.push(Array::create_array_from_list(entry, context).into());
+                }
+                Ok(Some(result))
+            }
+        }
+    }
+
+    /// Collect named properties without running JavaScript. Indexed properties and getters
+    /// need the general algorithm, which reads their descriptors and values in observable order.
+    fn collect_named_enumerable<const NEED_VALUE: bool, T>(
+        &self,
+        context: &mut Context,
+        mut collect: impl FnMut(&JsString, Option<&JsValue>) -> T,
+    ) -> JsResult<Option<Vec<T>>> {
+        let object = self.borrow();
+        let properties = object.properties();
+        if !properties.indexed_properties.is_known_empty() {
+            return Ok(None);
+        }
+
+        const SLOT_WORK: usize = 16;
+        const SLOTS_PER_CHECK: usize = NATIVE_WORK_CHUNK / SLOT_WORK;
+        properties.shape.with_named_slots(|slots| {
+            let slots = slots.iter();
+            let slot_count = slots.len();
+            context.charge_native_work((slot_count as u64).saturating_mul(SLOT_WORK as u64))?;
+            let check = context.requires_execution_checkpoints() && slot_count > SLOTS_PER_CHECK;
+            let mut result = if NEED_VALUE {
+                Vec::new()
+            } else {
+                Vec::with_capacity(slot_count)
+            };
+            for (index, (key, slot)) in slots.enumerate() {
+                if check && index != 0 && index.is_multiple_of(SLOTS_PER_CHECK) {
+                    context.check_deadline_and_interrupt()?;
+                }
+                let PropertyKey::String(key) = key else {
+                    continue;
+                };
+                if slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+                    let value = if NEED_VALUE {
+                        if slot.attributes.is_accessor_descriptor() {
+                            return Ok(None);
+                        }
+                        // An accessor can force fallback before the first data slot.
+                        if result.capacity() == 0 {
+                            result.reserve_exact(slot_count - index);
+                        }
+                        Some(&properties.storage[slot.index as usize])
+                    } else {
+                        None
+                    };
+                    result.push(collect(key, value));
+                }
+            }
+            Ok(Some(result))
+        })
     }
 
     /// Abstract operation `GetMethod ( V, P )`

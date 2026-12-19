@@ -19,11 +19,34 @@ use crate::property::PropertyKey;
 
 use self::{
     shared_shape::{TransitionKey, WeakSharedShape},
-    slot::Slot,
+    slot::{Slot, SlotAttributes},
     unique_shape::WeakUniqueShape,
 };
 
 use super::{IntegrityLevel, JsPrototype};
+
+/// A shape's borrowed named properties in creation order.
+pub(crate) struct NamedSlots<'a> {
+    slots: &'a [(PropertyKey, Slot)],
+    overrides: &'a [SlotAttributes],
+}
+
+impl<'a> NamedSlots<'a> {
+    fn new(slots: &'a [(PropertyKey, Slot)], overrides: &'a [SlotAttributes]) -> Self {
+        Self { slots, overrides }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (&PropertyKey, Slot)> {
+        self.slots.iter().enumerate().map(|(index, (key, slot))| {
+            let mut slot = *slot;
+            if let Some(attributes) = self.overrides.get(index) {
+                slot.attributes = *attributes;
+            }
+            (key, slot)
+        })
+    }
+}
 
 /// Action to be performed after a property attribute change
 //
@@ -513,6 +536,17 @@ impl Shape {
             shape.keys()
         } else {
             self.with_unique(UniqueShape::keys)
+                .unwrap_or_else(|| unreachable!())
+        }
+    }
+
+    /// Borrow the effective named slots in creation order.
+    /// The callback must run without invoking JavaScript or changing the shape.
+    pub(crate) fn with_named_slots<R>(&self, read: impl FnOnce(NamedSlots<'_>) -> R) -> R {
+        if let Some(shape) = self.as_shared() {
+            shape.with_named_slots(read)
+        } else {
+            self.with_unique(|shape| shape.with_named_slots(read))
                 .unwrap_or_else(|| unreachable!())
         }
     }

@@ -3,6 +3,87 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 #[test]
+fn own_enumeration_preserves_shape_order_and_current_attributes() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        (() => {
+            const repeated = {};
+            const first = { first: repeated, hidden: 2, "\uD800": repeated };
+            const sibling = { first: 1, hidden: 2, "\uD800": 3, extra: 4 };
+            Object.defineProperty(first, 'hidden', { enumerable: false });
+            Object.defineProperty(first, Symbol('named'), {
+                enumerable: true,
+                get() { throw new Error('symbol getter'); },
+            });
+            if (JSON.stringify(Object.keys(first)) !== '["first","\\ud800"]' ||
+                Object.keys(sibling).join() !== 'first,hidden,\uD800,extra') {
+                return false;
+            }
+            const values = Object.values(first);
+            if (values.length !== 2 || values[0] !== repeated || values[1] !== repeated) {
+                return false;
+            }
+
+            // Deleting a non-final property changes the layout. Reinsert it at the end.
+            delete first.first;
+            first.first = 7;
+            Object.freeze(first);
+            const entries = Object.entries(first);
+            if (entries.length !== 2 || entries[0][0] !== '\uD800' || entries[0][1] !== repeated ||
+                entries[1][0] !== 'first' || entries[1][1] !== 7) {
+                return false;
+            }
+
+            return Object.keys({ z: 9, 8: 8, 2: 2 }).join() === '2,8,z';
+        })()
+    "#})]);
+}
+
+#[test]
+fn own_enumeration_observes_getter_and_proxy_mutations() {
+    run_test_actions([TestAction::assert(indoc! {r"
+        (() => {
+            const events = [];
+            function record() {
+                const source = {
+                    initial: 1,
+                    get trigger() {
+                        events.push('get');
+                        delete this.removed;
+                        Object.defineProperty(this, 'hidden', { enumerable: true });
+                        this.added = 4;
+                        return 2;
+                    },
+                    removed: 3,
+                    hidden: 5,
+                };
+                Object.defineProperty(source, 'hidden', { enumerable: false });
+                return source;
+            }
+
+            if (Object.keys(record()).join() !== 'initial,trigger,removed' || events.length !== 0) {
+                return false;
+            }
+            if (Object.values(record()).join() !== '1,2,5' || events.join() !== 'get') {
+                return false;
+            }
+            const target = record();
+            const proxy = new Proxy(target, {
+                ownKeys(object) { events.push('keys'); return Reflect.ownKeys(object); },
+                getOwnPropertyDescriptor(object, key) {
+                    events.push('descriptor:' + key);
+                    return Reflect.getOwnPropertyDescriptor(object, key);
+                },
+                get(object, key) { events.push('value:' + key); return Reflect.get(object, key); },
+            });
+            events.length = 0;
+            return Object.entries(proxy).join() === 'initial,1,trigger,2,hidden,5' &&
+                events.join() === 'keys,descriptor:initial,value:initial,descriptor:trigger,' +
+                'value:trigger,get,descriptor:removed,descriptor:hidden,value:hidden';
+        })()
+    "})]);
+}
+
+#[test]
 fn object_create_length() {
     run_test_actions([TestAction::assert_eq("Object.create.length", 2)]);
 }

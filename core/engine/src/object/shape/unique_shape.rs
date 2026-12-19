@@ -9,7 +9,7 @@ use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
 use crate::{object::IntegrityLevel, property::PropertyKey};
 
 use super::{
-    ChangeTransition, ChangeTransitionAction, JsPrototype, Shape, Slot,
+    ChangeTransition, ChangeTransitionAction, JsPrototype, NamedSlots, Shape, Slot,
     chain::{ChainCell, Watchers},
     property_table::PropertyTableInner,
     shared_shape::TransitionKey,
@@ -367,6 +367,10 @@ impl UniqueShape {
     /// Gets all keys first strings then symbols in creation order.
     pub(crate) fn keys(&self) -> Vec<PropertyKey> {
         self.property_table().borrow().keys()
+    }
+
+    pub(super) fn with_named_slots<R>(&self, read: impl FnOnce(NamedSlots<'_>) -> R) -> R {
+        read(NamedSlots::new(&self.property_table().borrow().keys, &[]))
     }
 
     /// Return location in memory of the [`UniqueShape`].
