@@ -115,15 +115,14 @@ struct Inner {
     #[unsafe_ignore_trace]
     attributes: Option<Rc<[SlotAttributes]>>,
 
-    /// The previous shape in the transition chain.
-    ///
-    /// [`None`] if it is the root shape.
+    /// The previous shape in the layout history. A prototype replacement may skip directly
+    /// to the null-prototype root, leaving the property table to describe the skipped prefix.
     previous: Option<SharedShape>,
 
     /// Cached weak handle to this shape so inline caches and transitions share one ephemeron.
     weak_self: OnceCell<WeakGc<Inner>>,
 
-    /// How many transitions have happened from the root node.
+    /// The number of transitions represented by this shared layout.
     transition_count: u16,
 
     /// Flags about the shape.
@@ -182,7 +181,7 @@ impl SharedShape {
     pub fn transition_count(&self) -> u16 {
         self.inner.transition_count
     }
-    /// Getter for the previous field.
+    /// Returns the previous shape in the layout history, if one is retained.
     #[must_use]
     pub fn previous(&self) -> Option<&Self> {
         self.inner.previous.as_ref()
@@ -321,13 +320,21 @@ impl SharedShape {
 
             self.forward_transitions().prune_prototype_transitions();
         }
+        // A prototype replacement must not keep the old prototype alive through
+        // the layout history. Keep the canonical root for later property rollbacks.
+        let mut previous = self;
+        if self.inner.prototype.is_some() {
+            while let Some(parent) = previous.previous() {
+                previous = parent;
+            }
+        }
         let new_inner_shape = Inner {
             forward_transitions: ForwardTransition::default(),
             prototype,
             property_table: self.property_table().clone(),
             attributes: self.inner.attributes.clone(),
             property_count: self.property_count(),
-            previous: Some(self.clone()),
+            previous: Some(previous.clone()),
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
@@ -513,6 +520,58 @@ impl SharedShape {
         shape
     }
 
+    /// Shares a restored prefix by replaying the current slots under the current prototype.
+    fn replay_prefix(&self, root: &Self, attributes: &[SlotAttributes]) -> Self {
+        let mut base = if let Some(prototype) = self.prototype() {
+            root.change_prototype_transition(Some(prototype))
+        } else {
+            root.clone()
+        };
+        let transitions: Vec<_> = self
+            .property_table()
+            .inner()
+            .borrow()
+            .keys
+            .iter()
+            .zip(attributes)
+            .map(|((property_key, _), attributes)| TransitionKey {
+                property_key: property_key.clone(),
+                attributes: *attributes,
+            })
+            .collect();
+        for transition in transitions {
+            let Ok(next) = base.try_insert_property_transition(transition) else {
+                return self.detached_prefix(root, attributes.len());
+            };
+            base = next;
+        }
+        base
+    }
+
+    /// Restores a prefix without adding edges to a full transition map.
+    fn detached_prefix(&self, root: &Self, count: usize) -> Self {
+        debug_assert!(root.previous().is_none() && root.inner.prototype.is_none());
+        let attributes = self
+            .inner
+            .attributes
+            .as_deref()
+            .map(|attributes| Rc::from(&attributes[..count.min(attributes.len())]));
+        let transition_count = u16::try_from(count + usize::from(self.inner.prototype.is_some()))
+            .expect("a shared shape's prefix fits in its transition count");
+
+        Self::new(Inner {
+            forward_transitions: ForwardTransition::default(),
+            prototype: self.prototype(),
+            property_table: self.property_table().clone(),
+            attributes,
+            property_count: count as u32,
+            previous: Some(root.clone()),
+            weak_self: OnceCell::new(),
+            transition_count,
+            flags: ShapeFlags::prototype_transition_from(self.flags()),
+        })
+    }
+
     /// Rollback to the shape before the insertion of the property with the given key.
     ///
     /// This returns a shape that has the prototype of this shape, and the properties that were
@@ -553,9 +612,17 @@ impl SharedShape {
         let mut base = self;
         while base.property_count() as usize > index {
             configured |= base.flags().is_configure_transition_type();
-            base = base
+            let previous = base
                 .previous()
                 .expect("the root shape does not have properties");
+            if (previous.property_count() as usize) < index {
+                // The current table and attributes give the entire surviving prefix.
+                return (
+                    self.replay_prefix(previous, &attributes[..index]),
+                    transitions,
+                );
+            }
+            base = previous;
         }
         let mut base = base.clone();
 

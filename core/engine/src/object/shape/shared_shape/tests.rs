@@ -159,6 +159,186 @@ fn entry_of_a_freed_prototype_never_matches() {
     assert_eq!(new_shape.transition_count(), 1);
 }
 
+#[test]
+fn a_replacement_prototype_releases_the_former_realm() {
+    use crate::{
+        Context,
+        builtins::object::OrdinaryObject,
+        tests::realm_free::{REALMS, counted_realm, live_realms},
+    };
+
+    REALMS.set((0, 0));
+    let mut context = Context::default();
+    for replacement in [None, Some(JsObject::with_null_proto())] {
+        let (object, former_prototype) = {
+            let realm = counted_realm(&mut context);
+            let prototype = realm.intrinsics().constructors().object().prototype();
+            let weak = prototype.downgrade();
+            let object = JsObject::from_proto_and_data_with_shared_shape(
+                context.root_shape(),
+                prototype,
+                OrdinaryObject,
+            )
+            .upcast();
+            (object, weak)
+        };
+        boa_gc::force_collect();
+        assert!(former_prototype.is_upgradable());
+        assert_eq!(live_realms(), 1);
+
+        {
+            let original = object.borrow().shape().as_shared().unwrap().clone();
+            let transitioned = original.change_prototype_transition(replacement.clone());
+            assert!(object.set_prototype(replacement.clone()));
+            let object = object.borrow();
+            let actual = object.shape().as_shared().unwrap();
+            assert!(Gc::ptr_eq(&transitioned.inner, &actual.inner));
+        }
+        boa_gc::force_collect();
+        assert!(!former_prototype.is_upgradable());
+        assert_eq!(live_realms(), 0);
+        assert_eq!(object.prototype(), replacement);
+    }
+}
+
+#[test]
+fn deleting_the_first_property_after_a_prototype_change_reuses_the_empty_shape() {
+    let root = SharedShape::root();
+    let original = root
+        .change_prototype_transition(Some(JsObject::with_null_proto()))
+        .insert_property_transition(TransitionKey {
+            property_key: string_key("first"),
+            attributes: SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
+        });
+    let prototype = JsObject::with_null_proto();
+    let expected = root.change_prototype_transition(Some(prototype.clone()));
+    let removed = original
+        .change_prototype_transition(Some(prototype))
+        .remove_property_transition(&string_key("first"));
+
+    assert!(Gc::ptr_eq(&removed.inner, &expected.inner));
+}
+
+#[test]
+fn rebuilding_the_same_detached_prefix_reuses_its_transitions() {
+    let root = SharedShape::root();
+    let mut shape = root.change_prototype_transition(Some(JsObject::with_null_proto()));
+    for field in ["first", "removed", "last"] {
+        shape = shape.insert_property_transition(TransitionKey {
+            property_key: string_key(field),
+            attributes: SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE,
+        });
+    }
+    let changed = shape.change_prototype_transition(Some(JsObject::with_null_proto()));
+    let first = changed.remove_property_transition(&string_key("removed"));
+    let second = changed.remove_property_transition(&string_key("removed"));
+    assert!(Gc::ptr_eq(&first.inner, &second.inner));
+}
+
+#[test]
+fn replaying_a_detached_prefix_respects_the_property_transition_limit() {
+    let root = SharedShape::root();
+    let prototype = JsObject::with_null_proto();
+    let target = root.change_prototype_transition(Some(prototype.clone()));
+    let attributes = SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE;
+    let cached: Vec<_> = (0..256)
+        .map(|index| {
+            target
+                .try_insert_property_transition(TransitionKey {
+                    property_key: string_key(&format!("alternative{index}")),
+                    attributes,
+                })
+                .unwrap()
+        })
+        .collect();
+    let mut shape = root.change_prototype_transition(Some(JsObject::with_null_proto()));
+    for field in ["first", "removed", "last"] {
+        shape = shape.insert_property_transition(TransitionKey {
+            property_key: string_key(field),
+            attributes,
+        });
+    }
+
+    let result = shape
+        .change_prototype_transition(Some(prototype.clone()))
+        .remove_property_transition(&string_key("removed"));
+    assert!(result.has_prototype(&prototype));
+    assert_eq!(result.property_count(), 2);
+    assert_eq!(result.lookup(&string_key("first")).unwrap().index, 0);
+    assert_eq!(result.lookup(&string_key("last")).unwrap().index, 1);
+    assert_eq!(
+        target.forward_transitions().property_transitions_count().0,
+        cached.len()
+    );
+    drop(cached);
+}
+
+#[test]
+fn detached_layout_keeps_slots_attributes_and_enumeration_order() {
+    use crate::{Context, JsValue, Source};
+
+    let mut context = Context::default();
+    let object = context
+        .eval(Source::from_bytes(
+            r#"
+            const marker = Symbol("marker");
+            const oldPrototype = { inherited: "old" };
+            const replacement = { inherited: "new" };
+            const object = Object.create(oldPrototype, {
+                hidden: { value: 10 },
+                convert: {
+                    get() { return this.after + 1; },
+                    set(value) { this.after = value; },
+                    configurable: true,
+                    enumerable: true,
+                },
+                removed: { value: 20, configurable: true, enumerable: true },
+                after: { value: 30, writable: true, configurable: true, enumerable: true },
+                [marker]: { value: 50, configurable: true },
+            });
+            Object.setPrototypeOf(object, replacement);
+            object.added = 60;
+            object;
+            "#,
+        ))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert!(object.borrow().shape().as_shared().is_some());
+
+    let preserved = context
+        .eval(Source::from_bytes(
+            r#"
+            delete object.removed;
+            if ("removed" in object || object.convert !== 31 || object[marker] !== 50) {
+                throw new Error("deleting a property disturbed the surviving slots");
+            }
+            object.convert = 35;
+            Object.defineProperty(object, "convert", { value: 21 });
+            if (object.after !== 35 || object.added !== 60) {
+                throw new Error("shrinking an accessor disturbed the following slots");
+            }
+            Object.defineProperty(object, "after", {
+                get() { return this.convert * 2; },
+                set(value) { this.added = value; },
+            });
+            object.after = 77;
+            const hidden = Object.getOwnPropertyDescriptor(object, "hidden");
+            Object.getPrototypeOf(object) === replacement && object.inherited === "new"
+                && hidden.value === 10 && !hidden.writable && !hidden.enumerable
+                && !hidden.configurable
+                && object.convert === 21 && object.after === 42 && object.added === 77
+                && object[marker] === 50
+                && Object.keys(object).join() === "convert,after,added"
+                && Reflect.ownKeys(object).map(String).join()
+                    === "hidden,convert,after,added,Symbol(marker)";
+            "#,
+        ))
+        .unwrap();
+    assert_eq!(preserved, JsValue::new(true));
+    assert!(object.borrow().shape().as_shared().is_some());
+}
+
 fn string_key(name: &str) -> PropertyKey {
     crate::JsString::from(name).into()
 }
