@@ -242,16 +242,6 @@ impl CompactBindingsInner {
         }
     }
 
-    // An open cursor owns the queue's write position. Using run_finalizer
-    // here would enqueue through the thread-local sink instead, losing the
-    // last decrement when the caller commits its cursor.
-    #[inline]
-    fn finalize_binding(value: &JsValue, cursor: &mut boa_gc::CascadeCursor<'_>) {
-        if let Some(object) = value.as_object_borrowed() {
-            object.finalize_with_cascade_cursor(cursor);
-        }
-    }
-
     #[cold]
     #[inline(never)]
     unsafe fn finalize_and_drop_heap_in_sweep(&mut self, cursor: &mut boa_gc::CascadeCursor<'_>) {
@@ -259,7 +249,7 @@ impl CompactBindingsInner {
         let values = unsafe { Box::from_raw(self.heap_ptr()) };
         self.len_and_tag = 0;
         for value in values.iter().flatten() {
-            Self::finalize_binding(value, cursor);
+            value.finalize_with_cascade_cursor(cursor);
         }
     }
 
@@ -277,17 +267,8 @@ impl CompactBindingsInner {
             mask &= mask - 1;
             // SAFETY: Bit idx identifies an initialized slot owned by this environment.
             let value = unsafe { &mut *base.add(idx) };
-            #[cfg(not(feature = "trace"))]
             // SAFETY: The slot is consumed once during sweep.
-            unsafe {
-                value.finalize_and_drop_in_sweep(cursor);
-            }
-            #[cfg(feature = "trace")]
-            {
-                Self::finalize_binding(value, cursor);
-                // SAFETY: The slot is finalized and will not be accessed again.
-                unsafe { ptr::drop_in_place(value) };
-            }
+            unsafe { value.finalize_and_drop_in_sweep(cursor) };
         }
     }
 

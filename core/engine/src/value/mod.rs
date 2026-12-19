@@ -292,22 +292,37 @@ impl JsValue {
         }
     }
 
+    /// Queue an object edge through the current cursor. Using the thread-local
+    /// sink while a cursor is open would let its commit overwrite the decrement.
+    #[inline]
+    pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        if let Some(object) = self.as_object_borrowed() {
+            object.finalize_with_cascade_cursor(cursor);
+        }
+    }
+
     /// Finalize object edges and release any other owned resources.
     ///
     /// # Safety
     ///
     /// Only during sweep, once per live slot. The caller must not access
     /// or drop the slot again.
-    #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) unsafe fn finalize_and_drop_in_sweep(
         &mut self,
         cursor: &mut boa_gc::CascadeCursor<'_>,
     ) {
+        #[cfg(not(feature = "trace"))]
         // SAFETY: The caller transfers a live slot during sweep.
         if !unsafe { self.try_finalize_in_sweep_fast(cursor) } {
             // SAFETY: The fast path left a live non-object pointer.
             unsafe { self.finish_drop_in_sweep() };
+        }
+        #[cfg(feature = "trace")]
+        {
+            self.finalize_with_cascade_cursor(cursor);
+            // SAFETY: The value is finalized and will not be accessed again.
+            unsafe { std::ptr::drop_in_place(self) };
         }
     }
 

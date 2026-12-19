@@ -553,17 +553,8 @@ impl FunctionSlots {
         cursor: &mut boa_gc::CascadeCursor<'_>,
     ) {
         if let ThisBindingStatus::Initialized(val) = self.this.get_mut() {
-            #[cfg(not(feature = "trace"))]
-            {
-                // SAFETY: Single sweep pass under `!finalizer_safe()`; `val` is not dropped again.
-                unsafe { val.finalize_and_drop_in_sweep(cursor) };
-            }
-            #[cfg(feature = "trace")]
-            {
-                Trace::run_finalizer(val);
-                // SAFETY: Dropped once during sweep.
-                unsafe { ptr::drop_in_place(val) };
-            }
+            // SAFETY: This slot is consumed once during sweep.
+            unsafe { val.finalize_and_drop_in_sweep(cursor) };
         }
         self.function_object.finalize_with_cascade_cursor(cursor);
         if let Some(new_target) = &self.new_target {
