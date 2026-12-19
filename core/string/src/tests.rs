@@ -700,6 +700,57 @@ fn extend_from_within_copies_a_range() {
 }
 
 #[test]
+fn growable_concat_preserves_borrowed_ranges_and_branches() {
+    let prefix = JsString::from("abcd".repeat(100));
+    let candidate = prefix.concat_with(&JsString::from("?"));
+    assert_eq!(candidate.kind(), JsStringKind::Latin1Sequence);
+    let base = candidate.concat_with(&JsString::from("!"));
+    assert_eq!(base.kind(), JsStringKind::Growable);
+    let original = base.as_str();
+    let suffix = JsString::from("right");
+    assert!(base.concat_within(&suffix, 4).is_none());
+    let (right, copied) = base.concat_within(&suffix, 5).expect("room for a suffix");
+    assert_eq!(copied, 5);
+    let left = JsString::from("left").concat_with(&base);
+    let branch = base.concat_with(&JsString::from("branch"));
+
+    assert_eq!(original.len(), 402);
+    assert_eq!(original.get_expect(401), u16::from(b'!'));
+    assert!(right.ends_with(JsStr::latin1(b"!right")));
+    assert!(left.starts_with(JsStr::latin1(b"leftabcd")));
+    assert!(branch.ends_with(JsStr::latin1(b"!branch")));
+
+    let mut grown = right.clone();
+    let fragment = JsString::from("xyz");
+    for _ in 0..512 {
+        grown = grown.concat_with(&fragment);
+    }
+    assert_eq!(grown.len(), right.len() + 512 * fragment.len());
+    assert_eq!(grown.get_expect(..right.len()), right);
+    assert_eq!(original.get_expect(401), u16::from(b'!'));
+}
+
+#[test]
+fn growable_concat_accepts_an_aliased_utf16_slice() {
+    let prefix = JsString::from("a".repeat(300));
+    let candidate = prefix.concat_with(&JsString::from(&[0xd800][..]));
+    assert_eq!(candidate.kind(), JsStringKind::Utf16Sequence);
+    let base = candidate.concat_with(&JsString::from("b"));
+    assert_eq!(base.kind(), JsStringKind::Growable);
+    let original = base.as_str();
+    let aliased = base.slice(299, 301);
+    let joined = base.concat_with(&aliased);
+    let prepended = JsString::from("é").concat_with(&base);
+
+    assert_eq!(original.get_expect(299..), JsStr::utf16(&[97, 0xd800, 98]));
+    assert_eq!(
+        joined.as_str().get_expect(299..),
+        JsStr::utf16(&[97, 0xd800, 98, 97, 0xd800])
+    );
+    assert_eq!(prepended.as_str().get_expect(..2), JsStr::utf16(&[233, 97]));
+}
+
+#[test]
 fn aligned_raw_strings_round_trip() {
     static UTF16_STATIC: StaticString = StaticString::new(JsStr::utf16(&[0x03b2, 0xd800]));
 

@@ -4,7 +4,7 @@ use crate::{
 };
 
 macro_rules! implement_bin_ops {
-    ($name:ident, $op:ident, $kind:ident, $ovf:expr, $doc_string:literal $(, $fast_fn: ident)?) => {
+    ($name:ident, $op:ident, $kind:ident, $ovf:expr, $doc_string:literal $(, $fast_fn:ident $(, $checkpoint: path)?)?) => {
         #[doc= concat!("`", stringify!($name), "` implements the `OpCode` Operation for `Opcode::", stringify!($name), "`\n")]
         #[doc= "\n"]
         #[doc="Operation:\n"]
@@ -42,7 +42,7 @@ macro_rules! implement_bin_ops {
 
                 $(
                 // Fast path: try the operation without cloning or coercion.
-                if let Some(value) = JsValue::$fast_fn(lhs, rhs) {
+                if let Some(value) = JsValue::$fast_fn(lhs, rhs $(, $checkpoint(context))?) {
                     context.vm.set_register(dst.into(), value.into());
                     return Ok(());
                 }
@@ -75,7 +75,8 @@ implement_bin_ops!(
     Add,
     |x: i32, y: i32| x.checked_add(y).is_none(),
     "Binary `+` operator.",
-    add_primitive
+    add_primitive,
+    Context::requires_execution_checkpoints
 );
 implement_bin_ops!(
     Sub,

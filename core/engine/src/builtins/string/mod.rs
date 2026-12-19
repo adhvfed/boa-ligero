@@ -280,6 +280,9 @@ impl String {
     /// which can differ in JavaScript engines. In Boa it is `2^32 - 1`
     pub(crate) const MAX_STRING_LENGTH: usize = u32::MAX as usize;
 
+    /// A conservative upper bound for the length of a formatted JavaScript number.
+    pub(crate) const MAX_FORMATTED_NUMBER_LENGTH: usize = 32;
+
     /// Abstract function `StringCreate( value, prototype )`.
     ///
     /// Call this function if you want to create a `String` exotic object.
@@ -739,10 +742,7 @@ impl String {
         let mut length = string.len();
         let mut convert = |arg: &JsValue| -> JsResult<JsString> {
             let part = arg.to_string(context)?;
-            length = length
-                .checked_add(part.len())
-                .filter(|&len| len <= Self::MAX_STRING_LENGTH)
-                .ok_or_else(|| JsNativeError::range().with_message("Invalid string length"))?;
+            length = Self::checked_concat_length(length, part.len())?;
             context.charge_native_work(1)?;
             Ok(part)
         };
@@ -774,7 +774,25 @@ impl String {
         Self::concat_slices(&pieces, length, context).map(JsValue::from)
     }
 
-    fn concat_slices(
+    pub(crate) fn checked_concat_length(left: usize, right: usize) -> JsResult<usize> {
+        left.checked_add(right)
+            .filter(|&len| len <= Self::MAX_STRING_LENGTH)
+            .ok_or_else(|| {
+                JsNativeError::range()
+                    .with_message("Invalid string length")
+                    .into()
+            })
+    }
+
+    pub(crate) fn concat_copy_limit(context: &Context) -> usize {
+        context
+            .host_work_remaining()
+            .map_or(NATIVE_WORK_CHUNK, |remaining| {
+                remaining.min(NATIVE_WORK_CHUNK as u64) as usize
+            })
+    }
+
+    pub(crate) fn concat_slices(
         pieces: &[StrSlice<'_>],
         length: usize,
         context: &mut Context,

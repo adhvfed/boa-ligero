@@ -9214,17 +9214,46 @@ extern "C" fn concat_strings(
     lhs_bits: u64,
     rhs_bits: u64,
 ) -> *const JsValue {
+    use crate::builtins::string::String as StringBuiltIn;
+
     // SAFETY: live operand words stay valid for the activation.
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
         return ptr::null();
     }
     let result = unsafe {
+        let context = &mut *(*activation).context;
+        if context.instruction_budget_remaining().is_some() {
+            return ptr::null();
+        }
+        let checkpoints = context.requires_execution_checkpoints();
+        let numeric_concat_limit =
+            StringBuiltIn::MAX_STRING_LENGTH - StringBuiltIn::MAX_FORMATTED_NUMBER_LENGTH;
         let lhs_val = value_from_bits(&lhs_bits);
         let rhs_val = value_from_bits(&rhs_bits);
         if let Some(left) = lhs_val.as_string_borrowed() {
             if let Some(right) = rhs_val.as_string_borrowed() {
-                JsString::concat(left.as_str(), right.as_str())
-            } else if (rhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
+                if StringBuiltIn::checked_concat_length(left.len(), right.len()).is_err() {
+                    return ptr::null();
+                }
+                if checkpoints {
+                    let Some((result, copied)) =
+                        left.concat_within(&right, StringBuiltIn::concat_copy_limit(context))
+                    else {
+                        // Resume in the interpreter for a large, checkpointed copy.
+                        return ptr::null();
+                    };
+                    if context.charge_native_work(copied as u64).is_err() {
+                        (*activation).preempted = true;
+                        return ptr::null();
+                    }
+                    result
+                } else {
+                    left.concat_with(&right)
+                }
+            } else if !checkpoints
+                && left.len() <= numeric_concat_limit
+                && (rhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+            {
                 match rhs_val.variant() {
                     JsVariant::Integer32(right) => left.concat_number(right),
                     JsVariant::Float64(right) => left.concat_f64(right),
@@ -9233,8 +9262,10 @@ extern "C" fn concat_strings(
             } else {
                 return ptr::null();
             }
-        } else if (lhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+        } else if !checkpoints
+            && (lhs_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
             && let Some(right) = rhs_val.as_string_borrowed()
+            && right.len() <= numeric_concat_limit
         {
             match lhs_val.variant() {
                 JsVariant::Integer32(left) => right.concat_after_number(left),
@@ -9269,6 +9300,15 @@ fn format_i32_latin1(value: i32, buf: &mut [u8; 16]) -> &[u8] {
 
 #[inline]
 unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Option<JsString> {
+    fn concat(parts: [JsStr<'_>; 3]) -> Option<JsString> {
+        use crate::builtins::string::String as StringBuiltIn;
+
+        let first_two =
+            StringBuiltIn::checked_concat_length(parts[0].len(), parts[1].len()).ok()?;
+        StringBuiltIn::checked_concat_length(first_two, parts[2].len()).ok()?;
+        Some(JsString::concat_array(&parts))
+    }
+
     // SAFETY: caller guarantees all three words hold live `JsValue` bit patterns.
     unsafe {
         let a_val = value_from_bits(&a_bits);
@@ -9278,11 +9318,7 @@ unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Optio
         let b_str = b_val.as_string_borrowed();
         let c_str = c_val.as_string_borrowed();
         if let (Some(sa), Some(sb), Some(sc)) = (&a_str, &b_str, &c_str) {
-            return Some(JsString::concat_array(&[
-                sa.as_str(),
-                sb.as_str(),
-                sc.as_str(),
-            ]));
+            return concat([sa.as_str(), sb.as_str(), sc.as_str()]);
         }
         let mut buf_a = [0u8; 16];
         let mut buf_b = [0u8; 16];
@@ -9311,7 +9347,7 @@ unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Optio
             let n = c_val.as_i32()?;
             JsStr::latin1(format_i32_latin1(n, &mut buf_c))
         };
-        Some(JsString::concat_array(&[sa, sb, sc]))
+        concat([sa, sb, sc])
     }
 }
 

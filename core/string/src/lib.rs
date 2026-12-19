@@ -28,7 +28,7 @@ use self::iter::Windows;
 use crate::display::{JsStrDisplayEscaped, JsStrDisplayLossy, JsStringDebugInfo};
 use crate::iter::CodePointsIter;
 pub use crate::storage::StaticString;
-use crate::storage::{HeapHeader, SequenceString, SliceString, StringHeader};
+use crate::storage::{GrowableString, HeapHeader, SequenceString, SliceString, StringHeader};
 use crate::r#type::{Latin1, Utf16};
 #[doc(inline)]
 pub use crate::{
@@ -118,6 +118,9 @@ pub(crate) enum JsStringKind {
 
     /// A static string that is valid for `'static` lifetime.
     Static = 3,
+
+    /// An immutable range in a backing allocation with reserved space for code units.
+    Growable = 4,
 }
 
 /// A Latin1 or UTF-16–encoded, reference counted, immutable string.
@@ -134,7 +137,7 @@ pub(crate) enum JsStringKind {
 /// # Internal representation
 ///
 /// The pointer addresses an eight-byte-aligned header whose tag identifies the
-/// storage layout. The two sequence kinds and slices share a refcount prefix.
+/// storage layout. The heap-backed kinds share a refcount prefix.
 #[allow(clippy::module_name_repetitions)]
 pub struct JsString {
     ptr: NonNull<StringHeader>,
@@ -638,6 +641,10 @@ impl JsString {
                 // SAFETY: The tag identifies a SliceString.
                 unsafe { self.as_inner::<SliceString>().as_str() }
             }
+            JsStringKind::Growable => {
+                // SAFETY: The tag identifies a GrowableString.
+                unsafe { self.as_inner::<GrowableString>().as_str() }
+            }
             JsStringKind::Latin1Sequence | JsStringKind::Utf16Sequence => {
                 // SAFETY: Both sequences store their aligned code units directly
                 // after the heap header. They remain live for this borrow.
@@ -757,6 +764,103 @@ impl JsString {
             return StaticJsStrings::EMPTY_STRING;
         }
         concat_pair_slow(x, y)
+    }
+
+    /// Concatenates two strings, reusing uninitialized space in their backing allocations.
+    #[must_use]
+    #[inline]
+    pub fn concat_with(&self, other: &Self) -> Self {
+        let Some((result, _)) = self.concat_within(other, usize::MAX) else {
+            alloc_overflow();
+        };
+        result
+    }
+
+    /// Returns the concatenation and its copy cost in code units, provided that
+    /// copying it does not exceed `max_copied`.
+    #[must_use]
+    #[inline]
+    pub fn concat_within(&self, other: &Self, max_copied: usize) -> Option<(Self, usize)> {
+        const MIN_GROWABLE_LENGTH: usize = 256;
+
+        let left = self.as_str();
+        let right = other.as_str();
+        if left.is_empty() {
+            return Some((other.clone(), 0));
+        }
+        if right.is_empty() {
+            return Some((self.clone(), 0));
+        }
+
+        // Leave the small, cached sequence allocations on the flat path.
+        if left.len().max(right.len()) >= MIN_GROWABLE_LENGTH
+            && let Some(result) = self.reuse_growable_storage(other, left, right, max_copied)
+        {
+            return Some(result);
+        }
+        let length = left.len().checked_add(right.len())?;
+        if length > max_copied {
+            return None;
+        }
+        let larger = if left.len() >= right.len() {
+            self
+        } else {
+            other
+        };
+        let unbalanced = left.len().max(right.len()) >= MIN_GROWABLE_LENGTH
+            && left.len().min(right.len()) <= left.len().max(right.len()) / 4;
+        if !unbalanced {
+            return Some((Self::concat(left, right), length));
+        }
+
+        // Keep the first extension flat. Reserve room if that result grows again.
+        if larger.header().expects_growth()
+            && let Some(result) = GrowableString::concat(left, right)
+        {
+            return Some((result, length));
+        }
+        let mut result = Self::concat(left, right);
+        result.mark_growth_candidate();
+        Some((result, length))
+    }
+
+    fn mark_growth_candidate(&mut self) {
+        if self.refcount() != Some(1) {
+            return;
+        }
+        // SAFETY: The heap allocation is exclusively owned, with no outstanding
+        // borrow of this handle. The flag does not change its storage or length.
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .write(self.header().with_growth_candidate());
+        };
+    }
+
+    #[inline(never)]
+    fn reuse_growable_storage(
+        &self,
+        other: &Self,
+        left: JsStr<'_>,
+        right: JsStr<'_>,
+        max_copied: usize,
+    ) -> Option<(Self, usize)> {
+        if right.len() <= max_copied && self.kind() == JsStringKind::Growable {
+            // SAFETY: The tag identifies a GrowableString.
+            let string = unsafe { self.as_inner::<GrowableString>() };
+            if let Some(result) = string.try_append(right) {
+                return Some((result, right.len()));
+            }
+        }
+        if left.len() <= max_copied && other.kind() == JsStringKind::Growable {
+            // SAFETY: The tag identifies a GrowableString.
+            let string = unsafe { other.as_inner::<GrowableString>() };
+            if let Some(result) = string.try_prepend(left) {
+                return Some((result, left.len()));
+            }
+        }
+
+        None
     }
 
     /// Creates a new [`JsString`] from this string followed by the decimal digits of `number`.
@@ -1007,13 +1111,16 @@ impl JsString {
         #[inline(never)]
         unsafe fn drop_slow_other(ptr: NonNull<StringHeader>, header: StringHeader) {
             // SAFETY: The tag determines the allocation layout and the caller owns the final
-            // reference. Only slices have an owned field to drop.
+            // reference. Indirect strings drop their backing allocation reference.
             unsafe {
                 match header.kind() {
                     JsStringKind::Utf16Sequence => {
                         SequenceString::<Utf16>::deallocate(ptr.cast(), header.len());
                     }
                     JsStringKind::Slice => drop(Box::from_raw(ptr.cast::<SliceString>().as_ptr())),
+                    JsStringKind::Growable => {
+                        drop(Box::from_raw(ptr.cast::<GrowableString>().as_ptr()));
+                    }
                     JsStringKind::Latin1Sequence | JsStringKind::Static => {
                         unreachable!("handled by fast path")
                     }

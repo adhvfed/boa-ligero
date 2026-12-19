@@ -3,6 +3,9 @@
 use crate::{JsStr, JsStringKind};
 use std::cell::Cell;
 
+mod growable;
+pub(crate) use growable::GrowableString;
+
 mod sequence;
 pub(crate) use sequence::{
     SequenceString, alloc_sequence_raw, copy_short_bytes, copy_short_bytes_le64,
@@ -25,7 +28,9 @@ impl StringHeader {
     const UTF16: u64 = 1;
     const SLICE: u64 = 2;
     pub(crate) const STATIC: u64 = 4;
-    const TAG_BITS: u32 = 3;
+    const GROWABLE: u64 = 8;
+    const GROWTH_CANDIDATE: u64 = 16;
+    const TAG_BITS: u32 = 5;
     pub(crate) const MAX_LEN: usize = (u64::MAX >> Self::TAG_BITS) as usize;
 
     #[inline]
@@ -38,6 +43,7 @@ impl StringHeader {
             JsStringKind::Latin1Sequence | JsStringKind::Utf16Sequence => 0,
             JsStringKind::Slice => Self::SLICE,
             JsStringKind::Static => Self::STATIC,
+            JsStringKind::Growable => Self::GROWABLE,
         };
         let encoding = if latin1 { 0 } else { Self::UTF16 };
         Self(((len as u64) << Self::TAG_BITS) | storage | encoding)
@@ -55,7 +61,17 @@ impl StringHeader {
 
     #[inline]
     pub(crate) const fn is_latin1_sequence(self) -> bool {
-        self.0 & (Self::STATIC | Self::SLICE | Self::UTF16) == 0
+        self.0 & (Self::STATIC | Self::SLICE | Self::GROWABLE | Self::UTF16) == 0
+    }
+
+    #[inline]
+    pub(crate) const fn expects_growth(self) -> bool {
+        self.0 & (Self::GROWABLE | Self::GROWTH_CANDIDATE) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn with_growth_candidate(self) -> Self {
+        Self(self.0 | Self::GROWTH_CANDIDATE)
     }
 
     #[inline]
@@ -64,6 +80,8 @@ impl StringHeader {
             JsStringKind::Static
         } else if self.0 & Self::SLICE != 0 {
             JsStringKind::Slice
+        } else if self.0 & Self::GROWABLE != 0 {
+            JsStringKind::Growable
         } else if self.0 & Self::UTF16 != 0 {
             JsStringKind::Utf16Sequence
         } else {

@@ -3,15 +3,19 @@ use crate::{
     builtins::{
         Number,
         number::{f64_to_int32, f64_to_uint32},
+        string::String,
     },
     error::JsNativeError,
-    js_string,
     value::{JsSymbol, Numeric, PreferredType},
 };
 
 impl JsValue {
     /// Perform the binary `+` operator on the value and return the result.
     pub fn add(&self, other: &Self, context: &mut Context) -> JsResult<Self> {
+        let fast_number_concat = |string: &JsString| {
+            !context.requires_execution_checkpoints()
+                && string.len() <= String::MAX_STRING_LENGTH - String::MAX_FORMATTED_NUMBER_LENGTH
+        };
         Ok(match (self.variant(), other.variant()) {
             // Fast path:
             // Numeric add
@@ -24,19 +28,35 @@ impl JsValue {
             (JsVariant::BigInt(x), JsVariant::BigInt(y)) => Self::new(JsBigInt::add(&x, &y)),
 
             // String concat
-            (JsVariant::String(x), JsVariant::String(y)) => Self::from(js_string!(&x, &y)),
-            (JsVariant::String(x), JsVariant::Integer32(y)) => Self::from(x.concat_number(y)),
-            (JsVariant::Integer32(x), JsVariant::String(y)) => Self::from(y.concat_after_number(x)),
-            (JsVariant::String(x), JsVariant::Float64(y)) => Self::from(x.concat_f64(y)),
-            (JsVariant::Float64(x), JsVariant::String(y)) => Self::from(y.concat_after_f64(x)),
+            (JsVariant::String(x), JsVariant::String(y)) => {
+                Self::from(Self::concat_strings_checked(&x, &y, context)?)
+            }
+            (JsVariant::String(x), JsVariant::Integer32(y)) if fast_number_concat(&x) => {
+                Self::from(x.concat_number(y))
+            }
+            (JsVariant::Integer32(x), JsVariant::String(y)) if fast_number_concat(&y) => {
+                Self::from(y.concat_after_number(x))
+            }
+            (JsVariant::String(x), JsVariant::Float64(y)) if fast_number_concat(&x) => {
+                Self::from(x.concat_f64(y))
+            }
+            (JsVariant::Float64(x), JsVariant::String(y)) if fast_number_concat(&y) => {
+                Self::from(y.concat_after_f64(x))
+            }
 
             // Slow path:
             (_, _) => {
                 let x = self.to_primitive(context, PreferredType::Default)?;
                 let y = other.to_primitive(context, PreferredType::Default)?;
                 match (x.variant(), y.variant()) {
-                    (JsVariant::String(x), _) => Self::from(js_string!(&x, &y.to_string(context)?)),
-                    (_, JsVariant::String(y)) => Self::from(js_string!(&x.to_string(context)?, &y)),
+                    (JsVariant::String(x), _) => {
+                        let y = y.to_string(context)?;
+                        Self::from(Self::concat_strings_checked(&x, &y, context)?)
+                    }
+                    (_, JsVariant::String(y)) => {
+                        let x = x.to_string(context)?;
+                        Self::from(Self::concat_strings_checked(&x, &y, context)?)
+                    }
                     (_, _) => {
                         match (x.to_numeric(context)?, y.to_numeric(context)?) {
                             (Numeric::Number(x), Numeric::Number(y)) => Self::new(x + y),
@@ -53,6 +73,23 @@ impl JsValue {
                 }
             }
         })
+    }
+
+    fn concat_strings_checked(
+        left: &JsString,
+        right: &JsString,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        let length = String::checked_concat_length(left.len(), right.len())?;
+        if !context.requires_execution_checkpoints() {
+            return Ok(left.concat_with(right));
+        }
+        let limit = String::concat_copy_limit(context);
+        if let Some((result, copied)) = left.concat_within(right, limit) {
+            context.charge_native_work(copied as u64)?;
+            return Ok(result);
+        }
+        String::concat_slices(&[left.as_str(), right.as_str()], length, context)
     }
 
     /// Perform the binary `-` operator on the value and return the result.
@@ -716,18 +753,22 @@ impl JsValue {
 
     /// Handles primitive string pairs in the ordinary addition handler.
     #[inline]
-    pub(crate) fn add_primitive(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn add_primitive(&self, other: &Self, requires_checkpoints: bool) -> Option<Self> {
         if let Some(result) = self.add_fast(other) {
             return Some(result);
         }
+        if requires_checkpoints {
+            return None;
+        }
         let x = self.as_string_borrowed()?;
         let y = other.as_string_borrowed()?;
-        Some(Self::concat_primitive_strings(&x, &y))
+        Self::concat_primitive_strings(&x, &y)
     }
 
     #[inline(never)]
-    fn concat_primitive_strings(left: &JsString, right: &JsString) -> Self {
-        Self::from(JsString::concat(left.as_str(), right.as_str()))
+    fn concat_primitive_strings(left: &JsString, right: &JsString) -> Option<Self> {
+        String::checked_concat_length(left.len(), right.len()).ok()?;
+        Some(Self::from(left.concat_with(right)))
     }
 
     /// Fast path for the binary `-` operator.

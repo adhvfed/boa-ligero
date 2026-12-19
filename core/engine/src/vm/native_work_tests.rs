@@ -262,6 +262,23 @@ fn replace_all_charges_literal_output() {
 }
 
 #[test]
+fn string_add_charges_copies_and_reuses_existing_storage_within_budget() {
+    assert_stops_at_limits("var input = 'x'.repeat(2 ** 22);", "input + 'y'");
+
+    let mut context = Context::default();
+    eval(
+        &mut context,
+        "var seed = 'x'.repeat(8192) + 'y'; var prefix = seed + 'w';",
+    );
+    context.set_instruction_budget(100);
+    assert_eq!(
+        eval(&mut context, "(prefix + 'z').length"),
+        JsValue::new(8195)
+    );
+    assert_eq!(eval(&mut context, "prefix.length"), JsValue::new(8194));
+}
+
+#[test]
 fn array_searches_stop_and_charge_the_elements_they_scan() {
     let setup = "var a = new Array(5000).fill(1);";
     for method in ["includes", "lastIndexOf"] {
