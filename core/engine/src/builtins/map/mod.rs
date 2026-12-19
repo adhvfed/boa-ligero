@@ -214,11 +214,7 @@ impl Map {
             })?;
 
         // 2. Return ? CreateMapIterator(M, key+value).
-        Ok(MapIterator::create_map_iterator(
-            this,
-            PropertyNameKind::KeyAndValue,
-            context,
-        ))
+        MapIterator::create_map_iterator(this, PropertyNameKind::KeyAndValue, context)
     }
 
     /// `Map.prototype.keys()`
@@ -239,11 +235,7 @@ impl Map {
             .ok_or_else(|| js_error!(TypeError: "method `Map.prototype.keys` called on incompatible receiver"))?;
 
         // 2. Return ? CreateMapIterator(M, key).
-        Ok(MapIterator::create_map_iterator(
-            this,
-            PropertyNameKind::Key,
-            context,
-        ))
+        MapIterator::create_map_iterator(this, PropertyNameKind::Key, context)
     }
 
     /// `Map.prototype.set( key, value )`
@@ -256,7 +248,11 @@ impl Map {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-map.prototype.set
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map/set
-    pub(crate) fn set(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn set(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         let value = args.get_or_undefined(1);
 
         // 1. Let M be the this value.
@@ -276,7 +272,10 @@ impl Map {
         //       i. Set p.[[Value]] to value.
         // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
         // 6. Append p to M.[[MapData]].
-        map.borrow_mut().data_mut().insert(key, value.clone());
+        let mut map = map.borrow_mut();
+        let map = map.data_mut();
+        map.charge_compaction(context)?;
+        map.insert(key, value.clone());
 
         // 7. Return M.
         Ok(this.clone())
@@ -324,7 +323,11 @@ impl Map {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-map.prototype.delete
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map/delete
-    pub(crate) fn delete(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn delete(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
         let map = this
@@ -343,7 +346,10 @@ impl Map {
         //       ii. Set p.[[Value]] to empty.
         //       iii. Return true.
         // 5. Return false.
-        Ok(map.borrow_mut().data_mut().remove(&key).is_some().into())
+        let mut map = map.borrow_mut();
+        let map = map.data_mut();
+        map.charge_compaction(context)?;
+        Ok(map.remove(&key).is_some().into())
     }
 
     /// `Map.prototype.get( key )`
@@ -385,7 +391,7 @@ impl Map {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-map.prototype.clear
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map/clear
-    pub(crate) fn clear(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn clear(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
         let map = this
@@ -400,7 +406,10 @@ impl Map {
         // 3. For each Record { [[Key]], [[Value]] } p of M.[[MapData]], do
         //    a. Set p.[[Key]] to empty.
         //    b. Set p.[[Value]] to empty.
-        map.borrow_mut().data_mut().clear();
+        let mut map = map.borrow_mut();
+        let map = map.data_mut();
+        context.charge_native_instructions(map.full_len() as u64)?;
+        map.clear();
 
         // 4. Return undefined.
         Ok(JsValue::undefined())
@@ -482,31 +491,24 @@ impl Map {
         // after it has been visited and then re-added before the forEach call completes.
         // Keys that are deleted after the call to forEach begins and before being visited
         // are not visited unless the key is added again before the forEach call completes.
-        let _lock = map.borrow_mut().data_mut().lock();
+        let _lock = map.borrow_mut().data_mut().lock(Some(context))?;
 
         // 4. Let entries be the List that is M.[[MapData]].
         // 5. For each Record { [[Key]], [[Value]] } e of entries, do
         let mut index = 0;
         loop {
-            let arguments = {
-                let map = map.borrow();
-                let map = map.data();
-                if index < map.full_len() {
-                    map.get_index(index)
-                        .map(|(k, v)| [v.clone(), k.clone(), this.clone()])
-                } else {
+            let (slot, arguments) = {
+                let mut map = map.borrow_mut();
+                let Some((slot, (k, v))) = map.data_mut().next_entry(index, Some(context))? else {
                     // 6. Return undefined.
                     return Ok(JsValue::undefined());
-                }
+                };
+                (slot, [v.clone(), k.clone(), this.clone()])
             };
 
-            // a. If e.[[Key]] is not empty, then
-            if let Some(arguments) = arguments {
-                // i. Perform ? Call(callbackfn, thisArg, « e.[[Value]], e.[[Key]], M »).
-                callback.call(this_arg, &arguments, context)?;
-            }
-
-            index += 1;
+            // i. Perform ? Call(callbackfn, thisArg, « e.[[Value]], e.[[Key]], M »).
+            callback.call(this_arg, &arguments, context)?;
+            index = slot + 1;
         }
     }
 
@@ -533,26 +535,21 @@ impl Map {
                 )
             })?;
 
-        let _lock = map.borrow_mut().data_mut().lock();
+        let _lock = map.borrow_mut().data_mut().lock(None)?;
 
         let mut index = 0;
         loop {
-            let (k, v) = {
-                let map = map.borrow();
-                let map = map.data();
-                if index >= map.full_len() {
+            let (slot, k, v) = {
+                let mut map = map.borrow_mut();
+                let Some((slot, (k, v))) = map.data_mut().next_entry(index, None)? else {
                     return Ok(());
-                }
-
-                let Some((k, v)) = map.get_index(index) else {
-                    continue;
                 };
 
-                (k.clone(), v.clone())
+                (slot, k.clone(), v.clone())
             };
 
             f(k, v)?;
-            index += 1;
+            index = slot + 1;
         }
     }
 
@@ -582,11 +579,7 @@ impl Map {
                 )
             })?;
 
-        Ok(MapIterator::create_map_iterator(
-            this,
-            PropertyNameKind::Value,
-            context,
-        ))
+        MapIterator::create_map_iterator(this, PropertyNameKind::Value, context)
     }
 
     /// `Map.prototype.getOrInsert(key, value)`
@@ -603,7 +596,7 @@ impl Map {
     pub(crate) fn get_or_insert(
         this: &JsValue,
         args: &[JsValue],
-        _: &mut Context,
+        context: &mut Context,
     ) -> JsResult<JsValue> {
         let value = args.get_or_undefined(1);
 
@@ -629,7 +622,10 @@ impl Map {
 
         // 5. Let p be the Record { [[Key]]: key, [[Value]]: value }.
         // 6. Append p to M.[[MapData]].
-        map.borrow_mut().data_mut().insert(key, value.clone());
+        let mut map = map.borrow_mut();
+        let map = map.data_mut();
+        map.charge_compaction(context)?;
+        map.insert(key, value.clone());
 
         // 7. Return value.
         Ok(value.clone())
@@ -690,9 +686,10 @@ impl Map {
         // 9. Let p be the Record { [[Key]]: key, [[Value]]: value }.
         // 10. Append p to M.[[MapData]].
         // [`OrderedMap::insert`] handles both cases
-        map.borrow_mut()
-            .data_mut()
-            .insert(key.clone(), value.clone());
+        let mut map = map.borrow_mut();
+        let map = map.data_mut();
+        map.charge_compaction(context)?;
+        map.insert(key, value.clone());
         // 11. Return value.
         Ok(value)
     }

@@ -23,9 +23,12 @@ fn has(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     Some(map.contains_key(&key).into())
 }
 
-fn set(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
+fn set(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let mut map = object.downcast_mut::<OrderedMap<JsValue>>()?;
+    if context.requires_execution_checkpoints() && map.will_compact() {
+        return None;
+    }
     let key = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
     let value = args.get(1).cloned().unwrap_or_default();
     map.insert(key, value);
@@ -33,9 +36,12 @@ fn set(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     Some(this.clone())
 }
 
-fn delete(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
+fn delete(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let mut map = object.downcast_mut::<OrderedMap<JsValue>>()?;
+    if context.requires_execution_checkpoints() && map.will_compact() {
+        return None;
+    }
     let key = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
     Some(map.remove(&key).is_some().into())
 }

@@ -1,6 +1,6 @@
 //! Implements a map type that preserves insertion order.
 
-use crate::{JsData, JsValue};
+use crate::{Context, JsData, JsResult, JsValue, vm::NATIVE_WORK_CHUNK};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::{Equivalent, IndexMap};
 use std::{
@@ -30,6 +30,89 @@ impl IterationLocks {
         self.0
             .as_ref()
             .is_some_and(|token| Rc::strong_count(token) > 1)
+    }
+}
+
+/// Tracks empty slots and a lower bound on the first occupied index.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EmptySlots {
+    count: usize,
+    first_candidate: usize,
+}
+
+impl EmptySlots {
+    // Tiny unlocked collections can shift a few entries instead of retaining
+    // empty slots or adding another key to the hash table.
+    pub(crate) const SMALL_COLLECTION: usize = 32;
+
+    pub(crate) const fn count(self) -> usize {
+        self.count
+    }
+
+    pub(crate) const fn first_candidate(self) -> usize {
+        self.first_candidate
+    }
+
+    pub(crate) fn after_clear(previous_len: usize) -> Self {
+        Self {
+            count: previous_len,
+            first_candidate: previous_len,
+        }
+    }
+
+    pub(crate) fn record_removal(&mut self, index: usize) {
+        self.count += 1;
+        if index == self.first_candidate {
+            self.first_candidate += 1;
+        }
+    }
+
+    pub(crate) fn should_compact(self, len: usize, locks: &IterationLocks) -> bool {
+        self.count != 0
+            && (len <= Self::SMALL_COLLECTION || self.count >= len - self.count)
+            && !locks.is_active()
+    }
+
+    /// Finds the next occupied index without changing the caller's cursor. A
+    /// scan from the front can cache the skipped prefix for later iterators.
+    pub(crate) fn next_live_entry<T>(
+        &mut self,
+        from: usize,
+        len: usize,
+        mut get: impl FnMut(usize) -> Option<T>,
+        mut context: Option<&mut Context>,
+    ) -> JsResult<Option<(usize, T)>> {
+        let mut index = from.max(self.first_candidate);
+        if let Some(entry) = get(index) {
+            return Ok(Some((index, entry)));
+        }
+        let from_front = index == self.first_candidate;
+        let chunk_len = if context
+            .as_deref()
+            .is_some_and(Context::requires_execution_checkpoints)
+        {
+            NATIVE_WORK_CHUNK / 8
+        } else {
+            len
+        };
+        while index < len {
+            let end = index + chunk_len.min(len - index);
+            let found = (index..end).find_map(|slot| get(slot).map(|entry| (slot, entry)));
+            let next = found.as_ref().map_or(end, |(slot, _)| *slot);
+            if next != index
+                && let Some(context) = context.as_deref_mut()
+            {
+                context.charge_native_work((next - index) as u64)?;
+            }
+            if from_front {
+                self.first_candidate = next;
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            index = end;
+        }
+        Ok(None)
     }
 }
 
@@ -63,16 +146,14 @@ impl Equivalent<MapKey> for JsValue {
 pub struct OrderedMap<V> {
     map: IndexMap<MapKey, Option<V>>,
     locks: IterationLocks,
-    empty_count: usize,
+    empty: EmptySlots,
 }
 
 unsafe impl<V: Trace> Trace for OrderedMap<V> {
     custom_trace!(this, mark, {
-        for (k, v) in &this.map {
-            if let MapKey::Key(key) = k {
-                mark(key);
-            }
-            mark(v);
+        for (key, value) in this.iter() {
+            mark(key);
+            mark(value);
         }
     });
 }
@@ -96,7 +177,7 @@ impl<V> OrderedMap<V> {
         Self {
             map: IndexMap::new(),
             locks: IterationLocks::default(),
-            empty_count: 0,
+            empty: EmptySlots::default(),
         }
     }
 
@@ -106,7 +187,7 @@ impl<V> OrderedMap<V> {
         Self {
             map: IndexMap::with_capacity(capacity),
             locks: IterationLocks::default(),
-            empty_count: 0,
+            empty: EmptySlots::default(),
         }
     }
 
@@ -123,7 +204,7 @@ impl<V> OrderedMap<V> {
     /// Computes in **O(1)** time.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.map.len() - self.empty_count
+        self.map.len() - self.empty.count()
     }
 
     /// Returns true if the map contains no elements.
@@ -152,24 +233,24 @@ impl<V> OrderedMap<V> {
     /// Remove the key-value pair equivalent to `key` and return
     /// its value.
     ///
-    /// Like `Vec::remove`, the pair is removed by shifting all of the
-    /// elements that follow it, preserving their relative order.
-    /// **This perturbs the index of all of those elements!**
-    ///
     /// Return `None` if `key` is not in map.
     ///
-    /// Computes in **O(n)** time (average).
+    /// Computes in **O(1)** time (amortized average). Active iterators
+    /// keep their slot indices until they release their iteration tokens.
     pub fn remove(&mut self, key: &JsValue) -> Option<V> {
-        if !self.locks.is_active() {
-            self.compact();
-            self.map.shift_remove(key).flatten()
-        } else if self.map.contains_key(key) {
-            self.map.insert(MapKey::Empty(self.empty_count), None);
-            self.empty_count += 1;
-            self.map.swap_remove(key).flatten()
-        } else {
-            None
+        self.compact_if_idle();
+        if self.map.len() <= EmptySlots::SMALL_COLLECTION && !self.locks.is_active() {
+            return self.map.shift_remove(key).flatten();
         }
+
+        let index = self.map.get_index_of(key)?;
+        let _key = self
+            .map
+            .replace_index(index, MapKey::Empty(self.empty.count()))
+            .expect("each empty slot has a unique marker");
+        let removed = self.map[index].take();
+        self.empty.record_removal(index);
+        removed
     }
 
     /// Removes all elements from the map and resets the counter of
@@ -181,11 +262,11 @@ impl<V> OrderedMap<V> {
             for i in 0..len {
                 self.map.insert(MapKey::Empty(i), None);
             }
-            self.empty_count = len;
+            self.empty = EmptySlots::after_clear(len);
         } else {
             self.map.clear();
             self.map.shrink_to_fit();
-            self.empty_count = 0;
+            self.empty = EmptySlots::default();
         }
     }
 
@@ -211,15 +292,37 @@ impl<V> OrderedMap<V> {
         }
     }
 
+    pub(crate) fn next_entry(
+        &mut self,
+        from: usize,
+        context: Option<&mut Context>,
+    ) -> JsResult<Option<(usize, (&JsValue, &V))>> {
+        self.empty.next_live_entry(
+            from,
+            self.map.len(),
+            |index| {
+                if let (MapKey::Key(key), Some(value)) = self.map.get_index(index)? {
+                    Some((key, value))
+                } else {
+                    None
+                }
+            },
+            context,
+        )
+    }
+
     /// Return an iterator over the key-value pairs of the map, in their order
     pub fn iter(&self) -> impl Iterator<Item = (&JsValue, &V)> {
-        self.map.iter().filter_map(|o| {
-            if let (MapKey::Key(key), Some(value)) = o {
-                Some((key, value))
-            } else {
-                None
-            }
-        })
+        self.map
+            .iter()
+            .skip(self.empty.first_candidate())
+            .filter_map(|o| {
+                if let (MapKey::Key(key), Some(value)) = o {
+                    Some((key, value))
+                } else {
+                    None
+                }
+            })
     }
 
     /// Return `true` if an equivalent to `key` exists in the map.
@@ -231,21 +334,38 @@ impl<V> OrderedMap<V> {
     }
 
     /// Prevents entries from moving until the returned token is dropped.
-    pub(crate) fn lock(&mut self) -> Rc<()> {
+    pub(crate) fn lock(&mut self, context: Option<&mut Context>) -> JsResult<Rc<()>> {
+        if let Some(context) = context {
+            self.charge_compaction(context)?;
+        }
         self.compact_if_idle();
-        self.locks.acquire()
+        Ok(self.locks.acquire())
+    }
+
+    pub(crate) fn will_compact(&self) -> bool {
+        self.empty.should_compact(self.map.len(), &self.locks)
+    }
+
+    pub(crate) fn charge_compaction(&self, context: &mut Context) -> JsResult<()> {
+        if context.requires_execution_checkpoints() && self.will_compact() {
+            context.charge_native_instructions(self.map.len() as u64)?;
+        }
+        Ok(())
     }
 
     fn compact_if_idle(&mut self) {
-        if self.empty_count != 0 && !self.locks.is_active() {
-            self.compact();
-        }
-    }
-
-    fn compact(&mut self) {
-        if self.empty_count != 0 {
+        if self.will_compact() {
             self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
-            self.empty_count = 0;
+            self.empty = EmptySlots::default();
+            if self.map.capacity()
+                > self
+                    .map
+                    .len()
+                    .saturating_mul(4)
+                    .max(EmptySlots::SMALL_COLLECTION)
+            {
+                self.map.shrink_to_fit();
+            }
         }
     }
 }

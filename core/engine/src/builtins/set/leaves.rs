@@ -16,18 +16,24 @@ fn has(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     Some(set.contains(&value).into())
 }
 
-fn add(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
+fn add(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let mut set = object.downcast_mut::<OrderedSet>()?;
+    if context.requires_execution_checkpoints() && set.will_compact() {
+        return None;
+    }
     let value = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
     set.add(value);
     drop(set);
     Some(this.clone())
 }
 
-fn delete(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
+fn delete(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let mut set = object.downcast_mut::<OrderedSet>()?;
+    if context.requires_execution_checkpoints() && set.will_compact() {
+        return None;
+    }
     let value = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
     Some(set.delete(&value).into())
 }

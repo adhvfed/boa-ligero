@@ -6,14 +6,16 @@ fn iterator_collection_while_borrowed() {
     use super::{OrderedSet, SetIterator};
     use crate::{Context, JsObject, property::PropertyNameKind};
 
-    let context = Context::default();
+    let mut context = Context::default();
     let set = JsObject::from_proto_and_data_with_shared_shape(
         context.root_shape(),
         None,
         OrderedSet::new(),
     );
     set.borrow_mut().data_mut().add(1.into());
-    let iterator = SetIterator::create_set_iterator(set.clone(), PropertyNameKind::Value, &context);
+    let iterator =
+        SetIterator::create_set_iterator(set.clone(), PropertyNameKind::Value, &mut context)
+            .unwrap();
     drop(iterator);
 
     let mut set_ref = set.borrow_mut();

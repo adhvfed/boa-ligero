@@ -1,8 +1,8 @@
 //! Implements a set type that preserves insertion order.
 
 use crate::{
-    JsData, JsValue,
-    builtins::map::ordered_map::{IterationLocks, MapKey},
+    Context, JsData, JsResult, JsValue,
+    builtins::map::ordered_map::{EmptySlots, IterationLocks, MapKey},
 };
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::IndexSet;
@@ -13,15 +13,13 @@ use std::{fmt::Debug, rc::Rc};
 pub struct OrderedSet {
     inner: IndexSet<MapKey>,
     locks: IterationLocks,
-    empty_count: usize,
+    empty: EmptySlots,
 }
 
 unsafe impl Trace for OrderedSet {
     custom_trace!(this, mark, {
-        for v in &this.inner {
-            if let MapKey::Key(v) = v {
-                mark(v);
-            }
+        for value in this.iter() {
+            mark(value);
         }
     });
 }
@@ -45,7 +43,7 @@ impl OrderedSet {
         Self {
             inner: IndexSet::with_capacity(capacity),
             locks: IterationLocks::default(),
-            empty_count: 0,
+            empty: EmptySlots::default(),
         }
     }
 
@@ -62,7 +60,7 @@ impl OrderedSet {
     /// Computes in **O(1)** time.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.len() - self.empty_count
+        self.inner.len() - self.empty.count()
     }
 
     /// Returns true if the set contains no elements.
@@ -91,18 +89,23 @@ impl OrderedSet {
     ///
     /// Return `false` if `value` is not in set.
     ///
-    /// Computes in **O(n)** time (average).
+    /// Computes in **O(1)** time (amortized average). Active iterators
+    /// keep their slot indices until they release their iteration tokens.
     pub fn delete(&mut self, value: &JsValue) -> bool {
-        if !self.locks.is_active() {
-            self.compact();
-            self.inner.shift_remove(value)
-        } else if self.inner.contains(value) {
-            self.inner.insert(MapKey::Empty(self.empty_count));
-            self.empty_count += 1;
-            self.inner.swap_remove(value)
-        } else {
-            false
+        self.compact_if_idle();
+        if self.inner.len() <= EmptySlots::SMALL_COLLECTION && !self.locks.is_active() {
+            return self.inner.shift_remove(value);
         }
+
+        let Some(index) = self.inner.get_index_of(value) else {
+            return false;
+        };
+        let _value = self
+            .inner
+            .replace_index(index, MapKey::Empty(self.empty.count()))
+            .expect("each empty slot has a unique marker");
+        self.empty.record_removal(index);
+        true
     }
 
     /// Removes all elements in the set, while preserving its capacity.
@@ -113,11 +116,11 @@ impl OrderedSet {
             for i in 0..len {
                 self.inner.insert(MapKey::Empty(i));
             }
-            self.empty_count = len;
+            self.empty = EmptySlots::after_clear(len);
         } else {
             self.inner.clear();
             self.inner.shrink_to_fit();
-            self.empty_count = 0;
+            self.empty = EmptySlots::default();
         }
     }
 
@@ -125,14 +128,14 @@ impl OrderedSet {
     ///
     /// Return `true` if `value` is present in set, false otherwise.
     ///
-    /// Computes in **O(n)** time (average).
+    /// Computes in **O(1)** time (average).
     #[must_use]
     pub fn contains(&self, value: &JsValue) -> bool {
         self.inner.contains(value)
     }
 
     /// Get a key-value pair by index
-    /// Valid indices are 0 <= `index` < `self.len()`
+    /// Valid indices are 0 <= `index` < `self.full_len()`.
     /// Computes in O(1) time.
     #[must_use]
     pub fn get_index(&self, index: usize) -> Option<&JsValue> {
@@ -143,33 +146,77 @@ impl OrderedSet {
         }
     }
 
+    pub(crate) fn next_entry(
+        &mut self,
+        from: usize,
+        context: Option<&mut Context>,
+    ) -> JsResult<Option<(usize, &JsValue)>> {
+        self.empty.next_live_entry(
+            from,
+            self.inner.len(),
+            |index| {
+                if let MapKey::Key(value) = self.inner.get_index(index)? {
+                    Some(value)
+                } else {
+                    None
+                }
+            },
+            context,
+        )
+    }
+
     /// Return an iterator over the values of the set, in their order
     pub fn iter(&self) -> impl Iterator<Item = &JsValue> {
-        self.inner.iter().filter_map(|v| {
-            if let MapKey::Key(v) = v {
-                Some(v)
-            } else {
-                None
-            }
-        })
+        self.inner
+            .iter()
+            .skip(self.empty.first_candidate())
+            .filter_map(|v| {
+                if let MapKey::Key(v) = v {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
     }
 
     /// Prevents entries from moving until the returned token is dropped.
-    pub(crate) fn lock(&mut self) -> Rc<()> {
-        self.compact_if_idle();
-        self.locks.acquire()
-    }
-
-    fn compact_if_idle(&mut self) {
-        if self.empty_count != 0 && !self.locks.is_active() {
-            self.compact();
+    pub(crate) fn lock(&mut self, context: Option<&mut Context>) -> JsResult<Rc<()>> {
+        if let Some(context) = context {
+            self.charge_compaction(context)?;
         }
+        self.compact_if_idle();
+        Ok(self.locks.acquire())
     }
 
-    fn compact(&mut self) {
-        if self.empty_count != 0 {
+    pub(crate) fn will_compact(&self) -> bool {
+        self.empty.should_compact(self.inner.len(), &self.locks)
+    }
+
+    pub(crate) fn charge_compaction(&self, context: &mut Context) -> JsResult<()> {
+        if context.requires_execution_checkpoints() && self.will_compact() {
+            context.charge_native_instructions(self.inner.len() as u64)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_data(&self, context: &mut Context) -> JsResult<Self> {
+        context.charge_native_instructions(self.full_len() as u64)?;
+        Ok(self.clone())
+    }
+
+    pub(crate) fn compact_if_idle(&mut self) {
+        if self.will_compact() {
             self.inner.retain(|k| matches!(k, MapKey::Key(_)));
-            self.empty_count = 0;
+            self.empty = EmptySlots::default();
+            if self.inner.capacity()
+                > self
+                    .inner
+                    .len()
+                    .saturating_mul(4)
+                    .max(EmptySlots::SMALL_COLLECTION)
+            {
+                self.inner.shrink_to_fit();
+            }
         }
     }
 }

@@ -289,7 +289,11 @@ impl Set {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-set.prototype.add
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set/add
-    pub(crate) fn add(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn add(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         // 1. Let S be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
         let set = this
@@ -306,7 +310,10 @@ impl Set {
         //   a. If e is not empty and SameValueZero(e, value) is true, then
         //     i. Return S.
         // 5. Append value to S.[[SetData]].
-        set.borrow_mut().data_mut().add(value.clone());
+        let mut set = set.borrow_mut();
+        let set = set.data_mut();
+        set.charge_compaction(context)?;
+        set.add(value);
 
         Ok(this.clone())
         // 6. Return S.
@@ -322,21 +329,23 @@ impl Set {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-set.prototype.clear
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set/clear
-    pub(crate) fn clear(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn clear(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let S be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
         // 3. For each element e of S.[[SetData]], do
         //        a. Replace the element of S.[[SetData]] whose value is e with an element whose value is empty.
-        this.as_object()
+        let set = this
+            .as_object()
             .and_then(|o| o.downcast::<OrderedSet>().ok())
             .ok_or_else(|| {
                 js_error!(
                     TypeError: "method `Set.prototype.clear` called on incompatible receiver"
                 )
-            })?
-            .borrow_mut()
-            .data_mut()
-            .clear();
+            })?;
+        let mut set = set.borrow_mut();
+        let set = set.data_mut();
+        context.charge_native_instructions(set.full_len() as u64)?;
+        set.clear();
 
         // 4. Return undefined.
         Ok(JsValue::undefined())
@@ -353,7 +362,11 @@ impl Set {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-set.prototype.delete
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set/delete
-    pub(crate) fn delete(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn delete(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         // 1. Let S be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
         let this = this
@@ -372,7 +385,10 @@ impl Set {
         // i. Replace the element of S.[[SetData]] whose value is e with an element whose value is empty.
         // ii. Return true.
         // 4. Return false.
-        Ok(this.borrow_mut().data_mut().delete(&value).into())
+        let mut set = this.borrow_mut();
+        let set = set.data_mut();
+        set.charge_compaction(context)?;
+        Ok(set.delete(&value).into())
     }
 
     /// `Set.prototype.entries( )`
@@ -399,11 +415,7 @@ impl Set {
                 )
             })?;
 
-        Ok(SetIterator::create_set_iterator(
-            this.clone(),
-            PropertyNameKind::KeyAndValue,
-            context,
-        ))
+        SetIterator::create_set_iterator(this, PropertyNameKind::KeyAndValue, context)
     }
 
     /// `Set.prototype.forEach( callbackFn [ , thisArg ] )`
@@ -441,7 +453,7 @@ impl Set {
             ));
         };
 
-        let _lock = obj.borrow_mut().data_mut().lock();
+        let _lock = obj.borrow_mut().data_mut().lock(Some(context))?;
 
         // 4. Let entries be S.[[SetData]].
         // 5. Let numEntries be the number of elements in entries.
@@ -449,24 +461,20 @@ impl Set {
         let mut index = 0;
 
         // 7. Repeat, while index < numEntries,
-        while index < obj.borrow().data().full_len() {
-            // a. Let e be entries[index].
-            let e = obj.borrow().data().get_index(index).cloned();
-
-            // b. Set index to index + 1.
-            index += 1;
-
-            // c. If e is not empty, then
-            if let Some(e) = e {
-                // i. Perform ? Call(callbackfn, thisArg, « e, e, S »).
-                // ii. NOTE: The number of elements in entries may have increased during execution of callbackfn.
-                // iii. Set numEntries to the number of elements in entries.
-                callback_fn.call(
-                    args.get_or_undefined(1),
-                    &[e.clone(), e.clone(), this.clone()],
-                    context,
-                )?;
-            }
+        loop {
+            let (slot, e) = {
+                let mut set = obj.borrow_mut();
+                let Some((slot, value)) = set.data_mut().next_entry(index, Some(context))? else {
+                    break;
+                };
+                (slot, value.clone())
+            };
+            index = slot + 1;
+            callback_fn.call(
+                args.get_or_undefined(1),
+                &[e.clone(), e, this.clone()],
+                context,
+            )?;
         }
 
         // 8. Return undefined.
@@ -495,27 +503,20 @@ impl Set {
                     TypeError: "method `Set.prototype.forEach` called on incompatible receiver"
                 )
             })?;
-        let _lock = set.borrow_mut().data_mut().lock();
+        let _lock = set.borrow_mut().data_mut().lock(None)?;
 
         let mut index = 0;
         loop {
-            let v = {
-                let set = set.borrow();
-                let set = set.data();
-
-                if index < set.full_len() {
-                    if let Some(k) = set.get_index(index) {
-                        k.clone()
-                    } else {
-                        continue;
-                    }
-                } else {
+            let (slot, v) = {
+                let mut set = set.borrow_mut();
+                let Some((slot, value)) = set.data_mut().next_entry(index, None)? else {
                     return Ok(());
-                }
+                };
+                (slot, value.clone())
             };
 
             f(v)?;
-            index += 1;
+            index = slot + 1;
         }
     }
 
@@ -571,11 +572,7 @@ impl Set {
             .and_then(|o| o.downcast::<OrderedSet>().ok())
             .ok_or_else(|| js_error!(TypeError: "method `Set.prototype.values` called on incompatible receiver"))?;
 
-        Ok(SetIterator::create_set_iterator(
-            this,
-            PropertyNameKind::Value,
-            context,
-        ))
+        SetIterator::create_set_iterator(this, PropertyNameKind::Value, context)
     }
 
     /// `Set.prototype.isDisjointFrom ( other )`
@@ -609,32 +606,19 @@ impl Set {
 
         // 4. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if this.borrow().data().len() <= other_rec.size {
-            let _lock = this.borrow_mut().data_mut().lock();
-            // a. Let thisSize be the number of elements in O.[[SetData]].
-            let mut this_size = this.borrow().data().full_len();
-            // b. Let index be 0.
+            let _lock = this.borrow_mut().data_mut().lock(Some(context))?;
             let mut index = 0;
-            // c. Repeat, while index < thisSize,
-            while index < this_size {
-                // i. Let e be O.[[SetData]][index].
-                let e = this.borrow().data().get_index(index).cloned();
-
-                // ii. Set index to index + 1.
-                index += 1;
-
-                // iii. If e is not empty, then
-                if let Some(e) = e {
-                    // 1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
-                    let in_other = other_rec.has.call(other, &[e], context)?.to_boolean();
-
-                    // 2. If inOther is true, return false.
-                    if in_other {
-                        return Ok(JsValue::from(false));
-                    }
-
-                    // 3. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
-                    // 4. Set thisSize to the number of elements in O.[[SetData]].
-                    this_size = this.borrow().data().full_len();
+            loop {
+                let (slot, e) = {
+                    let mut set = this.borrow_mut();
+                    let Some((slot, e)) = set.data_mut().next_entry(index, Some(context))? else {
+                        break;
+                    };
+                    (slot, e.clone())
+                };
+                index = slot + 1;
+                if other_rec.has.call(other, &[e], context)?.to_boolean() {
+                    return Ok(JsValue::from(false));
                 }
             }
         } else {
@@ -698,33 +682,19 @@ impl Set {
             return Ok(JsValue::from(false));
         }
 
-        let _lock = this.borrow_mut().data_mut().lock();
-        // 5. Let thisSize be the number of elements in O.[[SetData]].
-        let mut this_size = this.borrow().data().full_len();
-        // 6. Let index be 0.
+        let _lock = this.borrow_mut().data_mut().lock(Some(context))?;
         let mut index = 0;
-
-        // 7. Repeat, while index < thisSize,
-        while index < this_size {
-            // a. Let e be O.[[SetData]][index].
-            let e = this.borrow().data().get_index(index).cloned();
-
-            // b. Set index to index + 1.
-            index += 1;
-
-            // c. If e is not empty, then
-            if let Some(e) = e {
-                // i. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
-                let in_other = other_rec.has.call(other, &[e], context)?.to_boolean();
-
-                // ii. If inOther is false, return false.
-                if !in_other {
-                    return Ok(JsValue::from(false));
-                }
-
-                // iii. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
-                // iv. Set thisSize to the number of elements in O.[[SetData]].
-                this_size = this.borrow().data().full_len();
+        loop {
+            let (slot, e) = {
+                let mut set = this.borrow_mut();
+                let Some((slot, e)) = set.data_mut().next_entry(index, Some(context))? else {
+                    break;
+                };
+                (slot, e.clone())
+            };
+            index = slot + 1;
+            if !other_rec.has.call(other, &[e], context)?.to_boolean() {
+                return Ok(JsValue::from(false));
             }
         }
 
@@ -821,7 +791,7 @@ impl Set {
         let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
 
         // 5. Let resultSetData be a copy of O.[[SetData]].
-        let mut result_set = this.borrow().data().clone();
+        let mut result_set = this.borrow().data().copy_data(context)?;
 
         // 6. Let next be not-started.
         // 7. Repeat, while next is not done,
@@ -838,6 +808,7 @@ impl Set {
 
             //    iv. If SetDataHas(O.[[SetData]], next) is true, then
             //  1. If alreadyInResult is true, set resultSetData[resultIndex] to empty.
+            result_set.charge_compaction(context)?;
             if this.borrow().data().contains(&next) {
                 result_set.delete(&next);
             }
@@ -891,7 +862,7 @@ impl Set {
         let mut keys_iter = other.get_iterator_from_method(&other_rec.keys, context)?;
 
         // 5. Let resultSetData be a copy of O.[[SetData]].
-        let mut result_set = this.borrow().data().clone();
+        let mut result_set = this.borrow().data().copy_data(context)?;
 
         // 6. Let next be not-started.
         // 7. Repeat, while next is not done,
@@ -902,6 +873,7 @@ impl Set {
         //                       1. Append next to resultSetData.
         while let Some(next) = keys_iter.step_value(context)? {
             keys_iter.consume_loop_iteration(context)?;
+            result_set.charge_compaction(context)?;
             result_set.add(canonicalize_keyed_collection_key(next));
         }
 
@@ -950,37 +922,25 @@ impl Set {
 
         // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if this.borrow().data().len() <= other_rec.size {
-            let _lock = this.borrow_mut().data_mut().lock();
-            // a. Let thisSize be the number of elements in O.[[SetData]].
-            let mut this_size = this.borrow().data().full_len();
-            // b. Let index be 0.
+            let _lock = this.borrow_mut().data_mut().lock(Some(context))?;
             let mut index = 0;
-            // c. Repeat, while index < thisSize,
-            while index < this_size {
-                // i. Let e be O.[[SetData]][index].
-                let e = this.borrow().data().get_index(index).cloned();
-                // ii. Set index to index + 1.
-                index += 1;
-
-                // iii. If e is not empty, then
-                let Some(e) = e else {
-                    continue;
+            loop {
+                let (slot, e) = {
+                    let mut set = this.borrow_mut();
+                    let Some((slot, e)) = set.data_mut().next_entry(index, Some(context))? else {
+                        break;
+                    };
+                    (slot, e.clone())
                 };
-
-                //      1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
-                let in_other = other_rec
+                index = slot + 1;
+                if other_rec
                     .has
-                    .call(other, std::slice::from_ref(&e), context)?;
-                //      2. If inOther is true, then
-                //         a. NOTE: It is possible for earlier calls to otherRec.[[Has]] to remove and re-add an element of O.[[SetData]], which can cause the same element to be visited twice during this iteration.
-                if in_other.to_boolean() {
-                    //     b. If SetDataHas(resultSetData, e) is false, then
-                    //        i. Append e to resultSetData.
+                    .call(other, std::slice::from_ref(&e), context)?
+                    .to_boolean()
+                {
+                    // A callback can remove and reinsert an entry from the source.
                     result_set.add(e);
                 }
-                //  3. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
-                //  4. Set thisSize to the number of elements in O.[[SetData]].
-                this_size = this.borrow().data().full_len();
             }
 
         // 6. Else,
@@ -1050,40 +1010,26 @@ impl Set {
         let other_rec = get_set_record(other, context)?;
 
         // 4. Let resultSetData be a copy of O.[[SetData]].
-        let mut result_set = this.borrow().data().clone();
+        let mut result_set = this.borrow().data().copy_data(context)?;
 
         // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if result_set.len() <= other_rec.size {
-            // a. Let thisSize be the number of elements in O.[[SetData]].
-            let this_size = this.borrow().data().full_len();
-            // b. Let index be 0.
+            // Deletions leave empty slots until this private cursor is released.
+            let _lock = result_set.lock(Some(context))?;
             let mut index = 0;
-
-            //  c. Repeat, while index < thisSize,
-            while index < this_size {
-                // i. Let e be resultSetData[index].
-                let e = result_set.get_index(index).cloned();
-
-                // ii. If e is not empty, then
-                if let Some(e) = e {
-                    // 1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
-                    let in_other = other_rec
-                        .has
-                        .call(other, std::slice::from_ref(&e), context)?
-                        .to_boolean();
-                    // 2. If inOther is true, then
-                    if in_other {
-                        // a. Set resultSetData[index] to empty.
-                        result_set.delete(&e);
-
-                        // No need to increment the index, after deletion we're
-                        // in the correct next position.
-                        continue;
-                    }
+            while let Some((slot, e)) = result_set
+                .next_entry(index, Some(context))?
+                .map(|(slot, e)| (slot, e.clone()))
+            {
+                // Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
+                let in_other = other_rec
+                    .has
+                    .call(other, std::slice::from_ref(&e), context)?
+                    .to_boolean();
+                if in_other {
+                    result_set.delete(&e);
                 }
-
-                // iii. Set index to index + 1.
-                index += 1;
+                index = slot + 1;
             }
         }
         // 6. Else,
@@ -1102,9 +1048,13 @@ impl Set {
                 //     2. Let valueIndex be SetDataIndex(resultSetData, next).
                 //     3. If valueIndex is not not-found, then
                 //        a. Set resultSetData[valueIndex] to empty.
+                result_set.charge_compaction(context)?;
                 result_set.delete(&next);
             }
         }
+
+        result_set.charge_compaction(context)?;
+        result_set.compact_if_idle();
 
         // 7. Let result be OrdinaryObjectCreate(%Set.prototype%, « [[SetData]] »).
         // 8. Set result.[[SetData]] to resultSetData.

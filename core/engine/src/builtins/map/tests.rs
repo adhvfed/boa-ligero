@@ -3,6 +3,125 @@ use boa_macros::js_str;
 use indoc::indoc;
 
 #[test]
+fn unlocked_fifo_churn_keeps_slot_counts_bounded() {
+    use super::OrderedMap;
+    use crate::builtins::set::ordered_set::OrderedSet;
+
+    const LIVE: usize = 128;
+    const EVICTIONS: usize = 4096;
+    let mut map = OrderedMap::new();
+    let mut set = OrderedSet::new();
+    for key in 0..LIVE {
+        map.insert(key.into(), key);
+        set.add(key.into());
+    }
+    for key in 0..EVICTIONS {
+        assert_eq!(map.remove(&key.into()), Some(key));
+        assert!(set.delete(&key.into()));
+        map.insert((key + LIVE).into(), key + LIVE);
+        set.add((key + LIVE).into());
+        assert!(map.full_len() <= LIVE * 2);
+        assert!(set.full_len() <= LIVE * 2);
+    }
+    assert!(
+        map.iter()
+            .map(|(_, value)| *value)
+            .eq(EVICTIONS..EVICTIONS + LIVE)
+    );
+    assert!(
+        set.iter()
+            .cloned()
+            .eq((EVICTIONS..EVICTIONS + LIVE).map(JsValue::new))
+    );
+}
+
+#[test]
+fn native_iteration_skips_holes_across_reentrant_updates() {
+    use super::Map;
+    use crate::{Context, Source, builtins::set::Set};
+
+    let mut context = Context::default();
+    let map = context
+        .eval(Source::from_bytes(
+            "var m = new Map();\n\
+             for (let i = 0; i < 64; i++) m.set(i, i);\n\
+             m.delete(1); m;",
+        ))
+        .unwrap();
+    let mut map_keys = Vec::new();
+    Map::for_each_native(&map, |key, value| {
+        assert_eq!(key, value);
+        if map_keys.is_empty() {
+            context.eval(Source::from_bytes("m.delete(2); m.set(1, 1);"))?;
+        }
+        map_keys.push(key);
+        Ok(())
+    })
+    .unwrap();
+
+    let set = context
+        .eval(Source::from_bytes(
+            "var s = new Set();\n\
+             for (let i = 0; i < 64; i++) s.add(i);\n\
+             s.delete(1); s;",
+        ))
+        .unwrap();
+    let mut set_values = Vec::new();
+    Set::for_each_native(&set, |value| {
+        if set_values.is_empty() {
+            context.eval(Source::from_bytes("s.delete(2); s.add(1);"))?;
+        }
+        set_values.push(value);
+        Ok(())
+    })
+    .unwrap();
+
+    let expected: Vec<_> = std::iter::once(0)
+        .chain(3..64)
+        .chain(std::iter::once(1))
+        .map(JsValue::new)
+        .collect();
+    assert_eq!(map_keys, expected);
+    assert_eq!(set_values, expected);
+}
+
+#[test]
+fn empty_slots_keep_no_keys_or_values_alive() {
+    use super::OrderedMap;
+    use crate::{Context, JsObject, object::WeakJsObject};
+
+    let context = Context::default();
+    let map = JsObject::from_proto_and_data_with_shared_shape(
+        context.root_shape(),
+        None,
+        OrderedMap::new(),
+    );
+    let (weak_key, weak_value, weak_live) = {
+        let key = JsObject::with_null_proto();
+        let value = JsObject::with_null_proto();
+        let live = JsObject::with_null_proto();
+        let mut map = map.borrow_mut();
+        let map = map.data_mut();
+        map.insert(key.clone().into(), JsValue::from(value.clone()));
+        for i in 0..64 {
+            map.insert(i.into(), JsValue::from(live.clone()));
+        }
+        assert!(map.remove(&key.clone().into()).is_some());
+        (
+            WeakJsObject::new(&key),
+            WeakJsObject::new(&value),
+            WeakJsObject::new(&live),
+        )
+    };
+
+    boa_gc::force_collect();
+    assert!(weak_key.upgrade().is_none());
+    assert!(weak_value.upgrade().is_none());
+    assert!(weak_live.upgrade().is_some());
+    assert_eq!(map.borrow().data().len(), 64);
+}
+
+#[test]
 fn iterator_collection_while_borrowed() {
     use super::{MapIterator, OrderedMap};
     use crate::{Context, JsObject, property::PropertyNameKind};
@@ -15,7 +134,7 @@ fn iterator_collection_while_borrowed() {
     );
     map.borrow_mut().data_mut().insert(1.into(), 1.into());
     let iterator =
-        MapIterator::create_map_iterator(map.clone(), PropertyNameKind::Key, &mut context);
+        MapIterator::create_map_iterator(map.clone(), PropertyNameKind::Key, &mut context).unwrap();
     drop(iterator);
 
     let mut map_ref = map.borrow_mut();

@@ -301,6 +301,54 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
+fn keyed_collection_compaction_stops_before_changing_the_collection() {
+    for (constructor, insert) in [("Map", "set(i, i)"), ("Set", "add(i)")] {
+        let mut context = Context::default();
+        eval(
+            &mut context,
+            &format!(
+                "var c = new {constructor}();\n\
+                 for (let i = 0; i < 4096; i++) c.{insert};\n\
+                 for (let i = 0; i < 2048; i++) c.delete(i);"
+            ),
+        );
+        context.set_instruction_budget(100);
+        let call = format!("var i = -1; c.{insert}");
+        let error = context.eval(Source::from_bytes(&call)).unwrap_err();
+        assert_eq!(error.as_engine(), Some(&EngineError::NoInstructionsRemain));
+        context.clear_instruction_budget();
+        assert_eq!(eval(&mut context, "c.has(-1)"), JsValue::new(false));
+        assert_eq!(eval(&mut context, "c.size"), JsValue::new(2048));
+        assert_eq!(
+            eval(&mut context, "c.keys().next().value"),
+            JsValue::new(2048)
+        );
+        eval(&mut context, &call);
+        assert_eq!(eval(&mut context, "c.has(-1)"), JsValue::new(true));
+    }
+}
+
+#[test]
+fn stopped_collection_iterator_retains_its_cursor_and_lock() {
+    let mut context = Context::default();
+    eval(
+        &mut context,
+        "var m = new Map();\n\
+         for (let i = 0; i <= 8192; i++) m.set(i, i);\n\
+         var it = m.keys(); it.next();\n\
+         for (let i = 1; i < 8192; i++) m.delete(i);",
+    );
+    context.set_instruction_budget(100);
+    let error = context.eval(Source::from_bytes("it.next()")).unwrap_err();
+    assert_eq!(error.as_engine(), Some(&EngineError::NoInstructionsRemain));
+    context.clear_instruction_budget();
+    eval(&mut context, "m.set(9000, 9000);");
+    assert_eq!(eval(&mut context, "it.next().value"), JsValue::new(8192));
+    assert_eq!(eval(&mut context, "it.next().value"), JsValue::new(9000));
+    assert_eq!(eval(&mut context, "it.next().done"), JsValue::new(true));
+}
+
+#[test]
 fn case_conversion_stops_and_charges_a_scan_even_for_unchanged_text() {
     assert_stops_at_limits("var s = 'x'.repeat(2 ** 22);", "s.toLowerCase()");
     assert_stops_at_limits("var s = 'ΣΑ'.repeat(2 ** 21);", "s.toLowerCase()");

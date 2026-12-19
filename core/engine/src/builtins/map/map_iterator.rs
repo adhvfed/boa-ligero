@@ -33,9 +33,9 @@ struct MapIteratorLock {
 }
 
 impl MapIteratorLock {
-    fn new(map: JsObject<OrderedMap<JsValue>>) -> Self {
-        let lock = map.borrow_mut().data_mut().lock();
-        Self { map, _lock: lock }
+    fn new(map: JsObject<OrderedMap<JsValue>>, context: &mut Context) -> JsResult<Self> {
+        let lock = map.borrow_mut().data_mut().lock(Some(context))?;
+        Ok(Self { map, _lock: lock })
     }
 }
 
@@ -84,9 +84,9 @@ impl MapIterator {
         map: JsObject<OrderedMap<JsValue>>,
         kind: PropertyNameKind,
         context: &mut Context,
-    ) -> JsValue {
+    ) -> JsResult<JsValue> {
         let iter = Self {
-            iterated_map: Some(MapIteratorLock::new(map)),
+            iterated_map: Some(MapIteratorLock::new(map, context)?),
             next_index: 0,
             iteration_kind: kind,
         };
@@ -95,7 +95,7 @@ impl MapIterator {
             context.intrinsics().objects().iterator_prototypes().map(),
             iter,
         );
-        map_iterator.into()
+        Ok(map_iterator.into())
     }
 
     /// %MapIteratorPrototype%.next( )
@@ -115,35 +115,28 @@ impl MapIterator {
 
         let item_kind = map_iterator.iteration_kind;
 
-        if let Some(obj) = map_iterator.iterated_map.take() {
-            let e = {
-                let mut entries = obj.map.borrow_mut();
-                let entries = entries.data_mut();
-                let len = entries.full_len();
-                loop {
-                    let element = entries
-                        .get_index(map_iterator.next_index)
-                        .map(|(v, k)| (v.clone(), k.clone()));
-                    map_iterator.next_index += 1;
-                    if element.is_some() || map_iterator.next_index >= len {
-                        break element;
-                    }
+        let next = if let Some(obj) = &map_iterator.iterated_map {
+            let mut entries = obj.map.borrow_mut();
+            entries
+                .data_mut()
+                .next_entry(map_iterator.next_index, Some(context))?
+                .map(|(index, (key, value))| (index, key.clone(), value.clone()))
+        } else {
+            None
+        };
+        if let Some((index, key, value)) = next {
+            map_iterator.next_index = index + 1;
+            let item = match item_kind {
+                PropertyNameKind::Key => key,
+                PropertyNameKind::Value => value,
+                PropertyNameKind::KeyAndValue => {
+                    Array::create_array_from_list([key, value], context).into()
                 }
             };
-            if let Some((key, value)) = e {
-                let item = match item_kind {
-                    PropertyNameKind::Key => Ok(create_iter_result_object(key, false, context)),
-                    PropertyNameKind::Value => Ok(create_iter_result_object(value, false, context)),
-                    PropertyNameKind::KeyAndValue => {
-                        let result = Array::create_array_from_list([key, value], context);
-                        Ok(create_iter_result_object(result.into(), false, context))
-                    }
-                };
-                map_iterator.iterated_map = Some(obj);
-                return item;
-            }
+            return Ok(create_iter_result_object(item, false, context));
         }
 
+        map_iterator.iterated_map = None;
         Ok(create_iter_result_object(
             JsValue::undefined(),
             true,
