@@ -399,6 +399,26 @@ fn json_parse_nested_arrays_preserve_reviver_source() {
 }
 
 #[test]
+fn json_parse_preserves_keys_across_repeated_objects() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        ['é', '漢'].every(mark => {
+            const unique = Array.from({ length: 96 }, (_, i) =>
+                `{"unique${i}":"${'a'.repeat(48)}"}`);
+            const objects = Array.from({ length: 96 }, (_, i) =>
+                `{"x":-0,"01":2,"1":3,"__proto__":4,"${mark}":5,"\\u0078":7,"field${i}":${i}}`);
+            const parsed = JSON.parse(`[${unique.concat(objects).join(',')}]`);
+            return parsed.slice(0, unique.length).every((object, i) =>
+                Object.keys(object).join(',') === 'unique' + i && object['unique' + i].length === 48) &&
+                parsed.slice(unique.length).every((object, i) =>
+                Object.getPrototypeOf(object) === Object.prototype &&
+                Object.keys(object).join(',') === `1,x,01,__proto__,${mark},field${i}` &&
+                object.x === 7 && object['01'] === 2 && object[1] === 3 &&
+                object.__proto__ === 4 && object[mark] === 5 && object['field' + i] === i);
+        })
+    "#})]);
+}
+
+#[test]
 fn json_parse_object_with_reviver() {
     run_test_actions([
         TestAction::run(indoc! {r#"

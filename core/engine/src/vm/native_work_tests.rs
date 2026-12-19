@@ -226,6 +226,14 @@ fn json_parse_stops_while_building_a_dense_array() {
 }
 
 #[test]
+fn json_parse_stops_while_reusing_object_keys() {
+    assert_stops_at_limits(
+        r#"var text = '[' + '{"someKey":0},'.repeat(2 ** 18) + '{}]';"#,
+        "JSON.parse(text)",
+    );
+}
+
+#[test]
 fn typed_array_loops_stop() {
     let setup = "var t = new Uint8Array(2 ** 26);";
     assert_stops_at_limits(setup, "t.fill(1)");

@@ -3,6 +3,8 @@
 //! The parser keeps the arrays and objects that it has opened on a stack in
 //! the heap, so a text that nests many levels deep needs no native stack.
 
+use std::hash::{Hash, Hasher};
+
 use crate::{
     Context, JsError, JsString, JsValue,
     builtins::{Array, OrdinaryObject},
@@ -13,7 +15,7 @@ use crate::{
 };
 
 use super::JsonNode;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 /// Why the parser stopped.
 pub(super) enum Failure {
@@ -42,12 +44,17 @@ pub(super) struct Parsed {
 /// budget.
 const CHARGE_INTERVAL: usize = 128;
 
+const KEY_CACHE_SIZE: usize = 64;
+const MAX_CACHED_KEY_LEN: usize = 64;
+const MIN_KEY_CACHE_TEXT_LEN: usize = 512;
+const KEY_CACHE_RETRY_INTERVAL: usize = 4096;
+
 pub(super) const fn is_whitespace(unit: u32) -> bool {
     matches!(unit, 0x09 | 0x0A | 0x0D | 0x20)
 }
 
 /// A code unit of the text. The text is Latin1 or UTF-16.
-trait Unit: Copy {
+trait Unit: Copy + Eq + Hash {
     fn get(self) -> u32;
 
     /// Makes a string from code units that need no unescaping.
@@ -122,6 +129,31 @@ struct Item {
     node: Option<JsonNode>,
 }
 
+enum ParsedString<'a, T> {
+    Unescaped(&'a [T]),
+    Escaped(JsString),
+}
+
+impl<T: Unit> ParsedString<'_, T> {
+    fn into_string(self) -> JsString {
+        match self {
+            Self::Unescaped(units) => T::string(units),
+            Self::Escaped(string) => string,
+        }
+    }
+}
+
+struct CachedKey<'a, T> {
+    units: &'a [T],
+    property: PropertyKey,
+}
+
+struct KeyCache<'a, T> {
+    entries: [Option<CachedKey<'a, T>>; KEY_CACHE_SIZE],
+    consecutive_misses: usize,
+    retry_at: usize,
+}
+
 struct Parser<'a, 'ctx, T> {
     text: &'a [T],
     position: usize,
@@ -131,6 +163,8 @@ struct Parser<'a, 'ctx, T> {
     buffer: Vec<u16>,
     /// Reused to read numbers.
     number: String,
+    key_cache: Option<Box<KeyCache<'a, T>>>,
+    saw_object: bool,
     /// The values read since the last charge to the instruction budget.
     uncharged: usize,
     /// The position up to which the text is charged as native work.
@@ -146,6 +180,8 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             context,
             buffer: Vec::new(),
             number: String::new(),
+            key_cache: None,
+            saw_object: false,
             uncharged: 0,
             charged_position: 0,
         }
@@ -227,6 +263,17 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                             value: object.into(),
                         }
                     } else {
+                        if self.saw_object
+                            && self.key_cache.is_none()
+                            && self.text.len() >= MIN_KEY_CACHE_TEXT_LEN
+                        {
+                            self.key_cache = Some(Box::new(KeyCache {
+                                entries: std::array::from_fn(|_| None),
+                                consecutive_misses: 0,
+                                retry_at: 0,
+                            }));
+                        }
+                        self.saw_object = true;
                         let key = self.read_key()?;
                         open.push(Open::Object {
                             object,
@@ -263,7 +310,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                 }
                 Some(0x22) => {
                     let start = self.position;
-                    let string = self.read_string()?;
+                    let string = self.read_string()?.into_string();
                     self.count_value()?;
                     self.primitive(start, string.into())
                 }
@@ -404,7 +451,45 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             return Err(Failure::Syntax);
         }
         self.position += 1;
-        Ok(PropertyKey::from(key))
+        Ok(self.property_key(key))
+    }
+
+    fn property_key(&mut self, key: ParsedString<'a, T>) -> PropertyKey {
+        if let ParsedString::Unescaped(units) = &key
+            && units.len() <= MAX_CACHED_KEY_LEN
+            && let Some(cache) = self.key_cache.as_deref_mut()
+            && self.position >= cache.retry_at
+        {
+            let units = *units;
+            let mut hash = FxHasher::default();
+            units.hash(&mut hash);
+            let index = usize::from(hash.finish().to_le_bytes()[0]) % KEY_CACHE_SIZE;
+            let entry = &mut cache.entries[index];
+            // A collision replaces one entry. Code unit equality is required
+            // before reusing the property key.
+            if let Some(entry) = entry
+                && entry.units == units
+            {
+                cache.consecutive_misses = 0;
+                return entry.property.clone();
+            }
+
+            let property = PropertyKey::from(T::string(units));
+            *entry = Some(CachedKey {
+                units,
+                property: property.clone(),
+            });
+            cache.consecutive_misses += 1;
+            if cache.consecutive_misses == KEY_CACHE_SIZE {
+                // A table's worth of misses indicates a stretch of unique keys.
+                // Try again after more text in case a repeated schema follows.
+                cache.retry_at = self.position.saturating_add(KEY_CACHE_RETRY_INTERVAL);
+                cache.consecutive_misses = 0;
+            }
+            return property;
+        }
+
+        PropertyKey::from(key.into_string())
     }
 
     fn read_literal(&mut self, word: &[u8], value: JsValue) -> Result<Item, Failure> {
@@ -427,9 +512,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
 
     /// Reads a string, and the quotes around it. The position is at the
     /// opening quote.
-    fn read_string(&mut self) -> Result<JsString, Failure> {
+    fn read_string(&mut self) -> Result<ParsedString<'a, T>, Failure> {
         self.position += 1;
         let start = self.position;
+        let text = self.text;
         // A long string is charged every `NATIVE_WORK_CHUNK` code units, so
         // the deadline can stop it.
         let mut next_charge = self.position + NATIVE_WORK_CHUNK;
@@ -442,9 +528,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             }
             match self.peek() {
                 Some(0x22) => {
-                    let string = T::string(&self.text[start..self.position]);
+                    let units = &text[start..self.position];
                     self.position += 1;
-                    return Ok(string);
+                    return Ok(ParsedString::Unescaped(units));
                 }
                 Some(0x5C) => break,
                 Some(0x00..=0x1F) | None => return Err(Failure::Syntax),
@@ -465,7 +551,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             match unit {
                 0x22 => {
                     self.position += 1;
-                    return Ok(JsString::from(self.buffer.as_slice()));
+                    return Ok(ParsedString::Escaped(JsString::from(
+                        self.buffer.as_slice(),
+                    )));
                 }
                 0x5C => {
                     self.position += 1;
