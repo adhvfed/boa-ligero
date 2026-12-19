@@ -209,7 +209,7 @@ impl BufferObject {
                 let lhs = lhs.borrow();
                 let rhs = rhs.borrow();
 
-                std::ptr::eq(lhs.data().as_ptr(), rhs.data().as_ptr())
+                lhs.data().shares_data_block(rhs.data())
             }
             _ => false,
         }

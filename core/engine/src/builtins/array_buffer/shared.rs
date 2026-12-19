@@ -85,6 +85,12 @@ impl SharedArrayBuffer {
         &self.data.buffer[..len]
     }
 
+    /// Compare the shared data blocks themselves. Distinct zero-length
+    /// allocations can have the same dangling byte pointer.
+    pub(super) fn shares_data_block(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
     /// Gets a pointer to the internal shared buffer.
     pub(crate) fn as_ptr(&self) -> *const AtomicU8 {
         (*self.data.buffer).as_ptr()
@@ -444,7 +450,7 @@ impl SharedArrayBuffer {
             })?;
 
             // 18. If new.[[ArrayBufferData]] is O.[[ArrayBufferData]], throw a TypeError exception.
-            if ptr::eq(buf.as_ptr(), new.as_ptr()) {
+            if buf.shares_data_block(&new) {
                 return Err(JsNativeError::typ()
                     .with_message("cannot reuse the same SharedArrayBuffer for a slice operation")
                     .into());

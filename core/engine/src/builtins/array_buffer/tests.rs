@@ -161,6 +161,25 @@ fn sort_negative_zero() {
     ]);
 }
 
+#[test]
+fn empty_shared_buffers_have_distinct_data_blocks() {
+    let shared = super::SharedArrayBuffer::empty();
+    assert!(shared.shares_data_block(&shared.clone()));
+    assert!(!shared.shares_data_block(&super::SharedArrayBuffer::empty()));
+
+    run_test_actions([
+        TestAction::run("const empty = new SharedArrayBuffer(0); const copy = empty.slice();"),
+        TestAction::assert("copy !== empty && copy.byteLength === 0"),
+        TestAction::assert("empty.slice(-1, 1).byteLength === 0"),
+        TestAction::run("empty.constructor = { [Symbol.species]: function () { return empty; } };"),
+        TestAction::assert_native_error(
+            "empty.slice()",
+            JsNativeErrorKind::Type,
+            "cannot reuse the same SharedArrayBuffer for a slice operation",
+        ),
+    ]);
+}
+
 /// Tests `SharedArrayBuffer.prototype.slice` which triggers `copy_shared_to_shared`
 /// (the `batched_atomic_copy_forward` path).
 #[test]
