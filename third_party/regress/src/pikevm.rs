@@ -164,6 +164,9 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
             nextinsn_or_fail!(matches)
         }
 
+        Insn::EndBeforeFinalTerminator => {
+            nextinsn_or_fail!(matchers::at_end_or_final_terminator(input, s.pos))
+        }
         Insn::EndOfLine { multiline } => {
             let multiline = *multiline;
             let matches = match input.peek_right(s.pos) {

@@ -1334,6 +1334,9 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                         };
                         next_or_bt!(matches)
                     }
+                    Insn::EndBeforeFinalTerminator => {
+                        next_or_bt!(matchers::at_end_or_final_terminator(input, pos))
+                    }
                     Insn::EndOfLine { multiline } => {
                         let multiline = *multiline;
                         let matches = match input.peek_right(pos) {

@@ -5,6 +5,35 @@
 pub mod common;
 use common::*;
 
+#[test]
+fn buffer_boundaries_are_absolute_in_unicode_modes() {
+    test_with_configs(|tc| {
+        for flags in ["u", "um", "v", "vm"] {
+            tc.test_match_succeeds(r"\Ax\z", flags, "x");
+            tc.test_match_fails(r"\Ax", flags, "a\nx");
+            tc.test_match_fails(r"x\z", flags, "x\n");
+            tc.test_match_succeeds(r"\Z", flags, "");
+            tc.test_match_succeeds(r"x\Z", flags, "x");
+            for end in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+                let input = format!("x{end}");
+                assert_eq!(tc.compilef(r"\Z", flags).find(&input).unwrap().range, 1..1);
+                tc.test_match_succeeds(r"x\Z", flags, &input);
+                tc.test_match_fails(r"x\Z", flags, &format!("{input}y"));
+            }
+            tc.test_match_succeeds(r"x\r\Z\n", flags, "x\r\n");
+            tc.test_match_fails(r"x\Z", flags, "x\n\n");
+            tc.test_match_succeeds(r"(?<=x\Z)\n", flags, "x\n");
+        }
+        tc.test_match_succeeds(r"\A\z\Z+", "", "AzZZ");
+    });
+
+    for assertion in [r"\A", r"\z", r"\Z", r"\b", r"\B"] {
+        for flags in ["u", "v"] {
+            test_parse_fails_flags(&format!("{assertion}+"), flags);
+        }
+    }
+}
+
 fn test_zero_length_matches_tc(tc: TestConfig) {
     tc.compile(".*?").match_all("a").test_eq(vec!["", ""]);
     tc.compile(".*?")

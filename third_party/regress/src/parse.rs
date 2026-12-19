@@ -600,21 +600,31 @@ where
                         return error("Incomplete escape");
                     };
                     match to_char_sat(c) {
-                        // Term :: Assertion :: \b
-                        'b' => {
-                            self.consume('b');
-                            result.push(ir::Node::WordBoundary {
-                                invert: false,
-                                icase: self.flags.icase,
+                        // Buffer boundaries are assertions only in Unicode modes.
+                        // In legacy patterns they remain identity escapes.
+                        anchor @ ('A' | 'z' | 'Z')
+                            if self.flags.unicode || self.flags.unicode_sets =>
+                        {
+                            self.consume(anchor);
+                            let anchor_type = match anchor {
+                                'A' => ir::AnchorType::StartOfLine,
+                                'z' => ir::AnchorType::EndOfLine,
+                                'Z' => ir::AnchorType::EndBeforeFinalTerminator,
+                                _ => unreachable!(),
+                            };
+                            result.push(ir::Node::Anchor {
+                                anchor_type,
+                                multiline: false,
                             });
+                            quantifier_allowed = false;
                         }
-                        // Term :: Assertion :: \B
-                        'B' => {
-                            self.consume('B');
+                        boundary @ ('b' | 'B') => {
+                            self.consume(boundary);
                             result.push(ir::Node::WordBoundary {
-                                invert: true,
+                                invert: boundary == 'B',
                                 icase: self.flags.icase,
                             });
+                            quantifier_allowed = false;
                         }
                         // Term :: Atom :: \ AtomEscape :: CharacterEscape :: c AsciiLetter
                         // Term :: ExtendedAtom :: \ [lookahead = c]

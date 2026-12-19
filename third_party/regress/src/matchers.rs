@@ -66,6 +66,26 @@ impl CharProperties for Utf16CharProperties {
     }
 }
 
+/// The `\Z` assertion always looks toward the end of the original input,
+/// including when the matcher is running backwards inside a lookbehind.
+#[inline]
+pub fn at_end_or_final_terminator<Input: InputIndexer>(
+    input: &Input,
+    mut pos: Input::Position,
+) -> bool {
+    let Some(first) = input.next_right(&mut pos) else {
+        return true;
+    };
+    if pos == input.right_end() {
+        return Input::CharProps::is_line_terminator(first);
+    }
+    first.as_u32() == u32::from('\r')
+        && input
+            .next_right(&mut pos)
+            .is_some_and(|ch| ch.as_u32() == u32::from('\n'))
+        && pos == input.right_end()
+}
+
 /// Check whether the \p orig_range within \p cursor matches position \p pos.
 pub fn backref<Input: InputIndexer, Dir: Direction>(
     input: &Input,

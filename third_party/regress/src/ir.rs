@@ -8,8 +8,9 @@ use core::fmt;
 
 #[derive(Debug, Copy, Clone)]
 pub enum AnchorType {
-    StartOfLine, // ^
-    EndOfLine,   // $
+    StartOfLine,              // ^
+    EndOfLine,                // $
+    EndBeforeFinalTerminator, // \Z
 }
 
 /// A Quantifier.

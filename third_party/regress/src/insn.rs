@@ -59,6 +59,9 @@ pub enum Insn {
         multiline: bool,
     },
 
+    /// Match the end of the input or just before its final line terminator sequence.
+    EndBeforeFinalTerminator,
+
     /// Match any character except a line terminator; emitted by '.' only when
     /// the dot_all flag is set to true.
     MatchAny,
@@ -522,6 +525,7 @@ impl StartChar {
                 | Insn::EndCaptureGroup(_)
                 | Insn::StartOfLine { .. }
                 | Insn::EndOfLine { .. }
+                | Insn::EndBeforeFinalTerminator
                 | Insn::WordBoundary { .. }
                 | Insn::WordBoundaryUnicodeICase { .. } => ip += 1,
                 Insn::Loop1CharBody { min_iters: 1.., .. } => {
@@ -565,6 +569,7 @@ impl StartChar {
                     | Insn::EndCaptureGroup(_)
                     | Insn::StartOfLine { multiline: true }
                     | Insn::EndOfLine { .. }
+                    | Insn::EndBeforeFinalTerminator
                     | Insn::WordBoundary { .. }
                     | Insn::WordBoundaryUnicodeICase { .. } => ip += 1,
                     Insn::Lookahead { continuation, .. }

@@ -83,6 +83,10 @@ static FEATURE_EDITION: phf::Map<&'static str, SpecEdition> = phf::phf_map! {
     // https://github.com/tc39/proposal-iterator-join
     "Iterator.prototype.join" => SpecEdition::ESNext,
 
+    // RegExp Buffer Boundaries
+    // https://github.com/tc39/proposal-regexp-buffer-boundaries
+    "regexp-buffer-boundaries" => SpecEdition::ESNext,
+
     // ============================ Next ES version ============================
 
     // Explicit Resource Management

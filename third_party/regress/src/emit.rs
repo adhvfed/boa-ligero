@@ -16,6 +16,7 @@ fn make_anchor(anchor_type: ir::AnchorType, multiline: bool) -> Insn {
     match anchor_type {
         ir::AnchorType::StartOfLine => Insn::StartOfLine { multiline },
         ir::AnchorType::EndOfLine => Insn::EndOfLine { multiline },
+        ir::AnchorType::EndBeforeFinalTerminator => Insn::EndBeforeFinalTerminator,
     }
 }
 
@@ -622,6 +623,7 @@ fn min_consumes_one(insns: &[Insn], start: usize, end: usize, depth: u8) -> bool
             | Insn::ResetCaptureGroup(_)
             | Insn::StartOfLine { .. }
             | Insn::EndOfLine { .. }
+            | Insn::EndBeforeFinalTerminator
             | Insn::WordBoundary { .. }
             | Insn::WordBoundaryUnicodeICase { .. } => {
                 p += 1;
