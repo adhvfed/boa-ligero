@@ -305,15 +305,10 @@ impl Test {
                     return (false, format!("Uncaught {err}"));
                 }
 
-                match *async_result.inner.borrow() {
-                    UninitResult::Err(ref e) => return (false, format!("Uncaught {e}")),
-                    UninitResult::Uninit if self.flags.contains(TestFlags::ASYNC) => {
-                        return (
-                            false,
-                            "async test did not print \"Test262:AsyncTestComplete\"".to_string(),
-                        );
-                    }
-                    _ => {}
+                if self.flags.contains(TestFlags::ASYNC)
+                    && let Some(message) = async_result.failure()
+                {
+                    return (false, message);
                 }
 
                 for result in handles.join_all() {
@@ -631,19 +626,7 @@ fn register_print_fn(context: &mut Context, async_result: AsyncResult) {
                     .get_or_undefined(0)
                     .to_string(context)?
                     .to_std_string_escaped();
-                let mut result = async_result.inner.borrow_mut();
-
-                match *result {
-                    UninitResult::Uninit | UninitResult::Ok(()) => {
-                        if message == "Test262:AsyncTestComplete" {
-                            *result = UninitResult::Ok(());
-                        } else {
-                            *result = UninitResult::Err(message);
-                        }
-                    }
-                    UninitResult::Err(_) => {}
-                }
-
+                async_result.record(message);
                 Ok(JsValue::undefined())
             })
         },
@@ -682,34 +665,78 @@ fn parse_module_and_register(
     Ok(module)
 }
 
-/// A `Result` value that is possibly uninitialized.
+/// The [Test262 async protocol] reserves two print messages for completion.
+/// Other output, including SpiderMonkey test banners, is diagnostic only.
 ///
-/// This is mainly used to check if an async test did call `print` to signal the termination of
-/// a test. Otherwise, all async tests that result in `UninitResult::Uninit` are considered
-/// failures.
-///
-/// The Test262 [interpreting guide][guide] contains more information about how to run async tests.
-///
-/// [guide]: https://github.com/tc39/test262/blob/main/INTERPRETING.md#flags
-#[derive(Debug, Clone, Copy, Default)]
-enum UninitResult<T, E> {
+/// [Test262 async protocol]: https://github.com/tc39/test262/blob/main/INTERPRETING.md#flags
+#[derive(Debug, Default)]
+enum AsyncStatus {
     #[default]
-    Uninit,
-    Ok(T),
-    Err(E),
+    Pending,
+    Complete,
+    Failed(String),
 }
 
-/// Object which includes the result of the async operation.
-#[derive(Debug, Clone)]
-struct AsyncResult {
-    inner: Rc<RefCell<UninitResult<(), String>>>,
-}
+#[derive(Debug, Default, Clone)]
+struct AsyncResult(Rc<RefCell<AsyncStatus>>);
 
-impl Default for AsyncResult {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inner: Rc::new(RefCell::new(UninitResult::default())),
+impl AsyncResult {
+    fn record(&self, message: String) {
+        let mut status = self.0.borrow_mut();
+        if matches!(*status, AsyncStatus::Failed(_)) {
+            return;
         }
+        if message == "Test262:AsyncTestComplete" {
+            *status = AsyncStatus::Complete;
+        } else if message.starts_with("Test262:AsyncTestFailure:") {
+            *status = AsyncStatus::Failed(message);
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        match &*self.0.borrow() {
+            AsyncStatus::Pending => {
+                Some("async test did not print \"Test262:AsyncTestComplete\"".to_owned())
+            }
+            AsyncStatus::Complete => None,
+            AsyncStatus::Failed(message) => Some(message.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_distinguishes_diagnostics_from_async_completion() {
+        let mut context = Context::default();
+        let result = AsyncResult::default();
+        register_print_fn(&mut context, result.clone());
+        context
+            .eval(Source::from_bytes(
+                "print('test banner'); print('Test262:AsyncTestComplete later')",
+            ))
+            .unwrap();
+        assert!(result.failure().is_some());
+
+        context
+            .eval(Source::from_bytes(
+                "print('Test262:AsyncTestComplete'); print('diagnostic')",
+            ))
+            .unwrap();
+        assert_eq!(result.failure(), None);
+
+        context
+            .eval(Source::from_bytes(
+                "print('Test262:AsyncTestFailure:Error: first');
+             print('Test262:AsyncTestFailure:Error: second');
+             print('Test262:AsyncTestComplete')",
+            ))
+            .unwrap();
+        assert_eq!(
+            result.failure().as_deref(),
+            Some("Test262:AsyncTestFailure:Error: first")
+        );
     }
 }
