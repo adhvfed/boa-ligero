@@ -34,6 +34,38 @@ fn buffer_boundaries_are_absolute_in_unicode_modes() {
     }
 }
 
+#[test]
+fn unicode_18_simple_case_folds() {
+    assert_eq!(regress::Flags::from("iv").to_string(), "iv");
+    for pattern in [r"\a", r"\01", r"\1", r"(?=a)*"] {
+        test_parse_fails_flags(pattern, "v");
+    }
+    test_with_configs(|tc| {
+        let sharp_s = ["ß", "ẞ", "\u{1DF95}"];
+        for flags in ["iu", "iv"] {
+            for source in sharp_s {
+                let literal = tc.compilef(&format!("^{source}$"), flags);
+                let class = tc.compilef(&format!("^[{source}]$"), flags);
+                let complement = tc.compilef(&format!("^[^{source}]$"), flags);
+                let backreference = tc.compilef(r"^(.)\1$", flags);
+                for other in sharp_s {
+                    literal.test_succeeds(other);
+                    class.test_succeeds(other);
+                    complement.test_fails(other);
+                    backreference.test_succeeds(&format!("{source}{other}"));
+                }
+                literal.test_fails("ss");
+                class.test_fails("s");
+                complement.test_succeeds("s");
+                backreference.test_fails(&format!("{source}s"));
+            }
+        }
+        tc.test_match_fails("^ß$", "i", "\u{1DF95}");
+        tc.test_match_succeeds("^\u{0277}$", "i", "\u{A7DD}");
+        tc.test_match_fails("^[\u{1F80}]$", "i", "\u{1F88}");
+    });
+}
+
 fn test_zero_length_matches_tc(tc: TestConfig) {
     tc.compile(".*?").match_all("a").test_eq(vec!["", ""]);
     tc.compile(".*?")

@@ -13196,7 +13196,8 @@ pub fn unicode_property_binary_from_str(s: &str) -> Option<UnicodePropertyBinary
     }
 }
 
-pub(crate) const FOLDS: [FoldRange; 208] = [
+// Unicode 18.0.0; see tools/generate_case_tables.py and LICENSE-UNICODE.
+pub(crate) const FOLDS: [FoldRange; 217] = [
     FoldRange::from(0x41, 26, 32, 1),
     FoldRange::from(0xB5, 1, 775, 1),
     FoldRange::from(0xC0, 23, 32, 1),
@@ -13389,7 +13390,10 @@ pub(crate) const FOLDS: [FoldRange; 208] = [
     FoldRange::from(0xA7CB, 1, -42343, 1),
     FoldRange::from(0xA7CC, 15, 1, 2),
     FoldRange::from(0xA7DC, 1, -42561, 1),
+    FoldRange::from(0xA7DD, 1, -42342, 1),
+    FoldRange::from(0xA7E2, 1, -42342, 1),
     FoldRange::from(0xA7F5, 1, 1, 1),
+    FoldRange::from(0xAB6C, 2, -33, 1),
     FoldRange::from(0xAB70, 80, -38864, 1),
     FoldRange::from(0xFB05, 1, 1, 1),
     FoldRange::from(0xFF21, 26, 32, 1),
@@ -13404,6 +13408,12 @@ pub(crate) const FOLDS: [FoldRange; 208] = [
     FoldRange::from(0x118A0, 32, 32, 1),
     FoldRange::from(0x16E40, 32, 32, 1),
     FoldRange::from(0x16EA0, 25, 27, 1),
+    FoldRange::from(0x1DF40, 9, 1, 8),
+    FoldRange::from(0x1DF4A, 1, 1, 1),
+    FoldRange::from(0x1DF4D, 5, 1, 4),
+    FoldRange::from(0x1DF68, 7, 1, 2),
+    FoldRange::from(0x1DF72, 13, 1, 2),
+    FoldRange::from(0x1DF95, 1, -122550, 1),
     FoldRange::from(0x1E900, 34, 34, 1),
 ];
 
@@ -24090,7 +24100,8 @@ pub(crate) fn script_extensions_value_ranges(
     }
 }
 
-pub(crate) const TO_UPPERCASE: [FoldRange; 202] = [
+// Unicode 18.0.0; see tools/generate_case_tables.py and LICENSE-UNICODE.
+pub(crate) const TO_UPPERCASE: [FoldRange; 204] = [
     FoldRange::from(0x61, 26, -32, 1),
     FoldRange::from(0xB5, 1, 743, 1),
     FoldRange::from(0xE0, 23, -32, 1),
@@ -24161,6 +24172,8 @@ pub(crate) const TO_UPPERCASE: [FoldRange; 202] = [
     FoldRange::from(0x271, 1, 10749, 1),
     FoldRange::from(0x272, 1, -213, 1),
     FoldRange::from(0x275, 1, -214, 1),
+    FoldRange::from(0x277, 1, 42342, 1),
+    FoldRange::from(0x27C, 1, 42342, 1),
     FoldRange::from(0x27D, 1, 10727, 1),
     FoldRange::from(0x280, 1, -218, 1),
     FoldRange::from(0x282, 1, 42307, 1),
@@ -24236,17 +24249,11 @@ pub(crate) const TO_UPPERCASE: [FoldRange; 202] = [
     FoldRange::from(0x1F78, 2, 128, 1),
     FoldRange::from(0x1F7A, 2, 112, 1),
     FoldRange::from(0x1F7C, 2, 126, 1),
-    FoldRange::from(0x1F80, 8, 8, 1),
-    FoldRange::from(0x1F90, 8, 8, 1),
-    FoldRange::from(0x1FA0, 8, 8, 1),
     FoldRange::from(0x1FB0, 2, 8, 1),
-    FoldRange::from(0x1FB3, 1, 9, 1),
     FoldRange::from(0x1FBE, 1, -7205, 1),
-    FoldRange::from(0x1FC3, 1, 9, 1),
     FoldRange::from(0x1FD0, 2, 8, 1),
     FoldRange::from(0x1FE0, 2, 8, 1),
     FoldRange::from(0x1FE5, 1, 7, 1),
-    FoldRange::from(0x1FF3, 1, 9, 1),
     FoldRange::from(0x214E, 1, -28, 1),
     FoldRange::from(0x2170, 16, -16, 1),
     FoldRange::from(0x2184, 1, -1, 1),
@@ -24278,6 +24285,7 @@ pub(crate) const TO_UPPERCASE: [FoldRange; 202] = [
     FoldRange::from(0xA7C8, 3, -1, 2),
     FoldRange::from(0xA7CD, 15, -1, 2),
     FoldRange::from(0xA7F6, 1, -1, 1),
+    FoldRange::from(0xAB4B, 2, 33, 1),
     FoldRange::from(0xAB53, 1, -928, 1),
     FoldRange::from(0xAB70, 80, -38864, 1),
     FoldRange::from(0xFF41, 26, -32, 1),
@@ -24292,6 +24300,11 @@ pub(crate) const TO_UPPERCASE: [FoldRange; 202] = [
     FoldRange::from(0x118C0, 32, -32, 1),
     FoldRange::from(0x16E60, 32, -32, 1),
     FoldRange::from(0x16EBB, 25, -27, 1),
+    FoldRange::from(0x1DF41, 9, -1, 8),
+    FoldRange::from(0x1DF4B, 1, -1, 1),
+    FoldRange::from(0x1DF4E, 5, -1, 4),
+    FoldRange::from(0x1DF69, 7, -1, 2),
+    FoldRange::from(0x1DF73, 13, -1, 2),
     FoldRange::from(0x1E922, 34, -34, 1),
 ];
 

@@ -2236,7 +2236,7 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, Utf8Input<'t>> {
     type AsAscii = BacktrackExecutor<'r, AsciiInput<'t>>;
 
     fn new(re: &'r CompiledRegex, text: &'t str) -> Self {
-        Self::with_input(Utf8Input::new(text, re.flags.unicode), re, NoCount)
+        Self::with_input(Utf8Input::new(text, re.flags.unicode_mode()), re, NoCount)
     }
 }
 
@@ -2244,6 +2244,6 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, AsciiInput<'t>> {
     type AsAscii = BacktrackExecutor<'r, AsciiInput<'t>>;
 
     fn new(re: &'r CompiledRegex, text: &'t str) -> Self {
-        Self::with_input(AsciiInput::new(text, re.flags.unicode), re, NoCount)
+        Self::with_input(AsciiInput::new(text, re.flags.unicode_mode()), re, NoCount)
     }
 }

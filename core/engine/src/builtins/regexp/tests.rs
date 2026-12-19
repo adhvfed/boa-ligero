@@ -298,6 +298,19 @@ fn latin1_input_preserves_case_folding_and_capture_offsets() {
 }
 
 #[test]
+fn unicode_18_case_folding_handles_bmp_and_supplementary_forms() {
+    run_test_actions([
+        TestAction::assert(r"/^\u{1DF95}$/iu.test('ß') && /^ß$/iv.test('\u{1DF95}')"),
+        TestAction::assert(r"/^[ẞ]+$/iu.test('ßẞ\u{1DF95}')"),
+        TestAction::assert(r"!/^[^ß]$/iv.test('\u{1DF95}') && /^[^ß]$/iv.test('s')"),
+        TestAction::assert(r"/^(.)\1$/iu.test('ß\u{1DF95}') && /^(.)\1$/iv.test('\u{1DF95}ẞ')"),
+        TestAction::assert(r"!/^ß$/i.test('\u{1DF95}') && !/^ß$/iu.test('ss')"),
+        TestAction::assert(r"/^\u0277$/i.test('\uA7DD') && /^[\u0277]$/i.test('\uA7DD')"),
+        TestAction::assert(r"!/^\u1F80$/i.test('\u1F88') && /^\u1F80$/iu.test('\u1F88')"),
+    ]);
+}
+
+#[test]
 fn literal_replace_preserves_last_index_and_unicode_advancement() {
     run_test_actions([
         TestAction::run(r"var re = /(é)/gd; re.lastIndex = 100;"),

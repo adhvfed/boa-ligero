@@ -59,8 +59,14 @@ pub struct Flags {
 }
 
 impl Flags {
+    /// Whether either Unicode mode is active.
+    #[inline]
+    pub(crate) const fn unicode_mode(self) -> bool {
+        self.unicode || self.unicode_sets
+    }
+
     /// Construct a Flags from a Unicode codepoints iterator, using JavaScript field names.
-    /// 'i' means to ignore case, 'm' means multiline, 'u' means unicode.
+    /// 'i' means to ignore case, 'm' means multiline, 'u' means Unicode, and 'v' means UnicodeSets.
     /// Note the 'g' flag implies a stateful regex and is not supported.
     /// Other flags are not implemented and are ignored.
     #[inline]
@@ -115,6 +121,9 @@ impl fmt::Display for Flags {
         }
         if self.unicode {
             f.write_str("u")?;
+        }
+        if self.unicode_sets {
+            f.write_str("v")?;
         }
         Ok(())
     }
@@ -586,7 +595,7 @@ impl Regex {
         text: &'t [u16],
         start: usize,
     ) -> exec::Matches<BacktrackExecutor<'r, Utf16Input<'t>>> {
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         exec::Matches::new(
             BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount),
             start,
@@ -601,7 +610,7 @@ impl Regex {
         start: usize,
         check: StepCheck<'r>,
     ) -> exec::Matches<BacktrackExecutor<'r, Utf16Input<'t>, Counter<'r>>> {
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         exec::Matches::new(
             BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check)),
             start,
@@ -615,7 +624,7 @@ impl Regex {
         text: &'t [u16],
         start: usize,
     ) -> exec::Matches<BacktrackExecutor<'r, Ucs2Input<'t>>> {
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         exec::Matches::new(
             BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount),
             start,
@@ -630,7 +639,7 @@ impl Regex {
         start: usize,
         check: StepCheck<'r>,
     ) -> exec::Matches<BacktrackExecutor<'r, Ucs2Input<'t>, Counter<'r>>> {
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         exec::Matches::new(
             BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check)),
             start,
@@ -644,7 +653,7 @@ impl Regex {
         text: &'t [u8],
         start: usize,
     ) -> exec::Matches<BacktrackExecutor<'r, Latin1Input<'t>>> {
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         exec::Matches::new(
             BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount),
             start,
@@ -659,7 +668,7 @@ impl Regex {
         start: usize,
         check: StepCheck<'r>,
     ) -> exec::Matches<BacktrackExecutor<'r, Latin1Input<'t>, Counter<'r>>> {
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         exec::Matches::new(
             BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check)),
             start,
@@ -673,7 +682,7 @@ impl Regex {
         text: &'t [u16],
         start: usize,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).ranges(start)
     }
 
@@ -685,7 +694,7 @@ impl Regex {
         start: usize,
         check: StepCheck<'r>,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .ranges(start)
     }
@@ -705,7 +714,7 @@ impl Regex {
                 Some(range)
             }));
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         exec::EitherIter::Right(
             BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).ranges(start),
         )
@@ -719,7 +728,7 @@ impl Regex {
         start: usize,
         check: StepCheck<'r>,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .ranges(start)
     }
@@ -739,7 +748,7 @@ impl Regex {
                 Some(range)
             }));
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         exec::EitherIter::Right(
             BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).ranges(start),
         )
@@ -753,7 +762,7 @@ impl Regex {
         start: usize,
         check: StepCheck<'r>,
     ) -> impl Iterator<Item = Range> + use<'r, 't> {
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .ranges(start)
     }
@@ -781,7 +790,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_latin1_from(text, start).map(Self::plain_match);
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).find_first(start)
     }
 
@@ -797,7 +806,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_latin1_from(text, start).map(Self::plain_match);
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .find_first(start)
     }
@@ -809,7 +818,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_ucs2_from(text, start).map(Self::plain_match);
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).find_first(start)
     }
 
@@ -825,7 +834,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_ucs2_from(text, start).map(Self::plain_match);
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .find_first(start)
     }
@@ -837,7 +846,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_utf16_from(text, start).map(Self::plain_match);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).find_first(start)
     }
 
@@ -853,7 +862,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_utf16_from(text, start).map(Self::plain_match);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .find_first(start)
     }
@@ -868,7 +877,7 @@ impl Regex {
         if let Some(program) = &self.cr.fixed_span {
             return program.find(&self.cr, text, start);
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
     }
 
@@ -884,7 +893,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_latin1_from(text, start);
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .find_first_range(start)
     }
@@ -899,7 +908,7 @@ impl Regex {
         if let Some(program) = &self.cr.fixed_span {
             return program.find(&self.cr, text, start);
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
     }
 
@@ -915,7 +924,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_ucs2_from(text, start);
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .find_first_range(start)
     }
@@ -927,7 +936,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_utf16_from(text, start);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).find_first_range(start)
     }
 
@@ -943,7 +952,7 @@ impl Regex {
         if let Some(literal) = &self.cr.plain_literal {
             return literal.find_utf16_from(text, start);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .find_first_range(start)
     }
@@ -956,7 +965,7 @@ impl Regex {
             let end = literal.match_latin1_at(text, start)?;
             return Some(Self::plain_match(start..end));
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
     }
 
@@ -973,7 +982,7 @@ impl Regex {
             let end = literal.match_latin1_at(text, start)?;
             return Some(Self::plain_match(start..end));
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .match_at(start)
     }
@@ -986,7 +995,7 @@ impl Regex {
             let end = literal.match_utf16_at(text, start)?;
             return Some(Self::plain_match(start..end));
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
     }
 
@@ -1003,7 +1012,7 @@ impl Regex {
             let end = literal.match_utf16_at(text, start)?;
             return Some(Self::plain_match(start..end));
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .match_at(start)
     }
@@ -1016,7 +1025,7 @@ impl Regex {
             let end = literal.match_ucs2_at(text, start)?;
             return Some(Self::plain_match(start..end));
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, NoCount).match_at(start)
     }
 
@@ -1033,7 +1042,7 @@ impl Regex {
             let end = literal.match_ucs2_at(text, start)?;
             return Some(Self::plain_match(start..end));
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, true, Counter::new(check))
             .match_at(start)
     }
@@ -1049,7 +1058,7 @@ impl Regex {
         if let Some(program) = &self.cr.fixed_span {
             return program.match_at(&self.cr, text, start);
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).match_range_at(start)
     }
 
@@ -1066,7 +1075,7 @@ impl Regex {
             let end = literal.match_latin1_at(text, start)?;
             return Some(start..end);
         }
-        let input = Latin1Input::new(text, self.cr.flags.unicode);
+        let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_range_at(start)
     }
@@ -1079,7 +1088,7 @@ impl Regex {
             let end = literal.match_utf16_at(text, start)?;
             return Some(start..end);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).match_range_at(start)
     }
 
@@ -1096,7 +1105,7 @@ impl Regex {
             let end = literal.match_utf16_at(text, start)?;
             return Some(start..end);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_range_at(start)
     }
@@ -1112,7 +1121,7 @@ impl Regex {
         if let Some(program) = &self.cr.fixed_span {
             return program.match_at(&self.cr, text, start);
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, NoCount).match_range_at(start)
     }
 
@@ -1129,7 +1138,7 @@ impl Regex {
             let end = literal.match_ucs2_at(text, start)?;
             return Some(start..end);
         }
-        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        let input = Ucs2Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .match_range_at(start)
     }
