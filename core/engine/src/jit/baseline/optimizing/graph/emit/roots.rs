@@ -172,22 +172,28 @@ impl Emitter<'_, '_> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn release_loop_roots(
         &mut self,
         frame: &Frame<'_>,
         target: u32,
         depth: usize,
-        object_base: Value,
-        owned_base: Value,
+        object_base: Option<Value>,
+        owned_base: Option<Value>,
     ) {
         const HIGH_WATER: i64 = (runtime::MAX_ROOTS / 2) as i64;
         const URGENT_WATER: i64 = (runtime::MAX_ROOTS - 128) as i64;
         const MIN_GROWTH: i64 = 128;
         const _: () = assert!((runtime::MAX_ROOTS / 2).is_power_of_two());
 
-        let obj_count = self.root_count::<true>();
-        let owned_count = self.root_count::<false>();
-        let combined = self.builder.ins().bor(obj_count, owned_count);
+        let obj_count = object_base.map(|_| self.root_count::<true>());
+        let owned_count = owned_base.map(|_| self.root_count::<false>());
+        let combined = match (obj_count, owned_count) {
+            (Some(o), Some(v)) => self.builder.ins().bor(o, v),
+            (Some(o), None) => o,
+            (None, Some(v)) => v,
+            (None, None) => return,
+        };
         let any_high =
             self.builder
                 .ins()
@@ -200,48 +206,66 @@ impl Emitter<'_, '_> {
             .brif(any_high, check_compact, &[], done, &[]);
 
         self.builder.switch_to_block(check_compact);
-        let obj_high =
-            self.builder
+        let obj_need = if let (Some(obj_count), Some(obj_base)) = (obj_count, object_base) {
+            let obj_high = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                obj_count,
+                HIGH_WATER,
+            );
+            let obj_grew = self
+                .builder
                 .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, HIGH_WATER);
-        let obj_grew = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, obj_count, object_base);
-        let obj_diff = self.builder.ins().isub(obj_count, object_base);
-        let obj_batch =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_diff, MIN_GROWTH);
-        let obj_urgent =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, obj_count, URGENT_WATER);
-        let obj_trigger = self.builder.ins().bor(obj_batch, obj_urgent);
-        let obj_need = self.builder.ins().band(obj_high, obj_grew);
-        let obj_need = self.builder.ins().band(obj_need, obj_trigger);
-        let owned_high =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_count, HIGH_WATER);
-        let owned_grew =
-            self.builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThan, owned_count, owned_base);
-        let owned_diff = self.builder.ins().isub(owned_count, owned_base);
-        let owned_batch =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, owned_diff, MIN_GROWTH);
-        let owned_urgent = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            owned_count,
-            URGENT_WATER,
-        );
-        let owned_trigger = self.builder.ins().bor(owned_batch, owned_urgent);
-        let owned_need = self.builder.ins().band(owned_high, owned_grew);
-        let owned_need = self.builder.ins().band(owned_need, owned_trigger);
-        let needs_compact = self.builder.ins().bor(obj_need, owned_need);
+                .icmp(IntCC::UnsignedGreaterThan, obj_count, obj_base);
+            let obj_diff = self.builder.ins().isub(obj_count, obj_base);
+            let obj_batch = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                obj_diff,
+                MIN_GROWTH,
+            );
+            let obj_urgent = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                obj_count,
+                URGENT_WATER,
+            );
+            let obj_trigger = self.builder.ins().bor(obj_batch, obj_urgent);
+            let need = self.builder.ins().band(obj_high, obj_grew);
+            Some(self.builder.ins().band(need, obj_trigger))
+        } else {
+            None
+        };
+        let owned_need = if let (Some(owned_count), Some(own_base)) = (owned_count, owned_base) {
+            let owned_high = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                owned_count,
+                HIGH_WATER,
+            );
+            let owned_grew =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, owned_count, own_base);
+            let owned_diff = self.builder.ins().isub(owned_count, own_base);
+            let owned_batch = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                owned_diff,
+                MIN_GROWTH,
+            );
+            let owned_urgent = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                owned_count,
+                URGENT_WATER,
+            );
+            let owned_trigger = self.builder.ins().bor(owned_batch, owned_urgent);
+            let need = self.builder.ins().band(owned_high, owned_grew);
+            Some(self.builder.ins().band(need, owned_trigger))
+        } else {
+            None
+        };
+        let needs_compact = match (obj_need, owned_need) {
+            (Some(a), Some(b)) => self.builder.ins().bor(a, b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => unreachable!(),
+        };
         let compact = self.builder.create_block();
         self.builder.set_cold_block(compact);
         self.builder
@@ -369,10 +393,20 @@ impl Emitter<'_, '_> {
         }
         debug_assert_eq!(cursor, total_owners);
         let len = self.word(total_owners);
+        // When a buffer was not written by this loop, pass its current length as
+        // base inside this cold block so the base value is dead across the loop.
+        let compact_obj_base = object_base.unwrap_or_else(|| self.root_count::<true>());
+        let compact_own_base = owned_base.unwrap_or_else(|| self.root_count::<false>());
         self.invoke(
             self.signatures.compact_roots,
             runtime::compact_loop_roots as *const () as usize,
-            &[self.activation, object_base, owned_base, buf, len],
+            &[
+                self.activation,
+                compact_obj_base,
+                compact_own_base,
+                buf,
+                len,
+            ],
         );
         self.clobber_global_value_slots();
         self.builder.ins().jump(done, &[]);

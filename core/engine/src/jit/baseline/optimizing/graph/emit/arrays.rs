@@ -19,11 +19,17 @@ impl Emitter<'_, '_> {
         }
 
         match known_array {
-            Some(KnownArray::Static) => self
+            Some(KnownArray::Static | KnownArray::HoistedDense { is_array: None, .. }) => self
                 .builder
                 .ins()
                 .band_imm(bits, JsValue::JIT_POINTER_MASK as i64),
-            Some(KnownArray::Guarded(var)) => {
+            Some(
+                KnownArray::Guarded(var)
+                | KnownArray::HoistedDense {
+                    is_array: Some(var),
+                    ..
+                },
+            ) => {
                 let ok = self.builder.use_var(var);
                 if INDEXED_READ {
                     // A previous array check may have failed on an array-like
@@ -529,7 +535,7 @@ impl Emitter<'_, '_> {
         const ROOTS_SLOTS_OFFSET: i64 =
             (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64;
 
-        self.roots_emitted = self.roots_emitted.wrapping_add(1);
+        self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
@@ -805,6 +811,116 @@ impl Emitter<'_, '_> {
         (tag, hdr, idx64)
     }
 
+    /// Hoists the dense backing `(data_ptr, len)` of a known array at a
+    /// dominating loop preheader where the loop cannot mutate indexed storage
+    /// or `length`. If the receiver is not an unborrowed dense array of `kind`,
+    /// yields `len = 0` so the loop body's `idx64 >= len` guard routes straight
+    /// to `fallback` without an extra branch.
+    pub(super) fn hoist_dense_array(
+        &mut self,
+        bits: Value,
+        known: KnownArray,
+        kind: crate::vm::IndexedKind,
+    ) -> KnownArray {
+        use crate::vm::IndexedKind;
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+
+        let is_array = match known {
+            KnownArray::Static => None,
+            KnownArray::Guarded(var) => Some(var),
+            KnownArray::HoistedDense { .. } => return known,
+        };
+        let zero = self.word(0);
+        let ready = self.builder.create_block();
+        self.builder.append_block_param(ready, WORD);
+        self.builder.append_block_param(ready, WORD);
+        let not_dense = self.builder.create_block();
+        self.builder.set_cold_block(not_dense);
+
+        if let Some(var) = is_array {
+            let ok = self.builder.use_var(var);
+            let check_dense = self.create_block();
+            self.builder
+                .ins()
+                .brif(ok, check_dense, &[], not_dense, &[]);
+            self.builder.switch_to_block(check_dense);
+        }
+        let obj_ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let tag = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+        let tag_ok = match kind {
+            IndexedKind::DenseElement => {
+                let ge = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                let le = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_READONLY_ELEMENT_TAG,
+                );
+                self.builder.ins().band(ge, le)
+            }
+            IndexedKind::DenseI32 => {
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG)
+            }
+            IndexedKind::DenseF64 => {
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_F64_TAG)
+            }
+            IndexedKind::SparseData => return known,
+        };
+        let dense_ok = self.create_block();
+        self.builder
+            .ins()
+            .brif(tag_ok, dense_ok, &[], not_dense, &[]);
+
+        self.builder.switch_to_block(dense_ok);
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        let data_ptr = self
+            .builder
+            .ins()
+            .iadd_imm(hdr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+        self.builder
+            .ins()
+            .jump(ready, &[data_ptr.into(), len.into()]);
+
+        self.builder.switch_to_block(not_dense);
+        self.builder.ins().jump(ready, &[zero.into(), zero.into()]);
+
+        self.builder.switch_to_block(ready);
+        let params = self.builder.block_params(ready);
+        KnownArray::HoistedDense {
+            is_array,
+            kind,
+            data_ptr: params[0],
+            len: params[1],
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_indexed(
         &mut self,
@@ -824,6 +940,68 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
+
+        if let Some(KnownArray::HoistedDense {
+            kind,
+            data_ptr,
+            len,
+            ..
+        }) = known_array
+        {
+            let idx64 = self.builder.ins().sextend(WORD, index);
+            let oob = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+            self.check(oob, fallback);
+            match kind {
+                IndexedKind::DenseElement => {
+                    let offset = self.builder.ins().ishl_imm(idx64, 3);
+                    let slot = self.builder.ins().iadd(data_ptr, offset);
+                    if transient {
+                        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                        self.builder.ins().jump(joined, &[bits.into()]);
+                    } else {
+                        self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
+                    }
+                }
+                IndexedKind::DenseI32 => {
+                    let offset = self.builder.ins().ishl_imm(idx64, 2);
+                    let addr = self.builder.ins().iadd(data_ptr, offset);
+                    let value = self
+                        .builder
+                        .ins()
+                        .load(types::I32, MemFlags::trusted(), addr, 0);
+                    let boxed = self.integer_value(value);
+                    self.builder.ins().jump(joined, &[boxed.bits.into()]);
+                }
+                IndexedKind::DenseF64 => {
+                    let offset = self.builder.ins().ishl_imm(idx64, 3);
+                    let addr = self.builder.ins().iadd(data_ptr, offset);
+                    let value = self
+                        .builder
+                        .ins()
+                        .load(types::F64, MemFlags::trusted(), addr, 0);
+                    let bits = self.float_bits(value);
+                    self.builder.ins().jump(joined, &[bits.into()]);
+                }
+                IndexedKind::SparseData => unreachable!("SparseData is never hoisted"),
+            }
+            self.builder.switch_to_block(fallback);
+            self.with_cold(|this| {
+                let out = this.call_result.values(this.builder, 1);
+                let ok = this.helper(
+                    this.signatures.read_indexed,
+                    read_indexed as *const () as usize,
+                    &[this.activation, object.bits, index, out],
+                );
+                this.require_nonzero(ok, miss);
+                let value = Pair::load(this.builder, out, 0);
+                this.builder.ins().jump(joined, &[value.bits.into()]);
+            });
+            self.builder.switch_to_block(joined);
+            return Pair::block_params(self.builder, joined);
+        }
 
         let (tag, hdr, idx64) = self.dense_index::<true>(
             object.bits,

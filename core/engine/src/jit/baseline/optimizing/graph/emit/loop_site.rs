@@ -66,7 +66,8 @@ impl Emitter<'_, '_> {
         } else {
             self.word(0)
         };
-        self.roots_emitted = self.roots_emitted.wrapping_add(1);
+        self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+        self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
         let fast_call_inst = self.builder.ins().call_indirect(
             self.signatures.fast_loop,
             fast_entry,

@@ -552,7 +552,11 @@ pub(in super::super) fn compile(
         known_valid_masks: KnownValidMasks::default(),
         return_known_masks: ReturnMerge::Disabled,
         last_return_known_masks: None,
-        roots_emitted: 0,
+        value_knowledge: ValueKnowledge::default(),
+        return_value_knowledge: ReturnMerge::Disabled,
+        last_return_value_knowledge: None,
+        object_roots_emitted: 0,
+        owned_roots_emitted: 0,
         vclosure_frames: Vec::new(),
         vclosure_defs: FxHashMap::default(),
         vclosure_targets: FxHashMap::default(),
@@ -1000,10 +1004,20 @@ struct Emitter<'a, 'b> {
     return_known_masks: ReturnMerge<KnownValidMasks>,
     /// Exported `return_known_masks` from the most recent `Emitter::function` call.
     last_return_known_masks: Option<KnownValidMasks>,
-    /// Monotonic counter incremented whenever any emitted code path can write to
-    /// `ObjectRoots` or `RootSlots`, allowing truly non-rooting loops to skip
-    /// dead `release_loop_roots` checks on their backedges.
-    roots_emitted: u32,
+    /// Flow-sensitive pure SSA value knowledge (`int32` unboxings and pure
+    /// constant-i32 equality results) on the current CFG path.
+    value_knowledge: ValueKnowledge,
+    /// Intersected `value_knowledge` observed across all `Step::Return` paths of
+    /// a single-arm inlined callee.
+    return_value_knowledge: ReturnMerge<ValueKnowledge>,
+    /// Exported `return_value_knowledge` from the most recent `Emitter::function` call.
+    last_return_value_knowledge: Option<ValueKnowledge>,
+    /// Monotonic counter incremented whenever emitted code can append to
+    /// `ObjectRoots`.
+    object_roots_emitted: u32,
+    /// Monotonic counter incremented whenever emitted code can append to
+    /// `Activation::roots` (`RootSlots`).
+    owned_roots_emitted: u32,
     /// Active virtual-closure / lazy-vm-env enclosing frame stack (outermost first).
     vclosure_frames: Vec<ActiveVClosureFrame>,
     /// State for every elided virtual closure definition (`vc_id -> VClosureDefState`).

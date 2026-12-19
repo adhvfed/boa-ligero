@@ -356,6 +356,35 @@ pub(super) enum LeafOperand {
     ConstBits(u64),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TernaryCond {
+    Equal {
+        left: crate::vm::opcode::RegisterOperand,
+        right: crate::vm::opcode::RegisterOperand,
+        mode: Equality,
+        /// `pick_a` is true when `(left == right) ^ pick_a_invert`.
+        pick_a_invert: bool,
+    },
+    Bool {
+        src: crate::vm::opcode::RegisterOperand,
+        /// `pick_a` is true when `truth(src) ^ pick_a_invert`.
+        pick_a_invert: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TernaryLoadFusion {
+    pub(super) cond: TernaryCond,
+    pub(super) a_load_idx: usize,
+    pub(super) b_load_idx: usize,
+    pub(super) uses_this: bool,
+    pub(super) receiver_reg: crate::vm::opcode::RegisterOperand,
+    pub(super) res_reg: crate::vm::opcode::RegisterOperand,
+    pub(super) a_ic: usize,
+    pub(super) b_ic: usize,
+    pub(super) join_pc: u32,
+}
+
 pub(super) struct LeafObjectLiteralFusion {
     pub(super) end_index: usize,
     pub(super) obj_reg: crate::vm::opcode::RegisterOperand,

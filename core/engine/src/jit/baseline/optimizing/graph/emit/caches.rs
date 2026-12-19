@@ -9,6 +9,123 @@ pub(super) enum KnownArray {
     Static,
     /// Verified at runtime into an `I8` SSA variable (`1` = unborrowed Array, `0` = unknown).
     Guarded(Variable),
+    /// Verified at a dominating loop preheader where the loop cannot mutate indexed
+    /// properties or `length`: `len == 0` whenever the receiver is not an unborrowed
+    /// dense array of `kind`, so `idx64 >= len` guards all preconditions in one branch.
+    HoistedDense {
+        is_array: Option<Variable>,
+        kind: crate::vm::IndexedKind,
+        data_ptr: Value,
+        len: Value,
+    },
+}
+
+impl KnownArray {
+    pub(super) fn downgrade_hoisted(self) -> Self {
+        match self {
+            Self::HoistedDense { is_array: None, .. } => Self::Static,
+            Self::HoistedDense {
+                is_array: Some(var),
+                ..
+            } => Self::Guarded(var),
+            other => other,
+        }
+    }
+}
+
+/// Known truth value of a pure comparison on an immutable SSA `Value`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct KnownBool {
+    /// `None` => compile-time constant `flag`; `Some(v)` => SSA `I8` `v` equal
+    /// to `result ^ flag`.
+    pub(super) ssa: Option<Value>,
+    pub(super) flag: bool,
+}
+
+impl KnownBool {
+    pub(super) const fn constant(value: bool) -> Self {
+        Self {
+            ssa: None,
+            flag: value,
+        }
+    }
+
+    pub(super) const fn ssa(value: Value, inverted: bool) -> Self {
+        Self {
+            ssa: Some(value),
+            flag: inverted,
+        }
+    }
+}
+
+/// Canonical operand for pure equality GVN: a cross-frame alias ID (immune to
+/// unsealed Cranelift SSA block-param splitting across blocks and inline calls),
+/// a Cranelift SSA `Value` fallback, or compile-time constant NaN-boxed bits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum EqOperand {
+    Alias(u32),
+    Ssa(Value),
+    ConstBits(u64),
+}
+
+impl EqOperand {
+    fn sort_key(self) -> (u8, u64) {
+        match self {
+            Self::Alias(a) => (0, u64::from(a)),
+            Self::Ssa(v) => (1, u64::from(v.as_u32())),
+            Self::ConstBits(bits) => (2, bits),
+        }
+    }
+}
+
+pub(super) type EqKey = (EqOperand, EqOperand, Equality);
+
+pub(super) fn canonical_eq_key(a: EqOperand, b: EqOperand, mode: Equality) -> EqKey {
+    if a.sort_key() <= b.sort_key() {
+        (a, b, mode)
+    } else {
+        (b, a, mode)
+    }
+}
+
+/// Pure, flow-sensitive knowledge about immutable Cranelift SSA `Value`s.
+///
+/// Because Cranelift SSA `Value`s are immutable bit-patterns and both `Int32`
+/// tag checks and non-coercing equality comparisons are side-effect-free,
+/// entries are never invalidated by stores, calls, or GC — only intersected at
+/// CFG joins to preserve SSA dominance.
+#[derive(Clone, Default)]
+pub(super) struct ValueKnowledge {
+    /// Boxed `JsValue` `bits` (`I64`) known to hold `JIT_INT32_TAG` -> unboxed `I32`.
+    pub(super) int32: FxHashMap<Value, Value>,
+    /// Pure `(lhs, rhs, mode)` equality result (`Strict` or `Loose`).
+    pub(super) eq: FxHashMap<EqKey, KnownBool>,
+}
+
+impl ValueKnowledge {
+    pub(super) fn is_empty(&self) -> bool {
+        self.int32.is_empty() && self.eq.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.int32.clear();
+        self.eq.clear();
+    }
+
+    pub(super) fn intersect(&mut self, other: &Self) {
+        self.int32
+            .retain(|bits, val| other.int32.get(bits) == Some(val));
+        self.eq.retain(|key, kb| other.eq.get(key) == Some(kb));
+    }
+
+    pub(super) fn merge_from(&mut self, other: Self) {
+        for (bits, val) in other.int32 {
+            self.int32.entry(bits).or_insert(val);
+        }
+        for (key, kb) in other.eq {
+            self.eq.entry(key).or_insert(kb);
+        }
+    }
 }
 
 /// Tracks merged return-path state across all `Step::Return` exits of a frame.
@@ -92,12 +209,23 @@ pub(super) enum SlotCacheMutation {
 impl SlotCacheMutation {
     pub(super) const MAX_TRACKED_KEYS: usize = 16;
 
+    pub(super) fn has_index_or_length(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Partial {
+                index_or_length, ..
+            } => *index_or_length,
+            Self::All => true,
+        }
+    }
+
     pub(super) fn record_all(&mut self) {
         *self = Self::All;
     }
 
     pub(super) fn record_key(&mut self, key: &JsString) {
-        let is_len = *key == StaticJsStrings::LENGTH;
+        let is_len = *key == StaticJsStrings::LENGTH
+            || matches!(PropertyKey::from(key.clone()), PropertyKey::Index(_));
         match self {
             Self::All => {}
             Self::None => {
@@ -266,12 +394,14 @@ pub(super) struct ForLoopPeel {
     pub(super) branch_idx: usize,
     pub(super) body_pc: u32,
     pub(super) exit_pc: u32,
+    pub(super) hoist_indexed_kind: Option<crate::vm::IndexedKind>,
 }
 
 pub(super) struct PeeledLoopState {
     pub(super) slot_cache: FxHashMap<(u32, JsString), CachedSlot>,
     pub(super) known_arrays: FxHashMap<u32, KnownArray>,
     pub(super) known_valid_masks: KnownValidMasks,
+    pub(super) value_knowledge: ValueKnowledge,
     pub(super) peel_emitted_roots: bool,
 }
 

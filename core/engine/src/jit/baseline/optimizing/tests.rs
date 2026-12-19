@@ -7944,3 +7944,246 @@ fn deferred_two_field_object_literal_handles_recursion_deopts_and_gc() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn value_knowledge_gvn_across_calls_merges_loops_and_coercion_deopt() {
+    // Exercises ValueKnowledge equality GVN across:
+    // 1. Cross-call reuse via canonical aliases (`output()` -> `input()`),
+    // 2. Branch-edge constant refinement (`if (d == 1) { if (d == 1) ... }`),
+    // 3. Peeled `for` loop whose condition property is mutated inside the loop
+    //    (verifies pre-peel knowledge never masks in-loop mutations),
+    // 4. `valueOf()` coercion deopt and float/boolean/string/nullish edge values.
+    const SOURCE: &str = r#"
+        var Dir = { FORWARD: 1, BACKWARD: -1, NONE: 0 };
+        function Node(d, v1, v2) {
+            this.dir = d;
+            this.v1 = v1;
+            this.v2 = v2;
+        }
+        Node.prototype.output = function () {
+            return (this.dir == Dir.FORWARD) ? this.v2 : this.v1;
+        };
+        Node.prototype.input = function () {
+            return (this.dir == Dir.FORWARD) ? this.v1 : this.v2;
+        };
+        Node.prototype.transfer = function () {
+            var out = this.output();
+            var inp = this.input();
+            var bonus = 0;
+            if (this.dir == Dir.FORWARD) {
+                if (this.dir == Dir.FORWARD) bonus += 1;
+                if (this.dir != Dir.FORWARD) bonus += 100;
+            } else {
+                if (this.dir == Dir.FORWARD) bonus += 1000;
+                if (this.dir != Dir.FORWARD) bonus += 2;
+            }
+            return out.val * 3 + inp.val + bonus;
+        };
+        function mutateInPeeledLoop(box) {
+            var trips = 0;
+            for (var i = 0; box.flag == 1; i++) {
+                trips++;
+                if (i === 2) box.flag = 0;
+                if (i > 10) return -999;
+            }
+            return trips;
+        }
+        var a = { val: 7 }, b = { val: 11 };
+        var n1 = new Node(1, a, b);
+        var n2 = new Node(-1, a, b);
+        var sum = 0;
+        for (var i = 0; i < 80; i++) {
+            sum += (i & 1 ? n1 : n2).transfer();
+            sum += mutateInPeeledLoop({ flag: 1 });
+        }
+        // Coercion & non-int32 edge cases.
+        var valueOfCalls = 0;
+        var tricky = [
+            new Node(1.0, a, b),
+            new Node(-0.0, a, b),
+            new Node(NaN, a, b),
+            new Node(null, a, b),
+            new Node(undefined, a, b),
+            new Node(true, a, b),
+            new Node("1", a, b),
+            new Node({ valueOf() { valueOfCalls++; return 1; } }, a, b),
+        ];
+        var edgeSum = 0;
+        for (var j = 0; j < tricky.length; j++) {
+            edgeSum += tricky[j].transfer();
+        }
+        [sum, edgeSum, valueOfCalls].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}
+
+#[test]
+fn branchless_ternary_own_load_handles_getters_proxies_aliasing_and_gc() {
+    // Verifies branchless ternary own-slot `select` fusion:
+    // 1. Both `Equal + BooleanBranch` and standalone `BooleanBranch` diamonds,
+    // 2. Destination aliasing the receiver (`p = flag ? p.left : p.right`),
+    // 3. Untaken-arm getter MUST NOT execute (must deopt cleanly to interpreter),
+    // 4. Proxy, missing property, null receiver TypeError, and GC stress.
+    const SOURCE: &str = r#"
+        function Pair(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        Pair.prototype.pickEq = function (k) {
+            return (k == 1) ? this.a : this.b;
+        };
+        function walkAlias(node, bits) {
+            var p = node;
+            for (var i = 0; i < 4; i++) {
+                p = ((bits >> i) & 1) ? p.a : p.b;
+            }
+            return p;
+        }
+        var leaf1 = { tag: "L1" }, leaf2 = { tag: "L2" };
+        var mid1 = new Pair(leaf1, leaf2);
+        var mid2 = new Pair(leaf2, leaf1);
+        var root = new Pair(mid1, mid2);
+        root.a.a = root;
+        root.a.b = root;
+        root.b.a = root;
+        root.b.b = root;
+        var hits = 0;
+        for (var i = 0; i < 80; i++) {
+            var x = mid1.pickEq(i & 1);
+            var y = walkAlias(root, i);
+            if (x && y) hits++;
+            if (i === 40) collect();
+        }
+        // Getter on the UNTAKEN arm must NOT run!
+        var getterCalls = 0;
+        var guarded = new Pair("ok-a", "ok-b");
+        Object.defineProperty(guarded, "b", {
+            get() { getterCalls++; return "from-getter"; }
+        });
+        var resTakenA = guarded.pickEq(1);
+        var afterA = getterCalls;
+        var resTakenB = guarded.pickEq(0);
+        var afterB = getterCalls;
+        // Missing property on untaken arm & Proxy receiver & null TypeError.
+        var partial = { a: "only-a" };
+        var resPartial = Pair.prototype.pickEq.call(partial, 1);
+        var proxyGets = [];
+        var prox = new Proxy(new Pair("pa", "pb"), {
+            get(t, k) { proxyGets.push(String(k)); return t[k]; }
+        });
+        var resProxy = Pair.prototype.pickEq.call(prox, 1);
+        var threw = false;
+        try {
+            Pair.prototype.pickEq.call(null, 1);
+        } catch (e) {
+            threw = e instanceof TypeError;
+        }
+        [hits, resTakenA, afterA, resTakenB, afterB, resPartial, resProxy, proxyGets.join("+"), threw].join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}
+
+#[test]
+fn loop_hoisted_dense_array_handles_element_i32_f64_sparse_and_mutation() {
+    // Verifies KnownArray::HoistedDense across peeled read-only loops:
+    // 1. DenseElement (objects/strings with GC), DenseI32, and DenseF64 (-0, NaN),
+    // 2. Fallback to sparse array with holes and non-array array-like object,
+    // 3. Loops that mutate the array (push / store indexed / length=0) must
+    //    downgrade hoisted headers and observe updated elements/lengths.
+    const SOURCE: &str = r#"
+        function Wrap(elms) { this.elms = elms; }
+        Wrap.prototype.size = function () { return this.elms.length; };
+        Wrap.prototype.at = function (i) { return this.elms[i]; };
+
+        function sumObjs(w) {
+            var s = 0;
+            for (var i = 0; i < w.size(); i++) {
+                var e = w.at(i);
+                s += e ? e.v : 0;
+            }
+            return s;
+        }
+        function sumI32(arr) {
+            var s = 0;
+            for (var i = 0; i < arr.length; i++) {
+                s += arr[i] || 0;
+            }
+            return s;
+        }
+        function sumF64(arr) {
+            var s = 0;
+            var negZeros = 0;
+            var nans = 0;
+            for (var i = 0; i < arr.length; i++) {
+                var v = arr[i];
+                if (Object.is(v, -0)) negZeros++;
+                else if (v !== v) nans++;
+                else s += v;
+            }
+            return s + negZeros * 100 + nans * 1000;
+        }
+        function mutateLoop(arr) {
+            var s = 0;
+            for (var i = 0; i < arr.length; i++) {
+                s += arr[i];
+                if (i === 1 && arr.length < 5) arr.push(10);
+                if (i === 2) arr[3] = 20;
+            }
+            return s;
+        }
+
+        var objArr = [];
+        var i32Arr = [];
+        var f64Arr = [1.5, -0.0, NaN, 2.5];
+        for (var i = 0; i < 8; i++) {
+            objArr.push({ v: i + 1 });
+            i32Arr.push(i + 10);
+        }
+        var wObj = new Wrap(objArr);
+        var acc = 0;
+        for (var k = 0; k < 80; k++) {
+            acc += sumObjs(wObj);
+            acc += sumI32(i32Arr);
+            acc += sumF64(f64Arr);
+            acc += mutateLoop([1, 2, 3]);
+            if (k === 50) collect();
+        }
+        // Sparse array & non-array array-like fallback on already-compiled functions!
+        var sparse = [];
+        sparse[0] = { v: 7 };
+        sparse[5] = { v: 13 };
+        var arrayLike = { length: 3, 0: { v: 2 }, 1: { v: 4 }, 2: { v: 6 } };
+        var sparseI32 = [];
+        sparseI32[0] = 3;
+        sparseI32[4] = 9;
+        var extra = sumObjs(new Wrap(sparse)) + sumObjs(new Wrap(arrayLike)) + sumI32(sparseI32);
+        [acc, extra].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

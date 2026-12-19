@@ -3,8 +3,128 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    fn resolve_eq_operand(
+        &mut self,
+        slot: RegSlot,
+        ty: KnownType,
+        alias: u32,
+    ) -> (Option<EqOperand>, KnownType) {
+        if let Some(bits) = ty.as_const_bits() {
+            return (Some(EqOperand::ConstBits(bits)), ty);
+        }
+        if matches!(slot, RegSlot::Boxed(_)) {
+            let bits = slot.get_pair(self.builder).bits;
+            if let cranelift_codegen::ir::ValueDef::Result(inst, 0) =
+                self.builder.func.dfg.value_def(bits)
+                && let cranelift_codegen::ir::InstructionData::UnaryImm {
+                    opcode: cranelift_codegen::ir::Opcode::Iconst,
+                    imm,
+                } = self.builder.func.dfg.insts[inst]
+            {
+                let const_bits = imm.bits() as u64;
+                return (
+                    Some(EqOperand::ConstBits(const_bits)),
+                    KnownType::Const(const_bits),
+                );
+            }
+            if alias != 0 {
+                return (Some(EqOperand::Alias(alias)), ty);
+            }
+            return (Some(EqOperand::Ssa(bits)), ty);
+        }
+        (None, ty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_eq_key(
+        &mut self,
+        left_slot: RegSlot,
+        left_ty: KnownType,
+        left_alias: u32,
+        right_slot: RegSlot,
+        right_ty: KnownType,
+        right_alias: u32,
+        mode: Equality,
+    ) -> (Option<EqKey>, KnownType, KnownType) {
+        let (lhs, left_ty) = self.resolve_eq_operand(left_slot, left_ty, left_alias);
+        let (rhs, right_ty) = self.resolve_eq_operand(right_slot, right_ty, right_alias);
+        let key = if matches!(mode, Equality::Strict | Equality::Loose)
+            && let (Some(a), Some(b)) = (lhs, rhs)
+            && !(matches!(a, EqOperand::ConstBits(_)) && matches!(b, EqOperand::ConstBits(_)))
+        {
+            Some(canonical_eq_key(a, b, mode))
+        } else {
+            None
+        };
+        (key, left_ty, right_ty)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn equality_typed(
+        &mut self,
+        left_slot: RegSlot,
+        left_ty: KnownType,
+        left_alias: u32,
+        right_slot: RegSlot,
+        right_ty: KnownType,
+        right_alias: u32,
+        mode: Equality,
+        invert: bool,
+        miss: Block,
+    ) -> Value {
+        let int_cc = if invert {
+            IntCC::NotEqual
+        } else {
+            IntCC::Equal
+        };
+        let (eq_key, left_ty, right_ty) = self.resolve_eq_key(
+            left_slot,
+            left_ty,
+            left_alias,
+            right_slot,
+            right_ty,
+            right_alias,
+            mode,
+        );
+        if let Some(key) = eq_key {
+            if let Some(&known) = self.value_knowledge.eq.get(&key) {
+                return match known.ssa {
+                    None => self
+                        .builder
+                        .ins()
+                        .iconst(types::I8, i64::from(known.flag ^ invert)),
+                    Some(val) => {
+                        if known.flag == invert {
+                            val
+                        } else {
+                            self.builder.ins().bxor_imm(val, 1)
+                        }
+                    }
+                };
+            }
+            if let (EqOperand::Ssa(bits), EqOperand::ConstBits(const_bits)) = (key.0, key.1)
+                && let Some(k) = KnownType::Const(const_bits).as_const_i32()
+                && let Some(&i32_val) = self.value_knowledge.int32.get(&bits)
+            {
+                let res = self.builder.ins().icmp_imm(int_cc, i32_val, i64::from(k));
+                self.value_knowledge
+                    .eq
+                    .insert(key, KnownBool::ssa(res, invert));
+                return res;
+            }
+            let res = self.equality_typed_uncached(
+                left_slot, left_ty, right_slot, right_ty, mode, invert, miss,
+            );
+            self.value_knowledge
+                .eq
+                .insert(key, KnownBool::ssa(res, invert));
+            return res;
+        }
+        self.equality_typed_uncached(left_slot, left_ty, right_slot, right_ty, mode, invert, miss)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn equality_typed_uncached(
         &mut self,
         left_slot: RegSlot,
         left_ty: KnownType,
@@ -72,13 +192,52 @@ impl Emitter<'_, '_> {
         &mut self,
         left_slot: RegSlot,
         left_ty: KnownType,
+        left_alias: u32,
         right_slot: RegSlot,
         right_ty: KnownType,
+        right_alias: u32,
         mode: Equality,
         eq_block: Block,
         neq_block: Block,
         miss: Block,
-    ) {
+    ) -> Option<EqKey> {
+        let (const_key, left_ty, right_ty) = self.resolve_eq_key(
+            left_slot,
+            left_ty,
+            left_alias,
+            right_slot,
+            right_ty,
+            right_alias,
+            mode,
+        );
+        if let Some(key) = const_key {
+            if let Some(&known) = self.value_knowledge.eq.get(&key) {
+                match known.ssa {
+                    None => {
+                        let flag = self.builder.ins().iconst(types::I8, i64::from(known.flag));
+                        self.builder.ins().brif(flag, eq_block, &[], neq_block, &[]);
+                    }
+                    Some(val) if !known.flag => {
+                        self.builder.ins().brif(val, eq_block, &[], neq_block, &[]);
+                    }
+                    Some(val) => {
+                        self.builder.ins().brif(val, neq_block, &[], eq_block, &[]);
+                    }
+                }
+                return Some(key);
+            }
+            if let (EqOperand::Ssa(bits), EqOperand::ConstBits(const_bits)) = (key.0, key.1)
+                && let Some(k) = KnownType::Const(const_bits).as_const_i32()
+                && let Some(&i32_val) = self.value_knowledge.int32.get(&bits)
+            {
+                let eq = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, i32_val, i64::from(k));
+                self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+                return Some(key);
+            }
+        }
         if matches!(mode, Equality::Strict)
             && ((left_ty.is_int32() && !right_ty.is_number())
                 || (right_ty.is_int32() && !left_ty.is_number()))
@@ -131,7 +290,7 @@ impl Emitter<'_, '_> {
                     .fcmp(FloatCC::Equal, known_f64, other_f64);
                 this.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
             });
-            return;
+            return const_key;
         }
         if matches!(mode, Equality::Loose)
             && !left_ty.is_nullish()
@@ -231,13 +390,23 @@ impl Emitter<'_, '_> {
                     .ins()
                     .brif(helper_res, eq_block, &[], neq_block, &[]);
             });
-            return;
+            return const_key;
         }
-        let equal =
-            self.equality_typed(left_slot, left_ty, right_slot, right_ty, mode, false, miss);
+        let equal = self.equality_typed(
+            left_slot,
+            left_ty,
+            left_alias,
+            right_slot,
+            right_ty,
+            right_alias,
+            mode,
+            false,
+            miss,
+        );
         self.builder
             .ins()
             .brif(equal, eq_block, &[], neq_block, &[]);
+        const_key
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -871,8 +1040,10 @@ impl Emitter<'_, '_> {
                     let equal = self.equality_typed(
                         reg(lhs),
                         reg_ty(lhs),
+                        0,
                         reg(rhs),
                         reg_ty(rhs),
+                        0,
                         Equality::Value,
                         false,
                         miss,

@@ -423,7 +423,7 @@ enum Step {
     Interpret,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 enum Equality {
     Strict,
@@ -10561,7 +10561,7 @@ extern "C" fn read_indexed(
     let bits = value.jit_bits();
     if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
         // SAFETY: the activation is live and owns the next uninitialized slot.
-        let owner = unsafe { (&*activation).push_root(value) };
+        let owner = unsafe { (&*activation).roots.push(value) };
         if owner.is_null() {
             return 0;
         }

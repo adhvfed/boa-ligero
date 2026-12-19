@@ -167,11 +167,36 @@ impl Emitter<'_, '_> {
         self.slot_cache_allocated = true;
     }
 
+    pub(super) fn downgrade_hoisted_dense_map(map: &mut FxHashMap<u32, KnownArray>) {
+        for entry in map.values_mut() {
+            *entry = entry.downgrade_hoisted();
+        }
+    }
+
+    pub(super) fn downgrade_hoisted_dense_arrays(&mut self) {
+        Self::downgrade_hoisted_dense_map(&mut self.known_arrays);
+    }
+
     pub(super) fn intersect_known_arrays(
         existing: &mut FxHashMap<u32, KnownArray>,
         current: &FxHashMap<u32, KnownArray>,
     ) {
-        existing.retain(|alias, prev| current.get(alias) == Some(prev));
+        existing.retain(|alias, prev| {
+            let Some(&cur) = current.get(alias) else {
+                return false;
+            };
+            if *prev == cur {
+                return true;
+            }
+            let prev_base = prev.downgrade_hoisted();
+            let cur_base = cur.downgrade_hoisted();
+            if prev_base == cur_base {
+                *prev = prev_base;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub(super) fn record_return_known_arrays(&mut self) {
@@ -192,6 +217,18 @@ impl Emitter<'_, '_> {
             ReturnMerge::Disabled => {}
             ReturnMerge::Unvisited => self.return_known_masks = ReturnMerge::Value(current),
             ReturnMerge::Value(existing) => *existing = existing.intersect(current),
+        }
+    }
+
+    pub(super) fn record_return_value_knowledge(&mut self) {
+        match &mut self.return_value_knowledge {
+            ReturnMerge::Disabled => {}
+            ReturnMerge::Unvisited => {
+                self.return_value_knowledge = ReturnMerge::Value(self.value_knowledge.clone());
+            }
+            ReturnMerge::Value(existing) => {
+                existing.intersect(&self.value_knowledge);
+            }
         }
     }
 

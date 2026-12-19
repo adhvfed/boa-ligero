@@ -796,7 +796,8 @@ impl Emitter<'_, '_> {
                 });
                 let saved_remaining = self.subtract_remaining_stack(caller_stack);
                 self.event(1);
-                self.roots_emitted = self.roots_emitted.wrapping_add(1);
+                self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+                self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
                 let call = self.builder.ins().call_indirect(
                     self.signatures.call,
                     callee_entry,

@@ -16,7 +16,7 @@ pub(super) const fn jit_tag(tag_mask: u64) -> i64 {
 
 impl Emitter<'_, '_> {
     pub(super) fn borrow_object(&mut self, bits: Value, miss: Block) {
-        self.roots_emitted = self.roots_emitted.wrapping_add(1);
+        self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
         let index = self.root_count::<true>();
         let full = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThanOrEqual,
@@ -57,7 +57,31 @@ impl Emitter<'_, '_> {
         if ty.is_int32() {
             return self.builder.ins().ireduce(types::I32, pair.bits);
         }
+        if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
+            return i32_val;
+        }
         self.integer(pair, miss)
+    }
+
+    /// Reads an `i32` when `miss` is a non-returning deopt block, recording
+    /// `(pair.bits -> i32_val)` in `value_knowledge` for dominated uses.
+    pub(super) fn read_i32_deopt(&mut self, slot: RegSlot, ty: KnownType, miss: Block) -> Value {
+        if let Some(value) = ty.as_const_i32() {
+            return self.builder.ins().iconst(types::I32, i64::from(value));
+        }
+        if let RegSlot::I32(var) = slot {
+            return self.builder.use_var(var);
+        }
+        let pair = slot.get_pair(self.builder);
+        if ty.is_int32() {
+            return self.builder.ins().ireduce(types::I32, pair.bits);
+        }
+        if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
+            return i32_val;
+        }
+        let val = self.integer(pair, miss);
+        self.value_knowledge.int32.insert(pair.bits, val);
+        val
     }
 
     pub(super) fn read_exact_index(&mut self, slot: RegSlot, ty: KnownType, miss: Block) -> Value {
@@ -70,6 +94,9 @@ impl Emitter<'_, '_> {
         let pair = slot.get_pair(self.builder);
         if ty.is_int32() {
             return self.builder.ins().ireduce(types::I32, pair.bits);
+        }
+        if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
+            return i32_val;
         }
         self.exact_index(pair, miss)
     }
@@ -100,6 +127,9 @@ impl Emitter<'_, '_> {
             return self.builder.ins().ireduce(types::I32, wide);
         }
         let pair = slot.get_pair(self.builder);
+        if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
+            return i32_val;
+        }
         self.numeric_int32(pair, miss)
     }
 
@@ -138,6 +168,9 @@ impl Emitter<'_, '_> {
         if ty.is_int32() {
             let low = self.builder.ins().ireduce(types::I32, value.bits);
             return self.builder.ins().fcvt_from_sint(types::F64, low);
+        }
+        if let Some(&i32_val) = self.value_knowledge.int32.get(&value.bits) {
+            return self.builder.ins().fcvt_from_sint(types::F64, i32_val);
         }
         if ty.is_number() {
             return self.number_unchecked(value);
@@ -192,6 +225,9 @@ impl Emitter<'_, '_> {
                 if ty.is_int32() {
                     let low = self.builder.ins().ireduce(types::I32, pair.bits);
                     return self.builder.ins().icmp_imm(IntCC::NotEqual, low, 0);
+                }
+                if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
+                    return self.builder.ins().icmp_imm(IntCC::NotEqual, i32_val, 0);
                 }
                 if ty.is_float() {
                     let number = self
@@ -376,7 +412,7 @@ impl Emitter<'_, '_> {
             self.builder.set_cold_block(float);
             let joined = self.builder.create_block();
             self.builder.append_block_param(joined, WORD);
-            let integer = self.read_i32(dst, ty, miss);
+            let integer = self.read_i32_deopt(dst, ty, miss);
             let min = self
                 .builder
                 .ins()

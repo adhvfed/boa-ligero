@@ -65,6 +65,15 @@ impl Emitter<'_, '_> {
         );
         let outer_return_known_masks =
             std::mem::replace(&mut self.return_known_masks, ReturnMerge::Unvisited);
+        let outer_value_knowledge = self.value_knowledge.clone();
+        let outer_return_value_knowledge = std::mem::replace(
+            &mut self.return_value_knowledge,
+            if collect_return {
+                ReturnMerge::Unvisited
+            } else {
+                ReturnMerge::Disabled
+            },
+        );
         self.dependencies.functions.push(Gc::clone(function));
         let code = function.code();
         let undefined = self.immediate(JsValue::undefined().jit_bits());
@@ -1134,12 +1143,15 @@ impl Emitter<'_, '_> {
             FxHashMap::default();
         let mut saved_known_arrays: FxHashMap<u32, FxHashMap<u32, KnownArray>> =
             FxHashMap::default();
+        let mut saved_value_knowledge: FxHashMap<u32, ValueKnowledge> = FxHashMap::default();
         if opaque.contains(&0) {
             self.slot_cache.clear();
             self.known_arrays.clear();
+            self.value_knowledge.clear();
         } else {
             saved_caches.insert(0, std::mem::take(&mut self.slot_cache));
             saved_known_arrays.insert(0, std::mem::take(&mut self.known_arrays));
+            saved_value_knowledge.insert(0, std::mem::take(&mut self.value_knowledge));
         }
         let (
             loop_clobbered_masks,
@@ -1147,6 +1159,7 @@ impl Emitter<'_, '_> {
             loop_max_pc,
             for_loop_entries,
             for_loop_peels,
+            reducible_loops,
         ) = self.compute_loop_effects(
             function,
             selected,
@@ -1232,10 +1245,10 @@ impl Emitter<'_, '_> {
             }
             self.builder.switch_to_block(frame.blocks[&operation.pc]);
             if backward_targets.contains(&operation.pc) {
-                frame
-                    .header_roots_emitted
-                    .borrow_mut()
-                    .insert(operation.pc, self.roots_emitted);
+                frame.header_roots_emitted.borrow_mut().insert(
+                    operation.pc,
+                    (self.object_roots_emitted, self.owned_roots_emitted),
+                );
             }
             if operation.pc == 0 {
                 if has_vclosure_tail {
@@ -1356,18 +1369,51 @@ impl Emitter<'_, '_> {
                     .unwrap_or(KnownValidMasks::ALL);
                 if clobbered.realm_poison_clear {
                     FxHashMap::default()
+                } else {
+                    let mut incoming = if let Some(ref peeled) = peeled_incoming {
+                        peeled.known_arrays.clone()
+                    } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
+                        saved_known_arrays
+                            .get(&cond_pc)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        saved_known_arrays.remove(&operation.pc).unwrap_or_default()
+                    };
+                    let mutates_indexed = loop_slot_effects.get(&operation.pc).is_none_or(
+                        |(mutated, clobbers_shapes, _)| {
+                            *clobbers_shapes || mutated.has_index_or_length()
+                        },
+                    );
+                    if mutates_indexed {
+                        Self::downgrade_hoisted_dense_map(&mut incoming);
+                    }
+                    incoming
+                }
+            } else {
+                saved_known_arrays.remove(&operation.pc).unwrap_or_default()
+            };
+            self.value_knowledge = if opaque.contains(&operation.pc) {
+                ValueKnowledge::default()
+            } else if backward_targets.contains(&operation.pc) {
+                if !reducible_loops.contains(&operation.pc) {
+                    ValueKnowledge::default()
                 } else if let Some(ref peeled) = peeled_incoming {
-                    peeled.known_arrays.clone()
+                    peeled.value_knowledge.clone()
                 } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
-                    saved_known_arrays
+                    saved_value_knowledge
                         .get(&cond_pc)
                         .cloned()
                         .unwrap_or_default()
                 } else {
-                    saved_known_arrays.remove(&operation.pc).unwrap_or_default()
+                    saved_value_knowledge
+                        .remove(&operation.pc)
+                        .unwrap_or_default()
                 }
             } else {
-                saved_known_arrays.remove(&operation.pc).unwrap_or_default()
+                saved_value_knowledge
+                    .remove(&operation.pc)
+                    .unwrap_or_default()
             };
             self.known_valid_masks = if opaque.contains(&operation.pc) {
                 KnownValidMasks::default()
@@ -1559,11 +1605,30 @@ impl Emitter<'_, '_> {
             } else {
                 None
             };
+            let ternary_load_fusion = if init_count < 2
+                && leaf_object_literal_fusion.is_none()
+                && deferred_object_literal_fusion.is_none()
+                && literal_slot_fusion.is_none()
+                && direct_method_fusion.is_none()
+                && !for_loop_peels.contains_key(&op_index)
+            {
+                Self::find_ternary_load_fusion(
+                    &frame,
+                    op_index,
+                    &pred_count,
+                    &backward_targets,
+                    &opaque,
+                    &loop_sites,
+                )
+            } else {
+                None
+            };
             let equal_branch_fusion = if init_count < 2
                 && leaf_object_literal_fusion.is_none()
                 && deferred_object_literal_fusion.is_none()
                 && literal_slot_fusion.is_none()
                 && direct_method_fusion.is_none()
+                && ternary_load_fusion.is_none()
                 && !for_loop_peels.contains_key(&op_index)
             {
                 Self::find_equal_branch_fusion(
@@ -1577,6 +1642,8 @@ impl Emitter<'_, '_> {
             } else {
                 None
             };
+            let mut equal_branch_const_refinement: Option<(EqKey, bool)> = None;
+            let mut peel_body_known_arrays: Option<FxHashMap<u32, KnownArray>> = None;
             let (end_index, end_op, jumped_target, fell_through) = if init_count >= 2 {
                 skip_until = batch_end;
                 let fell = self.emit_frame_binding_init_batch(
@@ -1636,11 +1703,22 @@ impl Emitter<'_, '_> {
                     loop_site,
                 );
                 (call_index, &ops[call_index], false, fell)
+            } else if let Some(fusion) = ternary_load_fusion {
+                skip_until = fusion.b_load_idx + 1;
+                self.emit_ternary_load_fusion(
+                    &frame,
+                    op_index,
+                    fusion,
+                    callers,
+                    check_preemption,
+                    loop_site,
+                );
+                (fusion.b_load_idx, &ops[fusion.b_load_idx], false, true)
             } else if let Some((target_pc, jump_on_neq, target_const, fallthrough_const)) =
                 equal_branch_fusion
             {
                 skip_until = op_index + 2;
-                self.emit_equal_branch_fusion(
+                if let Some(key) = self.emit_equal_branch_fusion(
                     &frame,
                     op_index,
                     target_pc,
@@ -1650,10 +1728,13 @@ impl Emitter<'_, '_> {
                     callers,
                     check_preemption,
                     loop_site,
-                );
+                ) {
+                    equal_branch_const_refinement = Some((key, jump_on_neq));
+                }
                 (op_index + 1, &ops[op_index + 1], true, true)
             } else if let Some(&peel) = for_loop_peels.get(&op_index) {
-                let pre_peel_roots = self.roots_emitted;
+                let pre_peel_roots = (self.object_roots_emitted, self.owned_roots_emitted);
+                let pre_peel_vk = self.value_knowledge.clone();
                 let mut ok = true;
                 for (k, peel_op) in ops
                     .iter()
@@ -1688,17 +1769,60 @@ impl Emitter<'_, '_> {
                         None,
                         Some(peel_body_entry),
                     );
-                    let peel_emitted_roots = self.roots_emitted != pre_peel_roots;
+                    let peel_emitted_roots =
+                        (self.object_roots_emitted, self.owned_roots_emitted) != pre_peel_roots;
                     self.builder.switch_to_block(peel_body_entry);
+                    let mut body_known_arrays = self.known_arrays.clone();
+                    if let Some(kind) = peel.hoist_indexed_kind
+                        && !body_known_arrays.is_empty()
+                    {
+                        let live_body = frame.function.plan.live_registers(peel.body_pc);
+                        let candidates: Vec<(u32, KnownArray)> = body_known_arrays
+                            .iter()
+                            .filter(|(_, ka)| {
+                                matches!(ka, KnownArray::Static | KnownArray::Guarded(_))
+                            })
+                            .map(|(&alias, &ka)| (alias, ka))
+                            .collect();
+                        for (alias, ka) in candidates {
+                            let bits = self
+                                .slot_cache
+                                .values()
+                                .find(|e| e.dst_alias == alias)
+                                .map(|e| e.value.bits)
+                                .or_else(|| {
+                                    for r in 0..frame.registers.len().min(64) {
+                                        if (live_body & (1_u64 << r)) == 0 {
+                                            continue;
+                                        }
+                                        let reg_op =
+                                            crate::vm::opcode::RegisterOperand::from(r as u32);
+                                        let cls = frame.classes.register(peel.branch_idx, reg_op);
+                                        if self.alias_for_class(&frame, cls) == alias {
+                                            return Some(
+                                                frame.registers[r].get_pair(self.builder).bits,
+                                            );
+                                        }
+                                    }
+                                    None
+                                });
+                            if let Some(bits) = bits {
+                                let hoisted = self.hoist_dense_array(bits, ka, kind);
+                                body_known_arrays.insert(alias, hoisted);
+                            }
+                        }
+                    }
                     peeled_loop_state.insert(
                         peel.header_pc,
                         PeeledLoopState {
                             slot_cache: self.slot_cache.clone(),
-                            known_arrays: self.known_arrays.clone(),
+                            known_arrays: body_known_arrays.clone(),
                             known_valid_masks: self.known_valid_masks,
+                            value_knowledge: pre_peel_vk,
                             peel_emitted_roots,
                         },
                     );
+                    peel_body_known_arrays = Some(body_known_arrays);
                     self.builder.ins().jump(frame.blocks[&peel.body_pc], &[]);
                     let _ = peel.exit_pc;
                     (peel.branch_idx, &ops[peel.branch_idx], jt, ft)
@@ -1843,6 +1967,45 @@ impl Emitter<'_, '_> {
                         }
                     }
                 };
+            let push_value_knowledge =
+                |saved_vk: &mut FxHashMap<u32, ValueKnowledge>,
+                 succ_pc: u32,
+                 owned: Option<ValueKnowledge>,
+                 vk_ref: Option<&ValueKnowledge>,
+                 refine: Option<(EqKey, bool)>| {
+                    let clear = frame.virtual_edges.contains_key(&(end_index, succ_pc));
+                    let refined_buf;
+                    let (owned, vk_ref) = if !clear && let Some((key, truth)) = refine {
+                        let mut vk = owned.or_else(|| vk_ref.cloned()).unwrap_or_default();
+                        vk.eq.insert(key, KnownBool::constant(truth));
+                        refined_buf = vk;
+                        (None, Some(&refined_buf))
+                    } else {
+                        (owned, vk_ref)
+                    };
+                    match saved_vk.entry(succ_pc) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(if clear {
+                                ValueKnowledge::default()
+                            } else if let Some(owned) = owned {
+                                owned
+                            } else {
+                                vk_ref.cloned().unwrap_or_default()
+                            });
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            let vk = owned.as_ref().or(vk_ref);
+                            if clear || vk.is_none_or(ValueKnowledge::is_empty) {
+                                slot.get_mut().clear();
+                            } else if let Some(vk) = vk {
+                                slot.get_mut().intersect(vk);
+                            }
+                        }
+                    }
+                };
+            let target_vk_refine =
+                equal_branch_const_refinement.map(|(key, jump_on_neq)| (key, !jump_on_neq));
+            let next_vk_refine = equal_branch_const_refinement;
             match (target_pc, next_pc) {
                 (Some(t_pc), Some(n_pc)) => {
                     push_cache(
@@ -1866,8 +2029,26 @@ impl Emitter<'_, '_> {
                         None,
                         Some(&self.known_arrays),
                     );
-                    let owned_arrays = std::mem::take(&mut self.known_arrays);
+                    let owned_arrays = peel_body_known_arrays
+                        .take()
+                        .unwrap_or_else(|| std::mem::take(&mut self.known_arrays));
+                    self.known_arrays.clear();
                     push_known_arrays(&mut saved_known_arrays, n_pc, Some(owned_arrays), None);
+                    push_value_knowledge(
+                        &mut saved_value_knowledge,
+                        t_pc,
+                        None,
+                        Some(&self.value_knowledge),
+                        target_vk_refine,
+                    );
+                    let owned_vk = std::mem::take(&mut self.value_knowledge);
+                    push_value_knowledge(
+                        &mut saved_value_knowledge,
+                        n_pc,
+                        Some(owned_vk),
+                        None,
+                        next_vk_refine,
+                    );
                 }
                 (Some(t_pc), None) => {
                     let owned = std::mem::take(&mut self.slot_cache);
@@ -1880,6 +2061,14 @@ impl Emitter<'_, '_> {
                     );
                     let owned_arrays = std::mem::take(&mut self.known_arrays);
                     push_known_arrays(&mut saved_known_arrays, t_pc, Some(owned_arrays), None);
+                    let owned_vk = std::mem::take(&mut self.value_knowledge);
+                    push_value_knowledge(
+                        &mut saved_value_knowledge,
+                        t_pc,
+                        Some(owned_vk),
+                        None,
+                        target_vk_refine,
+                    );
                 }
                 (None, Some(n_pc)) => {
                     let owned = std::mem::take(&mut self.slot_cache);
@@ -1892,16 +2081,26 @@ impl Emitter<'_, '_> {
                     );
                     let owned_arrays = std::mem::take(&mut self.known_arrays);
                     push_known_arrays(&mut saved_known_arrays, n_pc, Some(owned_arrays), None);
+                    let owned_vk = std::mem::take(&mut self.value_knowledge);
+                    push_value_knowledge(
+                        &mut saved_value_knowledge,
+                        n_pc,
+                        Some(owned_vk),
+                        None,
+                        next_vk_refine,
+                    );
                 }
                 (None, None) => {
                     self.slot_cache.clear();
                     self.known_arrays.clear();
+                    self.value_knowledge.clear();
                 }
             }
         }
         self.slot_cache.clear();
         self.known_arrays.clear();
         self.known_valid_masks = KnownValidMasks::default();
+        self.value_knowledge = outer_value_knowledge;
         if construct_miss.is_none() {
             for (op_index, operation) in ops.iter().enumerate() {
                 self.emit_miss(&frame, op_index, operation, callers);
@@ -1927,5 +2126,10 @@ impl Emitter<'_, '_> {
                 .into_value();
         self.last_return_known_masks =
             std::mem::replace(&mut self.return_known_masks, outer_return_known_masks).into_value();
+        self.last_return_value_knowledge = std::mem::replace(
+            &mut self.return_value_knowledge,
+            outer_return_value_knowledge,
+        )
+        .into_value();
     }
 }

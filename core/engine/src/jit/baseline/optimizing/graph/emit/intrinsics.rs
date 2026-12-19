@@ -223,6 +223,7 @@ impl Emitter<'_, '_> {
                 );
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
+                self.downgrade_hoisted_dense_arrays();
                 self.slot_cache.retain(|_, entry| {
                     entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
                 });
@@ -242,6 +243,7 @@ impl Emitter<'_, '_> {
                 let out = self.emit_array_pop(receiver, receiver_ty, array_shape_addr, miss);
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
+                self.downgrade_hoisted_dense_arrays();
                 self.slot_cache.retain(|_, entry| {
                     entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
                 });
@@ -497,7 +499,8 @@ impl Emitter<'_, '_> {
                     .sum::<usize>()
                     + unsafe { (*saved.function).frame_stack() };
                 let saved_remaining = self.subtract_remaining_stack(caller_stack);
-                self.roots_emitted = self.roots_emitted.wrapping_add(1);
+                self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+                self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
                 let call = self.builder.ins().call_indirect(
                     self.signatures.call_native_vm_frame,
                     helper,

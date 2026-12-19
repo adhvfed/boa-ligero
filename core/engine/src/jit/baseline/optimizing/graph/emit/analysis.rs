@@ -102,10 +102,21 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
     true
 }
 
-/// Whether a runtime helper that receives `self.activation` may append to
-/// `Activation::roots` or `Activation::object_roots`.
-pub(super) fn helper_may_root(helper: usize) -> bool {
-    ![
+/// Which activation root buffers a runtime helper receiving `self.activation`
+/// may append to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HelperRootKind {
+    None,
+    /// Only appends to `Activation::roots` (`RootSlots`), never `ObjectRoots`.
+    OwnedOnly,
+    /// May append to `ObjectRoots` and/or `Activation::roots`.
+    Both,
+}
+
+/// Classifies which root buffers a runtime helper that receives `self.activation`
+/// may append to.
+pub(super) fn helper_root_kind(helper: usize) -> HelperRootKind {
+    if [
         write as *const () as usize,
         write_slot as *const () as usize,
         write_indexed as *const () as usize,
@@ -133,6 +144,28 @@ pub(super) fn helper_may_root(helper: usize) -> bool {
         runtime::rollback_pure_construct_exit as *const () as usize,
     ]
     .contains(&helper)
+    {
+        return HelperRootKind::None;
+    }
+    if [
+        runtime::clone_root as *const () as usize,
+        read as *const () as usize,
+        read_unique as *const () as usize,
+        read_indexed as *const () as usize,
+        concat_strings as *const () as usize,
+        concat_strings_3 as *const () as usize,
+        concat_strings_3_into_slot as *const () as usize,
+        concat_string_range as *const () as usize,
+        to_string_primitive::<false> as *const () as usize,
+        to_string_primitive::<true> as *const () as usize,
+        string_char_at as *const () as usize,
+        type_of as *const () as usize,
+    ]
+    .contains(&helper)
+    {
+        return HelperRootKind::OwnedOnly;
+    }
+    HelperRootKind::Both
 }
 
 /// Whether `function` or any transitively inlined callee needs a binding-env

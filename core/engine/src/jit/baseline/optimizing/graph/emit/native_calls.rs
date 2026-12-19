@@ -228,7 +228,8 @@ impl Emitter<'_, '_> {
             .sum::<usize>()
             + unsafe { (*saved.function).frame_stack() };
         let saved_remaining = self.subtract_remaining_stack(caller_stack);
-        self.roots_emitted = self.roots_emitted.wrapping_add(1);
+        self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+        self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
         let call = if let Some(address) = indirect_entry {
             self.builder
                 .ins()
@@ -397,8 +398,17 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .call_indirect(signature, address, arguments);
-        if arguments.contains(&self.activation) && helper_may_root(helper) {
-            self.roots_emitted = self.roots_emitted.wrapping_add(1);
+        if arguments.contains(&self.activation) {
+            match helper_root_kind(helper) {
+                HelperRootKind::None => {}
+                HelperRootKind::OwnedOnly => {
+                    self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
+                }
+                HelperRootKind::Both => {
+                    self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+                    self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
+                }
+            }
         }
         if forgets_facts(helper) {
             self.clobber();

@@ -490,6 +490,7 @@ impl Emitter<'_, '_> {
         };
         let mut exported_cache: Option<FxHashMap<(u32, JsString), CachedSlot>> = None;
         let mut exported_known_arrays: Option<FxHashMap<u32, KnownArray>> = None;
+        let mut exported_value_knowledge: Option<ValueKnowledge> = None;
         let mut saved_mutated = std::mem::take(&mut self.slot_cache_mutated);
         let saved_allocated = self.slot_cache_allocated;
         let mut any_mutated = if preserve_inline_cache {
@@ -565,6 +566,7 @@ impl Emitter<'_, '_> {
             self.last_return_slot_cache = None;
             self.last_return_known_arrays = None;
             self.last_return_known_masks = None;
+            self.last_return_value_knowledge = None;
             self.slot_cache_mutated = SlotCacheMutation::None;
             self.slot_cache_allocated = false;
             let arm_base_entry = FrameEntry {
@@ -632,9 +634,11 @@ impl Emitter<'_, '_> {
             if export_inline_cache {
                 exported_cache = self.last_return_slot_cache.take();
                 exported_known_arrays = self.last_return_known_arrays.take();
+                exported_value_knowledge = self.last_return_value_knowledge.take();
             } else {
                 self.last_return_slot_cache = None;
                 self.last_return_known_arrays = None;
+                self.last_return_value_knowledge = None;
             }
             if preserve_known_masks {
                 let arm_masks = self.last_return_known_masks.take().unwrap_or_default();
@@ -715,6 +719,9 @@ impl Emitter<'_, '_> {
                 }
             }
             self.slot_cache = saved_cache;
+            if any_mutated.has_index_or_length() {
+                Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
+            }
             if let Some(exported) = exported_known_arrays {
                 for (alias, entry) in exported {
                     saved_known_arrays
@@ -731,6 +738,9 @@ impl Emitter<'_, '_> {
         } else {
             self.slot_cache.clear();
             self.known_arrays.clear();
+        }
+        if let Some(exported) = exported_value_knowledge {
+            self.value_knowledge.merge_from(exported);
         }
         let result = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, result);

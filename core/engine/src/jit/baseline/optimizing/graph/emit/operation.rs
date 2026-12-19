@@ -623,7 +623,11 @@ impl Emitter<'_, '_> {
                     if *name == PROTOTYPE {
                         self.clobber_local_instanceof_valid();
                     }
-                    let is_len = *name == StaticJsStrings::LENGTH;
+                    let is_len = *name == StaticJsStrings::LENGTH
+                        || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+                    if is_len {
+                        self.downgrade_hoisted_dense_arrays();
+                    }
                     self.slot_cache.retain(|(_, entry_name), entry| {
                         entry_name != name
                             && (entry.kind == SlotCacheKind::Rooted
@@ -830,6 +834,7 @@ impl Emitter<'_, '_> {
                 self.require_nonzero(pushed, miss);
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
+                self.downgrade_hoisted_dense_arrays();
                 self.slot_cache.retain(|_, entry| {
                     entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
                 });
@@ -919,6 +924,7 @@ impl Emitter<'_, '_> {
                 }
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
+                self.downgrade_hoisted_dense_arrays();
                 self.slot_cache.retain(|_, entry| {
                     entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
                 });
@@ -962,7 +968,11 @@ impl Emitter<'_, '_> {
                     if *name == PROTOTYPE {
                         self.clobber_local_instanceof_valid();
                     }
-                    let is_len = *name == StaticJsStrings::LENGTH;
+                    let is_len = *name == StaticJsStrings::LENGTH
+                        || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+                    if is_len {
+                        self.downgrade_hoisted_dense_arrays();
+                    }
                     self.slot_cache.retain(|(_, entry_name), entry| {
                         entry_name != name
                             && matches!(
@@ -1012,7 +1022,11 @@ impl Emitter<'_, '_> {
                             if *name == PROTOTYPE {
                                 self.clobber_local_instanceof_valid();
                             }
-                            let is_len = *name == StaticJsStrings::LENGTH;
+                            let is_len = *name == StaticJsStrings::LENGTH
+                                || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+                            if is_len {
+                                self.downgrade_hoisted_dense_arrays();
+                            }
                             self.slot_cache.retain(|(_, entry_name), entry| {
                                 entry_name != name
                                     && matches!(
@@ -1335,11 +1349,17 @@ impl Emitter<'_, '_> {
                 reg(dst).set_pair(self.builder, value);
             }
             S::Equal(dst, left, right, mode, invert) => {
+                let left_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, left));
+                let right_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, right));
                 let result = self.equality_typed(
                     reg(left),
                     reg_ty(left),
+                    left_alias,
                     reg(right),
                     reg_ty(right),
+                    right_alias,
                     mode,
                     invert,
                     miss,
@@ -1348,14 +1368,20 @@ impl Emitter<'_, '_> {
             }
             S::CaseBranch(value, condition) => {
                 let target_pc = op.target.expect("case target");
+                let val_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, value));
+                let cond_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, condition));
                 if !frame.virtual_edges.contains_key(&(op_index, target_pc))
                     && !frame.virtual_edges.contains_key(&(op_index, op.next))
                 {
                     self.branch_equality_typed(
                         reg(value),
                         reg_ty(value),
+                        val_alias,
                         reg(condition),
                         reg_ty(condition),
+                        cond_alias,
                         Equality::Strict,
                         frame.blocks[&target_pc],
                         frame.blocks[&op.next],
@@ -1365,8 +1391,10 @@ impl Emitter<'_, '_> {
                     let matched = self.equality_typed(
                         reg(value),
                         reg_ty(value),
+                        val_alias,
                         reg(condition),
                         reg_ty(condition),
+                        cond_alias,
                         Equality::Strict,
                         false,
                         miss,
@@ -1412,8 +1440,10 @@ impl Emitter<'_, '_> {
                     self.branch_equality_typed(
                         reg(lhs),
                         reg_ty(lhs),
+                        0,
                         reg(rhs),
                         reg_ty(rhs),
+                        0,
                         Equality::Value,
                         fallthrough_block,
                         target_block,
@@ -1475,14 +1505,30 @@ impl Emitter<'_, '_> {
             S::Jump => {
                 let target = op.target.expect("jump target");
                 self.emit_edge_actions(frame, op_index, target, miss);
-                let loop_emitted_roots = frame.loop_max_pc.get(&target).copied() != Some(op.pc)
-                    || frame.header_roots_emitted.borrow().get(&target).copied()
-                        != Some(self.roots_emitted);
+                let (obj_emitted, own_emitted) =
+                    if frame.loop_max_pc.get(&target).copied() != Some(op.pc) {
+                        (true, true)
+                    } else if let Some(&(hdr_obj, hdr_own)) =
+                        frame.header_roots_emitted.borrow().get(&target)
+                    {
+                        (
+                            hdr_obj != self.object_roots_emitted,
+                            hdr_own != self.owned_roots_emitted,
+                        )
+                    } else {
+                        (true, true)
+                    };
                 if target < op.pc
-                    && loop_emitted_roots
+                    && (obj_emitted || own_emitted)
                     && let Some((objects, owned)) = frame.root_bases_values(self.builder)
                 {
-                    self.release_loop_roots(frame, target, op.depth, objects, owned);
+                    self.release_loop_roots(
+                        frame,
+                        target,
+                        op.depth,
+                        obj_emitted.then_some(objects),
+                        own_emitted.then_some(owned),
+                    );
                 }
                 self.builder.ins().jump(frame.blocks[&target], &[]);
                 next = None;
@@ -1571,6 +1617,7 @@ impl Emitter<'_, '_> {
                 self.record_return_slot_cache();
                 self.record_return_known_arrays();
                 self.record_return_known_masks();
+                self.record_return_value_knowledge();
                 self.builder.ins().jump(frame.returns, &[value.bits.into()]);
                 next = None;
             }

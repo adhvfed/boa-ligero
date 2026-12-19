@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum LoopIndexedKind {
+    Unseen,
+    Single(crate::vm::IndexedKind),
+    Mixed,
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn clobbered_masks_for_written(
         &self,
@@ -566,6 +573,70 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn collect_loop_indexed_kind(
+        function: &Function,
+        selected: &Selected,
+        visited: Option<&[bool]>,
+        depth: usize,
+        found: &mut LoopIndexedKind,
+    ) {
+        use crate::vm::IndexedKind;
+        if depth > 8 || matches!(*found, LoopIndexedKind::Mixed) {
+            return;
+        }
+        let ops = &function.plan.operations;
+        for (idx, op) in ops.iter().enumerate() {
+            if visited.is_some_and(|v| !v[idx]) {
+                continue;
+            }
+            match op.step {
+                Step::LoadIndexed(_, _, _, ic_index) => {
+                    let kind = function
+                        .code()
+                        .element_ic
+                        .get(ic_index)
+                        .and_then(crate::vm::ElementIC::indexed_kind)
+                        .filter(|k| {
+                            matches!(
+                                k,
+                                IndexedKind::DenseElement
+                                    | IndexedKind::DenseI32
+                                    | IndexedKind::DenseF64
+                            )
+                        });
+                    match (*found, kind) {
+                        (LoopIndexedKind::Unseen, Some(k)) => *found = LoopIndexedKind::Single(k),
+                        (LoopIndexedKind::Single(prev), Some(k)) if prev == k => {}
+                        (_, None) => {}
+                        _ => {
+                            *found = LoopIndexedKind::Mixed;
+                            return;
+                        }
+                    }
+                }
+                Step::Call(_) => {
+                    if let Some(site) = selected.calls.get(&op.pc) {
+                        for target in &site.targets {
+                            if let Call::Inline(callee, callee_sel) = target {
+                                Self::collect_loop_indexed_kind(
+                                    callee,
+                                    callee_sel,
+                                    None,
+                                    depth + 1,
+                                    found,
+                                );
+                                if matches!(*found, LoopIndexedKind::Mixed) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn compute_loop_effects(
         &self,
@@ -585,12 +656,14 @@ impl Emitter<'_, '_> {
         FxHashMap<u32, u32>,
         FxHashMap<u32, u32>,
         FxHashMap<usize, ForLoopPeel>,
+        FxHashSet<u32>,
     ) {
         let mut masks_result = FxHashMap::default();
         let mut slots_result = FxHashMap::default();
         let mut max_pc_result = FxHashMap::default();
         let mut for_loop_entries = FxHashMap::default();
         let mut for_loop_peels = FxHashMap::default();
+        let mut reducible_loops = FxHashSet::default();
         if backward_targets.is_empty() {
             return (
                 masks_result,
@@ -598,6 +671,7 @@ impl Emitter<'_, '_> {
                 max_pc_result,
                 for_loop_entries,
                 for_loop_peels,
+                reducible_loops,
             );
         }
         let ops = &function.plan.operations;
@@ -812,6 +886,22 @@ impl Emitter<'_, '_> {
                     }
                 }
                 if has_cacheable_read && let Some((b_idx, body_pc, exit_pc)) = branch_idx {
+                    let hoist_indexed_kind = if slot_mutated.has_index_or_length() {
+                        None
+                    } else {
+                        let mut found = LoopIndexedKind::Unseen;
+                        Self::collect_loop_indexed_kind(
+                            function,
+                            selected,
+                            Some(&visited),
+                            0,
+                            &mut found,
+                        );
+                        match found {
+                            LoopIndexedKind::Single(k) => Some(k),
+                            LoopIndexedKind::Unseen | LoopIndexedKind::Mixed => None,
+                        }
+                    };
                     for_loop_peels.insert(
                         entry_idx,
                         ForLoopPeel {
@@ -820,10 +910,12 @@ impl Emitter<'_, '_> {
                             branch_idx: b_idx,
                             body_pc,
                             exit_pc,
+                            hoist_indexed_kind,
                         },
                     );
                 }
             }
+            reducible_loops.insert(header_pc);
             masks_result.insert(header_pc, clobbered);
             slots_result.insert(
                 header_pc,
@@ -837,6 +929,7 @@ impl Emitter<'_, '_> {
             max_pc_result,
             for_loop_entries,
             for_loop_peels,
+            reducible_loops,
         )
     }
 

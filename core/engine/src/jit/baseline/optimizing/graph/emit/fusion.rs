@@ -1065,6 +1065,486 @@ impl Emitter<'_, '_> {
         ))
     }
 
+    /// Detect a pure branchless-eligible ternary diamond selecting between two
+    /// own-data-property loads on the same receiver:
+    ///   `[Equal(c, l, r, mode, inv);] BooleanBranch(c, sense) -> else_pc`
+    ///   `then: [This(t1);] Load(res, obj, ic_a); Jump -> join_pc`
+    ///   `else: [This(t2);] Load(res, obj, ic_b)` -> falls through to `join_pc`
+    ///
+    /// Evaluating both own-slot loads and combining via Cranelift `select`
+    /// eliminates data-dependent branches and populates `slot_cache` with both
+    /// fields (and `value_knowledge` with the condition result).
+    pub(super) fn find_ternary_load_fusion(
+        frame: &Frame<'_>,
+        op_index: usize,
+        pred_count: &[u32],
+        backward_targets: &FxHashSet<u32>,
+        opaque: &FxHashSet<u32>,
+        loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
+    ) -> Option<TernaryLoadFusion> {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        if !frame.can_return[op_index] {
+            return None;
+        }
+        let check_interior = |idx: usize| -> bool {
+            idx < ops.len()
+                && frame.can_return[idx]
+                && pred_count[idx] == 1
+                && !backward_targets.contains(&ops[idx].pc)
+                && !opaque.contains(&ops[idx].pc)
+                && !loop_sites.contains_key(&ops[idx].pc)
+                && !frame.merge_resets.contains_key(&ops[idx].pc)
+        };
+        let (branch_idx, cond, dead_cond_reg) = match op.step {
+            Step::Equal(dst, left, right, mode, invert) => {
+                if op.target.is_some() || u32::from(dst) >= 64 {
+                    return None;
+                }
+                let b_idx = op_index + 1;
+                if !check_interior(b_idx)
+                    || op.next != ops[b_idx].pc
+                    || frame.virtual_edges.contains_key(&(op_index, ops[b_idx].pc))
+                {
+                    return None;
+                }
+                let Step::Primitive(Primitive::BooleanBranch(src, sense)) = ops[b_idx].step else {
+                    return None;
+                };
+                if u32::from(src) != u32::from(dst) {
+                    return None;
+                }
+                (
+                    b_idx,
+                    TernaryCond::Equal {
+                        left,
+                        right,
+                        mode,
+                        pick_a_invert: invert ^ sense,
+                    },
+                    Some(dst),
+                )
+            }
+            Step::Primitive(Primitive::BooleanBranch(src, sense)) => (
+                op_index,
+                TernaryCond::Bool {
+                    src,
+                    pick_a_invert: sense,
+                },
+                None,
+            ),
+            _ => return None,
+        };
+
+        let branch_op = &ops[branch_idx];
+        let else_pc = branch_op.target?;
+        let then_pc = branch_op.next;
+        if frame.virtual_edges.contains_key(&(branch_idx, else_pc))
+            || frame.virtual_edges.contains_key(&(branch_idx, then_pc))
+        {
+            return None;
+        }
+
+        // Parse arm A (fallthrough: `then_pc`).
+        let a_start = branch_idx + 1;
+        if !check_interior(a_start) || ops[a_start].pc != then_pc {
+            return None;
+        }
+        let (a_this_reg, a_load_idx) = match ops[a_start].step {
+            Step::This(t) => {
+                let load_idx = a_start + 1;
+                if ops[a_start].target.is_some()
+                    || !check_interior(load_idx)
+                    || ops[a_start].next != ops[load_idx].pc
+                    || frame
+                        .virtual_edges
+                        .contains_key(&(a_start, ops[load_idx].pc))
+                {
+                    return None;
+                }
+                (Some(t), load_idx)
+            }
+            _ => (None, a_start),
+        };
+        let Step::Load(res_reg, a_obj, a_ic) = ops[a_load_idx].step else {
+            return None;
+        };
+        if ops[a_load_idx].target.is_some()
+            || !matches!(frame.registers[usize::from(res_reg)], RegSlot::Boxed(_))
+        {
+            return None;
+        }
+        if let Some(t) = a_this_reg
+            && u32::from(t) != u32::from(a_obj)
+        {
+            return None;
+        }
+        let a_jump_idx = a_load_idx + 1;
+        if !check_interior(a_jump_idx)
+            || ops[a_load_idx].next != ops[a_jump_idx].pc
+            || frame
+                .virtual_edges
+                .contains_key(&(a_load_idx, ops[a_jump_idx].pc))
+        {
+            return None;
+        }
+        if !matches!(ops[a_jump_idx].step, Step::Jump) {
+            return None;
+        }
+        let join_pc = ops[a_jump_idx].target?;
+
+        // Parse arm B (branch target: `else_pc`).
+        let b_start = a_jump_idx + 1;
+        if !check_interior(b_start) || ops[b_start].pc != else_pc {
+            return None;
+        }
+        let (b_this_reg, b_load_idx) = match ops[b_start].step {
+            Step::This(t) => {
+                let load_idx = b_start + 1;
+                if ops[b_start].target.is_some()
+                    || !check_interior(load_idx)
+                    || ops[b_start].next != ops[load_idx].pc
+                    || frame
+                        .virtual_edges
+                        .contains_key(&(b_start, ops[load_idx].pc))
+                {
+                    return None;
+                }
+                (Some(t), load_idx)
+            }
+            _ => (None, b_start),
+        };
+        let Step::Load(res_reg_b, b_obj, b_ic) = ops[b_load_idx].step else {
+            return None;
+        };
+        if u32::from(res_reg_b) != u32::from(res_reg)
+            || ops[b_load_idx].target.is_some()
+            || ops[b_load_idx].next != join_pc
+            || !frame.blocks.contains_key(&join_pc)
+            || frame.virtual_edges.contains_key(&(a_jump_idx, join_pc))
+            || frame.virtual_edges.contains_key(&(b_load_idx, join_pc))
+        {
+            return None;
+        }
+        if let Some(t) = b_this_reg
+            && u32::from(t) != u32::from(b_obj)
+        {
+            return None;
+        }
+
+        // Verify temporary registers from condition / `This` are dead at `join_pc`.
+        let live_join = frame.function.plan.live_registers(join_pc);
+        let dead_or_res = |r: crate::vm::opcode::RegisterOperand| -> bool {
+            u32::from(r) == u32::from(res_reg)
+                || (u32::from(r) < 64 && (live_join & (1_u64 << u32::from(r))) == 0)
+        };
+        if let Some(c) = dead_cond_reg
+            && !dead_or_res(c)
+        {
+            return None;
+        }
+        if let Some(t) = a_this_reg
+            && !dead_or_res(t)
+        {
+            return None;
+        }
+        if let Some(t) = b_this_reg
+            && !dead_or_res(t)
+        {
+            return None;
+        }
+
+        // Require the exact same non-virtual receiver class on both arms and
+        // pure own-data-property ICs so evaluating both loads never spurs deopts.
+        let a_class = frame.classes.register(a_load_idx, a_obj);
+        let b_class = frame.classes.register(b_load_idx, b_obj);
+        if a_class == 0
+            || a_class != b_class
+            || frame.virtual_of(a_class).is_some()
+            || frame.virtual_args_of(a_class).is_some()
+            || frame.methods.contains_key(&ops[a_load_idx].pc)
+            || frame.methods.contains_key(&ops[b_load_idx].pc)
+        {
+            return None;
+        }
+        let code = frame.function.code();
+        for &ic_index in &[a_ic, b_ic] {
+            if frame.function.string_prototype_slot(ic_index).is_some() {
+                return None;
+            }
+            let ic = &code.ic[ic_index];
+            if ic.native_own_snapshots().is_empty()
+                || ic.has_observed_inherited()
+                || !ic.native_inherited_slots().is_empty()
+            {
+                return None;
+            }
+        }
+
+        let uses_this = a_this_reg.is_some() || b_this_reg.is_some();
+        let receiver_reg = if a_this_reg.is_none() { a_obj } else { b_obj };
+        Some(TernaryLoadFusion {
+            cond,
+            a_load_idx,
+            b_load_idx,
+            uses_this,
+            receiver_reg,
+            res_reg,
+            a_ic,
+            b_ic,
+            join_pc,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn emit_ternary_arm_load(
+        &mut self,
+        frame: &Frame<'_>,
+        load_idx: usize,
+        ic_index: usize,
+        receiver: Pair,
+        receiver_known_object: bool,
+        src_alias: u32,
+        transient: bool,
+        transient_shared: bool,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
+        let op = &frame.function.plan.operations[load_idx];
+        let name = &frame.function.code().ic[ic_index].name;
+        if src_alias != 0
+            && !self.slot_cache.is_empty()
+            && let Some(cached) = self.slot_cache.get(&(src_alias, name.clone())).copied()
+        {
+            let direct_ok = cached.non_owning
+                || match cached.kind {
+                    SlotCacheKind::Rooted => true,
+                    SlotCacheKind::NoGcObject => no_gc_object,
+                    SlotCacheKind::TransientShared => transient || transient_shared,
+                    SlotCacheKind::Transient => transient,
+                };
+            if direct_ok {
+                return cached.value;
+            }
+            let upgrade_no_gc = no_gc_object && !self.no_gc;
+            let upgraded = self.retain_cached_pair(cached.value, upgrade_no_gc, miss);
+            let upgraded_kind = if upgrade_no_gc && !cached.non_owning {
+                SlotCacheKind::NoGcObject
+            } else {
+                SlotCacheKind::Rooted
+            };
+            self.slot_cache.insert(
+                (src_alias, name.clone()),
+                CachedSlot {
+                    value: upgraded,
+                    kind: upgraded_kind,
+                    is_index_or_length: cached.is_index_or_length,
+                    source_facts: cached.source_facts,
+                    non_owning: cached.non_owning,
+                    dst_alias: cached.dst_alias,
+                },
+            );
+            return upgraded;
+        }
+        let facts = frame.receivers.get(&op.pc).copied();
+        let value = self.load(
+            frame.function,
+            Some(op.pc),
+            ic_index,
+            receiver,
+            receiver_known_object,
+            None,
+            facts,
+            transient,
+            transient_shared,
+            no_gc_object,
+            miss,
+        );
+        if src_alias != 0 {
+            let kind = if !transient && !transient_shared {
+                if no_gc_object && !self.no_gc {
+                    SlotCacheKind::NoGcObject
+                } else {
+                    SlotCacheKind::Rooted
+                }
+            } else {
+                SlotCacheKind::TransientShared
+            };
+            let is_index_or_length = *name == StaticJsStrings::LENGTH
+                || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
+            let dst_class = frame.classes.result(load_idx, 0);
+            let dst_alias = self.alias_for_class(frame, dst_class);
+            self.slot_cache.insert(
+                (src_alias, name.clone()),
+                CachedSlot {
+                    value,
+                    kind,
+                    is_index_or_length,
+                    source_facts: None,
+                    non_owning: false,
+                    dst_alias,
+                },
+            );
+        }
+        value
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_ternary_load_fusion(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        fusion: TernaryLoadFusion,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+    ) {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        let miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
+        if check_preemption {
+            self.emit_preemption_check(miss);
+        }
+        if let Some(site) = loop_site {
+            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+            self.clobber();
+            self.emit_loop_site(frame, site, callers);
+        }
+        let pick_a = match fusion.cond {
+            TernaryCond::Equal {
+                left,
+                right,
+                mode,
+                pick_a_invert,
+            } => {
+                let left_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, left));
+                let right_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, right));
+                self.equality_typed(
+                    frame.registers[usize::from(left)],
+                    frame.reg_type(op_index, left),
+                    left_alias,
+                    frame.registers[usize::from(right)],
+                    frame.reg_type(op_index, right),
+                    right_alias,
+                    mode,
+                    pick_a_invert,
+                    miss,
+                )
+            }
+            TernaryCond::Bool { src, pick_a_invert } => {
+                let truth = self.read_bool_truth(
+                    frame.registers[usize::from(src)],
+                    frame.reg_type(op_index, src),
+                );
+                if pick_a_invert {
+                    self.builder.ins().bxor_imm(truth, 1)
+                } else {
+                    truth
+                }
+            }
+        };
+
+        let (receiver, receiver_known_object) = if fusion.uses_this {
+            let this = frame.input(self.builder, 0).expect("this input");
+            let known_object = frame.input_types.first().is_some_and(|ty| ty.is_object())
+                || frame.input_virtuals.first().is_some_and(Option::is_some);
+            if frame.staged_init.is_none() && !frame.function.code().strict() && !known_object {
+                if let Some(checked_var) = frame.this_checked {
+                    let checked = self.builder.use_var(checked_var);
+                    let ok = self.builder.create_block();
+                    let verify = self.builder.create_block();
+                    self.builder.set_cold_block(verify);
+                    self.builder.ins().brif(checked, ok, &[], verify, &[]);
+                    self.builder.switch_to_block(verify);
+                    let tag = self.tag(this.bits);
+                    let invalid = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    let pass = self.builder.create_block();
+                    self.builder.set_cold_block(pass);
+                    self.builder.ins().brif(invalid, miss, &[], pass, &[]);
+                    self.builder.switch_to_block(pass);
+                    let one = self.word(1);
+                    self.builder.def_var(checked_var, one);
+                    self.builder.ins().jump(ok, &[]);
+                    self.builder.switch_to_block(ok);
+                } else {
+                    let tag = self.tag(this.bits);
+                    let invalid = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(invalid, miss);
+                }
+            }
+            (this, true)
+        } else {
+            let pair = frame.registers[usize::from(fusion.receiver_reg)].get_pair(self.builder);
+            let known = frame.reg_type(op_index, fusion.receiver_reg).is_object();
+            (pair, known)
+        };
+
+        let a_pc = ops[fusion.a_load_idx].pc;
+        let b_pc = ops[fusion.b_load_idx].pc;
+        let is_transient = |pc: u32| {
+            frame.function.plan.transient_loads.contains(&pc)
+                || (frame.staged_init.is_none()
+                    && frame.virtuals.is_empty()
+                    && frame.function.plan.store_transient_loads.contains(&pc))
+        };
+        let is_transient_shared =
+            |pc: u32| is_transient(pc) || frame.transient_shared_loads.contains(&pc);
+        let transient = is_transient(a_pc) && is_transient(b_pc);
+        let transient_shared = is_transient_shared(a_pc) && is_transient_shared(b_pc);
+        let no_gc_object = self.no_gc
+            || (frame.no_gc_object_loads.contains(&a_pc)
+                && frame.no_gc_object_loads.contains(&b_pc));
+
+        let Step::Load(_, a_obj, _) = ops[fusion.a_load_idx].step else {
+            unreachable!();
+        };
+        let src_class = frame.classes.register(fusion.a_load_idx, a_obj);
+        let src_alias = self.alias_for_class(frame, src_class);
+
+        let val_a = self.emit_ternary_arm_load(
+            frame,
+            fusion.a_load_idx,
+            fusion.a_ic,
+            receiver,
+            receiver_known_object,
+            src_alias,
+            transient,
+            transient_shared,
+            no_gc_object,
+            miss,
+        );
+        let val_b = self.emit_ternary_arm_load(
+            frame,
+            fusion.b_load_idx,
+            fusion.b_ic,
+            receiver,
+            receiver_known_object,
+            src_alias,
+            transient,
+            transient_shared,
+            no_gc_object,
+            miss,
+        );
+
+        let selected = self.builder.ins().select(pick_a, val_a.bits, val_b.bits);
+        frame.registers[usize::from(fusion.res_reg)]
+            .set_pair(self.builder, Pair { bits: selected });
+        for fused_op in &ops[op_index..=fusion.b_load_idx] {
+            self.forget(frame.result_resets.get(&fused_op.pc));
+        }
+        self.builder.ins().jump(frame.blocks[&fusion.join_pc], &[]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_equal_branch_fusion(
         &mut self,
@@ -1077,7 +1557,7 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         check_preemption: bool,
         loop_site: Option<&runtime::loops::Site>,
-    ) {
+    ) -> Option<EqKey> {
         let ops = &frame.function.plan.operations;
         let op = &ops[op_index];
         let branch_op = &ops[op_index + 1];
@@ -1112,11 +1592,15 @@ impl Emitter<'_, '_> {
         };
         self.forget(frame.result_resets.get(&op.pc));
         self.forget(frame.result_resets.get(&branch_op.pc));
-        self.branch_equality_typed(
+        let left_alias = self.alias_for_class(frame, frame.classes.register(op_index, left));
+        let right_alias = self.alias_for_class(frame, frame.classes.register(op_index, right));
+        let const_key = self.branch_equality_typed(
             frame.registers[usize::from(left)],
             frame.reg_type(op_index, left),
+            left_alias,
             frame.registers[usize::from(right)],
             frame.reg_type(op_index, right),
+            right_alias,
             mode,
             eq_block,
             neq_block,
@@ -1134,5 +1618,6 @@ impl Emitter<'_, '_> {
             frame.registers[usize::from(dst)].set_bool(self.builder, constant);
             self.builder.ins().jump(fallthrough_dest, &[]);
         }
+        const_key
     }
 }
