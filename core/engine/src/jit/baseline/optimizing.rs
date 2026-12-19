@@ -722,7 +722,7 @@ struct Function {
     /// and keeps `primary_callee_bits` valid for a single-compare fast path.
     primary_object: Option<JsObject>,
     primary_callee_bits: Option<u64>,
-    vtable: usize,
+    vtable_tag: u32,
     realm: Realm,
     realm_raw: usize,
     #[unsafe_ignore_trace]
@@ -764,7 +764,7 @@ impl Function {
             } else {
                 (None, None)
             };
-        let vtable = OrdinaryFunction::jit_vtable(code.has_prototype_property()) as usize;
+        let vtable_tag = OrdinaryFunction::jit_vtable_tag(code.has_prototype_property());
         let realm = ordinary.realm().clone();
         let realm_raw = realm.jit_identity();
         let array_alloc =
@@ -777,7 +777,7 @@ impl Function {
             lazy_code_raw,
             primary_object,
             primary_callee_bits,
-            vtable,
+            vtable_tag,
             plan,
             literals,
             realm,

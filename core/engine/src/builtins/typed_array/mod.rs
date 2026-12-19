@@ -42,7 +42,9 @@ pub(crate) use builtin_uint8::BuiltinUint8Array;
 pub(crate) use element::Float16;
 pub(crate) use element::{Atomic, ClampedU8, Element};
 pub use object::TypedArray;
-pub(crate) use object::{typed_array_get_index, typed_array_set_index};
+pub(crate) use object::{
+    TYPED_ARRAY_EXOTIC_INTERNAL_METHODS, typed_array_get_index, typed_array_set_index,
+};
 
 /// Access requested by the operation validating a typed array.
 #[derive(Clone, Copy, PartialEq, Eq)]

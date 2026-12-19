@@ -24,11 +24,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Context, JsObject, JsString, JsValue,
-    builtins::function::OrdinaryFunction,
     object::{
         ErasedObject, IndexedProperties, ObjectStorage, PROTOTYPE, PropertyMap,
         internal_methods::{
-            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, ordinary_get_prototype_of,
+            VTABLE_FLAG_HTML_DDA, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO,
+            VTABLE_MASK_BORROW_OR_NOT_READS_ALL, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
+            VTABLE_TAG_ARRAY, VTABLE_TAG_ORDINARY, VTABLE_TAG_ORDINARY_CONSTRUCTOR,
+            VTABLE_TAG_ORDINARY_FUNCTION,
         },
         shape::{Shape, SharedShape},
     },
@@ -44,8 +46,8 @@ use super::super::super::{
     primitive::{Binary, Primitive, checked_integer_arithmetic, is_owning},
     property::{
         ReadReceiver, StorageCache, WriteReceiver, fixed_named_slot_cached, fixed_named_slot_cold,
-        guard_unborrowed_object, inherited_slot_cached, inherited_slot_cold,
-        readable_dense_storage, unique_own_slot, verified_storage_data,
+        inherited_slot_cached, inherited_slot_cold, readable_dense_storage, unbox_object,
+        unique_own_slot, verified_storage_data,
     },
 };
 use super::{

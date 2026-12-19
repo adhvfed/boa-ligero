@@ -639,14 +639,15 @@ pub struct WrappedFunction {
     realm: Realm,
 }
 
+pub(crate) static WRAPPED_FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: wrapped_function_exotic_call,
+    tag: crate::object::internal_methods::VTABLE_TAG_WRAPPED_FUNCTION,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
 impl JsData for WrappedFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: wrapped_function_exotic_call,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
+        &WRAPPED_FUNCTION_METHODS
     }
 }
 

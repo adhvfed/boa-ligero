@@ -95,6 +95,7 @@ unsafe impl Trace for Array {
 /// [spec]: https://tc39.es/ecma262/#sec-array-exotic-objects
 pub(crate) static ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
     __define_own_property__: array_exotic_define_own_property,
+    tag: crate::object::internal_methods::VTABLE_TAG_ARRAY,
     ..ORDINARY_INTERNAL_METHODS
 };
 

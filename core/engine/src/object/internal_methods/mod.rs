@@ -399,6 +399,7 @@ pub(crate) const ORDINARY_METHODS: InternalObjectMethods = InternalObjectMethods
     property_reads: READS_ALL,
     legacy: LegacyHooks::NONE,
     is_html_dda: false,
+    tag: VTABLE_TAG_ORDINARY,
 };
 
 /// The internal representation of the internal methods of a `JsObject`.
@@ -469,6 +470,224 @@ pub struct InternalObjectMethods {
     pub(crate) legacy: LegacyHooks,
     /// Whether the objects have the `[[IsHTMLDDA]]` internal slot.
     pub(crate) is_html_dda: bool,
+    /// Packed `u32` tag stored inside `GcRefCell`'s header (bits `0..24` = vtable index,
+    /// bits `27..32` = capability flags), or [`VTABLE_TAG_DYNAMIC`] for embedder-created
+    /// `LegacyPlatformObjectType` tables registered on first use.
+    pub(crate) tag: u32,
+}
+
+/// Bit 31 of `GcRefCell::tag`: set iff `__get_prototype_of__ != ordinary_get_prototype_of`.
+pub(crate) const VTABLE_FLAG_NON_ORDINARY_PROTO: u32 = 1 << 31;
+/// Bit 30 of `GcRefCell::tag`: set iff `property_reads & READS_NAMED == 0` (`READS_NONE`).
+/// Always set whenever [`VTABLE_FLAG_NON_ORDINARY_PROTO`] is set.
+pub(crate) const VTABLE_FLAG_NOT_READS_NAMED: u32 = 1 << 30;
+/// Bit 29 of `GcRefCell::tag`: set iff `property_reads != READS_ALL`.
+/// Always set whenever [`VTABLE_FLAG_NOT_READS_NAMED`] is set.
+pub(crate) const VTABLE_FLAG_NOT_READS_ALL: u32 = 1 << 29;
+/// Bit 28 of `GcRefCell::tag`: set iff any of `__get_own_property__`, `__set__`,
+/// `__get_prototype_of__`, or `__define_own_property__` is non-ordinary.
+/// Always set whenever [`VTABLE_FLAG_NOT_READS_ALL`] is set.
+pub(crate) const VTABLE_FLAG_NON_ORDINARY_OWN_WRITE: u32 = 1 << 28;
+/// Bit 27 of `GcRefCell::tag`: set iff `is_html_dda == true`.
+pub(crate) const VTABLE_FLAG_HTML_DDA: u32 = 1 << 27;
+
+/// Low 24 bits of `GcRefCell::tag`: index into [`STATIC_VTABLES`] or the dynamic registry.
+pub(crate) const VTABLE_INDEX_MASK: u32 = (1 << 24) - 1;
+/// Sentinel stored in [`InternalObjectMethods::tag`] for dynamically registered vtables.
+pub(crate) const VTABLE_TAG_DYNAMIC: u32 = u32::MAX;
+
+const VTABLE_FLAGS_EXOTIC_READS_NONE: u32 =
+    VTABLE_FLAG_NOT_READS_NAMED | VTABLE_FLAG_NOT_READS_ALL | VTABLE_FLAG_NON_ORDINARY_OWN_WRITE;
+const VTABLE_FLAGS_EXOTIC_PROTO: u32 =
+    VTABLE_FLAG_NON_ORDINARY_PROTO | VTABLE_FLAGS_EXOTIC_READS_NONE;
+
+pub(crate) const VTABLE_TAG_ORDINARY: u32 = 0x0000;
+pub(crate) const VTABLE_TAG_ARRAY: u32 = VTABLE_FLAG_NON_ORDINARY_OWN_WRITE | 0x0001;
+pub(crate) const VTABLE_TAG_ORDINARY_FUNCTION: u32 = 0x0002;
+pub(crate) const VTABLE_TAG_ORDINARY_CONSTRUCTOR: u32 = 0x0003;
+pub(crate) const VTABLE_TAG_NATIVE_FUNCTION: u32 = 0x0004;
+pub(crate) const VTABLE_TAG_NATIVE_CONSTRUCTOR: u32 = 0x0005;
+pub(crate) const VTABLE_TAG_BOUND_FUNCTION: u32 = 0x0006;
+pub(crate) const VTABLE_TAG_BOUND_CONSTRUCTOR: u32 = 0x0007;
+pub(crate) const VTABLE_TAG_WRAPPED_FUNCTION: u32 = 0x0008;
+pub(crate) const VTABLE_TAG_IMMUTABLE_PROTOTYPE: u32 = 0x0009;
+#[cfg(feature = "annex-b")]
+pub(crate) const VTABLE_TAG_IS_HTML_DDA: u32 = VTABLE_FLAG_HTML_DDA | 0x000a;
+pub(crate) const VTABLE_TAG_STRING_EXOTIC: u32 = VTABLE_FLAGS_EXOTIC_READS_NONE | 0x000b;
+pub(crate) const VTABLE_TAG_TYPED_ARRAY: u32 = VTABLE_FLAGS_EXOTIC_READS_NONE | 0x000c;
+pub(crate) const VTABLE_TAG_MAPPED_ARGUMENTS: u32 = VTABLE_FLAGS_EXOTIC_READS_NONE | 0x000d;
+pub(crate) const VTABLE_TAG_MODULE_NAMESPACE: u32 = VTABLE_FLAGS_EXOTIC_PROTO | 0x000e;
+pub(crate) const VTABLE_TAG_PROXY_BASIC: u32 = VTABLE_FLAGS_EXOTIC_PROTO | 0x000f;
+pub(crate) const VTABLE_TAG_PROXY_CALLABLE: u32 = VTABLE_FLAGS_EXOTIC_PROTO | 0x0010;
+pub(crate) const VTABLE_TAG_PROXY_CONSTRUCTOR: u32 = VTABLE_FLAGS_EXOTIC_PROTO | 0x0011;
+
+/// 64-bit masks against the little-endian `(tag: u32, borrow: u32)` word at
+/// `JsObject::JIT_TAG_BORROW_OFFSET` (`((borrow as u64) << 32) | (tag as u64)`).
+///
+/// Every mask is a sign-extended 32-bit immediate so x86-64 encodes `test r64, imm32`
+/// without `movabs`, testing both `borrow == 0` and the corresponding capability bits in one op.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) const VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO: i64 =
+    VTABLE_FLAG_NON_ORDINARY_PROTO.cast_signed() as i64;
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) const VTABLE_MASK_BORROW_OR_NOT_READS_NAMED: i64 =
+    (VTABLE_FLAG_NON_ORDINARY_PROTO | VTABLE_FLAG_NOT_READS_NAMED).cast_signed() as i64;
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) const VTABLE_MASK_BORROW_OR_NOT_READS_ALL: i64 =
+    (VTABLE_FLAG_NON_ORDINARY_PROTO | VTABLE_FLAG_NOT_READS_NAMED | VTABLE_FLAG_NOT_READS_ALL)
+        .cast_signed() as i64;
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) const VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE: i64 = (VTABLE_FLAG_NON_ORDINARY_PROTO
+    | VTABLE_FLAG_NOT_READS_NAMED
+    | VTABLE_FLAG_NOT_READS_ALL
+    | VTABLE_FLAG_NON_ORDINARY_OWN_WRITE)
+    .cast_signed() as i64;
+
+pub(crate) static STATIC_VTABLES: [&InternalObjectMethods; 18] = [
+    &ORDINARY_INTERNAL_METHODS,
+    &crate::builtins::array::ARRAY_EXOTIC_INTERNAL_METHODS,
+    &crate::builtins::function::ORDINARY_FUNCTION_METHODS,
+    &crate::builtins::function::ORDINARY_CONSTRUCTOR_METHODS,
+    &crate::native_function::NATIVE_FUNCTION_METHODS,
+    &crate::native_function::NATIVE_CONSTRUCTOR_METHODS,
+    &crate::builtins::function::BOUND_FUNCTION_METHODS,
+    &crate::builtins::function::BOUND_CONSTRUCTOR_METHODS,
+    &crate::builtins::shadow_realm::WRAPPED_FUNCTION_METHODS,
+    &immutable_prototype::IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS,
+    #[cfg(feature = "annex-b")]
+    &crate::builtins::is_html_dda::IS_HTML_DDA_INTERNAL_METHODS,
+    #[cfg(not(feature = "annex-b"))]
+    &ORDINARY_INTERNAL_METHODS,
+    &string::STRING_EXOTIC_INTERNAL_METHODS,
+    &crate::builtins::typed_array::TYPED_ARRAY_EXOTIC_INTERNAL_METHODS,
+    &crate::builtins::function::arguments::MAPPED_ARGUMENTS_EXOTIC_INTERNAL_METHODS,
+    &crate::module::MODULE_NAMESPACE_EXOTIC_INTERNAL_METHODS,
+    &crate::builtins::proxy::PROXY_BASIC_METHODS,
+    &crate::builtins::proxy::PROXY_CALLABLE_METHODS,
+    &crate::builtins::proxy::PROXY_CONSTRUCTOR_METHODS,
+];
+
+/// Computes the capability flag bits of `methods`, enforcing the monotonic hierarchy:
+/// `NON_ORDINARY_PROTO => NOT_READS_NAMED => NOT_READS_ALL => NON_ORDINARY_OWN_WRITE`.
+pub(crate) fn compute_vtable_flags(methods: &InternalObjectMethods) -> u32 {
+    let mut flags = 0u32;
+    let non_ordinary_proto = !fn_addr_eq(
+        methods.__get_prototype_of__,
+        ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
+    );
+    let not_reads_named = methods.property_reads & READS_NAMED == 0;
+    let not_reads_all = methods.property_reads != READS_ALL;
+    let non_ordinary_own_write = non_ordinary_proto
+        || !fn_addr_eq(
+            methods.__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        )
+        || !fn_addr_eq(methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
+        || !fn_addr_eq(
+            methods.__define_own_property__,
+            ORDINARY_INTERNAL_METHODS.__define_own_property__,
+        );
+    if non_ordinary_proto {
+        flags |= VTABLE_FLAGS_EXOTIC_PROTO;
+    } else if not_reads_named {
+        flags |= VTABLE_FLAGS_EXOTIC_READS_NONE;
+    } else if not_reads_all {
+        flags |= VTABLE_FLAG_NOT_READS_ALL | VTABLE_FLAG_NON_ORDINARY_OWN_WRITE;
+    } else if non_ordinary_own_write {
+        flags |= VTABLE_FLAG_NON_ORDINARY_OWN_WRITE;
+    }
+    if methods.is_html_dda {
+        flags |= VTABLE_FLAG_HTML_DDA;
+    }
+    flags
+}
+
+struct DynamicVTableRegistry {
+    by_ptr: rustc_hash::FxHashMap<usize, u32>,
+    by_index: Vec<&'static InternalObjectMethods>,
+}
+
+static DYNAMIC_VTABLES: std::sync::LazyLock<std::sync::RwLock<DynamicVTableRegistry>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::RwLock::new(DynamicVTableRegistry {
+            by_ptr: rustc_hash::FxHashMap::default(),
+            by_index: Vec::new(),
+        })
+    });
+
+#[cold]
+#[inline(never)]
+fn register_dynamic_vtable(methods: &'static InternalObjectMethods) -> u32 {
+    let key = std::ptr::from_ref(methods).addr();
+    if let Ok(guard) = DYNAMIC_VTABLES.read()
+        && let Some(&tag) = guard.by_ptr.get(&key)
+    {
+        return tag;
+    }
+    let mut guard = DYNAMIC_VTABLES
+        .write()
+        .expect("dynamic vtable registry poisoned");
+    if let Some(&tag) = guard.by_ptr.get(&key) {
+        return tag;
+    }
+    let idx = STATIC_VTABLES.len() + guard.by_index.len();
+    assert!(
+        idx <= VTABLE_INDEX_MASK as usize,
+        "exceeded maximum number of distinct InternalObjectMethods vtables"
+    );
+    let tag = compute_vtable_flags(methods) | (idx as u32);
+    guard.by_index.push(methods);
+    guard.by_ptr.insert(key, tag);
+    tag
+}
+
+#[cold]
+#[inline(never)]
+fn dynamic_vtable_from_index(idx: usize) -> &'static InternalObjectMethods {
+    let guard = DYNAMIC_VTABLES
+        .read()
+        .expect("dynamic vtable registry poisoned");
+    guard.by_index[idx - STATIC_VTABLES.len()]
+}
+
+/// Returns the packed 32-bit `GcRefCell` tag for `methods`.
+///
+/// For all built-in static vtables this is a single field load (and constant-folds for
+/// statically known vtables). Embedder `LegacyPlatformObjectType` vtables register once
+/// on first use.
+#[inline]
+pub(crate) fn vtable_tag(methods: &'static InternalObjectMethods) -> u32 {
+    let tag = methods.tag;
+    if tag != VTABLE_TAG_DYNAMIC {
+        return tag;
+    }
+    register_dynamic_vtable(methods)
+}
+
+/// Resolves a packed 32-bit `GcRefCell` tag back to its `&'static InternalObjectMethods`.
+#[inline]
+pub(crate) fn vtable_from_tag(tag: u32) -> &'static InternalObjectMethods {
+    let idx = (tag & VTABLE_INDEX_MASK) as usize;
+    if let Some(&methods) = STATIC_VTABLES.get(idx) {
+        return methods;
+    }
+    dynamic_vtable_from_index(idx)
 }
 
 /// Reads of no key are known to be ordinary.

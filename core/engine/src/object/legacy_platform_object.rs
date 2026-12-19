@@ -16,8 +16,8 @@ use crate::{
         JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_METHODS, READS_NAMED,
-            READS_NONE, ordinary_define_own_property, ordinary_delete, ordinary_get_own_property,
-            ordinary_own_property_keys, ordinary_set,
+            READS_NONE, VTABLE_TAG_DYNAMIC, ordinary_define_own_property, ordinary_delete,
+            ordinary_get_own_property, ordinary_own_property_keys, ordinary_set,
         },
     },
     property::{PropertyDescriptor, PropertyKey},
@@ -284,6 +284,7 @@ impl LegacyPlatformObjectType {
                 pair: first,
                 ..methods.legacy
             },
+            tag: VTABLE_TAG_DYNAMIC,
             ..methods
         };
         Self {
@@ -294,6 +295,7 @@ impl LegacyPlatformObjectType {
                     pair: second,
                     ..methods.legacy
                 },
+                tag: VTABLE_TAG_DYNAMIC,
                 ..methods
             },
         }

@@ -330,18 +330,18 @@ impl Emitter<'_, '_> {
                         .brif(is_primary, matched, &[], other, &[]);
                     self.builder.switch_to_block(other);
                 }
-                let object =
-                    guard_unborrowed_object(self.builder, miss, callee.bits, false, self.cold);
-                let vtable = self.builder.ins().load(
+                let object = unbox_object(self.builder, miss, callee.bits, false, self.cold);
+                let tag_borrow = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
                     object,
-                    JsObject::JIT_VTABLE_OFFSET as i32,
+                    JsObject::JIT_TAG_BORROW_OFFSET as i32,
                 );
-                let wrong_vtable =
-                    self.builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, vtable, ctor_fn.vtable as i64);
+                let wrong_vtable = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag_borrow,
+                    i64::from(ctor_fn.vtable_tag),
+                );
                 self.check(wrong_vtable, miss);
                 let realm = self.builder.ins().load(
                     WORD,

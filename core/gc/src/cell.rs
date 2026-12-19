@@ -18,7 +18,7 @@ use std::{
 /// keeps track of the number of current borrows.
 #[derive(Copy, Clone)]
 #[repr(transparent)]
-struct BorrowFlag(usize);
+struct BorrowFlag(u32);
 
 /// `BorrowState` represents the various states of a `BorrowFlag`
 ///
@@ -32,8 +32,8 @@ enum BorrowState {
     Unused,
 }
 
-const WRITING: usize = !0;
-const UNUSED: usize = 0;
+const WRITING: u32 = !0;
+const UNUSED: u32 = 0;
 
 /// The base borrow flag init is rooted, and has no outstanding borrows.
 const BORROWFLAG_INIT: BorrowFlag = BorrowFlag(UNUSED);
@@ -96,38 +96,51 @@ impl Debug for BorrowFlag {
 /// This object is a `RefCell` that can be used inside of a `Gc<T>`.
 #[repr(C)]
 pub struct GcRefCell<T: ?Sized + 'static> {
+    tag: Cell<u32>,
     borrow: Cell<BorrowFlag>,
     cell: UnsafeCell<T>,
 }
 
 impl<T> GcRefCell<T> {
     #[doc(hidden)]
+    pub const TAG_OFFSET: usize = std::mem::offset_of!(Self, tag);
+    #[doc(hidden)]
     pub const BORROW_OFFSET: usize = std::mem::offset_of!(Self, borrow);
     #[doc(hidden)]
     pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, cell);
     #[doc(hidden)]
-    pub const UNBORROWED: usize = UNUSED;
+    pub const UNBORROWED: u32 = UNUSED;
 
     /// Creates a new `GcCell` containing `value`.
     #[inline]
     pub const fn new(value: T) -> Self {
+        Self::new_with_tag(0, value)
+    }
+
+    /// Creates a new `GcRefCell` containing `value` with an inline 32-bit `tag`
+    /// packed alongside the borrow flag in the cell header.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn new_with_tag(tag: u32, value: T) -> Self {
         Self {
+            tag: Cell::new(tag),
             borrow: Cell::new(BORROWFLAG_INIT),
             cell: UnsafeCell::new(value),
         }
     }
 
-    /// Initializes the borrow flag of an uninitialized `GcRefCell<T>` at `dst` and returns a
-    /// raw pointer to its uninitialized inner `T` slot.
+    /// Initializes the tag and borrow flag of an uninitialized `GcRefCell<T>` at `dst` and
+    /// returns a raw pointer to its uninitialized inner `T` slot.
     ///
     /// # Safety
     ///
     /// `dst` must point to properly aligned, writable memory for a `GcRefCell<T>`.
     #[doc(hidden)]
     #[inline]
-    pub unsafe fn init_borrow_and_value_ptr(dst: *mut Self) -> *mut T {
+    pub unsafe fn init_tag_borrow_and_value_ptr(dst: *mut Self, tag: u32) -> *mut T {
         // SAFETY: Caller guarantees `dst` is valid for writes of `GcRefCell<T>`.
         unsafe {
+            std::ptr::addr_of_mut!((*dst).tag).write(Cell::new(tag));
             std::ptr::addr_of_mut!((*dst).borrow).write(Cell::new(BORROWFLAG_INIT));
             std::ptr::addr_of_mut!((*dst).cell).cast::<T>()
         }
@@ -155,6 +168,20 @@ fn panic_borrow_mut_error(e: BorrowMutError) -> ! {
 }
 
 impl<T: ?Sized> GcRefCell<T> {
+    /// Returns the inline 32-bit tag packed alongside the borrow flag.
+    #[doc(hidden)]
+    #[inline]
+    pub fn tag(&self) -> u32 {
+        self.tag.get()
+    }
+
+    /// Updates the inline 32-bit tag packed alongside the borrow flag.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_tag(&self, tag: u32) {
+        self.tag.set(tag);
+    }
+
     /// Returns a mutable reference to the underlying data.
     ///
     /// Because this call borrows the `GcRefCell` mutably, no dynamic borrow check is needed.
@@ -631,7 +658,7 @@ unsafe impl<T: ?Sized + Send> Send for GcRefCell<T> {}
 
 impl<T: Trace + Clone> Clone for GcRefCell<T> {
     fn clone(&self) -> Self {
-        Self::new(self.borrow().clone())
+        Self::new_with_tag(self.tag.get(), self.borrow().clone())
     }
 }
 

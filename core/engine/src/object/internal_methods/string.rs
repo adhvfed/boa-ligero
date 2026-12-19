@@ -6,17 +6,18 @@ use crate::{
 
 use super::{InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
 
+pub(crate) static STRING_EXOTIC_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    property_reads: super::READS_NONE,
+    __get_own_property__: string_exotic_get_own_property,
+    __define_own_property__: string_exotic_define_own_property,
+    __own_property_keys__: string_exotic_own_property_keys,
+    tag: super::VTABLE_TAG_STRING_EXOTIC,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
 impl JsData for JsString {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            property_reads: super::READS_NONE,
-            __get_own_property__: string_exotic_get_own_property,
-            __define_own_property__: string_exotic_define_own_property,
-            __own_property_keys__: string_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
+        &STRING_EXOTIC_INTERNAL_METHODS
     }
 }
 

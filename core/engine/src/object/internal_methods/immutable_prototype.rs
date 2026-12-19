@@ -11,6 +11,7 @@ use super::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS};
 pub(crate) static IMMUTABLE_PROTOTYPE_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
     InternalObjectMethods {
         __set_prototype_of__: immutable_prototype_exotic_set_prototype_of,
+        tag: super::VTABLE_TAG_IMMUTABLE_PROTOTYPE,
         ..ORDINARY_INTERNAL_METHODS
     };
 

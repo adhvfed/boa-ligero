@@ -43,46 +43,49 @@ pub struct Proxy {
     data: Option<(JsObject, JsObject)>,
 }
 
+pub(crate) static PROXY_BASIC_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __get_prototype_of__: proxy_exotic_get_prototype_of,
+    __set_prototype_of__: proxy_exotic_set_prototype_of,
+    __is_extensible__: proxy_exotic_is_extensible,
+    __prevent_extensions__: proxy_exotic_prevent_extensions,
+    property_reads: crate::object::internal_methods::READS_NONE,
+    __get_own_property__: proxy_exotic_get_own_property,
+    __define_own_property__: proxy_exotic_define_own_property,
+    __has_property__: proxy_exotic_has_property,
+    __try_get__: proxy_exotic_try_get,
+    __get__: proxy_exotic_get,
+    __set__: proxy_exotic_set,
+    __delete__: proxy_exotic_delete,
+    __own_property_keys__: proxy_exotic_own_property_keys,
+    tag: crate::object::internal_methods::VTABLE_TAG_PROXY_BASIC,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
+pub(crate) static PROXY_CALLABLE_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: proxy_exotic_call,
+    tag: crate::object::internal_methods::VTABLE_TAG_PROXY_CALLABLE,
+    ..PROXY_BASIC_METHODS
+};
+
+pub(crate) static PROXY_CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: proxy_exotic_call,
+    __construct__: proxy_exotic_construct,
+    tag: crate::object::internal_methods::VTABLE_TAG_PROXY_CONSTRUCTOR,
+    ..PROXY_BASIC_METHODS
+};
+
 impl JsData for Proxy {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static BASIC: InternalObjectMethods = InternalObjectMethods {
-            __get_prototype_of__: proxy_exotic_get_prototype_of,
-            __set_prototype_of__: proxy_exotic_set_prototype_of,
-            __is_extensible__: proxy_exotic_is_extensible,
-            __prevent_extensions__: proxy_exotic_prevent_extensions,
-            property_reads: crate::object::internal_methods::READS_NONE,
-            __get_own_property__: proxy_exotic_get_own_property,
-            __define_own_property__: proxy_exotic_define_own_property,
-            __has_property__: proxy_exotic_has_property,
-            __try_get__: proxy_exotic_try_get,
-            __get__: proxy_exotic_get,
-            __set__: proxy_exotic_set,
-            __delete__: proxy_exotic_delete,
-            __own_property_keys__: proxy_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        static CALLABLE: InternalObjectMethods = InternalObjectMethods {
-            __call__: proxy_exotic_call,
-            ..BASIC
-        };
-
-        static CONSTRUCTOR: InternalObjectMethods = InternalObjectMethods {
-            __call__: proxy_exotic_call,
-            __construct__: proxy_exotic_construct,
-            ..BASIC
-        };
-
         let Some(data) = &self.data else {
-            return &BASIC;
+            return &PROXY_BASIC_METHODS;
         };
 
         if data.0.is_constructor() {
-            &CONSTRUCTOR
+            &PROXY_CONSTRUCTOR_METHODS
         } else if data.0.is_callable() {
-            &CALLABLE
+            &PROXY_CALLABLE_METHODS
         } else {
-            &BASIC
+            &PROXY_BASIC_METHODS
         }
     }
 }

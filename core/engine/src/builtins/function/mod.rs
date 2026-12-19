@@ -59,6 +59,7 @@ pub(crate) mod arguments;
 mod bound;
 
 pub use bound::BoundFunction;
+pub(crate) use bound::{BOUND_CONSTRUCTOR_METHODS, BOUND_FUNCTION_METHODS};
 
 #[cfg(test)]
 mod tests;
@@ -360,24 +361,26 @@ unsafe impl Trace for OrdinaryFunction {
 }
 
 /// The internal methods of an ordinary function object that is not a constructor.
-static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
+pub(crate) static ORDINARY_FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
     __call__: function_call,
+    tag: crate::object::internal_methods::VTABLE_TAG_ORDINARY_FUNCTION,
     ..ORDINARY_INTERNAL_METHODS
 };
 
 /// The internal methods of an ordinary function object that is a constructor.
-static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+pub(crate) static ORDINARY_CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
     __call__: function_call,
     __construct__: function_construct,
+    tag: crate::object::internal_methods::VTABLE_TAG_ORDINARY_CONSTRUCTOR,
     ..ORDINARY_INTERNAL_METHODS
 };
 
 impl JsData for OrdinaryFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         if self.code.has_prototype_property() {
-            &CONSTRUCTOR_METHODS
+            &ORDINARY_CONSTRUCTOR_METHODS
         } else {
-            &FUNCTION_METHODS
+            &ORDINARY_FUNCTION_METHODS
         }
     }
 }
@@ -386,23 +389,19 @@ impl OrdinaryFunction {
     /// Whether `object` is an ordinary function object.
     ///
     /// Only [`OrdinaryFunction`] gives an object these internal methods, so the check of
-    /// the address of the methods also checks the type of the data. It costs less than
+    /// the vtable tag also checks the type of the data. It costs less than
     /// [`JsObject::is`], which compares type identifiers through a virtual call.
     #[inline]
     pub(crate) fn is_function_object(object: &JsObject) -> bool {
-        let methods = object.vtable();
-        let ordinary = std::ptr::eq(methods, &raw const FUNCTION_METHODS)
-            || std::ptr::eq(methods, &raw const CONSTRUCTOR_METHODS);
+        let ordinary = (object.vtable_tag() & !1)
+            == crate::object::internal_methods::VTABLE_TAG_ORDINARY_FUNCTION;
         debug_assert_eq!(ordinary, object.is::<Self>());
         ordinary
     }
 
     #[inline]
     pub(crate) fn has_ordinary_call(object: &JsObject) -> bool {
-        std::ptr::fn_addr_eq::<
-            _,
-            fn(&JsObject, usize, &mut InternalMethodCallContext<'_>) -> JsResult<CallValue>,
-        >(object.vtable().__call__, function_call)
+        Self::is_function_object(object)
     }
 
     pub(crate) fn new(
@@ -433,7 +432,7 @@ impl OrdinaryFunction {
         self.code.compiled_if_ready().unwrap_or(&self.code)
     }
 
-    /// Returns the static vtable address for an ordinary function with or without a `prototype` property.
+    /// Returns the packed vtable tag for an ordinary function with or without a `prototype` property.
     #[cfg(all(
         feature = "jit",
         target_pointer_width = "64",
@@ -441,24 +440,12 @@ impl OrdinaryFunction {
     ))]
     #[inline]
     #[must_use]
-    pub(crate) const fn jit_vtable(has_prototype_property: bool) -> *const InternalObjectMethods {
+    pub(crate) const fn jit_vtable_tag(has_prototype_property: bool) -> u32 {
         if has_prototype_property {
-            &raw const CONSTRUCTOR_METHODS
+            crate::object::internal_methods::VTABLE_TAG_ORDINARY_CONSTRUCTOR
         } else {
-            &raw const FUNCTION_METHODS
+            crate::object::internal_methods::VTABLE_TAG_ORDINARY_FUNCTION
         }
-    }
-
-    /// Returns both static vtable addresses used by [`OrdinaryFunction`].
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn jit_vtables() -> [*const InternalObjectMethods; 2] {
-        [&raw const FUNCTION_METHODS, &raw const CONSTRUCTOR_METHODS]
     }
 
     /// Returns the compiled code of the function, or `None` before the first

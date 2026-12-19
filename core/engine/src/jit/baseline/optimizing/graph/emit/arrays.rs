@@ -64,35 +64,38 @@ impl Emitter<'_, '_> {
         record_var: Option<Variable>,
         fail: Block,
     ) -> Value {
-        let object = guard_unborrowed_object(self.builder, fail, bits, known_object, self.cold);
-        let vtable = self.builder.ins().load(
+        let object = unbox_object(self.builder, fail, bits, known_object, self.cold);
+        let tag_borrow = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             object,
-            JsObject::JIT_VTABLE_OFFSET as i32,
-        );
-        let is_array = self.builder.ins().icmp_imm(
-            IntCC::Equal,
-            vtable,
-            JsObject::jit_array_vtable() as usize as i64,
+            JsObject::JIT_TAG_BORROW_OFFSET as i32,
         );
         if INDEXED_READ {
-            let reads = self.builder.ins().load(
-                types::I8,
-                MemFlags::trusted(),
-                vtable,
-                offset_of!(InternalObjectMethods, property_reads) as i32,
-            );
-            let exotic = self
+            let forbidden = self
                 .builder
                 .ins()
-                .icmp_imm(IntCC::NotEqual, reads, i64::from(READS_ALL));
-            self.check(exotic, fail);
+                .band_imm(tag_borrow, VTABLE_MASK_BORROW_OR_NOT_READS_ALL);
+            self.check(forbidden, fail);
+            if let Some(var) = record_var {
+                let is_array = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag_borrow,
+                    i64::from(VTABLE_TAG_ARRAY),
+                );
+                self.builder.def_var(var, is_array);
+            }
         } else {
-            self.require_nonzero(is_array, fail);
-        }
-        if let Some(var) = record_var {
-            self.builder.def_var(var, is_array);
+            let not_array = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                tag_borrow,
+                i64::from(VTABLE_TAG_ARRAY),
+            );
+            self.check(not_array, fail);
+            if let Some(var) = record_var {
+                let one = self.builder.ins().iconst(types::I8, 1);
+                self.builder.def_var(var, one);
+            }
         }
         object
     }
@@ -281,7 +284,7 @@ impl Emitter<'_, '_> {
         for proto_addr in [array_proto_ptr, object_proto_ptr] {
             let proto = self.word(proto_addr);
             let p_borrow = self.builder.ins().load(
-                WORD,
+                types::I32,
                 MemFlags::trusted(),
                 proto,
                 JsObject::JIT_BORROW_OFFSET as i32,
@@ -289,7 +292,7 @@ impl Emitter<'_, '_> {
             let p_borrowed = self.builder.ins().icmp_imm(
                 IntCC::NotEqual,
                 p_borrow,
-                GcRefCell::<ErasedObject>::UNBORROWED as i64,
+                i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
             );
             self.check(p_borrowed, fallback);
             let p_raw = self

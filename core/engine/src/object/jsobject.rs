@@ -4,14 +4,23 @@
 
 use super::{
     IndexedProperties, JsPrototype, NativeObject, Object, ObjectData, PropertyMap, WeakJsObject,
-    internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED},
+    internal_methods::{
+        InternalObjectMethods, ORDINARY_INTERNAL_METHODS, READS_NAMED, VTABLE_FLAG_HTML_DDA,
+        VTABLE_FLAG_NON_ORDINARY_OWN_WRITE, VTABLE_FLAG_NOT_READS_ALL, VTABLE_FLAG_NOT_READS_NAMED,
+        VTABLE_TAG_ARRAY, VTABLE_TAG_ORDINARY, vtable_from_tag, vtable_tag,
+    },
     shape::{RootShape, Shape, SharedShape},
     storage::ObjectStorage,
 };
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+use crate::builtins::array::ARRAY_EXOTIC_INTERNAL_METHODS;
 use crate::{
     Context, JsData, JsResult, JsString, JsSymbol, JsValue,
     builtins::{
-        array::ARRAY_EXOTIC_INTERNAL_METHODS,
         array_buffer::{ArrayBuffer, BufferObject, SharedArrayBuffer},
         function::OrdinaryFunction,
         object::OrdinaryObject,
@@ -27,7 +36,7 @@ use core::ptr::fn_addr_eq;
 use std::any::TypeId;
 use std::collections::HashSet;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashMap,
     error::Error,
     fmt::{self, Debug, Display},
@@ -93,15 +102,14 @@ impl<T: NativeObject> JsObject<T> {
     }
 }
 
-/// An `Object` that has an additional `vtable` with its internal methods.
+/// An `Object` whose internal-methods vtable is encoded as a packed 32-bit tag inside its
+/// `GcRefCell` header alongside the 32-bit borrow flag.
 // We have to skip implementing `Debug` for this because not using the
 // implementation of `Debug` for `JsObject` could easily cause stack overflows,
 // so we have to force our users to debug the `JsObject` instead.
 #[allow(missing_debug_implementations)]
 #[repr(C)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
-    /// The internal methods. An object whose type has a twin vtable can change between the two.
-    vtable: Cell<&'static InternalObjectMethods>,
     object: ManuallyDrop<GcRefCell<Object<T>>>,
 }
 
@@ -257,9 +265,8 @@ impl<T: NativeObject> VTableObject<T> {
     ) {
         // SAFETY: Caller guarantees `dst` is valid for writes of `VTableObject<T>`.
         unsafe {
-            (&raw mut (*dst).vtable).write(Cell::new(vtable));
             let cell_ptr = (&raw mut (*dst).object).cast::<GcRefCell<Object<T>>>();
-            let obj_ptr = GcRefCell::init_borrow_and_value_ptr(cell_ptr);
+            let obj_ptr = GcRefCell::init_tag_borrow_and_value_ptr(cell_ptr, vtable_tag(vtable));
             Object::write_in_place(
                 obj_ptr,
                 shape,
@@ -503,8 +510,7 @@ impl<T: NativeObject> VTableObject<T> {
     #[inline(always)]
     fn alloc_gc(object: Object<T>, vtable: &'static InternalObjectMethods) -> Gc<Self> {
         let value = Self {
-            object: ManuallyDrop::new(GcRefCell::new(object)),
-            vtable: Cell::new(vtable),
+            object: ManuallyDrop::new(GcRefCell::new_with_tag(vtable_tag(vtable), object)),
         };
         if Self::is_plain_zst() {
             // SAFETY: Plain ZST `VTableObject<T>` has identical layout and trace/finalize/drop
@@ -534,17 +540,19 @@ impl JsObject {
     pub(crate) const JIT_REF_COUNT_MASK: u32 = GcBox::<ErasedVTableObject>::REF_COUNT_MASK;
     const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedVTableObject, object);
-    pub(crate) const JIT_VTABLE_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
-        + std::mem::offset_of!(ErasedVTableObject, vtable);
+    /// Byte offset of the packed 64-bit little-endian `(vtable_tag: u32, borrow: u32)` word.
+    pub(crate) const JIT_TAG_BORROW_OFFSET: usize = {
+        assert!(cfg!(target_endian = "little"));
+        assert!(GcRefCell::<ErasedObject>::TAG_OFFSET == 0);
+        assert!(GcRefCell::<ErasedObject>::BORROW_OFFSET == 4);
+        Self::JIT_CELL_OFFSET + GcRefCell::<ErasedObject>::TAG_OFFSET
+    };
+    pub(crate) const JIT_VTABLE_TAG_OFFSET: usize = Self::JIT_TAG_BORROW_OFFSET;
     pub(crate) const JIT_BORROW_OFFSET: usize =
         Self::JIT_CELL_OFFSET + GcRefCell::<ErasedObject>::BORROW_OFFSET;
     pub(crate) const JIT_PROPERTIES_OFFSET: usize = Self::JIT_CELL_OFFSET
         + GcRefCell::<ErasedObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedObject, properties);
-
-    pub(crate) const fn jit_array_vtable() -> *const InternalObjectMethods {
-        &raw const ARRAY_EXOTIC_INTERNAL_METHODS
-    }
     const JIT_ORDINARY_DATA_OFFSET: usize = {
         assert!(
             GcBox::<VTableObject<OrdinaryFunction>>::VALUE_OFFSET
@@ -1424,7 +1432,7 @@ impl JsObject {
     #[inline]
     #[must_use]
     pub(crate) fn uses_ordinary_property_reads(&self) -> bool {
-        self.vtable().property_reads == READS_ALL
+        (self.vtable_tag() & VTABLE_FLAG_NOT_READS_ALL) == 0
     }
 
     /// Whether reads of a string or symbol key that is not an index use the ordinary internal
@@ -1432,14 +1440,14 @@ impl JsObject {
     /// its indexed properties cannot answer for. The key must not be an index.
     #[inline]
     pub(crate) fn uses_ordinary_named_reads(&self) -> bool {
-        self.vtable().property_reads & READS_NAMED != 0
+        (self.vtable_tag() & VTABLE_FLAG_NOT_READS_NAMED) == 0
     }
 
     /// Whether this object uses the exact [`ORDINARY_INTERNAL_METHODS`] vtable.
     #[inline]
     #[must_use]
     pub(crate) fn has_ordinary_internal_methods(&self) -> bool {
-        std::ptr::eq(self.vtable(), &raw const ORDINARY_INTERNAL_METHODS)
+        self.vtable_tag() == VTABLE_TAG_ORDINARY
     }
 
     /// Like [`Self::uses_ordinary_named_reads`], and the answer cannot change later. A cache that
@@ -1475,14 +1483,14 @@ impl JsObject {
     pub fn set_may_have_named_properties(&self, may_have: bool) {
         if let Some(target) = super::legacy_platform_object::switch_vtable(self.vtable(), may_have)
         {
-            self.inner.vtable.set(target);
+            self.inner.object.set_tag(vtable_tag(target));
         }
     }
 
     /// Whether this object has the `[[IsHTMLDDA]]` internal slot.
     #[inline]
     pub(crate) fn is_html_dda(&self) -> bool {
-        cfg!(feature = "annex-b") && self.vtable().is_html_dda
+        cfg!(feature = "annex-b") && (self.vtable_tag() & VTABLE_FLAG_HTML_DDA) != 0
     }
 
     /// Tests whether `[[Set]]` searches this object's ordinary named layout and prototype.
@@ -1520,13 +1528,7 @@ impl JsObject {
     /// Tests whether a named write can update this object's property storage directly.
     #[inline]
     pub(crate) fn uses_ordinary_named_writes(&self) -> bool {
-        let methods = self.vtable();
-        std::ptr::eq(methods, &raw const ORDINARY_INTERNAL_METHODS)
-            || (self.uses_ordinary_set_lookup()
-                && fn_addr_eq(
-                    methods.__define_own_property__,
-                    ORDINARY_INTERNAL_METHODS.__define_own_property__,
-                ))
+        (self.vtable_tag() & VTABLE_FLAG_NON_ORDINARY_OWN_WRITE) == 0
     }
 
     /// Array `[[DefineOwnProperty]]` delegates to the ordinary algorithm
@@ -1564,7 +1566,7 @@ impl JsObject {
     #[must_use]
     #[track_caller]
     pub fn is_array(&self) -> bool {
-        std::ptr::eq(self.vtable(), &raw const ARRAY_EXOTIC_INTERNAL_METHODS)
+        self.vtable_tag() == VTABLE_TAG_ARRAY
     }
 
     /// The inner implementation of `deep_strict_equals`, which keeps a list of values we've
@@ -2137,10 +2139,7 @@ impl<T: NativeObject> JsObject<T> {
     #[inline]
     #[must_use]
     pub fn is_callable(&self) -> bool {
-        !fn_addr_eq(
-            self.inner.vtable.get().__call__,
-            ORDINARY_INTERNAL_METHODS.__call__,
-        )
+        !fn_addr_eq(self.vtable().__call__, ORDINARY_INTERNAL_METHODS.__call__)
     }
 
     /// It determines if Object is a function object with a `[[Construct]]` internal method.
@@ -2153,14 +2152,19 @@ impl<T: NativeObject> JsObject<T> {
     #[must_use]
     pub fn is_constructor(&self) -> bool {
         !fn_addr_eq(
-            self.inner.vtable.get().__construct__,
+            self.vtable().__construct__,
             ORDINARY_INTERNAL_METHODS.__construct__,
         )
     }
 
     #[inline]
+    pub(crate) fn vtable_tag(&self) -> u32 {
+        self.inner.object.tag()
+    }
+
+    #[inline]
     pub(crate) fn vtable(&self) -> &'static InternalObjectMethods {
-        self.inner.vtable.get()
+        vtable_from_tag(self.vtable_tag())
     }
 
     pub(crate) fn inner(&self) -> &Gc<VTableObject<T>> {

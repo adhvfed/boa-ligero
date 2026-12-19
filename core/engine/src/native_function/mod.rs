@@ -98,24 +98,26 @@ unsafe impl Trace for NativeFunctionObject {
 }
 
 /// The internal methods of a native function object that is not a constructor.
-static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
+pub(crate) static NATIVE_FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
     __call__: native_function_call,
+    tag: crate::object::internal_methods::VTABLE_TAG_NATIVE_FUNCTION,
     ..ORDINARY_INTERNAL_METHODS
 };
 
 /// The internal methods of a native function object that is a constructor.
-static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+pub(crate) static NATIVE_CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
     __call__: native_function_call,
     __construct__: native_function_construct,
+    tag: crate::object::internal_methods::VTABLE_TAG_NATIVE_CONSTRUCTOR,
     ..ORDINARY_INTERNAL_METHODS
 };
 
 impl JsData for NativeFunctionObject {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
         if self.constructor.is_some() {
-            &CONSTRUCTOR_METHODS
+            &NATIVE_CONSTRUCTOR_METHODS
         } else {
-            &FUNCTION_METHODS
+            &NATIVE_FUNCTION_METHODS
         }
     }
 }
@@ -123,13 +125,12 @@ impl JsData for NativeFunctionObject {
 /// Whether `object` is a native function object, whose `[[Call]]` runs its native function.
 ///
 /// Only [`NativeFunctionObject`] gives an object these internal methods, so the check of the
-/// address of the methods also checks the type of the data. It costs less than
+/// vtable tag also checks the type of the data. It costs less than
 /// [`JsObject::is`], which compares type identifiers through a virtual call.
 #[inline]
 pub(crate) fn is_native_function_object(object: &JsObject) -> bool {
-    let methods = object.vtable();
-    let native = std::ptr::eq(methods, &raw const FUNCTION_METHODS)
-        || std::ptr::eq(methods, &raw const CONSTRUCTOR_METHODS);
+    let native =
+        (object.vtable_tag() & !1) == crate::object::internal_methods::VTABLE_TAG_NATIVE_FUNCTION;
     debug_assert_eq!(native, object.is::<NativeFunctionObject>());
     native
 }

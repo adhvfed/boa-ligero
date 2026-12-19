@@ -834,7 +834,7 @@ impl Emitter<'_, '_> {
                     (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
                 let target_obj = self.word(target_obj_ptr);
                 let borrow = self.builder.ins().load(
-                    WORD,
+                    types::I32,
                     MemFlags::trusted(),
                     target_obj,
                     JsObject::JIT_BORROW_OFFSET as i32,
@@ -842,7 +842,7 @@ impl Emitter<'_, '_> {
                 let borrowed = self.builder.ins().icmp_imm(
                     IntCC::NotEqual,
                     borrow,
-                    GcRefCell::<ErasedObject>::UNBORROWED as i64,
+                    i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
                 );
                 self.check(borrowed, miss);
                 let actual_shape = self.builder.ins().load(

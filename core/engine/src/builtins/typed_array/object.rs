@@ -37,23 +37,25 @@ pub struct TypedArray {
     array_length: Option<u64>,
 }
 
+pub(crate) static TYPED_ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
+    InternalObjectMethods {
+        property_reads: crate::object::internal_methods::READS_NONE,
+        __get_own_property__: typed_array_exotic_get_own_property,
+        __has_property__: typed_array_exotic_has_property,
+        __define_own_property__: typed_array_exotic_define_own_property,
+        __try_get__: typed_array_exotic_try_get,
+        __get__: typed_array_exotic_get,
+        __set__: typed_array_exotic_set,
+        __delete__: typed_array_exotic_delete,
+        __own_property_keys__: typed_array_exotic_own_property_keys,
+        __prevent_extensions__: typed_array_exotic_prevent_extensions,
+        tag: crate::object::internal_methods::VTABLE_TAG_TYPED_ARRAY,
+        ..ORDINARY_INTERNAL_METHODS
+    };
+
 impl JsData for TypedArray {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            property_reads: crate::object::internal_methods::READS_NONE,
-            __get_own_property__: typed_array_exotic_get_own_property,
-            __has_property__: typed_array_exotic_has_property,
-            __define_own_property__: typed_array_exotic_define_own_property,
-            __try_get__: typed_array_exotic_try_get,
-            __get__: typed_array_exotic_get,
-            __set__: typed_array_exotic_set,
-            __delete__: typed_array_exotic_delete,
-            __own_property_keys__: typed_array_exotic_own_property_keys,
-            __prevent_extensions__: typed_array_exotic_prevent_extensions,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
+        &TYPED_ARRAY_EXOTIC_INTERNAL_METHODS
     }
 }
 

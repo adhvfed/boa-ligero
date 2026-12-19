@@ -14,8 +14,8 @@ use crate::{
     object::{
         ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
         internal_methods::{
-            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, ordinary_define_own_property,
-            ordinary_get_own_property, ordinary_get_prototype_of, ordinary_set,
+            VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
+            VTABLE_TAG_ORDINARY,
         },
         shape::Shape,
     },
@@ -93,38 +93,20 @@ impl Access {
         };
         let receiver = emitter.register(registers, self.object);
         let boxed = emitter.load(types::I64, receiver, 0);
-        let object = emitter.shared_object(boxed);
+        let mask = if self.write {
+            VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE
+        } else {
+            VTABLE_MASK_BORROW_OR_NOT_READS_NAMED
+        };
+        let (object, _) = emitter.object_with_tag_mask(boxed, false, true, mask);
         let cache = code.ic[usize::from(self.cache)].native_own_slot();
         let (cached, expected) = emitter.cached_shape(&cache);
         let actual = emitter.shape_identity(object);
         emitter.require_shape(actual, expected);
 
-        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
         if self.write {
-            emitter.method(
-                vtable,
-                offset_of!(InternalObjectMethods, __get_own_property__),
-                ordinary_get_own_property as *const (),
-            );
             let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
             emitter.require(writable, 1);
-            emitter.method(
-                vtable,
-                offset_of!(InternalObjectMethods, __set__),
-                ordinary_set as *const (),
-            );
-            emitter.method(
-                vtable,
-                offset_of!(InternalObjectMethods, __get_prototype_of__),
-                ordinary_get_prototype_of as *const (),
-            );
-            emitter.method(
-                vtable,
-                offset_of!(InternalObjectMethods, __define_own_property__),
-                ordinary_define_own_property as *const (),
-            );
-        } else {
-            emitter.ordinary_reads(vtable);
         }
 
         let index = emitter.cached_index(cached);
@@ -211,10 +193,17 @@ impl ReadReceiver {
             miss,
             cold: false,
         };
-        let object = emitter.object_checked(boxed, known_object, check_tag);
-        let receiver = emitter.receiver_fields(object);
-        emitter.ordinary_reads(receiver.vtable);
-        receiver
+        let (object, tag_borrow) = emitter.object_with_tag_mask(
+            boxed,
+            known_object,
+            check_tag,
+            VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
+        );
+        Self {
+            shape: emitter.shape_identity(object),
+            vtable: tag_borrow,
+            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+        }
     }
 
     /// Verify receiver uses ordinary internal methods (supporting both reads and
@@ -231,16 +220,15 @@ impl ReadReceiver {
             miss,
             cold: false,
         };
-        let object = emitter.object_checked(boxed, known_object, check_tag);
-        let receiver = emitter.receiver_fields(object);
-        emitter.require(
-            receiver.vtable,
-            (&raw const ORDINARY_INTERNAL_METHODS) as i64,
-        );
-        receiver
+        let (object, tag_borrow) = emitter.object_ordinary_writes(boxed, known_object, check_tag);
+        Self {
+            shape: emitter.shape_identity(object),
+            vtable: tag_borrow,
+            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+        }
     }
 
-    /// Verify receiver and load only its shared shape and vtable, skipping storage
+    /// Verify receiver and load only its shared shape and vtable tag, skipping storage
     /// header loads when an inherited fast path does not need own-slot storage.
     pub(super) fn emit_shape_only(
         builder: &mut FunctionBuilder<'_>,
@@ -254,11 +242,14 @@ impl ReadReceiver {
             miss,
             cold: false,
         };
-        let object = emitter.object_checked(boxed, known_object, check_tag);
+        let (object, tag_borrow) = emitter.object_with_tag_mask(
+            boxed,
+            known_object,
+            check_tag,
+            VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
+        );
         let shape = emitter.shape_identity(object);
-        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-        emitter.ordinary_reads(vtable);
-        (shape, vtable)
+        (shape, tag_borrow)
     }
 
     /// Verify receiver is an unborrowed object and load its shape and storage data,
@@ -295,11 +286,8 @@ impl ReadReceiver {
             miss,
             cold: false,
         };
-        let object = emitter.object_checked(boxed, known_object, check_tag);
-        let shape = emitter.shape_identity(object);
-        let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-        emitter.require(vtable, (&raw const ORDINARY_INTERNAL_METHODS) as i64);
-        shape
+        let (object, _) = emitter.object_ordinary_writes(boxed, known_object, check_tag);
+        emitter.shape_identity(object)
     }
 
     /// Verify receiver is an unborrowed object and load only its shared shape,
@@ -336,11 +324,9 @@ impl ReadReceiver {
     /// Whether the object uses the ordinary internal methods, so a cached
     /// write of an own data slot is also allowed.
     pub(super) fn ordinary_writes(self, builder: &mut FunctionBuilder<'_>) -> Value {
-        builder.ins().icmp_imm(
-            IntCC::Equal,
-            self.vtable,
-            (&raw const ORDINARY_INTERNAL_METHODS) as i64,
-        )
+        builder
+            .ins()
+            .icmp_imm(IntCC::Equal, self.vtable, i64::from(VTABLE_TAG_ORDINARY))
     }
 
     /// The slot at a fixed index. The receiver's shared shape, which the caller
@@ -613,15 +599,13 @@ pub(super) fn unique_own_slot(
         .builder
         .ins()
         .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
-    emitter.require_unborrowed(object);
+    let _ = emitter.require_tag_mask(object, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
     let actual_shape = emitter.shape_identity(object);
     let tag = emitter
         .builder
         .ins()
         .band_imm(actual_shape, Shape::JIT_TAG_MASK);
     emitter.require(tag, Shape::JIT_UNIQUE_TAG);
-    let vtable = emitter.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET);
-    emitter.ordinary_reads(vtable);
     let cached = emitter.builder.ins().iconst(types::I64, slot_ptr as i64);
     let expected_shape = emitter.load(types::I64, cached, shape_offset);
     emitter.require_shape(actual_shape, expected_shape);
@@ -893,9 +877,10 @@ pub(super) fn readable_dense_storage(
     (params[0], params[1])
 }
 
-/// Unbox a receiver and check its borrow state before any access to
-/// the object data. The caller still verifies the required internal methods.
-pub(super) fn guard_unborrowed_object(
+/// Unbox a receiver pointer without checking its borrow state or vtable tag.
+/// The caller must check the packed `(vtable_tag, borrow)` word before accessing
+/// any object data.
+pub(super) fn unbox_object(
     builder: &mut FunctionBuilder<'_>,
     miss: Block,
     boxed: Value,
@@ -907,7 +892,7 @@ pub(super) fn guard_unborrowed_object(
         miss,
         cold,
     }
-    .object_checked(boxed, known_object, false)
+    .unbox_object(boxed, known_object)
 }
 
 struct Emitter<'a, 'b> {
@@ -919,12 +904,8 @@ struct Emitter<'a, 'b> {
 impl Emitter<'_, '_> {
     const SHAPE_OFFSET: usize = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
 
-    fn shared_object(&mut self, boxed: Value) -> Value {
-        self.object_checked(boxed, false, true)
-    }
-
-    fn object_checked(&mut self, boxed: Value, known_object: bool, check_tag: bool) -> Value {
-        let object = if known_object {
+    fn unbox_object(&mut self, boxed: Value, known_object: bool) -> Value {
+        if known_object {
             self.builder
                 .ins()
                 .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64)
@@ -944,30 +925,64 @@ impl Emitter<'_, '_> {
             );
             self.guard(valid);
             address
-        };
+        }
+    }
+
+    fn require_shared_tag(&mut self, object: Value) {
+        let shape = self.shape_identity(object);
+        let tag = self.builder.ins().band_imm(shape, Shape::JIT_TAG_MASK);
+        self.require(tag, Shape::JIT_SHARED_TAG);
+    }
+
+    fn object_checked(&mut self, boxed: Value, known_object: bool, check_tag: bool) -> Value {
+        let object = self.unbox_object(boxed, known_object);
         self.require_unborrowed(object);
         if check_tag {
-            let shape = self.shape_identity(object);
-            let tag = self.builder.ins().band_imm(shape, Shape::JIT_TAG_MASK);
-            self.require(tag, Shape::JIT_SHARED_TAG);
+            self.require_shared_tag(object);
         }
         object
     }
 
-    fn require_unborrowed(&mut self, object: Value) {
-        let borrow = self.load(types::I64, object, JsObject::JIT_BORROW_OFFSET);
-        self.require(borrow, GcRefCell::<ErasedObject>::UNBORROWED as i64);
+    fn require_tag_mask(&mut self, object: Value, mask: i64) -> Value {
+        let tag_borrow = self.load(types::I64, object, JsObject::JIT_TAG_BORROW_OFFSET);
+        let forbidden = self.builder.ins().band_imm(tag_borrow, mask);
+        self.require(forbidden, 0);
+        tag_borrow
     }
 
-    /// Load the header fields together so Cranelift can reuse the unboxed
-    /// address within one block. The borrow guard must already have passed.
-    /// The caller checks the internal methods before using any slot.
-    fn receiver_fields(&mut self, object: Value) -> ReadReceiver {
-        ReadReceiver {
-            shape: self.shape_identity(object),
-            vtable: self.load(types::I64, object, JsObject::JIT_VTABLE_OFFSET),
-            data: self.storage(object, ObjectStorage::DATA_OFFSET),
+    fn object_with_tag_mask(
+        &mut self,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+        mask: i64,
+    ) -> (Value, Value) {
+        let object = self.unbox_object(boxed, known_object);
+        let tag_borrow = self.require_tag_mask(object, mask);
+        if check_tag {
+            self.require_shared_tag(object);
         }
+        (object, tag_borrow)
+    }
+
+    fn object_ordinary_writes(
+        &mut self,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> (Value, Value) {
+        let object = self.unbox_object(boxed, known_object);
+        let tag_borrow = self.load(types::I64, object, JsObject::JIT_TAG_BORROW_OFFSET);
+        self.require(tag_borrow, i64::from(VTABLE_TAG_ORDINARY));
+        if check_tag {
+            self.require_shared_tag(object);
+        }
+        (object, tag_borrow)
+    }
+
+    fn require_unborrowed(&mut self, object: Value) {
+        let borrow = self.load(types::I32, object, JsObject::JIT_BORROW_OFFSET);
+        self.require(borrow, i64::from(GcRefCell::<ErasedObject>::UNBORROWED));
     }
 
     fn shape_identity(&mut self, object: Value) -> Value {
@@ -990,16 +1005,6 @@ impl Emitter<'_, '_> {
     fn require_shape(&mut self, actual: Value, expected: Value) {
         let matched = self.builder.ins().icmp(IntCC::Equal, actual, expected);
         self.guard(matched);
-    }
-
-    fn ordinary_reads(&mut self, vtable: Value) {
-        let ordinary = self.load(
-            types::I8,
-            vtable,
-            offset_of!(InternalObjectMethods, property_reads),
-        );
-        // `READS_NAMED` and `READS_ALL` both allow a cached read of a name. `READS_NONE` is 0.
-        self.guard(ordinary);
     }
 
     fn storage(&mut self, object: Value, field: usize) -> Value {
@@ -1036,11 +1041,6 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .load(ty, MemFlags::trusted(), base, offset as i32)
-    }
-
-    fn method(&mut self, vtable: Value, offset: usize, expected: *const ()) {
-        let actual = self.load(types::I64, vtable, offset);
-        self.require(actual, expected as i64);
     }
 
     fn require(&mut self, actual: Value, expected: i64) {

@@ -18,23 +18,25 @@ pub struct BoundFunction {
     args: Vec<JsValue>,
 }
 
+pub(crate) static BOUND_CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: bound_function_exotic_call,
+    __construct__: bound_function_exotic_construct,
+    tag: crate::object::internal_methods::VTABLE_TAG_BOUND_CONSTRUCTOR,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
+pub(crate) static BOUND_FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __call__: bound_function_exotic_call,
+    tag: crate::object::internal_methods::VTABLE_TAG_BOUND_FUNCTION,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
 impl JsData for BoundFunction {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: bound_function_exotic_call,
-            __construct__: bound_function_exotic_construct,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        static FUNCTION_METHODS: InternalObjectMethods = InternalObjectMethods {
-            __call__: bound_function_exotic_call,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
         if self.target_function.is_constructor() {
-            &CONSTRUCTOR_METHODS
+            &BOUND_CONSTRUCTOR_METHODS
         } else {
-            &FUNCTION_METHODS
+            &BOUND_FUNCTION_METHODS
         }
     }
 }

@@ -59,6 +59,7 @@ use crate::{
 mod abstract_module_source;
 mod loader;
 mod namespace;
+pub(crate) use namespace::MODULE_NAMESPACE_EXOTIC_INTERNAL_METHODS;
 mod source;
 mod synthetic;
 

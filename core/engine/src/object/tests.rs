@@ -667,3 +667,111 @@ fn side_table_private_elements_survive_storage_growth_and_gc() {
         .expect("read after gc");
     assert_eq!(check, JsValue::from(crate::js_string!("ok:15")));
 }
+
+#[test]
+fn packed_vtable_tag_invariants_and_compact_object_layout() {
+    use crate::object::internal_methods::{
+        ORDINARY_INTERNAL_METHODS, READS_ALL, READS_NAMED, STATIC_VTABLES, VTABLE_FLAG_HTML_DDA,
+        VTABLE_FLAG_NON_ORDINARY_OWN_WRITE, VTABLE_FLAG_NON_ORDINARY_PROTO,
+        VTABLE_FLAG_NOT_READS_ALL, VTABLE_FLAG_NOT_READS_NAMED, VTABLE_INDEX_MASK,
+        compute_vtable_flags, vtable_from_tag, vtable_tag,
+    };
+
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+    {
+        use crate::builtins::object::OrdinaryObject;
+        use crate::object::VTableObject;
+        assert_eq!(
+            size_of::<boa_gc::GcBox<VTableObject<OrdinaryObject>>>(),
+            56,
+            "packed (vtable_tag, borrow) header must keep GcBox<VTableObject<OrdinaryObject>> at 56 bytes"
+        );
+    }
+
+    for (idx, &methods) in STATIC_VTABLES.iter().enumerate() {
+        // When `annex-b` is disabled, slot 10 holds `&ORDINARY_INTERNAL_METHODS` as a placeholder.
+        if !cfg!(feature = "annex-b") && idx == 10 {
+            continue;
+        }
+        let tag = vtable_tag(methods);
+        assert_eq!(
+            (tag & VTABLE_INDEX_MASK) as usize,
+            idx,
+            "STATIC_VTABLES[{idx}] index mismatch"
+        );
+        assert!(
+            std::ptr::eq(vtable_from_tag(tag), methods),
+            "vtable_from_tag roundtrip failed for STATIC_VTABLES[{idx}]"
+        );
+        assert_eq!(
+            tag & !VTABLE_INDEX_MASK,
+            compute_vtable_flags(methods),
+            "flag bits mismatch for STATIC_VTABLES[{idx}]"
+        );
+
+        let non_ordinary_proto = !core::ptr::fn_addr_eq(
+            methods.__get_prototype_of__,
+            ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
+        );
+        assert_eq!(
+            (tag & VTABLE_FLAG_NON_ORDINARY_PROTO) != 0,
+            non_ordinary_proto
+        );
+        assert_eq!(
+            (tag & VTABLE_FLAG_NOT_READS_NAMED) == 0,
+            methods.property_reads & READS_NAMED != 0
+        );
+        assert_eq!(
+            (tag & VTABLE_FLAG_NOT_READS_ALL) == 0,
+            methods.property_reads == READS_ALL
+        );
+        let ordinary_own_write = !non_ordinary_proto
+            && core::ptr::fn_addr_eq(
+                methods.__get_own_property__,
+                ORDINARY_INTERNAL_METHODS.__get_own_property__,
+            )
+            && core::ptr::fn_addr_eq(methods.__set__, ORDINARY_INTERNAL_METHODS.__set__)
+            && core::ptr::fn_addr_eq(
+                methods.__define_own_property__,
+                ORDINARY_INTERNAL_METHODS.__define_own_property__,
+            );
+        assert_eq!(
+            (tag & VTABLE_FLAG_NON_ORDINARY_OWN_WRITE) == 0,
+            ordinary_own_write
+        );
+        assert_eq!((tag & VTABLE_FLAG_HTML_DDA) != 0, methods.is_html_dda);
+
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        {
+            use crate::object::internal_methods::{
+                VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE,
+                VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO, VTABLE_MASK_BORROW_OR_NOT_READS_ALL,
+                VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
+            };
+            for borrow in [0u32, 1u32, u32::MAX] {
+                let word = (u64::from(borrow) << 32) | u64::from(tag);
+                let unborrowed = borrow == 0;
+                assert_eq!(
+                    (word & VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO.cast_unsigned()) == 0,
+                    unborrowed && !non_ordinary_proto
+                );
+                assert_eq!(
+                    (word & VTABLE_MASK_BORROW_OR_NOT_READS_NAMED.cast_unsigned()) == 0,
+                    unborrowed && (methods.property_reads & READS_NAMED != 0)
+                );
+                assert_eq!(
+                    (word & VTABLE_MASK_BORROW_OR_NOT_READS_ALL.cast_unsigned()) == 0,
+                    unborrowed && (methods.property_reads == READS_ALL)
+                );
+                assert_eq!(
+                    (word & VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE.cast_unsigned()) == 0,
+                    unborrowed && ordinary_own_write
+                );
+            }
+        }
+    }
+}

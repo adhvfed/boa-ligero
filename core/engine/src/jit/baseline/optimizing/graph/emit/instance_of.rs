@@ -117,7 +117,7 @@ impl Emitter<'_, '_> {
             .ins()
             .band_imm(rhs.bits, JsValue::JIT_POINTER_MASK as i64);
         let rhs_borrow = self.builder.ins().load(
-            WORD,
+            types::I32,
             MemFlags::trusted(),
             rhs_obj,
             JsObject::JIT_BORROW_OFFSET as i32,
@@ -125,7 +125,7 @@ impl Emitter<'_, '_> {
         let rhs_borrowed = self.builder.ins().icmp_imm(
             IntCC::NotEqual,
             rhs_borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+            i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
         );
         self.check(rhs_borrowed, fallback);
         // `InstanceOfCache::owner` pins the cached `Shape` (either `SharedShape`
@@ -289,66 +289,40 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(verify_lhs);
         }
 
-        let lhs_borrow = self.builder.ins().load(
+        let lhs_tb = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             lhs_obj,
-            JsObject::JIT_BORROW_OFFSET as i32,
-        );
-        let lhs_borrowed = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            lhs_borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-        );
-        self.check(lhs_borrowed, fallback);
-        let lhs_vtable = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            lhs_obj,
-            JsObject::JIT_VTABLE_OFFSET as i32,
+            JsObject::JIT_TAG_BORROW_OFFSET as i32,
         );
         // Every vtable with `property_reads != 0` uses `ordinary_get_prototype_of`
         // (only `Proxy` and `ModuleNamespace` override `__get_prototype_of__`,
         // and both have `property_reads == READS_NONE == 0`) and satisfies
         // `ReadReceiver`'s `facts.shape` invariant.
-        let lhs_reads = self.builder.ins().load(
-            types::I8,
-            MemFlags::trusted(),
-            lhs_vtable,
-            offset_of!(InternalObjectMethods, property_reads) as i32,
-        );
+        let lhs_not_fast = self
+            .builder
+            .ins()
+            .band_imm(lhs_tb, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
         let check_lhs_shape_ordinary = self.builder.create_block();
         let non_ordinary_vtable = self.builder.create_block();
         self.builder.set_cold_block(non_ordinary_vtable);
         self.builder.ins().brif(
-            lhs_reads,
-            check_lhs_shape_ordinary,
-            &[],
+            lhs_not_fast,
             non_ordinary_vtable,
+            &[],
+            check_lhs_shape_ordinary,
             &[],
         );
 
         self.builder.switch_to_block(non_ordinary_vtable);
-        let lhs_get_proto = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            lhs_vtable,
-            offset_of!(InternalObjectMethods, __get_prototype_of__) as i32,
-        );
-        let is_ordinary_proto_lhs = self.builder.ins().icmp_imm(
-            IntCC::Equal,
-            lhs_get_proto,
-            ordinary_get_prototype_of as *const () as usize as i64,
-        );
+        let lhs_bad_proto_or_borrowed = self
+            .builder
+            .ins()
+            .band_imm(lhs_tb, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO);
+        self.check(lhs_bad_proto_or_borrowed, fallback);
         let check_lhs_shape_other = self.builder.create_block();
         self.builder.set_cold_block(check_lhs_shape_other);
-        self.builder.ins().brif(
-            is_ordinary_proto_lhs,
-            check_lhs_shape_other,
-            &[],
-            loop_head,
-            &[lhs_obj.into()],
-        );
+        self.builder.ins().jump(check_lhs_shape_other, &[]);
 
         self.builder.switch_to_block(check_lhs_shape_other);
         let lhs_shape_other = self.builder.ins().load(
@@ -387,8 +361,8 @@ impl Emitter<'_, '_> {
             if let Some(write_shape) = facts.write_shape {
                 let is_ordinary_vtable = self.builder.ins().icmp_imm(
                     IntCC::Equal,
-                    lhs_vtable,
-                    (&raw const ORDINARY_INTERNAL_METHODS) as usize as i64,
+                    lhs_tb,
+                    i64::from(VTABLE_TAG_ORDINARY),
                 );
                 let zero = self.word(0);
                 let ws = self
@@ -554,36 +528,17 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .band_imm(loop_expected_proto_bits, JsValue::JIT_POINTER_MASK as i64);
-        let cursor_borrow = self.builder.ins().load(
+        let cursor_tb = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             cursor,
-            JsObject::JIT_BORROW_OFFSET as i32,
+            JsObject::JIT_TAG_BORROW_OFFSET as i32,
         );
-        let cursor_borrowed = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            cursor_borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-        );
-        self.check(cursor_borrowed, fallback);
-        let cursor_vtable = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            cursor,
-            JsObject::JIT_VTABLE_OFFSET as i32,
-        );
-        let get_proto = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            cursor_vtable,
-            offset_of!(InternalObjectMethods, __get_prototype_of__) as i32,
-        );
-        let non_ordinary_proto = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            get_proto,
-            ordinary_get_prototype_of as *const () as usize as i64,
-        );
-        self.check(non_ordinary_proto, fallback);
+        let cursor_bad = self
+            .builder
+            .ins()
+            .band_imm(cursor_tb, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO);
+        self.check(cursor_bad, fallback);
         let cursor_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),

@@ -42,26 +42,28 @@ pub struct ModuleNamespace {
     deferred: bool,
 }
 
+pub(crate) static MODULE_NAMESPACE_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
+    InternalObjectMethods {
+        __get_prototype_of__: module_namespace_exotic_get_prototype_of,
+        __set_prototype_of__: module_namespace_exotic_set_prototype_of,
+        __is_extensible__: module_namespace_exotic_is_extensible,
+        __prevent_extensions__: module_namespace_exotic_prevent_extensions,
+        property_reads: crate::object::internal_methods::READS_NONE,
+        __get_own_property__: module_namespace_exotic_get_own_property,
+        __define_own_property__: module_namespace_exotic_define_own_property,
+        __has_property__: module_namespace_exotic_has_property,
+        __try_get__: module_namespace_exotic_try_get,
+        __get__: module_namespace_exotic_get,
+        __set__: module_namespace_exotic_set,
+        __delete__: module_namespace_exotic_delete,
+        __own_property_keys__: module_namespace_exotic_own_property_keys,
+        tag: crate::object::internal_methods::VTABLE_TAG_MODULE_NAMESPACE,
+        ..ORDINARY_INTERNAL_METHODS
+    };
+
 impl JsData for ModuleNamespace {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            __get_prototype_of__: module_namespace_exotic_get_prototype_of,
-            __set_prototype_of__: module_namespace_exotic_set_prototype_of,
-            __is_extensible__: module_namespace_exotic_is_extensible,
-            __prevent_extensions__: module_namespace_exotic_prevent_extensions,
-            property_reads: crate::object::internal_methods::READS_NONE,
-            __get_own_property__: module_namespace_exotic_get_own_property,
-            __define_own_property__: module_namespace_exotic_define_own_property,
-            __has_property__: module_namespace_exotic_has_property,
-            __try_get__: module_namespace_exotic_try_get,
-            __get__: module_namespace_exotic_get,
-            __set__: module_namespace_exotic_set,
-            __delete__: module_namespace_exotic_delete,
-            __own_property_keys__: module_namespace_exotic_own_property_keys,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
+        &MODULE_NAMESPACE_EXOTIC_INTERNAL_METHODS
     }
 }
 

@@ -470,24 +470,23 @@ impl Emitter<'_, '_> {
         Pair { bits }
     }
 
-    /// Loads `object.vtable().is_html_dda` (`0` or `1` as `I8`) from a known-object NaN-boxed word.
+    /// Loads `object.is_html_dda()` (`0` or `1` as `I8`) directly from the object's packed vtable tag.
     pub(super) fn object_is_html_dda(&mut self, bits: Value) -> Value {
         let ptr = self
             .builder
             .ins()
             .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
-        let vtable = self.builder.ins().load(
-            WORD,
+        let tag = self.builder.ins().load(
+            types::I32,
             MemFlags::trusted(),
             ptr,
-            JsObject::JIT_VTABLE_OFFSET as i32,
+            JsObject::JIT_VTABLE_TAG_OFFSET as i32,
         );
-        self.builder.ins().load(
-            types::I8,
-            MemFlags::trusted(),
-            vtable,
-            offset_of!(InternalObjectMethods, is_html_dda) as i32,
-        )
+        let dda_bit = self
+            .builder
+            .ins()
+            .band_imm(tag, i64::from(VTABLE_FLAG_HTML_DDA));
+        self.builder.ins().icmp_imm(IntCC::NotEqual, dda_bit, 0)
     }
 
     /// Evaluates `value == null` (or `value != null` when `invert` is true) inline,

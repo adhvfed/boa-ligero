@@ -136,20 +136,22 @@ pub(crate) struct MappedArguments {
     environment: Gc<DeclarativeEnvironment>,
 }
 
+pub(crate) static MAPPED_ARGUMENTS_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
+    InternalObjectMethods {
+        property_reads: crate::object::internal_methods::READS_NONE,
+        __get_own_property__: arguments_exotic_get_own_property,
+        __define_own_property__: arguments_exotic_define_own_property,
+        __try_get__: arguments_exotic_try_get,
+        __get__: arguments_exotic_get,
+        __set__: arguments_exotic_set,
+        __delete__: arguments_exotic_delete,
+        tag: crate::object::internal_methods::VTABLE_TAG_MAPPED_ARGUMENTS,
+        ..ORDINARY_INTERNAL_METHODS
+    };
+
 impl JsData for MappedArguments {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            property_reads: crate::object::internal_methods::READS_NONE,
-            __get_own_property__: arguments_exotic_get_own_property,
-            __define_own_property__: arguments_exotic_define_own_property,
-            __try_get__: arguments_exotic_try_get,
-            __get__: arguments_exotic_get,
-            __set__: arguments_exotic_set,
-            __delete__: arguments_exotic_delete,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
+        &MAPPED_ARGUMENTS_EXOTIC_INTERNAL_METHODS
     }
 }
 

@@ -376,41 +376,36 @@ impl Emitter<'_, '_> {
                     self.builder.switch_to_block(other);
                 }
             }
-            let object = guard_unborrowed_object(
-                self.builder,
-                dispatch_miss,
-                function.bits,
-                false,
-                self.cold,
-            );
-            let vtable = self.builder.ins().load(
+            let object = unbox_object(self.builder, dispatch_miss, function.bits, false, self.cold);
+            let tag_borrow = self.builder.ins().load(
                 WORD,
                 MemFlags::trusted(),
                 object,
-                JsObject::JIT_VTABLE_OFFSET as i32,
+                JsObject::JIT_TAG_BORROW_OFFSET as i32,
             );
-            let first_vtable = targets[0].function().vtable;
+            let first_tag = targets[0].function().vtable_tag;
             if targets
                 .iter()
-                .all(|target| target.function().vtable == first_vtable)
+                .all(|target| target.function().vtable_tag == first_tag)
             {
                 let wrong_vtable =
                     self.builder
                         .ins()
-                        .icmp_imm(IntCC::NotEqual, vtable, first_vtable as i64);
+                        .icmp_imm(IntCC::NotEqual, tag_borrow, i64::from(first_tag));
                 self.check(wrong_vtable, dispatch_miss);
             } else {
-                let [fn_vtable, ctor_vtable] = OrdinaryFunction::jit_vtables();
-                let is_fn =
+                const {
+                    assert!(VTABLE_TAG_ORDINARY_CONSTRUCTOR == VTABLE_TAG_ORDINARY_FUNCTION + 1);
+                }
+                let shifted = self
+                    .builder
+                    .ins()
+                    .iadd_imm(tag_borrow, -i64::from(VTABLE_TAG_ORDINARY_FUNCTION));
+                let not_ordinary =
                     self.builder
                         .ins()
-                        .icmp_imm(IntCC::Equal, vtable, fn_vtable as usize as i64);
-                let is_ctor =
-                    self.builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, vtable, ctor_vtable as usize as i64);
-                let is_ordinary = self.builder.ins().bor(is_fn, is_ctor);
-                self.require_nonzero(is_ordinary, dispatch_miss);
+                        .icmp_imm(IntCC::UnsignedGreaterThan, shifted, 1);
+                self.check(not_ordinary, dispatch_miss);
             }
             let realm = self.builder.ins().load(
                 WORD,

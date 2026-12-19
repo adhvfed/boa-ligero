@@ -18,7 +18,9 @@ use crate::{
     Context, JsObject, JsValue,
     object::{
         ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
-        internal_methods::{InternalObjectMethods, ORDINARY_INTERNAL_METHODS},
+        internal_methods::{
+            VTABLE_MASK_BORROW_OR_NOT_READS_NAMED, VTABLE_TAG_ARRAY, VTABLE_TAG_ORDINARY,
+        },
         shape::Shape,
     },
 };
@@ -6069,7 +6071,7 @@ impl<'a> Emitter<'a, '_> {
         }
         let holder = self.builder.ins().iconst(types::I64, object as i64);
         let borrow = self.builder.ins().load(
-            types::I64,
+            types::I32,
             MemFlags::trusted(),
             holder,
             JsObject::JIT_BORROW_OFFSET as i32,
@@ -6077,7 +6079,7 @@ impl<'a> Emitter<'a, '_> {
         let borrowed = self.builder.ins().icmp_imm(
             IntCC::NotEqual,
             borrow,
-            GcRefCell::<ErasedObject>::UNBORROWED as i64,
+            i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
         );
         self.guard_fast(borrowed, miss);
         let (tag, identity) = shape_id;
@@ -6478,33 +6480,17 @@ impl<'a> Emitter<'a, '_> {
                             .builder
                             .ins()
                             .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
-                        let borrow = self.builder.ins().load(
+                        let tag_borrow = self.builder.ins().load(
                             types::I64,
                             MemFlags::trusted(),
                             object,
-                            JsObject::JIT_BORROW_OFFSET as i32,
+                            JsObject::JIT_TAG_BORROW_OFFSET as i32,
                         );
-                        let borrowed = self.builder.ins().icmp_imm(
-                            IntCC::NotEqual,
-                            borrow,
-                            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                        );
-                        self.guard_fast(borrowed, miss);
-                        let vtable = self.builder.ins().load(
-                            types::I64,
-                            MemFlags::trusted(),
-                            object,
-                            JsObject::JIT_VTABLE_OFFSET as i32,
-                        );
-                        let ordinary_reads = self.builder.ins().load(
-                            types::I8,
-                            MemFlags::trusted(),
-                            vtable,
-                            offset_of!(InternalObjectMethods, property_reads) as i32,
-                        );
-                        let not_ordinary =
-                            self.builder.ins().icmp_imm(IntCC::Equal, ordinary_reads, 0);
-                        self.guard_fast(not_ordinary, miss);
+                        let forbidden = self
+                            .builder
+                            .ins()
+                            .band_imm(tag_borrow, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
+                        self.guard_fast(forbidden, miss);
                         let (tag, identity) = field.shape.jit_identity();
                         let shape_offset =
                             JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
@@ -6578,18 +6564,17 @@ impl<'a> Emitter<'a, '_> {
                                     .builder
                                     .ins()
                                     .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
-                                let borrow = self.builder.ins().load(
+                                let tag_borrow = self.builder.ins().load(
                                     types::I64,
                                     MemFlags::trusted(),
                                     object,
-                                    JsObject::JIT_BORROW_OFFSET as i32,
+                                    JsObject::JIT_TAG_BORROW_OFFSET as i32,
                                 );
-                                let borrowed = self.builder.ins().icmp_imm(
-                                    IntCC::NotEqual,
-                                    borrow,
-                                    GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                                );
-                                self.guard_fast(borrowed, miss);
+                                let forbidden = self
+                                    .builder
+                                    .ins()
+                                    .band_imm(tag_borrow, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
+                                self.guard_fast(forbidden, miss);
                                 let shape_offset = JsObject::JIT_PROPERTIES_OFFSET
                                     + offset_of!(PropertyMap, shape);
                                 let shape = self.builder.ins().load(
@@ -6606,21 +6591,6 @@ impl<'a> Emitter<'a, '_> {
                                     Shape::JIT_SHARED_TAG,
                                 );
                                 self.guard_fast(not_shared, miss);
-                                let vtable = self.builder.ins().load(
-                                    types::I64,
-                                    MemFlags::trusted(),
-                                    object,
-                                    JsObject::JIT_VTABLE_OFFSET as i32,
-                                );
-                                let ordinary_reads = self.builder.ins().load(
-                                    types::I8,
-                                    MemFlags::trusted(),
-                                    vtable,
-                                    offset_of!(InternalObjectMethods, property_reads) as i32,
-                                );
-                                let not_ordinary =
-                                    self.builder.ins().icmp_imm(IntCC::Equal, ordinary_reads, 0);
-                                self.guard_fast(not_ordinary, miss);
                                 let storage = JsObject::JIT_PROPERTIES_OFFSET
                                     + offset_of!(PropertyMap, storage);
                                 let data = self.builder.ins().load(
@@ -6629,7 +6599,7 @@ impl<'a> Emitter<'a, '_> {
                                     object,
                                     (storage + ObjectStorage::DATA_OFFSET) as i32,
                                 );
-                                (object, ReadReceiver::known(shape, data, vtable))
+                                (object, ReadReceiver::known(shape, data, tag_borrow))
                             });
 
                         // Determine whether this object's shape is already known or
@@ -7254,7 +7224,7 @@ impl<'a> Emitter<'a, '_> {
                         let not_ordinary = self.builder.ins().icmp_imm(
                             IntCC::NotEqual,
                             prepared.vtable,
-                            (&raw const ORDINARY_INTERNAL_METHODS) as usize as i64,
+                            i64::from(VTABLE_TAG_ORDINARY),
                         );
                         self.guard_fast(not_ordinary, miss);
                         WriteReceiver::known(prepared.shape, prepared.data)
@@ -7509,7 +7479,7 @@ impl<'a> Emitter<'a, '_> {
                     self.view_vars.push(None);
                     continue;
                 }
-                let (obj_ptr, vtable) =
+                let (obj_ptr, tag_borrow) =
                     if let Some(&(obj_ptr, prepared)) = prepared_receivers.get(&array.input) {
                         (obj_ptr, prepared.vtable)
                     } else {
@@ -7518,30 +7488,18 @@ impl<'a> Emitter<'a, '_> {
                             .builder
                             .ins()
                             .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
-                        let borrow = self.builder.ins().load(
+                        let tag_borrow = self.builder.ins().load(
                             types::I64,
                             MemFlags::trusted(),
                             obj_ptr,
-                            JsObject::JIT_BORROW_OFFSET as i32,
+                            JsObject::JIT_TAG_BORROW_OFFSET as i32,
                         );
-                        let borrowed = self.builder.ins().icmp_imm(
-                            IntCC::NotEqual,
-                            borrow,
-                            GcRefCell::<ErasedObject>::UNBORROWED as i64,
-                        );
-                        self.guard_fast(borrowed, miss);
-                        let vtable = self.builder.ins().load(
-                            types::I64,
-                            MemFlags::trusted(),
-                            obj_ptr,
-                            JsObject::JIT_VTABLE_OFFSET as i32,
-                        );
-                        (obj_ptr, vtable)
+                        (obj_ptr, tag_borrow)
                     };
                 let not_array = self.builder.ins().icmp_imm(
                     IntCC::NotEqual,
-                    vtable,
-                    JsObject::jit_array_vtable() as usize as i64,
+                    tag_borrow,
+                    i64::from(VTABLE_TAG_ARRAY),
                 );
                 self.guard_fast(not_array, miss);
                 if array.is_boxed() {
