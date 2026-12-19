@@ -189,6 +189,22 @@ fn join_charges_the_elements_and_output_copies() {
 }
 
 #[test]
+fn json_stringify_charges_quoting_and_replacer_traversal() {
+    assert_stops_at_limits("var text = 'x'.repeat(2 ** 22);", "JSON.stringify(text)");
+    assert_stops_at_limits("var keys = new Array(2 ** 24);", "JSON.stringify({}, keys)");
+    assert_charges(
+        "var a = 'x'; var b = 'x'.repeat(1024);",
+        ("JSON.stringify(a)", 4),
+        ("JSON.stringify(b)", 2050),
+    );
+    assert_charges(
+        r"var a = ''; var b = '\0'.repeat(1024);",
+        ("JSON.stringify(a)", 2),
+        ("JSON.stringify(b)", 8194),
+    );
+}
+
+#[test]
 fn json_parse_stops_in_a_long_string_and_charges_the_text() {
     assert_stops_at_limits(
         "var t = '\"' + 'x'.repeat(2 ** 22) + '\"';",

@@ -142,6 +142,77 @@ fn json_stringify_object_array() {
 }
 
 #[test]
+fn json_stringify_streams_deep_nested_values() {
+    run_test_actions([
+        TestAction::run("let value = 'éĀ'; for (let i = 0; i < 1000; ++i) value = { x: [value] };"),
+        TestAction::assert(
+            r#"JSON.stringify(value) === '{"x":['.repeat(1000) + '"éĀ"' + ']}'.repeat(1000)"#,
+        ),
+    ]);
+}
+
+#[test]
+fn json_stringify_escapes_unpaired_surrogates_and_preserves_pairs_at_chunk_edges() {
+    let quote_boundary = crate::vm::NATIVE_WORK_CHUNK / 8;
+    run_test_actions([
+        TestAction::run(format!(
+            r#"const prefix = 'Ā'.repeat({}); const text = prefix + '🍎\uD800x\uDC00';"#,
+            quote_boundary - 1
+        )),
+        TestAction::assert(r#"JSON.stringify(text) === '"' + prefix + '🍎\\ud800x\\udc00"'"#),
+        TestAction::assert(
+            r#"JSON.stringify('\x00\x1f\b\t\n\f\r"\\é') === '"\\u0000\\u001f\\b\\t\\n\\f\\r\\"\\\\é"'"#,
+        ),
+    ]);
+}
+
+#[test]
+fn json_stringify_repeats_the_first_ten_code_units_of_the_gap() {
+    run_test_actions([
+        TestAction::run(r#"const gap = '123456789\uD83D'; const value = {a: [1]};"#),
+        TestAction::assert(
+            r#"JSON.stringify(value, null, gap + '\uDE00')
+                === '{\n' + gap + '"a": [\n' + gap.repeat(2) + '1\n' + gap + ']\n}'"#,
+        ),
+    ]);
+}
+
+#[test]
+fn json_stringify_prepares_values_in_property_order_and_skips_omitted_members() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const calls = [];
+            const target = {
+                get a() {
+                    calls.push("get a");
+                    this.b = "changed";
+                    return [{ toJSON(key) { calls.push("toJSON " + key); return 4; } }];
+                },
+                b: "old",
+                c: 3,
+                d: 5,
+            };
+            const result = JSON.stringify(target, function(key, value) {
+                calls.push("replacer " + key);
+                if (key === "c") return undefined;
+                return value;
+            }, 2);
+            "#,
+        ),
+        TestAction::assert(
+            r#"result === '{\n  "a": [\n    4\n  ],\n  "b": "changed",\n  "d": 5\n}'"#,
+        ),
+        TestAction::assert_eq(
+            "calls.join(',')",
+            js_string!(
+                "replacer ,get a,replacer a,toJSON 0,replacer 0,replacer b,replacer c,replacer d"
+            ),
+        ),
+    ]);
+}
+
+#[test]
 fn json_stringify_array_converts_undefined_to_null() {
     run_test_actions([TestAction::assert_eq(
         "JSON.stringify([undefined])",
