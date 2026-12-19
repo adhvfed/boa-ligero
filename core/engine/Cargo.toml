@@ -143,6 +143,7 @@ num-bigint = { workspace = true, features = ["serde"] }
 num-integer.workspace = true
 bitflags.workspace = true
 indexmap = { workspace = true, features = ["std"] }
+itoa.workspace = true
 ryu-js.workspace = true
 fast-float2.workspace = true
 tap.workspace = true

@@ -9,16 +9,17 @@
 //! [spec]: https://tc39.es/ecma262/#sec-array-objects
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array
 
+use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Trace};
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString,
-    builtins::{BuiltInObject, Number, iterable::if_abrupt_close_iterator},
+    builtins::{BuiltInObject, Number, String, iterable::if_abrupt_close_iterator},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
     object::{
-        CONSTRUCTOR, IndexedProperties, JsData, JsObject,
+        CONSTRUCTOR, IndexedProperties, IndexedPropertiesRef, JsData, JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor, ordinary_define_own_property,
@@ -27,12 +28,15 @@ use crate::{
     },
     property::{Attribute, PropertyDescriptor, PropertyKey, PropertyNameKind},
     realm::Realm,
-    string::StaticJsStrings,
+    string::{Latin1JsStringBuilder, StaticJsStrings},
     symbol::JsSymbol,
     value::{IntegerOrInfinity, JsValue},
     vm::NATIVE_WORK_CHUNK,
 };
-use std::cmp::{Ordering, min};
+use std::{
+    cell::RefCell,
+    cmp::{Ordering, min},
+};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
@@ -69,6 +73,35 @@ impl ArraySearch {
             Self::Includes => JsValue::same_value_zero(search, value),
             Self::IndexOf | Self::LastIndexOf => search.strict_equals(value),
         }
+    }
+}
+
+thread_local! {
+    static ACTIVE_JOINS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Detects recursion through join independently of other object conversions.
+/// The receiver borrow keeps its rooted handle alive until the guard drops.
+struct ActiveJoin<'a>(&'a JsObject);
+
+impl<'a> ActiveJoin<'a> {
+    fn enter(receiver: &'a JsObject) -> Option<Self> {
+        ACTIVE_JOINS.with(|joins| {
+            let mut joins = joins.borrow_mut();
+            let addr = receiver.addr();
+            if joins.contains(&addr) {
+                return None;
+            }
+            joins.push(addr);
+            Some(Self(receiver))
+        })
+    }
+}
+
+impl Drop for ActiveJoin<'_> {
+    fn drop(&mut self) {
+        let addr = ACTIVE_JOINS.with(|joins| joins.borrow_mut().pop());
+        debug_assert_eq!(addr, Some(self.0.addr()));
     }
 }
 
@@ -1093,6 +1126,8 @@ impl Array {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        const INLINE_PARTS: usize = 8;
+
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
         // 2. Let len be ? LengthOfArrayLike(O).
@@ -1106,33 +1141,164 @@ impl Array {
             separator.to_string(context)?
         };
 
-        // 5. Let R be the empty String.
+        if len == 0 {
+            return Ok(StaticJsStrings::EMPTY_STRING.into());
+        }
+        // Length access and separator coercion still run on re-entry.
+        let Some(_join) = ActiveJoin::enter(&o) else {
+            return Ok(StaticJsStrings::EMPTY_STRING.into());
+        };
+        let mut read_own_data = true;
+        if len == 1 {
+            context.consume_native_loop_iterations(1)?;
+            return Ok(Self::join_element(&o, 0, &mut read_own_data, context)?.into());
+        }
+
+        let separator = separator.as_str();
+        // With a dense numeric prefix every read and conversion is pure. Check
+        // the backing storage after converting the separator, which may run JS.
+        if o.uses_ordinary_property_reads()
+            && let Ok(len) = usize::try_from(len)
+            && let Some(bytes) = separator
+                .as_latin1()
+                .filter(|bytes| bytes.len() <= NATIVE_WORK_CHUNK)
+            && let Ok(object) = o.try_borrow()
+        {
+            let joined = match object.properties().indexed_properties.as_ref() {
+                IndexedPropertiesRef::DenseI32(numbers) => numbers.get(..len).map(|numbers| {
+                    Self::join_numbers(
+                        numbers.iter().copied(),
+                        bytes,
+                        itoa::Buffer::new(),
+                        itoa::Buffer::format,
+                        context,
+                    )
+                }),
+                IndexedPropertiesRef::DenseF64(numbers) => numbers.get(..len).map(|numbers| {
+                    Self::join_numbers(
+                        numbers.iter().copied(),
+                        bytes,
+                        ryu_js::Buffer::new(),
+                        ryu_js::Buffer::format,
+                        context,
+                    )
+                }),
+                _ => None,
+            };
+            if let Some(joined) = joined {
+                return Ok(joined?.into());
+            }
+        }
+
+        // Keep only converted elements. The shared writer interleaves the
+        // separator while copying the checked number of output code units.
         // `len` comes from an arbitrary array-like object and can be as large as
         // 2^53 - 1. Keep this best-effort allocation bounded so the runtime loop
         // limit can reject hostile lengths before we request enormous memory.
-        let mut r = Vec::with_capacity(len.min(1024) as usize);
-        // 6. Let k be 0.
-        // 7. Repeat, while k < len,
-        for k in 0..len {
+        let mut length = (len - 1).saturating_mul(separator.len() as u64);
+        let mut latin1 = separator.is_latin1();
+        let elements = (0..len).map(|k| {
             context.consume_native_loop_iterations(1)?;
-            // a. If k > 0, set R to the string-concatenation of R and sep.
-            if k > 0 {
-                r.push(separator.clone());
+            let next = Self::join_element(&o, k, &mut read_own_data, context)?;
+            length = length.saturating_add(next.len() as u64);
+            latin1 &= next.as_str().is_latin1();
+            Ok(next)
+        });
+        let inline;
+        let mut heap;
+        let pieces = if len <= INLINE_PARTS as u64 {
+            inline = elements.collect::<JsResult<ArrayVec<_, INLINE_PARTS>>>()?;
+            inline.as_slice()
+        } else {
+            heap = Vec::with_capacity(len.min(1024) as usize);
+            for element in elements {
+                heap.push(element?);
             }
-            // b. Let element be ? Get(O, ! ToString(𝔽(k))).
-            let element = o.get(k, context)?;
-            // c. If element is undefined, null or the array itself, let next be the empty String; otherwise, let next be ? ToString(element).
-            let next = if element.is_null_or_undefined() || &element == this {
-                js_string!()
-            } else {
-                element.to_string(context)?
-            };
-            // d. Set R to the string-concatenation of R and next.
-            r.push(next.clone());
-            // e. Set k to k + 1.
+            heap.as_slice()
+        };
+        if length > String::MAX_STRING_LENGTH as u64 {
+            return Err(JsNativeError::range()
+                .with_message("Invalid string length")
+                .into());
         }
-        // 8. Return R.
-        Ok(js_string!(&r[..]).into())
+        context.charge_native_work(length)?;
+        let parts = pieces
+            .iter()
+            .flat_map(|piece| [separator, piece.as_str()])
+            .skip(1);
+        Ok(String::build_string_parts(parts, length as usize, latin1, context)?.into())
+    }
+
+    /// Reads each element just before converting it. A coercion can replace the
+    /// storage, install a getter, or expose an inherited value at the next index.
+    fn join_element(
+        object: &JsObject,
+        index: u64,
+        read_own_data: &mut bool,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        let own_value = if *read_own_data
+            && index < u64::from(u32::MAX)
+            && object.uses_ordinary_property_reads()
+        {
+            object
+                .try_borrow()
+                .ok()
+                .and_then(|object| object.properties().get_indexed_data_property(index as u32))
+        } else {
+            None
+        };
+        let element = if let Some(value) = own_value {
+            value
+        } else {
+            // Use ordinary Get after the first hole or accessor to avoid
+            // paying for two lookups at each hole of a sparse array.
+            *read_own_data = false;
+            object.get(index, context)?
+        };
+        if element.is_null_or_undefined() {
+            return Ok(StaticJsStrings::EMPTY_STRING);
+        }
+        element.to_string(context)
+    }
+
+    /// Formats unboxed numbers into the result instead of allocating a string
+    /// for each element. The separator is Latin-1 and fits in one copy chunk.
+    fn join_numbers<T, B>(
+        numbers: impl ExactSizeIterator<Item = T>,
+        separator: &[u8],
+        mut buffer: B,
+        format: impl Fn(&mut B, T) -> &str,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        let count = numbers.len() as u64;
+        let minimum_length = count.saturating_add(
+            count
+                .saturating_sub(1)
+                .saturating_mul(separator.len() as u64),
+        );
+        if minimum_length > String::MAX_STRING_LENGTH as u64 {
+            return Err(JsNativeError::range()
+                .with_message("Invalid string length")
+                .into());
+        }
+        let mut result = Latin1JsStringBuilder::with_capacity(numbers.len().min(1024) * 4);
+        for (i, number) in numbers.enumerate() {
+            context.consume_native_loop_iterations(1)?;
+            let digits = format(&mut buffer, number).as_bytes();
+            let separator = if i == 0 { &[] } else { separator };
+            let added = (separator.len() + digits.len()) as u64;
+            if result.len() as u64 + added > String::MAX_STRING_LENGTH as u64 {
+                return Err(JsNativeError::range()
+                    .with_message("Invalid string length")
+                    .into());
+            }
+            context.charge_native_work(added)?;
+            result.extend_from_slice(separator);
+            result.extend_from_slice(digits);
+        }
+        // SAFETY: The separator is Latin-1 and ECMAScript number strings are ASCII.
+        Ok(unsafe { result.build_as_latin1() })
     }
 
     /// `Array.prototype.toString( separator )`

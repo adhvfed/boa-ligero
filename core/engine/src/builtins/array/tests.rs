@@ -116,6 +116,132 @@ fn join() {
 }
 
 #[test]
+fn join_formats_dense_numbers_and_utf16_separators() {
+    run_test_actions([
+        TestAction::assert_eq(
+            "[0, -1, 2147483647, -2147483648].join('/')",
+            js_str!("0/-1/2147483647/-2147483648"),
+        ),
+        TestAction::assert_eq(
+            "[-0, 0.1, 1e21, 5e-324, NaN, Infinity, -Infinity].join('/')",
+            js_str!("0/0.1/1e+21/5e-324/NaN/Infinity/-Infinity"),
+        ),
+        TestAction::assert(r"[42, 5, 7].join('\uD800') === '42\uD8005\uD8007'"),
+        TestAction::assert(r"['é', '\uDC00', null, undefined, 'x'].join('') === 'é\uDC00x'"),
+    ]);
+}
+
+#[test]
+fn join_observes_separator_and_element_mutations_in_order() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const calls = [];
+            const values = [1, 2, 3, 4];
+            const parent = Object.create(Array.prototype, {
+                1: { get() { calls.push("inherited"); values[2] = "changed"; return "hit"; } },
+            });
+            const separator = {
+                toString() {
+                    calls.push("separator");
+                    Object.setPrototypeOf(values, parent);
+                    delete values[1];
+                    values.length = 3;
+                    return "/";
+                },
+            };
+        "#}),
+        TestAction::assert_eq("values.join(separator)", js_str!("1/hit/changed/")),
+        TestAction::assert_eq("calls.join(',')", js_str!("separator,inherited")),
+        TestAction::run(indoc! {r#"
+            const reads = [];
+            const target = {
+                length: 3,
+                0: { toString() { reads.push("value"); target[1] = "new"; return "first"; } },
+                1: "old",
+                2: null,
+            };
+            const receiver = new Proxy(target, {
+                get(o, key) { reads.push(key); return Reflect.get(o, key); },
+            });
+            const result = Array.prototype.join.call(receiver, {
+                toString() { reads.push("separator"); return ":"; },
+            });
+        "#}),
+        TestAction::assert_eq("result", js_str!("first:new:")),
+        TestAction::assert_eq("reads.join(',')", js_str!("length,separator,0,value,1,2")),
+    ]);
+}
+
+#[test]
+fn join_coercion_can_reenter_without_holding_a_borrow() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const calls = [];
+            const values = [{ toString() {
+                values[0] = "new";
+                return values.join({ toString() { calls.push("inner separator"); return "/"; } });
+            } }, "tail"];
+        "#}),
+        TestAction::assert_eq("values.join('|')", js_str!("|tail")),
+        TestAction::assert_eq("calls.join()", js_str!("inner separator")),
+        TestAction::assert_eq("values.join('|')", js_str!("new|tail")),
+    ]);
+}
+
+#[test]
+fn join_uses_element_coercion_and_suppresses_only_active_recursion() {
+    run_test_actions([
+        TestAction::assert_eq("Array.prototype.join.call('x')", js_str!("x")),
+        TestAction::run(indoc! {r#"
+            const a = [];
+            const b = [a, "b"];
+            a.push(b, "a");
+            const custom = [];
+            custom.push(custom);
+            custom.toString = () => "self";
+            const shared = [1, 2];
+        "#}),
+        TestAction::assert_eq("a.join('|')", js_str!(",b|a")),
+        TestAction::assert_eq("custom.join()", js_str!("self")),
+        TestAction::assert_eq("[shared, shared].join('|')", js_str!("1,2|1,2")),
+    ]);
+}
+
+#[test]
+fn join_coercion_respects_the_recursion_limit() {
+    run_test_actions([
+        TestAction::assert_context(|context| {
+            context.runtime_limits_mut().set_recursion_limit(24);
+            true
+        }),
+        TestAction::run("function descend() { return [{ toString: descend }, 'tail'].join(); }"),
+        TestAction::assert_native_error(
+            "descend()",
+            JsNativeErrorKind::Range,
+            "Maximum call stack size exceeded",
+        ),
+        TestAction::assert_eq("['still', 'running'].join()", js_str!("still,running")),
+    ]);
+}
+
+#[test]
+fn join_rejects_an_output_longer_than_a_string_can_hold() {
+    run_test_actions([
+        TestAction::run("const separator = 'x'.repeat(2 ** 20);"),
+        TestAction::assert_native_error(
+            "new Array(4097).join(separator)",
+            JsNativeErrorKind::Range,
+            "Invalid string length",
+        ),
+        TestAction::assert_native_error(
+            "new Array(4097).fill(7).join(separator)",
+            JsNativeErrorKind::Range,
+            "Invalid string length",
+        ),
+    ]);
+}
+
+#[test]
 fn to_string() {
     run_test_actions([
         TestAction::assert_eq("[].toString()", js_string!()),

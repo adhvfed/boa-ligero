@@ -169,13 +169,22 @@ fn a_regex_charges_its_steps() {
 }
 
 #[test]
-fn join_stops_and_charges_an_instruction_for_each_element() {
+fn join_charges_the_elements_and_output_copies() {
     assert_stops_at_limits("var a = new Array(2 ** 26);", "a.join(',')");
+    assert_stops_at_limits(
+        "var a = [1, 2]; var sep = 'x'.repeat(2 ** 21);",
+        "a.join(sep)",
+    );
     let per_element = WORK_UNITS_PER_INSTRUCTION;
     assert_charges(
         "var a = new Array(1); var b = new Array(1000);",
         ("a.join(',')", per_element),
-        ("b.join(',')", 1000 * per_element),
+        ("b.join(',')", 1000 * per_element + 999),
+    );
+    assert_charges(
+        "var a = [7]; var b = new Array(1000).fill(7);",
+        ("a.join(',')", per_element),
+        ("b.join(',')", 1000 * per_element + 1999),
     );
 }
 

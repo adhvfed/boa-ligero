@@ -1494,7 +1494,7 @@ impl String {
         )
     }
 
-    fn build_string_parts<'a>(
+    pub(super) fn build_string_parts<'a>(
         pieces: impl Iterator<Item = StrSlice<'a>>,
         length: usize,
         latin1: bool,
