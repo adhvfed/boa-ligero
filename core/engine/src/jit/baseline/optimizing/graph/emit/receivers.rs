@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReceiverVtable {
     /// Load vtable and verify `property_reads != 0`.
     Checked,
@@ -69,15 +69,69 @@ impl Emitter<'_, '_> {
         known_object: bool,
         check_tag: bool,
     ) -> ReadReceiver {
-        let emit_fresh = |builder: &mut FunctionBuilder<'_>| match vtable {
-            ReceiverVtable::Checked => {
-                ReadReceiver::emit_checked(builder, miss, bits, known_object, check_tag)
-            }
-            ReceiverVtable::OrdinaryWrites => {
-                ReadReceiver::emit_ordinary_writes(builder, miss, bits, known_object, check_tag)
-            }
-            ReceiverVtable::ProvenByShape => {
-                ReadReceiver::emit_no_vtable(builder, miss, bits, known_object, check_tag)
+        self.read_receiver_impl(miss, None, bits, facts, vtable, known_object, check_tag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_receiver_with_unique(
+        &mut self,
+        miss: Block,
+        unique_miss: Option<Block>,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+        vtable: ReceiverVtable,
+        known_object: bool,
+        check_tag: bool,
+    ) -> ReadReceiver {
+        self.read_receiver_impl(
+            miss,
+            unique_miss,
+            bits,
+            facts,
+            vtable,
+            known_object,
+            check_tag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_receiver_impl(
+        &mut self,
+        miss: Block,
+        unique_miss: Option<Block>,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+        vtable: ReceiverVtable,
+        known_object: bool,
+        check_tag: bool,
+    ) -> ReadReceiver {
+        let emit_fresh = |builder: &mut FunctionBuilder<'_>| {
+            if let Some(unique_miss) = unique_miss {
+                debug_assert_ne!(vtable, ReceiverVtable::ProvenByShape);
+                ReadReceiver::emit_checked_or_unique(
+                    builder,
+                    miss,
+                    unique_miss,
+                    bits,
+                    known_object,
+                    vtable == ReceiverVtable::OrdinaryWrites,
+                )
+            } else {
+                match vtable {
+                    ReceiverVtable::Checked => {
+                        ReadReceiver::emit_checked(builder, miss, bits, known_object, check_tag)
+                    }
+                    ReceiverVtable::OrdinaryWrites => ReadReceiver::emit_ordinary_writes(
+                        builder,
+                        miss,
+                        bits,
+                        known_object,
+                        check_tag,
+                    ),
+                    ReceiverVtable::ProvenByShape => {
+                        ReadReceiver::emit_no_vtable(builder, miss, bits, known_object, check_tag)
+                    }
+                }
             }
         };
         let Some(facts) = facts else {

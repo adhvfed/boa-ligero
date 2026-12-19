@@ -206,6 +206,54 @@ impl ReadReceiver {
         }
     }
 
+    /// Verify receiver and dispatch unique-shape objects directly to `unique_miss(object, shape)`
+    /// without re-checking object boxing, borrow state, or shape tag.
+    pub(super) fn emit_checked_or_unique(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        unique_miss: Block,
+        boxed: Value,
+        known_object: bool,
+        ordinary_writes: bool,
+    ) -> Self {
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
+        let (object, tag_borrow) = if ordinary_writes {
+            emitter.object_ordinary_writes(boxed, known_object, false)
+        } else {
+            emitter.object_with_tag_mask(
+                boxed,
+                known_object,
+                false,
+                VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
+            )
+        };
+        let shape = emitter.shape_identity(object);
+        let tag = emitter.builder.ins().band_imm(shape, Shape::JIT_TAG_MASK);
+        let is_shared = emitter
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, tag, Shape::JIT_SHARED_TAG);
+        let shared = emitter.builder.create_block();
+        emitter.builder.ins().brif(
+            is_shared,
+            shared,
+            &[],
+            unique_miss,
+            &[object.into(), shape.into()],
+        );
+        emitter.builder.seal_block(shared);
+        emitter.builder.switch_to_block(shared);
+        Self {
+            shape,
+            vtable: tag_borrow,
+            data: emitter.storage(object, ObjectStorage::DATA_OFFSET),
+        }
+    }
+
     /// Verify receiver uses ordinary internal methods (supporting both reads and
     /// cached own-slot writes), avoiding a second vtable check on subsequent stores.
     pub(super) fn emit_ordinary_writes(
@@ -573,39 +621,29 @@ pub(super) fn verified_storage_data(builder: &mut FunctionBuilder<'_>, boxed: Va
     )
 }
 
-/// Emit a 1-way runtime-mutable own-property lookup for a `UniqueShape` object.
+/// Emit a 1-way runtime-mutable own-property lookup for a `UniqueShape` object
+/// whose pointer (`object`) and unique shape (`actual_shape`) were already verified
+/// unborrowed and readable by `ReadReceiver::emit_checked_or_unique`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unique_own_slot(
     builder: &mut FunctionBuilder<'_>,
     miss: Block,
-    boxed: Value,
+    object: Value,
+    actual_shape: Value,
     slot_ptr: usize,
     shape_offset: usize,
     version_ptr_offset: usize,
     version_offset: usize,
     index_offset: usize,
 ) -> Value {
+    const _: () = assert!(
+        Shape::JIT_TAG_MASK == 1 && Shape::JIT_SHARED_TAG == 0 && Shape::JIT_UNIQUE_TAG == 1
+    );
     let mut emitter = Emitter {
         builder,
         miss,
         cold: false,
     };
-    let kind = emitter
-        .builder
-        .ins()
-        .band_imm(boxed, JsValue::JIT_KIND_MASK as i64);
-    emitter.require(kind, JsValue::JIT_FIRST_POINTER_TAG as i64);
-    let object = emitter
-        .builder
-        .ins()
-        .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64);
-    let _ = emitter.require_tag_mask(object, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
-    let actual_shape = emitter.shape_identity(object);
-    let tag = emitter
-        .builder
-        .ins()
-        .band_imm(actual_shape, Shape::JIT_TAG_MASK);
-    emitter.require(tag, Shape::JIT_UNIQUE_TAG);
     let cached = emitter.builder.ins().iconst(types::I64, slot_ptr as i64);
     let expected_shape = emitter.load(types::I64, cached, shape_offset);
     emitter.require_shape(actual_shape, expected_shape);

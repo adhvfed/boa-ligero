@@ -682,10 +682,81 @@ impl Emitter<'_, '_> {
         if !matches!(mode, Equality::Loose) {
             return self.non_coercing_equality(left, right, mode, miss);
         }
+        let null_tag = jit_tag(JsValue::JIT_NULLISH_TAG);
+        let diff = self.builder.ins().bxor(left.bits, right.bits);
+        let tag_diff = self.builder.ins().ushr_imm(diff, i64::from(TAG_SHIFT));
+        let same_tag_block = self.builder.create_block();
+        let other_same = self.builder.create_block();
+        self.builder.set_cold_block(other_same);
+        let mixed = self.builder.create_block();
+        let num_block = self.builder.create_block();
+        self.builder.set_cold_block(num_block);
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, types::I8);
+
+        self.builder
+            .ins()
+            .brif(tag_diff, mixed, &[], same_tag_block, &[]);
+
+        // Fast path: identical top-16-bit tag (e.g. Int32==Int32, Object==Object,
+        // Bool==Bool, Nullish==Nullish). One tag shift + range test handles all
+        // four word-comparable kinds in ~9 instructions.
+        self.builder.switch_to_block(same_tag_block);
+        let ltag = self.tag(left.bits);
+        let word_kind =
+            self.tag_range(ltag, JsValue::JIT_INT32_TAG, JsValue::JIT_FIRST_POINTER_TAG);
+        let word_same = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(word_kind, word_same, &[], other_same, &[]);
+
+        self.builder.switch_to_block(word_same);
+        let same_word = self.builder.ins().icmp_imm(IntCC::Equal, diff, 0);
+        let both_nullish = self.builder.ins().icmp_imm(IntCC::Equal, ltag, null_tag);
+        let result = self.builder.ins().bor(same_word, both_nullish);
+        self.builder.ins().jump(joined, &[result.into()]);
+
+        // Same top-16-bit tag outside Int32..=Object: either two floats with the
+        // same sign+exponent or two String / Symbol / BigInt values.
+        self.builder.switch_to_block(other_same);
+        self.with_cold(|this| {
+            let is_ref = this.builder.ins().icmp_imm(
+                IntCC::SignedGreaterThanOrEqual,
+                ltag,
+                jit_tag(JsValue::JIT_STRING_TAG),
+            );
+            let same_ref = this.builder.create_block();
+            this.builder.set_cold_block(same_ref);
+            this.builder
+                .ins()
+                .brif(is_ref, same_ref, &[], num_block, &[]);
+
+            this.builder.switch_to_block(same_ref);
+            let true_val = this.builder.ins().iconst(types::I8, 1);
+            let distinct_ref = this.builder.create_block();
+            this.builder.set_cold_block(distinct_ref);
+            this.builder
+                .ins()
+                .brif(diff, distinct_ref, &[], joined, &[true_val.into()]);
+
+            this.builder.switch_to_block(distinct_ref);
+            let is_symbol =
+                this.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, ltag, jit_tag(JsValue::JIT_SYMBOL_TAG));
+            let false_val = this.builder.ins().iconst(types::I8, 0);
+            this.builder
+                .ins()
+                .brif(is_symbol, joined, &[false_val.into()], slow, &[]);
+        });
+
+        // Different top-16-bit tags: fast-handle nullish vs non-nullish (such as
+        // `obj != null`), then numeric float/int pairs, else the helper.
+        self.builder.switch_to_block(mixed);
         let left_tag = self.tag(left.bits);
         let right_tag = self.tag(right.bits);
-        let null_tag = jit_tag(JsValue::JIT_NULLISH_TAG);
-        let obj_tag = jit_tag(JsValue::JIT_FIRST_POINTER_TAG);
         let left_nullish = self
             .builder
             .ins()
@@ -694,87 +765,62 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .icmp_imm(IntCC::Equal, right_tag, null_tag);
-        let both_nullish = self.builder.ins().band(left_nullish, right_nullish);
-        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_tag, right_tag);
-        let word_kind = self.tag_range(
-            left_tag,
-            JsValue::JIT_INT32_TAG,
-            JsValue::JIT_FIRST_POINTER_TAG,
-        );
-        let mut fast = self.builder.ins().band(same_kind, word_kind);
-        let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-        let non_float = self.builder.ins().icmp_imm(
-            IntCC::SignedGreaterThanOrEqual,
-            left_tag,
-            jit_tag(JsValue::JIT_INT32_TAG),
-        );
-        let identical_non_float = self.builder.ins().band(same_word, non_float);
-        fast = self.builder.ins().bor(fast, identical_non_float);
-        let result = self.builder.ins().bor(same_word, both_nullish);
-        if !cfg!(feature = "annex-b") {
-            let nullish = self.builder.ins().bor(left_nullish, right_nullish);
-            fast = self.builder.ins().bor(fast, nullish);
-            return self.guarded_loose_equality(left, right, miss, fast, result);
-        }
-        let left_obj = self.builder.ins().icmp_imm(IntCC::Equal, left_tag, obj_tag);
-        let right_obj = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::Equal, right_tag, obj_tag);
-        let left_non_obj = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::NotEqual, left_tag, obj_tag);
-        let right_non_obj = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::NotEqual, right_tag, obj_tag);
-        let left_null_non_obj = self.builder.ins().band(left_nullish, right_non_obj);
-        let right_null_non_obj = self.builder.ins().band(right_nullish, left_non_obj);
-        let null_non_obj = self
-            .builder
-            .ins()
-            .bor(left_null_non_obj, right_null_non_obj);
-        fast = self.builder.ins().bor(fast, null_non_obj);
+        let any_nullish = self.builder.ins().bor(left_nullish, right_nullish);
+        let check_nums = self.builder.create_block();
+        self.builder.set_cold_block(check_nums);
+        let false_val = self.builder.ins().iconst(types::I8, 0);
+        if cfg!(feature = "annex-b") {
+            let obj_tag = jit_tag(JsValue::JIT_FIRST_POINTER_TAG);
+            let left_obj = self.builder.ins().icmp_imm(IntCC::Equal, left_tag, obj_tag);
+            let right_obj = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, right_tag, obj_tag);
+            let left_null_obj = self.builder.ins().band(left_nullish, right_obj);
+            let right_null_obj = self.builder.ins().band(right_nullish, left_obj);
+            let null_vs_obj = self.builder.ins().bor(left_null_obj, right_null_obj);
+            let dda_block = self.builder.create_block();
+            let check_other_nullish = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(null_vs_obj, dda_block, &[], check_other_nullish, &[]);
 
-        let fallback = self.builder.create_block();
-        let num_block = self.builder.create_block();
-        let check_dda = self.builder.create_block();
-        let dda_block = self.builder.create_block();
-        let slow = self.builder.create_block();
-        self.builder.set_cold_block(slow);
-        let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, types::I8);
-        self.builder
-            .ins()
-            .brif(fast, joined, &[result.into()], fallback, &[]);
-        self.builder.switch_to_block(fallback);
-        let both_num = self.both_numbers(left, right);
-        self.builder
-            .ins()
-            .brif(both_num, num_block, &[], check_dda, &[]);
+            self.builder.switch_to_block(dda_block);
+            let obj_bits = self
+                .builder
+                .ins()
+                .select(left_null_obj, right.bits, left.bits);
+            let is_dda = self.object_is_html_dda(obj_bits);
+            self.builder.ins().jump(joined, &[is_dda.into()]);
+
+            self.builder.switch_to_block(check_other_nullish);
+            self.builder
+                .ins()
+                .brif(any_nullish, joined, &[false_val.into()], check_nums, &[]);
+        } else {
+            self.builder
+                .ins()
+                .brif(any_nullish, joined, &[false_val.into()], check_nums, &[]);
+        }
+
+        self.builder.switch_to_block(check_nums);
+        self.with_cold(|this| {
+            let both_num = this.both_numbers(left, right);
+            this.builder.ins().brif(both_num, num_block, &[], slow, &[]);
+        });
+
         self.builder.switch_to_block(num_block);
-        let num_eq = self.numbers_equal(left, right);
-        self.builder.ins().jump(joined, &[num_eq.into()]);
-        self.builder.switch_to_block(check_dda);
-        let left_null_obj = self.builder.ins().band(left_nullish, right_obj);
-        let right_null_obj = self.builder.ins().band(right_nullish, left_obj);
-        let null_vs_obj = self.builder.ins().bor(left_null_obj, right_null_obj);
-        self.builder
-            .ins()
-            .brif(null_vs_obj, dda_block, &[], slow, &[]);
-        self.builder.switch_to_block(dda_block);
-        let obj_bits = self
-            .builder
-            .ins()
-            .select(left_null_obj, right.bits, left.bits);
-        let is_dda = self.object_is_html_dda(obj_bits);
-        self.builder.ins().jump(joined, &[is_dda.into()]);
+        self.with_cold(|this| {
+            let num_eq = this.numbers_equal(left, right);
+            this.builder.ins().jump(joined, &[num_eq.into()]);
+        });
+
         self.builder.switch_to_block(slow);
         self.with_cold(|this| {
             let helper_res = this.equality_helper(left, right, mode, miss);
             this.builder.ins().jump(joined, &[helper_res.into()]);
         });
+
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]
     }
@@ -799,98 +845,75 @@ impl Emitter<'_, '_> {
         mode: Equality,
         miss: Block,
     ) -> Value {
-        let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-        let left_tag = self.tag(left.bits);
-        let right_tag = self.tag(right.bits);
-        let same_kind = self.builder.ins().icmp(IntCC::Equal, left_tag, right_tag);
-        let numbers = self.both_numbers(left, right);
-        let numeric = self.builder.create_block();
-        let other = self.builder.create_block();
+        let min_lr = self.builder.ins().smin(left.bits, right.bits);
+        let any_float = self.builder.ins().icmp_imm(
+            IntCC::SignedLessThan,
+            min_lr,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let non_float = self.builder.create_block();
+        let float_block = self.builder.create_block();
+        self.builder.set_cold_block(float_block);
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, types::I8);
-        self.builder.ins().brif(numbers, numeric, &[], other, &[]);
-
-        // With at least one non-number, different tags imply different
-        // types. Only distinct words of the same string, symbol or bigint
-        // kind need a helper to decide whether their values are equal.
-        self.builder.switch_to_block(other);
-        let reference = self.builder.ins().icmp_imm(
-            IntCC::SignedGreaterThanOrEqual,
-            left_tag,
-            jit_tag(JsValue::JIT_STRING_TAG),
-        );
-        let same_reference_kind = self.builder.ins().band(reference, same_kind);
-        let distinct = self
-            .builder
-            .ins()
-            .icmp(IntCC::NotEqual, left.bits, right.bits);
-        let compare = self.builder.ins().band(same_reference_kind, distinct);
         self.builder
             .ins()
-            .brif(compare, slow, &[], joined, &[same_word.into()]);
+            .brif(any_float, float_block, &[], non_float, &[]);
 
-        // Only two int32s can use word equality here. Strict comparison
-        // handles NaN and signed zero with IEEE equality. Value comparison
-        // has its own semantics for these cases.
-        self.builder.switch_to_block(numeric);
-        let integer =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, left_tag, jit_tag(JsValue::JIT_INT32_TAG));
-        let both_int = self.builder.ins().band(integer, same_kind);
-        if matches!(mode, Equality::Strict) {
-            let floats = self.builder.create_block();
-            self.builder
-                .ins()
-                .brif(both_int, joined, &[same_word.into()], floats, &[]);
-            self.builder.switch_to_block(floats);
-            let equal = self.numbers_equal(left, right);
-            self.builder.ins().jump(joined, &[equal.into()]);
-        } else {
-            self.builder
-                .ins()
-                .brif(both_int, joined, &[same_word.into()], slow, &[]);
-        }
+        // Neither operand is a float (both are Int32, Bool, Nullish, Object,
+        // String, Symbol, or BigInt). Identical bits are always equal; distinct
+        // bits only need the helper for same-tag reference values (String /
+        // BigInt; Symbol also safely returns false in the cold helper).
+        self.builder.switch_to_block(non_float);
+        let diff = self.builder.ins().bxor(left.bits, right.bits);
+        let same_word = self.builder.ins().icmp_imm(IntCC::Equal, diff, 0);
+        let tag_diff = self.builder.ins().ushr_imm(diff, i64::from(TAG_SHIFT));
+        let same_tag = self.builder.ins().icmp_imm(IntCC::Equal, tag_diff, 0);
+        let is_ref = self.builder.ins().icmp_imm(
+            IntCC::SignedGreaterThanOrEqual,
+            left.bits,
+            JsValue::JIT_STRING_TAG as i64,
+        );
+        let distinct = self.builder.ins().icmp_imm(IntCC::NotEqual, diff, 0);
+        let same_ref = self.builder.ins().band(same_tag, is_ref);
+        let need_helper = self.builder.ins().band(same_ref, distinct);
+        self.builder
+            .ins()
+            .brif(need_helper, slow, &[], joined, &[same_word.into()]);
+
+        // At least one operand is an f64. Only another Number (f64 or Int32)
+        // can compare equal to it.
+        self.builder.switch_to_block(float_block);
+        self.with_cold(|this| {
+            let max_lr = this.builder.ins().smax(left.bits, right.bits);
+            let both_num = this.builder.ins().icmp_imm(
+                IntCC::SignedLessThan,
+                max_lr,
+                JsValue::from(false).jit_bits() as i64,
+            );
+            let false_val = this.builder.ins().iconst(types::I8, 0);
+            if matches!(mode, Equality::Strict) {
+                let numeric = this.builder.create_block();
+                this.builder.set_cold_block(numeric);
+                this.builder
+                    .ins()
+                    .brif(both_num, numeric, &[], joined, &[false_val.into()]);
+                this.builder.switch_to_block(numeric);
+                let equal = this.numbers_equal(left, right);
+                this.builder.ins().jump(joined, &[equal.into()]);
+            } else {
+                this.builder
+                    .ins()
+                    .brif(both_num, slow, &[], joined, &[false_val.into()]);
+            }
+        });
+
         self.builder.switch_to_block(slow);
         self.with_cold(|this| {
             let equal = this.equality_helper(left, right, mode, miss);
             this.builder.ins().jump(joined, &[equal.into()]);
-        });
-        self.builder.switch_to_block(joined);
-        self.builder.block_params(joined)[0]
-    }
-
-    fn guarded_loose_equality(
-        &mut self,
-        left: Pair,
-        right: Pair,
-        miss: Block,
-        fast: Value,
-        result: Value,
-    ) -> Value {
-        let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
-        let num_block = self.builder.create_block();
-        self.builder.set_cold_block(num_block);
-        let slow = self.builder.create_block();
-        self.builder.set_cold_block(slow);
-        let joined = self.builder.create_block();
-        self.builder.append_block_param(joined, types::I8);
-        self.builder
-            .ins()
-            .brif(fast, joined, &[result.into()], fallback, &[]);
-        self.builder.switch_to_block(fallback);
-        let both_num = self.both_numbers(left, right);
-        self.builder.ins().brif(both_num, num_block, &[], slow, &[]);
-        self.builder.switch_to_block(num_block);
-        let num_eq = self.numbers_equal(left, right);
-        self.builder.ins().jump(joined, &[num_eq.into()]);
-        self.builder.switch_to_block(slow);
-        self.with_cold(|this| {
-            let helper_res = this.equality_helper(left, right, Equality::Loose, miss);
-            this.builder.ins().jump(joined, &[helper_res.into()]);
         });
         self.builder.switch_to_block(joined);
         self.builder.block_params(joined)[0]

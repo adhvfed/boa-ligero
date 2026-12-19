@@ -365,10 +365,12 @@ impl Emitter<'_, '_> {
             let slot_ptr = cache.slot_ptr() as usize;
             self.dependencies.unique_own_caches.push(cache);
             let block = self.create_block();
+            self.builder.append_block_param(block, WORD);
+            self.builder.append_block_param(block, WORD);
             (cache_ptr, slot_ptr, block)
         });
         let check_tag = unique_cache.is_some();
-        let receiver_miss = unique_cache.map_or(fallback, |(_, _, block)| block);
+        let unique_miss = unique_cache.map(|(_, _, block)| block);
         let inherited_only = own.is_empty() && !inherited.is_empty();
         let needs_data = facts.is_some()
             && (facts.is_some_and(|f| f.require_ordinary_writes || f.write_shape.is_some())
@@ -380,7 +382,7 @@ impl Emitter<'_, '_> {
         let (shape, prepared_opt) = if inherited_only && !needs_data {
             (
                 self.read_receiver_shape(
-                    receiver_miss,
+                    fallback,
                     receiver.bits,
                     facts,
                     receiver_vtable,
@@ -390,8 +392,9 @@ impl Emitter<'_, '_> {
                 None,
             )
         } else {
-            let prepared = self.read_receiver(
-                receiver_miss,
+            let prepared = self.read_receiver_with_unique(
+                fallback,
+                unique_miss,
                 receiver.bits,
                 facts,
                 receiver_vtable,
@@ -579,10 +582,14 @@ impl Emitter<'_, '_> {
         }
         if let Some((_, slot_ptr, try_unique)) = unique_cache {
             self.builder.switch_to_block(try_unique);
+            let &[object, actual_shape] = self.builder.block_params(try_unique) else {
+                unreachable!()
+            };
             let slot = unique_own_slot(
                 self.builder,
                 fallback,
-                receiver.bits,
+                object,
+                actual_shape,
                 slot_ptr,
                 offset_of!(UniqueOwnSlot, shape),
                 offset_of!(UniqueOwnSlot, version_ptr),

@@ -1812,13 +1812,15 @@ impl Emitter<'_, '_> {
                             }
                         }
                     }
+                    let mut peel_vk = pre_peel_vk;
+                    peel_vk.int32.clone_from(&self.value_knowledge.int32);
                     peeled_loop_state.insert(
                         peel.header_pc,
                         PeeledLoopState {
                             slot_cache: self.slot_cache.clone(),
                             known_arrays: body_known_arrays.clone(),
                             known_valid_masks: self.known_valid_masks,
-                            value_knowledge: pre_peel_vk,
+                            value_knowledge: peel_vk,
                             peel_emitted_roots,
                         },
                     );
