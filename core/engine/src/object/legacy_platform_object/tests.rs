@@ -519,11 +519,7 @@ fn warm_reads_of_names_skip_the_internal_methods() {
             not(feature = "jsvalue-enum")
         ))]
         if let Some(stats) = context.jit_stats() {
-            assert!(stats.native_entries > 0, "{mode}: no native code ran");
-            assert!(
-                mode != "optimizing" || stats.optimizing.entries > 0,
-                "{mode}: the optimizing tier did not run"
-            );
+            crate::jit::assert_hot_call_tier(&stats, mode == "optimizing");
         }
     }
 }

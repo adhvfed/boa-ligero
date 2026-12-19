@@ -370,17 +370,16 @@ fn boa_frees_a_realm_that_ran_hot_code_in_the_optimizing_jit() {
         assert!(result.as_number().is_some_and(|n| n > 0.0));
     }
     let stats = context.jit_stats().expect("JIT counters");
-    assert!(
-        stats.optimizing.compiled > 0,
-        "expected optimizing compilations: {stats:?}"
+    crate::jit::assert_hot_call_tier(&stats, true);
+    assert_eq!(
+        stats.optimizing.loop_compiled > 0,
+        !cfg!(feature = "trace"),
+        "unexpected optimizing loop compilations: {stats:?}"
     );
-    assert!(
-        stats.optimizing.entries > 0,
-        "expected optimizing entries: {stats:?}"
-    );
-    assert!(
-        stats.optimizing.loop_compiled > 0 && stats.optimizing.loop_entries > 0,
-        "expected optimizing loop kernel activity: {stats:?}"
+    assert_eq!(
+        stats.optimizing.loop_entries > 0,
+        !cfg!(feature = "trace"),
+        "unexpected optimizing loop entries: {stats:?}"
     );
     boa_gc::force_collect();
     assert_eq!(live_realms(), 0);
@@ -469,10 +468,7 @@ fn boa_frees_a_realm_that_ran_hot_constructors_and_literals_in_the_optimizing_ji
         assert!(result.as_number().is_some_and(|n| n > 0.0));
     }
     let stats = context.jit_stats().expect("JIT counters");
-    assert!(
-        stats.optimizing.compiled > 0 && stats.optimizing.entries > 0,
-        "expected optimizing compilations and entries: {stats:?}"
-    );
+    crate::jit::assert_hot_call_tier(&stats, true);
     boa_gc::force_collect();
     assert_eq!(live_realms(), 0);
     assert_eq!(crate::jit::live_executable_slabs(), slabs_before);

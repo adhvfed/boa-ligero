@@ -11787,6 +11787,24 @@ mod tests {
     }
 }
 
+/// Tracing uses the baseline instruction handlers to observe every opcode.
+/// Only the inline baseline path emits optimizing call sites.
+#[cfg(all(test, target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+pub(crate) fn assert_hot_call_tier(stats: &JitStats, optimizing: bool) {
+    let expect_optimized = optimizing && !cfg!(feature = "trace");
+    assert!(stats.native_entries > 0, "no native calls: {stats:?}");
+    assert_eq!(
+        stats.optimizing.compiled > 0,
+        expect_optimized,
+        "unexpected optimizing compilations: {stats:?}"
+    );
+    assert_eq!(
+        stats.optimizing.entries > 0,
+        expect_optimized,
+        "unexpected optimizing entries: {stats:?}"
+    );
+}
+
 /// Makes `context` compile every function and loop at once, with the optimizing tier on or off.
 #[cfg(all(test, target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 pub(crate) fn configure_for_tests(context: &mut Context, optimizing: bool) {
