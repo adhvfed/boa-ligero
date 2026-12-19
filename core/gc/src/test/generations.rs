@@ -102,6 +102,39 @@ fn a_partly_live_nursery_gives_temporary_roots_time_to_expire() {
     });
 }
 
+#[test]
+fn large_high_survival_heap_skips_futile_minor_collections_until_shrink() {
+    use crate::{BOA_GC, Collector, INITIAL_MAJOR_THRESHOLD, NURSERY_CAPACITY};
+
+    run_test(|| {
+        without_stress();
+        // Simulate a heap whose live set grew `major_threshold` past `INITIAL_MAJOR_THRESHOLD`
+        // (e.g., 40 MiB live with 25% target -> 160 MiB major threshold) after a high-survival
+        // minor collection raised `nursery_step` above `NURSERY_CAPACITY`.
+        BOA_GC.with(|heap| {
+            let mut gc = heap.borrow_mut();
+            let saved_bytes = gc.runtime.bytes_allocated;
+            let saved_config = gc.config;
+
+            gc.runtime.bytes_allocated = 40 * 1024 * 1024;
+            gc.config.nursery_step = INITIAL_MAJOR_THRESHOLD;
+            Collector::finish_collection(&mut gc, false, 100_000, 60_000, true);
+            assert!(gc.config.major_threshold > INITIAL_MAJOR_THRESHOLD);
+            assert_eq!(gc.config.nursery_step, gc.config.major_threshold);
+            assert_eq!(gc.config.threshold, gc.config.major_threshold);
+
+            // Once the live set shrinks below half the target occupancy, minor collections resume.
+            gc.runtime.bytes_allocated = 1024 * 1024;
+            Collector::finish_collection(&mut gc, false, 100_000, 1_000, true);
+            assert_eq!(gc.config.major_threshold, INITIAL_MAJOR_THRESHOLD);
+            assert_eq!(gc.config.nursery_step, NURSERY_CAPACITY);
+
+            gc.runtime.bytes_allocated = saved_bytes;
+            gc.config = saved_config;
+        });
+    });
+}
+
 /// A value that records when it is dropped, so a test can see a box freed too early.
 #[derive(Trace, Finalize)]
 struct Probe {

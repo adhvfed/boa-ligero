@@ -65,9 +65,10 @@ impl MarkCursor<'_> {
             unsafe { self.enqueue_erased_ptr_unchecked(node) };
             return;
         }
+        const { assert!(PREFETCH_DISTANCE.is_power_of_two()) };
         crate::prefetch_header_and_payload(node);
-        let slot = self.tracer.next_pending;
-        self.tracer.next_pending = (slot + 1) % self.tracer.pending.len();
+        let slot = self.tracer.next_pending & (PREFETCH_DISTANCE - 1);
+        self.tracer.next_pending = (slot + 1) & (PREFETCH_DISTANCE - 1);
         if let Some(ready) = self.tracer.pending[slot].replace(node) {
             // SAFETY: Each replacement pushes at most one entry.
             unsafe { self.enqueue_erased_ptr_unchecked(ready) };

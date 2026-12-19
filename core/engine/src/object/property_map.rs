@@ -447,6 +447,30 @@ impl IndexedProperties {
         }
     }
 
+    /// Drops non-GC integer indexed storage (`TAG_DENSE_I32` or `TAG_SHARED_I32`) inline during
+    /// fused sweep, returning `true` if handled.
+    ///
+    /// # Safety
+    ///
+    /// If this returns `true`, `self` must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(super) unsafe fn try_drop_i32_in_sweep_fast(&mut self) -> bool {
+        match self.tag() {
+            TAG_DENSE_I32 => {
+                // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec` with no GC refs.
+                unsafe { ptr::drop_in_place(ptr::from_mut(self).cast::<DenseI32Vec>()) };
+                true
+            }
+            TAG_SHARED_I32 => {
+                // SAFETY: `TAG_SHARED_I32` owns one `Rc<SharedI32>` ref with no GC refs.
+                unsafe { self.drop_shared_i32() };
+                true
+            }
+            _ => false,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     unsafe fn trace_slow(&self, tracer: &mut boa_gc::Tracer) {

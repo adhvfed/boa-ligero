@@ -539,7 +539,7 @@ impl Default for GcConfig {
             threshold: NURSERY_CAPACITY,
             major_threshold: INITIAL_MAJOR_THRESHOLD,
             nursery_step: NURSERY_CAPACITY,
-            used_space_percentage: 40,
+            used_space_percentage: 25,
         }
     }
 }
@@ -1571,7 +1571,7 @@ impl Collector {
             let budget = if tight_trim {
                 NURSERY_CAPACITY
             } else {
-                gc.config.nursery_step.min(2 * INITIAL_MAJOR_THRESHOLD)
+                gc.config.nursery_step.min(3 * INITIAL_MAJOR_THRESHOLD)
             };
             gc.arena.set_reuse_budget(budget);
         }
@@ -2060,7 +2060,7 @@ impl Collector {
                     .max(INITIAL_MAJOR_THRESHOLD);
             }
             if !shrunk_major
-                && live >= INITIAL_MAJOR_THRESHOLD
+                && gc.config.major_threshold > INITIAL_MAJOR_THRESHOLD
                 && gc.config.nursery_step > NURSERY_CAPACITY
             {
                 // Preserve the signal of an earlier high-survival collection in a large heap.

@@ -838,10 +838,12 @@ impl<T: ?Sized> Object<T> {
         }
         if !self.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some() {
             if private_key.is_none()
-                && let Some(vec) = self.properties.indexed_properties.as_dense_i32_mut()
+                && unsafe {
+                    self.properties
+                        .indexed_properties
+                        .try_drop_i32_in_sweep_fast()
+                }
             {
-                // SAFETY: `DenseI32` holds no GC references and will not be dropped again.
-                unsafe { std::ptr::drop_in_place(vec) };
                 return boa_gc::DropStorage::Release;
             }
             // SAFETY: Tail-call continuation handles rare fields and returns `Release`.
