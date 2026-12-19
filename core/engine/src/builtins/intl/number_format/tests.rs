@@ -6,8 +6,9 @@ use crate::{
     builtins::intl::parts::{FormattedPart, PartsCollector, UnmarkedStyle},
     js_string,
 };
-use fixed_decimal::Decimal;
 use fixed_decimal::RoundingIncrement::*;
+use fixed_decimal::{Decimal, Sign};
+use num_bigint::BigInt;
 use writeable::Writeable;
 
 #[cfg(feature = "intl_bundled")]
@@ -509,6 +510,61 @@ fn intl_mathematical_value_preserves_special_values() {
         panic!("a valid numeric string must produce a finite value");
     };
     assert_eq!(value, Decimal::from(42));
+}
+
+#[test]
+fn intl_mathematical_string_bounds_preserve_exact_values_between_them() {
+    let first_overflow = (BigInt::from(1) << 1024_usize) - (BigInt::from(1) << 970_usize);
+    let last_finite = &first_overflow - 1_u8;
+    let exact = Decimal::try_from_str(&last_finite.to_string()).unwrap();
+
+    for (prefix, radix) in [("", 10), ("0x", 16), ("0o", 8), ("0b", 2)] {
+        let overflow = format!("{prefix}{}", first_overflow.to_str_radix(radix));
+        let finite = format!("{prefix}{}", last_finite.to_str_radix(radix));
+        assert_eq!(
+            js_string_to_intl_mathematical_value(&js_string!(overflow)),
+            IntlMathematicalValue::Infinity { negative: false }
+        );
+        assert_eq!(
+            js_string_to_intl_mathematical_value(&js_string!(finite)),
+            IntlMathematicalValue::Finite(exact.clone())
+        );
+    }
+
+    for value in ["-1e-99999", "-0.", "-0e+2"] {
+        assert_eq!(
+            js_string_to_intl_mathematical_value(&js_string!(value)),
+            IntlMathematicalValue::Finite(Decimal::from(0).with_sign(Sign::Negative))
+        );
+    }
+}
+
+#[test]
+fn intl_mathematical_strings_use_ecmascript_numeric_syntax() {
+    for (input, expected) in [
+        ("1.", "1"),
+        ("1.e+2", "100"),
+        ("1.0000000000000001e+0", "1.0000000000000001"),
+        (".5E1", "5"),
+    ] {
+        let IntlMathematicalValue::Finite(mut value) =
+            js_string_to_intl_mathematical_value(&js_string!(input))
+        else {
+            panic!("expected a finite value for {input}");
+        };
+        value.trim_start();
+        assert_eq!(
+            value,
+            Decimal::try_from_str(expected).unwrap(),
+            "{input}",
+        );
+    }
+    for input in [".e2", "0x+2a", "0x_2a", "-inf", "+infinity"] {
+        assert_eq!(
+            js_string_to_intl_mathematical_value(&js_string!(input)),
+            IntlMathematicalValue::NaN
+        );
+    }
 }
 
 #[test]

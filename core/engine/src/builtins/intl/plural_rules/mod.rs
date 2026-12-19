@@ -1,7 +1,9 @@
 mod options;
+#[cfg(all(test, feature = "intl_bundled"))]
+mod tests;
 
 use boa_gc::{Finalize, Trace};
-use fixed_decimal::{CompactDecimal, Decimal};
+use fixed_decimal::{CompactDecimal, Sign};
 use icu_locale::Locale;
 use icu_plurals::{
     PluralCategory, PluralRuleType, PluralRules as NativePluralRules, PluralRulesOptions,
@@ -26,7 +28,8 @@ use super::{
     Service,
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
     number_format::{
-        CompactDisplay, DigitFormatOptions, Extrema, NotationKind, rounding_mode_to_js_string,
+        CompactDisplay, DigitFormatOptions, Extrema, IntlMathematicalValue, NotationKind,
+        range_endpoints, rounding_mode_to_js_string, to_intl_mathematical_value,
     },
     options::{IntlOptions, coerce_options_to_object},
 };
@@ -189,18 +192,19 @@ impl PluralRules {
     fn select(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let pr be the this value.
         // 2. Perform ? RequireInternalSlot(pr, [[InitializedPluralRules]]).
-        let object = this.as_object();
-        let plural_rules = object
-            .as_ref()
-            .and_then(|o| o.downcast_ref::<Self>())
+        let plural_rules = this
+            .as_object()
+            .and_then(|object| object.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("`select` can only be called on an `Intl.PluralRules` object")
             })?;
 
-        let n = args.get_or_undefined(0).to_number(context)?;
-
-        Ok(plural_category_to_js_string(resolve_plural(&plural_rules, n).category).into())
+        // 3. Let n be ? ToIntlMathematicalValue(value).
+        let n = to_intl_mathematical_value(args.get_or_undefined(0), context)?;
+        // 4. Return ResolvePlural(pr, n).[[PluralCategory]].
+        let result = resolve_plural(plural_rules.borrow().data(), n);
+        Ok(plural_category_to_js_string(result.category).into())
     }
 
     /// [`Intl.PluralRules.prototype.selectRange ( start, end )`][spec].
@@ -216,45 +220,35 @@ impl PluralRules {
     fn select_range(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let pr be the this value.
         // 2. Perform ? RequireInternalSlot(pr, [[InitializedPluralRules]]).
-        let object = this.as_object();
-        let plural_rules = object
-            .as_ref()
-            .and_then(|o| o.downcast_ref::<Self>())
+        let plural_rules = this
+            .as_object()
+            .and_then(|object| object.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
-                    "`select_range` can only be called on an `Intl.PluralRules` object",
+                    "`selectRange` can only be called on an `Intl.PluralRules` object",
                 )
             })?;
 
-        // 3. If start is undefined or end is undefined, throw a TypeError exception.
-        let x = args.get_or_undefined(0);
-        let y = args.get_or_undefined(1);
-        if x.is_undefined() || y.is_undefined() {
-            return Err(JsNativeError::typ()
-                .with_message("extremum of range cannot be `undefined`")
-                .into());
-        }
-
-        // 4. Let x be ? ToNumber(start).
-        let x = x.to_number(context)?;
-        // 5. Let y be ? ToNumber(end).
-        let y = y.to_number(context)?;
+        // 3–5. Reject undefined endpoints, then convert them in argument order.
+        let (x, y) = range_endpoints(args, context)?;
 
         // 6. Return ? ResolvePluralRange(pr, x, y).
         // ResolvePluralRange(pr, x, y)
         // <https://tc39.es/ecma402/#sec-resolvepluralrange>
 
-        // 1. If x is NaN or y is NaN, throw a RangeError exception.
-        if x.is_nan() || y.is_nan() {
+        // 1. If x or y is not-a-number, throw a RangeError exception.
+        if matches!(x, IntlMathematicalValue::NaN) || matches!(y, IntlMathematicalValue::NaN) {
             return Err(JsNativeError::range()
                 .with_message("arguments of selectRange cannot be NaN")
                 .into());
         }
 
+        let plural_rules = plural_rules.borrow();
+        let plural_rules = plural_rules.data();
         // 2. Let xp be ResolvePlural(pluralRules, x).
-        let x = resolve_plural(&plural_rules, x);
+        let x = resolve_plural(plural_rules, x);
         // 3. Let yp be ResolvePlural(pluralRules, y).
-        let y = resolve_plural(&plural_rules, y);
+        let y = resolve_plural(plural_rules, y);
 
         // 4. If xp.[[FormattedString]] is yp.[[FormattedString]], then
         if x.formatted == y.formatted {
@@ -448,10 +442,9 @@ impl PluralRules {
 }
 
 #[derive(Debug)]
-#[allow(unused)] // Will be used when we implement `selectRange`
 struct ResolvedPlural {
     category: PluralCategory,
-    formatted: Option<Decimal>,
+    formatted: IntlMathematicalValue,
 }
 
 /// Abstract operation [`ResolvePlural ( pluralRules, n )`][spec]
@@ -459,28 +452,23 @@ struct ResolvedPlural {
 /// Gets the plural corresponding to the number with the provided formatting options.
 ///
 /// [spec]: https://tc39.es/ecma402/#sec-resolveplural
-fn resolve_plural(plural_rules: &PluralRules, n: f64) -> ResolvedPlural {
-    // 1. Assert: Type(pluralRules) is Object.
-    // 2. Assert: pluralRules has an [[InitializedPluralRules]] internal slot.
-    // 3. Assert: Type(n) is Number.
-    // 4. If n is not a finite Number, then
-    if !n.is_finite() {
-        // a. Return "other".
+fn resolve_plural(plural_rules: &PluralRules, n: IntlMathematicalValue) -> ResolvedPlural {
+    // 1–3. The three nonfinite values use the "other" category and distinct
+    // formatted strings.
+    let IntlMathematicalValue::Finite(mut fixed) = n else {
         return ResolvedPlural {
             category: PluralCategory::Other,
-            formatted: None,
+            formatted: n,
         };
-    }
+    };
 
-    // 5. Let locale be pluralRules.[[Locale]].
-    // 6. Let type be pluralRules.[[Type]].
-    // 7. Let res be ! FormatNumericToString(pluralRules, n).
-    let fixed = plural_rules.format_options.format_f64(n);
+    // 4–5. FormatNumericToString rounds according to the sign and returns an
+    // unsigned formatted string. Keep its digits and padding for the range
+    // comparison without allocating the string.
+    plural_rules.format_options.format_fixed_decimal(&mut fixed);
+    fixed.set_sign(Sign::None);
 
-    // 8. Let s be res.[[FormattedString]].
-    // 9. Let operands be ! GetOperands(s).
-    // 10. Let p be ! PluralRuleSelect(locale, type, n, operands).
-
+    // 6–10. Select the category from the formatted decimal.
     let category = if let NotationKind::Compact = plural_rules.notation {
         // TODO: Handle scientific and engineering notation once ICU4X adds support:
         // https://github.com/unicode-org/icu4x/issues/3983
@@ -498,7 +486,7 @@ fn resolve_plural(plural_rules: &PluralRules, n: f64) -> ResolvedPlural {
     // 11. Return the Record { [[PluralCategory]]: p, [[FormattedString]]: s }.
     ResolvedPlural {
         category,
-        formatted: Some(fixed),
+        formatted: IntlMathematicalValue::Finite(fixed),
     }
 }
 

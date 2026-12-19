@@ -184,7 +184,7 @@ impl<T: Writeable> Writeable for FormattedNumber<'_, T> {
 }
 
 /// A value in the domain of ECMA-402's `Intl Mathematical Value` specification type.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum IntlMathematicalValue {
     Finite(Decimal),
     Infinity { negative: bool },
@@ -1601,7 +1601,7 @@ fn load_optional_payload<M: DataMarker>(
     }
 }
 
-fn range_endpoints(
+pub(super) fn range_endpoints(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<(IntlMathematicalValue, IntlMathematicalValue)> {
@@ -1709,10 +1709,9 @@ pub(crate) fn to_intl_mathematical_value(
     }
 }
 
-/// Abstract operation [`StringToNumber ( str )`][spec], specialized for conversion to an
-/// [`IntlMathematicalValue`].
+/// The string branch of [`ToIntlMathematicalValue`][spec].
 ///
-/// [spec]: https://tc39.es/ecma262/#sec-stringtonumber
+/// [spec]: https://tc39.es/ecma402/#sec-tointlmathematicalvalue
 pub(crate) fn js_string_to_intl_mathematical_value(string: &JsString) -> IntlMathematicalValue {
     // 1. Let text be ! StringToCodePoints(str).
     // 2. Let literal be ParseText(text, StringNumericLiteral).
@@ -1720,7 +1719,6 @@ pub(crate) fn js_string_to_intl_mathematical_value(string: &JsString) -> IntlMat
         // 3. If literal is a List of errors, return NaN.
         return IntlMathematicalValue::NaN;
     };
-    // 4. Return StringNumericValue of literal.
     match string.as_str() {
         "" => return IntlMathematicalValue::Finite(Decimal::from(0)),
         "-Infinity" => return IntlMathematicalValue::Infinity { negative: true },
@@ -1735,17 +1733,13 @@ pub(crate) fn js_string_to_intl_mathematical_value(string: &JsString) -> IntlMat
         (Some(b'0'), Some(b'b' | b'B')) => Some(2),
         (Some(b'0'), Some(b'o' | b'O')) => Some(8),
         (Some(b'0'), Some(b'x' | b'X')) => Some(16),
-        // Make sure that no further variants of "infinity" are parsed.
-        (Some(b'i' | b'I'), _) => {
-            return IntlMathematicalValue::NaN;
-        }
         _ => None,
     };
 
     // Parse numbers that begin with `0b`, `0o` and `0x`.
     let s = if let Some(base) = base {
         let string = &string[2..];
-        if string.is_empty() {
+        if string.is_empty() || !string.bytes().all(|digit| char::from(digit).is_digit(base)) {
             return IntlMathematicalValue::NaN;
         }
         let Ok(int) = BigInt::from_str_radix(string, base) else {
@@ -1757,5 +1751,48 @@ pub(crate) fn js_string_to_intl_mathematical_value(string: &JsString) -> IntlMat
         string
     };
 
-    Decimal::try_from_str(&s).map_or(IntlMathematicalValue::NaN, IntlMathematicalValue::Finite)
+    // RoundMVResult is used only to detect the finite Number bounds. Keep
+    // the original decimal for a nonzero finite result, including digits
+    // that cannot be represented by a Number.
+    let Ok(rounded) = s.parse::<f64>() else {
+        return IntlMathematicalValue::NaN;
+    };
+    if rounded.is_nan() {
+        return IntlMathematicalValue::NaN;
+    }
+    if rounded.is_infinite() {
+        // The only valid infinity spellings returned above. An overflowing
+        // decimal literal contains digits; aliases like `inf` do not.
+        return if s.bytes().any(|byte| byte.is_ascii_digit()) {
+            IntlMathematicalValue::Infinity {
+                negative: rounded.is_sign_negative(),
+            }
+        } else {
+            IntlMathematicalValue::NaN
+        };
+    }
+    if rounded == 0.0 {
+        let sign = if rounded.is_sign_negative() {
+            Sign::Negative
+        } else {
+            Sign::None
+        };
+        return IntlMathematicalValue::Finite(Decimal::from(0).with_sign(sign));
+    }
+
+    let exact = Decimal::try_from_str(&s).or_else(|error| {
+        // The fixed-decimal parser does not admit a trailing decimal point
+        // or a leading plus sign in an exponent. The Number parser has
+        // already validated the grammar, so normalize those spellings.
+        if let Some((mantissa, exponent)) = s.split_once(['e', 'E']) {
+            let mantissa = mantissa.strip_suffix('.').unwrap_or(mantissa);
+            let exponent = exponent.strip_prefix('+').unwrap_or(exponent);
+            Decimal::try_from_str(&format!("{mantissa}e{exponent}"))
+        } else if let Some(integer) = s.strip_suffix('.') {
+            Decimal::try_from_str(integer)
+        } else {
+            Err(error)
+        }
+    });
+    exact.map_or(IntlMathematicalValue::NaN, IntlMathematicalValue::Finite)
 }

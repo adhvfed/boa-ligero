@@ -1,7 +1,7 @@
 use std::fmt;
 
 use fixed_decimal::{
-    Decimal, FloatPrecision, RoundingIncrement as BaseMultiple, SignDisplay, SignedRoundingMode,
+    Decimal, RoundingIncrement as BaseMultiple, SignDisplay, SignedRoundingMode,
     UnsignedRoundingMode,
 };
 
@@ -974,31 +974,6 @@ impl DigitFormatOptions {
         // 13. If isNegative is true, then
         //     a. If x is 0, set x to negative-zero. Otherwise, set x to -x.
         // As mentioned above, `FixedDecimal` has support for this.
-    }
-
-    /// Abstract operation [`FormatNumericToString ( intlObject, x )`][spec].
-    ///
-    /// Converts the input number to a `FixedDecimal` with the specified digit format options.
-    ///
-    /// [spec]: https://tc39.es/ecma402/#sec-formatnumberstring
-    pub(crate) fn format_f64(&self, number: f64) -> Decimal {
-        // 1. If x is negative-zero, then
-        //     a. Let isNegative be true.
-        //     b. Set x to 0.
-        // 2. Else,
-        //     a. Assert: x is a mathematical value.
-        //     b. If x < 0, let isNegative be true; else let isNegative be false.
-        //     c. If isNegative is true, then
-        //         i. Set x to -x.
-        // We can skip these steps, because `FixedDecimal` already provides support for
-        // negative zeroes.
-        let mut number = Decimal::try_from_f64(number, FloatPrecision::RoundTrip)
-            .expect("`number` must be finite");
-
-        self.format_fixed_decimal(&mut number);
-
-        // 14. Return the Record { [[RoundedNumber]]: x, [[FormattedString]]: string }.
-        number
     }
 }
 
