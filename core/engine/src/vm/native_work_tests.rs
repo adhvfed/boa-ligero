@@ -254,6 +254,14 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
+fn replace_all_charges_literal_output() {
+    assert_stops_at_limits(
+        "var s = 'x'.repeat(16); var replacement = 'z'.repeat(512);",
+        "s.replaceAll('x', replacement)",
+    );
+}
+
+#[test]
 fn array_searches_stop_and_charge_the_elements_they_scan() {
     let setup = "var a = new Array(5000).fill(1);";
     for method in ["includes", "lastIndexOf"] {

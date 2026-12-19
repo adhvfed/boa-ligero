@@ -221,6 +221,45 @@ fn replace() {
 }
 
 #[test]
+fn replace_all_literal_code_units() {
+    run_test_actions([
+        TestAction::assert(r#"'ababab'.replaceAll('aba', 'é') === 'ébab'"#),
+        TestAction::assert(
+            r#"'é\u0100\ud800\u0100é'.replaceAll('\u0100', 'xy') === 'éxy\ud800xyé'"#,
+        ),
+        TestAction::assert(r#"'éx'.replaceAll('é', '\ud800') === '\ud800x'"#),
+        TestAction::assert(r#"'\ud83d\udc7b'.replaceAll('', '-') === '-\ud83d-\udc7b-'"#),
+        TestAction::assert(r#"'\ud800-a-\ud800'.replaceAll('\ud800', '') === '-a-'"#),
+        TestAction::assert(r#"'xxxx'.replaceAll('xx', '') === ''"#),
+        TestAction::assert(r#"''.replaceAll('', 'x') === 'x'"#),
+        TestAction::assert(
+            r#"'ab-ab'.replaceAll('ab', '$1-$<name>-$$-$&') === '$1-$<name>-$-ab-$1-$<name>-$-ab'"#,
+        ),
+    ]);
+}
+
+#[test]
+fn replace_all_literal_rejects_oversized_result() {
+    run_test_actions([TestAction::assert_native_error(
+        "'x'.repeat(2 ** 16).replaceAll('x', 'y'.repeat(2 ** 16))",
+        JsNativeErrorKind::Range,
+        "Invalid string length",
+    )]);
+}
+
+#[test]
+fn replace_all_no_match_coerces_replacement() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const seen = [];
+        const input = { toString() { seen.push('input'); return 'été'; } };
+        const search = { toString() { seen.push('search'); return 'missing'; } };
+        const replacement = { toString() { seen.push('replacement'); return 'word'; } };
+        String.prototype.replaceAll.call(input, search, replacement) === 'été'
+            && seen.join(',') === 'input,search,replacement'
+    "#})]);
+}
+
+#[test]
 fn replace_no_match() {
     run_test_actions([TestAction::assert_eq(
         indoc! {r#"

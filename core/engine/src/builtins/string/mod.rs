@@ -267,6 +267,10 @@ pub(crate) fn string_index_of(
     }
 }
 
+fn replacement_has_dollar(replacement: &JsString, context: &mut Context) -> JsResult<bool> {
+    Ok(string_index_of(replacement.as_str(), StrSlice::latin1(b"$"), 0, context)?.is_some())
+}
+
 impl String {
     /// JavaScript strings must be between `0` and less than positive `Infinity` and cannot be a negative number.
     /// The range of allowed values can be described like this: `[0, +∞)`.
@@ -1184,20 +1188,20 @@ impl String {
             }
             // 12. Else,
             CallableOrString::ReplaceValue(replace_value) => {
-                // a. Assert: Type(replaceValue) is String.
-                // b. Let captures be a new empty List.
-                let captures = Vec::new();
-
-                // c. Let replacement be ! GetSubstitution(searchString, string, position, captures, undefined, replaceValue).
-                get_substitution(
-                    &search_string,
-                    &string,
-                    position,
-                    &captures,
-                    &JsValue::undefined(),
-                    &replace_value,
-                    context,
-                )?
+                if replacement_has_dollar(&replace_value, context)? {
+                    // a-c. Let replacement be ! GetSubstitution(searchString, string, position, « », undefined, replaceValue).
+                    get_substitution(
+                        &search_string,
+                        &string,
+                        position,
+                        &[],
+                        &JsValue::undefined(),
+                        &replace_value,
+                        context,
+                    )?
+                } else {
+                    replace_value
+                }
             }
         };
 
@@ -1288,25 +1292,31 @@ impl String {
 
         // 8. Let advanceBy be max(1, searchLength).
         let advance_by = max(1, search_length);
+        let input = string.as_str();
+        let search = search_string.as_str();
 
-        // 9. Let matchPositions be a new empty List.
+        // 9-11. Collect the non-overlapping match positions before producing replacements.
+        let mut position = string_index_of(input, search, 0, context)?;
+        if position.is_none() {
+            return Ok(string.into());
+        }
         let mut match_positions = Vec::new();
+        while let Some(current) = position {
+            match_positions.push(current);
+            position = string_index_of(input, search, current + advance_by, context)?;
+        }
 
-        // 10. Let position be ! StringIndexOf(string, searchString, 0).
-        let mut position = string_index_of(string.as_str(), search_string.as_str(), 0, context)?;
-
-        // 11. Repeat, while position is not -1,
-        while let Some(p) = position {
-            // a. Append position to the end of matchPositions.
-            match_positions.push(p);
-
-            // b. Set position to ! StringIndexOf(string, searchString, position + advanceBy).
-            position = string_index_of(
-                string.as_str(),
-                search_string.as_str(),
-                p + advance_by,
+        if let Err(replacement) = &replace
+            && !replacement_has_dollar(replacement, context)?
+        {
+            return Self::replace_all_literal(
+                input,
+                replacement.as_str(),
+                search_length,
+                &match_positions,
                 context,
-            )?;
+            )
+            .map(JsValue::from);
         }
 
         // 12. Let endOfLastMatch be 0.
@@ -1318,7 +1328,7 @@ impl String {
         // 14. For each element p of matchPositions, do
         for p in match_positions {
             // a. Let preserved be the substring of string from endOfLastMatch to p.
-            let preserved = string.get_expect(end_of_last_match..p);
+            let preserved = input.get_expect(end_of_last_match..p);
 
             // c. Else,
             let replacement = match replace {
@@ -1363,11 +1373,98 @@ impl String {
         // 15. If endOfLastMatch < the length of string, then
         if end_of_last_match < string.len() {
             // a. Set result to the string-concatenation of result and the substring of string from endOfLastMatch.
-            result.extend(string.get_expect(end_of_last_match..).iter());
+            result.extend(input.get_expect(end_of_last_match..).iter());
         }
 
         // 16. Return result.
         Ok(js_string!(&result[..]).into())
+    }
+
+    /// Copies the preserved spans and a fixed replacement into one string allocation.
+    fn replace_all_literal(
+        string: StrSlice<'_>,
+        replacement: StrSlice<'_>,
+        search_length: usize,
+        match_positions: &[usize],
+        context: &mut Context,
+    ) -> JsResult<JsString> {
+        // Non-overlapping matches cover at most the entire input.
+        let preserved_len = string.len() - match_positions.len() * search_length;
+        let result_len = replacement
+            .len()
+            .checked_mul(match_positions.len())
+            .and_then(|len| len.checked_add(preserved_len))
+            .filter(|&len| len <= Self::MAX_STRING_LENGTH)
+            .ok_or_else(|| JsNativeError::range().with_message("Invalid string length"))?;
+        if result_len == 0 {
+            return Ok(StaticJsStrings::EMPTY_STRING);
+        }
+
+        // Reject output beyond the instruction budget before allocating it.
+        // Each match contributes a preserved span and a replacement, and there is one tail.
+        context.charge_native_work(result_len as u64 + 2 * match_positions.len() as u64 + 1)?;
+
+        let mut end = 0;
+        let tail_start = match_positions
+            .last()
+            .map_or(0, |&last| last + search_length);
+        let pieces = match_positions
+            .iter()
+            .flat_map(|&position| {
+                let preserved = string.get_expect(end..position);
+                end = position + search_length;
+                [preserved, replacement]
+            })
+            .chain([string.get_expect(tail_start..)]);
+
+        if string.is_latin1() && replacement.is_latin1() {
+            let mut result = Latin1JsStringBuilder::with_capacity(result_len);
+            Self::copy_replacement_pieces(pieces, context, |piece| {
+                result.extend_from_slice(piece.as_latin1().expect("all pieces are Latin-1"));
+            })?;
+            // SAFETY: The result only contains code units from Latin-1 inputs.
+            return Ok(unsafe { result.build_as_latin1() });
+        }
+
+        let mut result = Utf16JsStringBuilder::with_capacity(result_len);
+        Self::copy_replacement_pieces(pieces, context, |piece| match piece.variant() {
+            JsStrVariant::Latin1(bytes) => result.extend(bytes.iter().copied().map(u16::from)),
+            JsStrVariant::Utf16(units) => result.extend_from_slice(units),
+        })?;
+        Ok(result.build())
+    }
+
+    /// Copies output that has already been charged, polling during large copies.
+    fn copy_replacement_pieces<'a>(
+        pieces: impl Iterator<Item = StrSlice<'a>>,
+        context: &mut Context,
+        mut append: impl FnMut(StrSlice<'a>),
+    ) -> JsResult<()> {
+        if !context.requires_execution_checkpoints() {
+            pieces.for_each(append);
+            return Ok(());
+        }
+
+        let mut unchecked_work = 0;
+        for piece in pieces {
+            // Visiting a piece also takes work when it contributes no code units.
+            unchecked_work += 1;
+            let mut start = 0;
+            loop {
+                if unchecked_work == NATIVE_WORK_CHUNK {
+                    context.check_deadline_and_interrupt()?;
+                    unchecked_work = 0;
+                }
+                if start == piece.len() {
+                    break;
+                }
+                let len = (NATIVE_WORK_CHUNK - unchecked_work).min(piece.len() - start);
+                append(piece.get_expect(start..start + len));
+                start += len;
+                unchecked_work += len;
+            }
+        }
+        Ok(())
     }
 
     /// `String.prototype.indexOf( searchValue[, fromIndex] )`
