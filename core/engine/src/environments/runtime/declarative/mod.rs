@@ -242,18 +242,53 @@ impl CompactBindingsInner {
         }
     }
 
+    // An open cursor owns the queue's write position. Using run_finalizer
+    // here would enqueue through the thread-local sink instead, losing the
+    // last decrement when the caller commits its cursor.
+    #[inline]
+    fn finalize_binding(value: &JsValue, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        if let Some(object) = value.as_object_borrowed() {
+            object.finalize_with_cascade_cursor(cursor);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    unsafe fn finalize_and_drop_heap_in_sweep(&mut self) {
-        // SAFETY: `self.len_and_tag != 0` and not inline. Take ownership of the boxed `Vec`.
-        let vec = unsafe { Box::from_raw(self.heap_ptr()) };
+    unsafe fn finalize_and_drop_heap_in_sweep(&mut self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        // SAFETY: Non-empty heap storage owns exactly one boxed binding vector.
+        let values = unsafe { Box::from_raw(self.heap_ptr()) };
         self.len_and_tag = 0;
-        for value in vec.iter().flatten() {
-            if let Some(object) = value.as_object_borrowed() {
-                Trace::run_finalizer(&*object);
+        for value in values.iter().flatten() {
+            Self::finalize_binding(value, cursor);
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The storage must be inline. During sweep each initialized slot is
+    /// consumed once and must not be read or dropped again.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn finalize_and_drop_inline_in_sweep(&mut self, cursor: &mut boa_gc::CascadeCursor<'_>) {
+        let mut mask = std::mem::take(&mut self.init_mask);
+        let base = self.inline_ptr().cast::<JsValue>();
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: Bit idx identifies an initialized slot owned by this environment.
+            let value = unsafe { &mut *base.add(idx) };
+            #[cfg(not(feature = "trace"))]
+            // SAFETY: The slot is consumed once during sweep.
+            unsafe {
+                value.finalize_and_drop_in_sweep(cursor);
+            }
+            #[cfg(feature = "trace")]
+            {
+                Self::finalize_binding(value, cursor);
+                // SAFETY: The slot is finalized and will not be accessed again.
+                unsafe { ptr::drop_in_place(value) };
             }
         }
-        drop(vec);
     }
 
     #[cold]
@@ -551,36 +586,14 @@ impl CompactBindings {
 
         let inner = self.inner.get_mut();
         if inner.is_inline() {
-            let mut mask = inner.init_mask;
-            inner.init_mask = 0;
-            let base = inner.inline_ptr().cast::<JsValue>();
-            #[cfg(not(feature = "trace"))]
-            {
-                while mask != 0 {
-                    let idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    // SAFETY: Bit `idx` was set in `init_mask`.
-                    unsafe { (*base.add(idx)).finalize_and_drop_in_sweep(cursor) };
-                }
-            }
-            #[cfg(feature = "trace")]
-            {
-                let _ = cursor;
-                while mask != 0 {
-                    let idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    // SAFETY: Bit `idx` was set in `init_mask`.
-                    let slot = unsafe { base.add(idx) };
-                    Trace::run_finalizer(unsafe { &*slot });
-                    unsafe { ptr::drop_in_place(slot) };
-                }
-            }
+            // SAFETY: This is the only sweep of these inline bindings.
+            unsafe { inner.finalize_and_drop_inline_in_sweep(cursor) };
             inner.len_and_tag = 0;
             // SAFETY: Inline storage owns a single `RawTrailingStorage` lease.
             unsafe { release_inline_lease(inner.data) };
         } else if inner.len_and_tag != 0 {
             // SAFETY: Forwarded to caller's contract.
-            unsafe { inner.finalize_and_drop_heap_in_sweep() };
+            unsafe { inner.finalize_and_drop_heap_in_sweep(cursor) };
         }
     }
 
@@ -617,6 +630,7 @@ impl CompactBindings {
         #[inline(never)]
         unsafe fn release_non_own(
             inner: &mut CompactBindingsInner,
+            cursor: &mut boa_gc::CascadeCursor<'_>,
             own_payload: NonNull<u8>,
         ) -> boa_gc::DropStorage {
             if inner.is_inline() {
@@ -624,7 +638,7 @@ impl CompactBindings {
                 unsafe { drop(RawTrailingStorage::from_raw(inner.data)) };
             } else if inner.len_and_tag != 0 {
                 // SAFETY: Non-inline non-empty storage owns a `Box<Vec<Option<JsValue>>>`.
-                unsafe { inner.finalize_and_drop_heap_in_sweep() };
+                unsafe { inner.finalize_and_drop_heap_in_sweep(cursor) };
             }
             // SAFETY: Enclosing box head was dropped; inspect its own trailing owner word.
             unsafe { boa_gc::release_dropped_head_from_payload(own_payload) }
@@ -632,35 +646,14 @@ impl CompactBindings {
 
         let inner = self.inner.get_mut();
         if inner.is_inline() {
-            let mut mask = inner.init_mask;
-            let base = inner.inline_ptr().cast::<JsValue>();
-            #[cfg(not(feature = "trace"))]
-            {
-                while mask != 0 {
-                    let idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    // SAFETY: Bit `idx` was set in `init_mask`.
-                    unsafe { (*base.add(idx)).finalize_and_drop_in_sweep(cursor) };
-                }
-            }
-            #[cfg(feature = "trace")]
-            {
-                let _ = cursor;
-                while mask != 0 {
-                    let idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    // SAFETY: Bit `idx` was set in `init_mask`.
-                    let slot = unsafe { base.add(idx) };
-                    Trace::run_finalizer(unsafe { &*slot });
-                    unsafe { ptr::drop_in_place(slot) };
-                }
-            }
+            // SAFETY: This is the only sweep of these inline bindings.
+            unsafe { inner.finalize_and_drop_inline_in_sweep(cursor) };
             if inner.data == own_payload {
                 return boa_gc::DropStorage::Release;
             }
         }
         // SAFETY: Either non-own inline lease, heap storage, or empty bindings.
-        unsafe { release_non_own(inner, own_payload) }
+        unsafe { release_non_own(inner, cursor, own_payload) }
     }
 
     /// Finalizes and drops all bindings for an extended arena `GcBox` whose trailing payload sits

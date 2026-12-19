@@ -121,3 +121,31 @@ impl LexicalEnvironment {
         self.bindings.set_if_uninitialized(index, value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CompactBindings, LexicalEnvironment};
+    use crate::JsObject;
+    use boa_gc::Gc;
+
+    #[test]
+    fn sweeping_heap_bindings_releases_the_last_reference_to_an_object() {
+        let environment = Gc::new(LexicalEnvironment::with_bindings(
+            CompactBindings::from_heap(65),
+        ));
+        let value = JsObject::with_null_proto();
+        // A weak handle pins its target during the zero-reference sweep. Observe
+        // a child so the binding still holds the only reference to the value.
+        let child = JsObject::with_null_proto();
+        let weak = child.downgrade();
+        value.insert_property(
+            0u32,
+            crate::property::PropertyDescriptor::builder().value(child),
+        );
+        environment.set(64, value.into());
+
+        drop(environment);
+        boa_gc::force_collect();
+        assert!(weak.upgrade().is_none());
+    }
+}

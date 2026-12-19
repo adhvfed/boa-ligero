@@ -799,6 +799,8 @@ impl CascadeSink {
     pub fn cursor(&self) -> CascadeCursor<'_> {
         CascadeCursor {
             sink: self,
+            #[cfg(debug_assertions)]
+            start: self.cur.get(),
             cur: self.cur.get(),
             end: self.end,
         }
@@ -812,8 +814,11 @@ impl CascadeSink {
 /// writing `cur` back once on [`Self::finish`].
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
+#[must_use = "commit queued decrements with CascadeCursor::finish"]
 pub struct CascadeCursor<'a> {
     sink: &'a CascadeSink,
+    #[cfg(debug_assertions)]
+    start: *mut GcErasedPointer,
     cur: *mut GcErasedPointer,
     end: *mut GcErasedPointer,
 }
@@ -891,6 +896,12 @@ impl CascadeCursor<'_> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn finish(self) {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.sink.cur.get(),
+            self.start,
+            "another finalizer wrote to the cascade queue while a cursor was open"
+        );
         self.sink.cur.set(self.cur);
     }
 }
