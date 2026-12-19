@@ -39,9 +39,11 @@
 //!
 //! # Crate Features
 //!
-//!  - **serde** - Enables serialization and deserialization of the AST (Abstract Syntax Tree).
-//!  - **profiler** - Enables profiling with measureme (this is mostly internal).
-//!  - **intl** - Enables `boa`'s [ECMA-402 Internationalization API][ecma-402] (`Intl` object)
+//! - `jit` enables the Cranelift JIT compiler and is on by default.
+//! - `deser` enables serialization and deserialization of the AST and interner.
+//! - `intl` enables the [ECMA-402 Internationalization API][ecma-402] with a
+//!   caller-supplied ICU4X data provider.
+//! - `intl_bundled` enables `intl` and bundles a default data provider.
 //!
 //! [ecma-402]: https://tc39.es/ecma402
 //! [examples]: https://github.com/boa-dev/boa/tree/main/examples
