@@ -24,6 +24,39 @@ mod miri {
     }
 
     #[test]
+    fn cleanup_survives_idle_turns_and_rearms_after_collection() {
+        run_test_actions([
+            TestAction::run(indoc! {r#"
+                const cleaned = [];
+                const registry = new FinalizationRegistry(value => {
+                    Promise.resolve().then(() => cleaned.push(value));
+                });
+                let target = {};
+                registry.register(target, "first");
+            "#}),
+            TestAction::inspect_context(|ctx| ctx.run_jobs().unwrap()),
+            TestAction::run("target = null"),
+            TestAction::inspect_context(|ctx| {
+                boa_gc::force_collect();
+                ctx.run_jobs_until_stalled().unwrap();
+            }),
+            TestAction::assert_eq("cleaned.join()", js_string!("first")),
+            TestAction::run("target = {}; registry.register(target, 'second')"),
+            TestAction::inspect_context(|ctx| {
+                boa_gc::force_collect();
+                ctx.run_jobs_until_stalled().unwrap();
+            }),
+            TestAction::assert_eq("cleaned.join()", js_string!("first")),
+            TestAction::run("target = null"),
+            TestAction::inspect_context(|ctx| {
+                boa_gc::force_collect();
+                ctx.run_jobs().unwrap();
+            }),
+            TestAction::assert_eq("cleaned.join()", js_string!("first,second")),
+        ]);
+    }
+
+    #[test]
     fn finalization_registry_young_collection() {
         run_test_actions([
             TestAction::run(indoc! {r#"

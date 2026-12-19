@@ -175,6 +175,38 @@ fn detached_async_jobs_survive_non_blocking_drains() {
 }
 
 #[test]
+fn finalization_registry_does_not_force_a_blocking_drain() {
+    let mut context = Context::default();
+    context
+        .eval(Source::from_bytes(
+            "const registry = new FinalizationRegistry(() => {}); registry.register({});",
+        ))
+        .expect("create registry");
+    let completed = Rc::new(Cell::new(false));
+    context.enqueue_job(
+        NativeAsyncJob::from_future(future::yield_now(), {
+            let completed = Rc::clone(&completed);
+            move |(), _| {
+                completed.set(true);
+                Ok(JsValue::undefined())
+            }
+        })
+        .into(),
+    );
+
+    assert_eq!(
+        context.run_jobs_until_stalled().unwrap(),
+        JobRunStatus::Pending
+    );
+    assert!(!completed.get());
+    assert_eq!(
+        context.run_jobs_until_stalled().unwrap(),
+        JobRunStatus::Complete
+    );
+    assert!(completed.get());
+}
+
+#[test]
 fn non_blocking_drain_starts_all_detached_jobs_before_stalling() {
     const JOBS: usize = 8;
 

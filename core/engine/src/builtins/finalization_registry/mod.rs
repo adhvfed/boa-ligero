@@ -1,9 +1,6 @@
 //! Boa's implementation of ECMAScript's `FinalizationRegistry` object.
 
-use std::{
-    cell::{Cell, RefCell},
-    slice,
-};
+use std::{cell::Cell, slice};
 
 use boa_gc::{Ephemeron, Finalize, Gc, Trace, WeakGc};
 
@@ -190,37 +187,7 @@ impl BuiltInConstructor for FinalizationRegistry {
             },
         );
 
-        let weak_registry = WeakGc::new(registry.inner());
-
-        {
-            async fn inner_cleanup(
-                weak_registry: WeakGc<VTableObject<FinalizationRegistry>>,
-                receiver: async_channel::Receiver<()>,
-                context: &RefCell<&mut Context>,
-            ) -> JsResult<JsValue> {
-                let Ok(()) = receiver.recv().await else {
-                    return Ok(JsValue::undefined());
-                };
-
-                let Some(registry) = weak_registry.upgrade().map(JsObject::from_inner) else {
-                    return Ok(JsValue::undefined());
-                };
-
-                let result = FinalizationRegistry::cleanup(&registry, &mut context.borrow_mut());
-
-                context
-                    .borrow_mut()
-                    .enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
-                        async move |context| inner_cleanup(weak_registry, receiver, context).await,
-                    )));
-
-                result.map(|()| JsValue::undefined())
-            }
-
-            context.enqueue_job(Job::FinalizationRegistryCleanupJob(NativeAsyncJob::new(
-                async move |ctx| inner_cleanup(weak_registry, receiver, ctx).await,
-            )));
-        }
+        Self::enqueue_cleanup(WeakGc::new(registry.inner()), receiver, context);
 
         // 8. Return finalizationRegistry.
         Ok(registry.upcast().into())
@@ -228,6 +195,31 @@ impl BuiltInConstructor for FinalizationRegistry {
 }
 
 impl FinalizationRegistry {
+    /// Only the callback needs access to the context. The GC notification can
+    /// arrive many event-loop turns later, after the registry itself has died.
+    fn enqueue_cleanup(
+        weak_registry: WeakGc<VTableObject<Self>>,
+        receiver: async_channel::Receiver<()>,
+        context: &mut Context,
+    ) {
+        let job = NativeAsyncJob::from_future(
+            async move { receiver.recv().await.ok().map(|()| receiver) },
+            move |receiver, context| {
+                let Some(receiver) = receiver else {
+                    return Ok(JsValue::undefined());
+                };
+                let Some(registry) = weak_registry.upgrade().map(JsObject::from_inner) else {
+                    return Ok(JsValue::undefined());
+                };
+
+                let result = Self::cleanup(&registry, context);
+                Self::enqueue_cleanup(weak_registry, receiver, context);
+                result.map(|()| JsValue::undefined())
+            },
+        );
+        context.enqueue_job(Job::FinalizationRegistryCleanupJob(job));
+    }
+
     /// [`FinalizationRegistry.prototype.register ( target, heldValue [ , unregisterToken ] )`][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/sec-finalization-registry.prototype.register

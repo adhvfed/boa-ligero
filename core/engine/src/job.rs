@@ -1017,6 +1017,9 @@ pub struct SimpleJobExecutor {
     promise_jobs: RefCell<VecDeque<PromiseJob>>,
     async_jobs: RefCell<VecDeque<NativeAsyncJob>>,
     detached_jobs: RefCell<FutureGroup<DetachedJobFuture>>,
+    // A registry waits for GC across turns, even after a turn is cancelled.
+    // Pending notifications never keep the event loop alive.
+    cleanup_waiters: RefCell<FutureGroup<DetachedJobFuture>>,
     finalization_registry_jobs: RefCell<VecDeque<NativeAsyncJob>>,
     clock_jobs: RefCell<BTreeMap<JsInstant, Vec<ClockJob>>>,
     generic_jobs: RefCell<VecDeque<GenericJob>>,
@@ -1086,9 +1089,9 @@ impl SimpleJobExecutor {
         }
     }
 
-    async fn next_detached_job(&self) -> Option<NativeJob> {
+    async fn next_ready_job(jobs: &RefCell<FutureGroup<DetachedJobFuture>>) -> Option<NativeJob> {
         future::poll_fn(|cx| {
-            let mut jobs = self.detached_jobs.borrow_mut();
+            let mut jobs = jobs.borrow_mut();
             Stream::poll_next(Pin::new(&mut *jobs), cx)
         })
         .await
@@ -1117,9 +1120,12 @@ impl JobExecutor for SimpleJobExecutor {
                     .push(ClockJob::Interval(i));
             }
             Job::GenericJob(g) => self.generic_jobs.borrow_mut().push_back(g),
-            Job::FinalizationRegistryCleanupJob(fr) => {
-                self.finalization_registry_jobs.borrow_mut().push_back(fr);
-            }
+            Job::FinalizationRegistryCleanupJob(job) => match job.into_detached() {
+                Ok(waiter) => {
+                    self.cleanup_waiters.borrow_mut().insert(waiter);
+                }
+                Err(job) => self.finalization_registry_jobs.borrow_mut().push_back(job),
+            },
         }
     }
 
@@ -1301,7 +1307,9 @@ impl SimpleJobExecutor {
             let detached_poll_start =
                 (profiling && detached_jobs_pending).then(ProfileInstant::now);
             let detached_result = if detached_jobs_pending {
-                let completion = future::poll_once(self.next_detached_job()).await.flatten();
+                let completion = future::poll_once(Self::next_ready_job(&self.detached_jobs))
+                    .await
+                    .flatten();
                 completion.map(|completion| completion.call(&mut context.borrow_mut()))
             } else {
                 None
@@ -1316,20 +1324,6 @@ impl SimpleJobExecutor {
             if let Some(Err(err)) = detached_result {
                 self.clear();
                 return Err(err);
-            }
-
-            if self.queued_jobs_empty()
-                && group.is_empty()
-                && self.detached_jobs.borrow().is_empty()
-            {
-                match future::poll_once(fr_group.next()).await.flatten() {
-                    Some(Err(err)) => {
-                        self.clear();
-                        return Err(err);
-                    }
-                    _ if !self.is_empty() => {}
-                    _ => break,
-                }
             }
 
             let async_poll_start = profiling.then(ProfileInstant::now);
@@ -1378,7 +1372,32 @@ impl SimpleJobExecutor {
             }
             context.borrow_mut().clear_kept_objects();
 
+            // Run cleanup between jobs, after draining promise reactions. The
+            // callback may enqueue more jobs or rearm the same registry.
+            if self.immediate_jobs_empty()
+                && !self.cleanup_waiters.borrow().is_empty()
+                && let Some(job) = future::poll_once(Self::next_ready_job(&self.cleanup_waiters))
+                    .await
+                    .flatten()
+            {
+                if let Err(err) = job.call(&mut context.borrow_mut()) {
+                    self.clear();
+                    return Err(err);
+                }
+                continue;
+            }
+
             let detached_jobs_pending = !self.detached_jobs.borrow().is_empty();
+            if self.queued_jobs_empty() && group.is_empty() && !detached_jobs_pending {
+                match future::poll_once(fr_group.next()).await.flatten() {
+                    Some(Err(err)) => {
+                        self.clear();
+                        return Err(err);
+                    }
+                    Some(Ok(_)) => continue,
+                    None => break,
+                }
+            }
             if wait_mode == AsyncWaitMode::ParkWhenIdle
                 && self.queued_jobs_empty()
                 && (!group.is_empty() || detached_jobs_pending)
@@ -1387,14 +1406,14 @@ impl SimpleJobExecutor {
                 let async_result = match (group.is_empty(), detached_jobs_pending) {
                     (false, true) => {
                         let detached = async {
-                            let completion = self.next_detached_job().await?;
+                            let completion = Self::next_ready_job(&self.detached_jobs).await?;
                             Some(completion.call(&mut context.borrow_mut()))
                         };
                         future::or(group.next(), detached).await
                     }
                     (false, false) => group.next().await,
                     (true, true) => {
-                        let completion = self.next_detached_job().await;
+                        let completion = Self::next_ready_job(&self.detached_jobs).await;
                         completion.map(|job| job.call(&mut context.borrow_mut()))
                     }
                     (true, false) => None,
@@ -1415,11 +1434,6 @@ impl SimpleJobExecutor {
                 if contextual_deferred || (self.immediate_jobs_empty() && !detached_job_completed) {
                     future::yield_now().await;
                 }
-            } else if wait_mode == AsyncWaitMode::Cooperative
-                && self.queued_jobs_empty()
-                && group.is_empty()
-                && self.detached_jobs.borrow().is_empty()
-            {
             } else {
                 future::yield_now().await;
             }
