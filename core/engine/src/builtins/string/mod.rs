@@ -15,7 +15,7 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    object::{JsObject, internal_methods::get_prototype_from_constructor},
+    object::{DenseElementVec, JsObject, internal_methods::get_prototype_from_constructor},
     property::{Attribute, PropertyDescriptor},
     realm::Realm,
     string::{
@@ -239,21 +239,33 @@ pub(crate) fn string_index_of(
     from: usize,
     context: &mut Context,
 ) -> JsResult<Option<usize>> {
-    let len = string.len();
+    search_string_windows(string.len(), search.len(), from, context, |start, end| {
+        let window = string.get(..end).unwrap_or(string);
+        window.index_of(search, start)
+    })
+}
+
+fn search_string_windows(
+    len: usize,
+    search_len: usize,
+    from: usize,
+    context: &mut Context,
+    find: impl Fn(usize, usize) -> Option<usize>,
+) -> JsResult<Option<usize>> {
     let mut start = from;
     loop {
-        // A match that starts before `end - search.len()` ends in this window.
+        // The last candidate in this window starts at `end - search_len`.
         let end = if context.requires_execution_checkpoints() {
             start
-                .saturating_add(NATIVE_WORK_CHUNK + search.len())
+                .saturating_add(NATIVE_WORK_CHUNK)
+                .saturating_add(search_len)
                 .min(len)
         } else {
             len
         };
-        let window = string.get(..end).unwrap_or(string);
-        let found = window.index_of(search, start);
+        let found = find(start, end);
         let scanned = match found {
-            Some(index) => index + search.len() - start,
+            Some(index) => index + search_len - start,
             None => end.saturating_sub(start),
         };
         context.charge_native_work(scanned as u64 + 1)?;
@@ -261,7 +273,7 @@ pub(crate) fn string_index_of(
             return Ok(found);
         }
         // The next window starts after the last start that this one checked.
-        start = end + 1 - search.len();
+        start = end + 1 - search_len;
     }
 }
 
@@ -2284,19 +2296,30 @@ impl String {
         }
 
         // 8. Let separatorLength be the length of R.
-        let separator_length = separator_str.len();
+        let separator = separator_str.as_str();
+        let text = this_str.as_str();
 
         // 9. If separatorLength is 0, then
-        if separator_length == 0 {
-            // a. Let head be the substring of S from 0 to lim.
-            // b. Let codeUnits be a List consisting of the sequence of code units that are the elements of head.
-            let head_str = this_str.get(..lim).unwrap_or(this_str);
-            let head = head_str
-                .iter()
-                .map(|code| js_string!(std::slice::from_ref(&code)).into());
-
-            // c. Return ! CreateArrayFromList(codeUnits).
-            return Ok(Array::create_array_from_list(head, context).into());
+        if separator.is_empty() {
+            const CODE_UNITS_PER_CHECKPOINT: usize = NATIVE_WORK_CHUNK / 8;
+            // Charge before reserving the result. Each element is one code unit,
+            // including the individual surrogates of a supplementary character.
+            let head = text.get(..lim).unwrap_or(text);
+            context.charge_native_work(head.len() as u64)?;
+            let mut units = head.iter();
+            let mut elements = DenseElementVec::with_capacity(head.len());
+            while units.len() != 0 {
+                elements.extend(
+                    units
+                        .by_ref()
+                        .take(CODE_UNITS_PER_CHECKPOINT)
+                        .map(|unit| JsString::from_code_unit(unit).into()),
+                );
+                if units.len() != 0 {
+                    context.check_deadline_and_interrupt()?;
+                }
+            }
+            return Ok(Array::create_array_from_dense_elements(elements, context).into());
         }
 
         // 10. If S is the empty String, return ! CreateArrayFromList(« S »).
@@ -2304,45 +2327,61 @@ impl String {
             return Ok(Array::create_array_from_list([this_str.into()], context).into());
         }
 
-        // 11. Let substrings be a new empty List.
-        let mut substrings = vec![];
+        let separator_len = separator.len();
+        // memmem uses a lighter one-shot search below 64 bytes. For longer text,
+        // keep the finder so each match can reuse the separator's preprocessing.
+        let elements = if separator_len > 1
+            && lim > 1
+            && let (Some(bytes), Some(needle)) = (text.as_latin1(), separator.as_latin1())
+            && bytes.len() >= 64
+            && separator_len <= bytes.len() / 2
+            && separator_len <= NATIVE_WORK_CHUNK
+        {
+            let finder = memchr::memmem::Finder::new(needle);
+            Self::split_at_matches(&this_str, separator_len, lim, context, |start, context| {
+                search_string_windows(bytes.len(), separator_len, start, context, |start, end| {
+                    finder.find(&bytes[start..end]).map(|index| start + index)
+                })
+            })?
+        } else {
+            Self::split_at_matches(&this_str, separator_len, lim, context, |start, context| {
+                string_index_of(text, separator, start, context)
+            })?
+        };
 
-        // 12. Let i be 0.
-        let mut i = 0;
-
-        // 13. Let j be ! StringIndexOf(S, R, 0).
-        let mut j = string_index_of(this_str.as_str(), separator_str.as_str(), 0, context)?;
-
-        // 14. Repeat, while j is not -1
-        while let Some(index) = j {
-            // a. Let T be the substring of S from i to j.
-            // b. Append T as the last element of substrings.
-            substrings.push(this_str.slice(i, index));
-
-            // c. If the number of elements of substrings is lim, return ! CreateArrayFromList(substrings).
-            if substrings.len() == lim {
-                return Ok(Array::create_array_from_list(
-                    substrings.into_iter().map(JsValue::from),
-                    context,
-                )
-                .into());
-            }
-            // d. Set i to j + separatorLength.
-            i = index + separator_length;
-
-            // e. Set j to ! StringIndexOf(S, R, i).
-            j = string_index_of(this_str.as_str(), separator_str.as_str(), i, context)?;
+        Ok(match elements {
+            Some(elements) => Array::create_array_from_dense_elements(elements, context),
+            None => Array::create_array_from_list([this_str.into()], context),
         }
+        .into())
+    }
 
-        // 15. Let T be the substring of S from i.
-        // 16. Append T to substrings.
-        substrings.push(this_str.slice(i, this_str.len()));
-
-        // 17. Return ! CreateArrayFromList(substrings).
-        Ok(
-            Array::create_array_from_list(substrings.into_iter().map(JsValue::from), context)
-                .into(),
-        )
+    fn split_at_matches(
+        text: &JsString,
+        separator_len: usize,
+        limit: usize,
+        context: &mut Context,
+        find: impl Fn(usize, &mut Context) -> JsResult<Option<usize>>,
+    ) -> JsResult<Option<DenseElementVec>> {
+        let Some(mut end) = find(0, context)? else {
+            return Ok(None);
+        };
+        // Build the array's dense storage directly as each separator is found.
+        let mut elements = DenseElementVec::new();
+        let mut start = 0;
+        loop {
+            elements.push(text.slice(start, end).into());
+            if elements.len() == limit {
+                break;
+            }
+            start = end + separator_len;
+            let Some(next) = find(start, context)? else {
+                elements.push(text.slice(start, text.len()).into());
+                break;
+            };
+            end = next;
+        }
+        Ok(Some(elements))
     }
 
     /// `String.prototype.valueOf()`

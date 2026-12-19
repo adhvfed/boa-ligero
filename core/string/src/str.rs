@@ -244,6 +244,12 @@ impl<'a> JsStr<'a> {
             return None;
         }
         let found = match (self.variant(), search_value.variant()) {
+            (JsStrVariant::Latin1(text), JsStrVariant::Latin1([byte])) => {
+                memchr::memchr(*byte, &text[from_index..])
+            }
+            (JsStrVariant::Latin1(text), JsStrVariant::Utf16([unit])) => {
+                memchr::memchr(u8::try_from(*unit).ok()?, &text[from_index..])
+            }
             (JsStrVariant::Latin1(text), JsStrVariant::Latin1(search)) => {
                 memchr::memmem::find(&text[from_index..], search)
             }

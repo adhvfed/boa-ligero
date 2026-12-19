@@ -572,6 +572,36 @@ impl JsString {
         }
     }
 
+    /// Creates a string containing one UTF-16 code unit, including an unpaired surrogate.
+    #[inline]
+    #[must_use]
+    pub fn from_code_unit(unit: u16) -> Self {
+        static LATIN1_UNITS: [StaticString; 256] = {
+            static BYTES: [u8; 256] = {
+                let mut bytes = [0; 256];
+                let mut i = 1;
+                while i < bytes.len() {
+                    bytes[i] = bytes[i - 1] + 1;
+                    i += 1;
+                }
+                bytes
+            };
+            let mut strings = [StaticString::new(JsStr::latin1(&[])); 256];
+            let mut i = 0;
+            while i < strings.len() {
+                strings[i] = StaticString::new(JsStr::latin1(std::slice::from_ref(&BYTES[i])));
+                i += 1;
+            }
+            strings
+        };
+
+        if let Ok(byte) = u8::try_from(unit) {
+            Self::from_static(&LATIN1_UNITS[usize::from(byte)])
+        } else {
+            Self::from_slice_skip_interning(JsStr::utf16(&[unit]))
+        }
+    }
+
     /// Create a [`JsString`] from an existing `JsString` and start, end
     /// range. `end` is 1 past the last character (or `== data.len()`
     /// for the last character).

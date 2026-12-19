@@ -766,6 +766,32 @@ fn split_with_symbol_split_method() {
 }
 
 #[test]
+fn split_preserves_code_units_and_coercion_order() {
+    run_test_actions([
+        TestAction::run_harness(),
+        TestAction::assert(indoc! {r"
+            arrayEquals('\0\u00ff\u0100\uD800\uDC00'.split('', 4),
+                        ['\0', '\u00ff', '\u0100', '\uD800']) &&
+            arrayEquals('a\uD800\uDC00b'.split('\uD800'), ['a', '\uDC00b']) &&
+            arrayEquals('x\u00ffx'.split(('\u0100\u00ff').slice(1)), ['x', 'x']) &&
+            arrayEquals('aaaaa'.split('aa'), ['', '', 'a']) &&
+            arrayEquals('&&x&&'.split('&&', 2), ['', 'x'])
+        "}),
+        TestAction::assert(indoc! {r"
+            const order = [];
+            const source = { toString() { order.push('source'); return 'a-a'; } };
+            const separator = {
+                get [Symbol.split]() { order.push('split'); return undefined; },
+                toString() { order.push('separator'); return '-'; },
+            };
+            const limit = { valueOf() { order.push('limit'); return 0; } };
+            String.prototype.split.call(source, separator, limit).length === 0 &&
+                order.join(',') === 'split,source,limit,separator'
+        "}),
+    ]);
+}
+
+#[test]
 fn index_of_with_no_arguments() {
     run_test_actions([
         TestAction::assert_eq("''.indexOf()", -1),

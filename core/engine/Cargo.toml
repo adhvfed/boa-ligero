@@ -144,6 +144,7 @@ num-integer.workspace = true
 bitflags.workspace = true
 indexmap = { workspace = true, features = ["std"] }
 itoa.workspace = true
+memchr.workspace = true
 ryu-js.workspace = true
 fast-float2.workspace = true
 tap.workspace = true

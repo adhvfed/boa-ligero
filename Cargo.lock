@@ -477,6 +477,7 @@ dependencies = [
  "jemallocator",
  "libc",
  "lz4_flex",
+ "memchr",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",

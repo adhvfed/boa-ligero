@@ -301,6 +301,23 @@ fn a_string_search_stops_and_charges_the_code_units_it_scans() {
 }
 
 #[test]
+fn string_split_charges_only_the_requested_code_units() {
+    let setup = "var s = 'x'.repeat(2 ** 22);";
+    assert_stops_at_limits(setup, "s.split('')");
+    assert_stops_at_limits(setup, "s.split('x')");
+    assert_stops_at_limits(setup, "s.split('xy')");
+
+    let setup = "var s = 'x'.repeat(5000);";
+    assert_charges(setup, ("s.split('', 1)", 1), ("s.split('', 1000)", 1000));
+    assert_charges(setup, ("s.split('x', 1)", 2), ("s.split('x', 1000)", 2000));
+    assert_charges(
+        setup,
+        ("s.split('xx', 1)", 3),
+        ("s.split('xx', 1000)", 3000),
+    );
+}
+
+#[test]
 fn dense_slice_stops_and_charges_the_bytes_it_copies() {
     assert_stops_at_limits("var a = Array(2 ** 20).fill(1);", "a.slice()");
     assert_charges(
