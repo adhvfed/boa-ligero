@@ -553,11 +553,7 @@ fn intl_mathematical_strings_use_ecmascript_numeric_syntax() {
             panic!("expected a finite value for {input}");
         };
         value.trim_start();
-        assert_eq!(
-            value,
-            Decimal::try_from_str(expected).unwrap(),
-            "{input}",
-        );
+        assert_eq!(value, Decimal::try_from_str(expected).unwrap(), "{input}");
     }
     for input in [".e2", "0x+2a", "0x_2a", "-inf", "+infinity"] {
         assert_eq!(
