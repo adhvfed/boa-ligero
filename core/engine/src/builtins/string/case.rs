@@ -1,7 +1,5 @@
 use std::sync::LazyLock;
 
-use cow_utils::CowUtils;
-
 use crate::{
     Context, JsResult, JsStr, JsString,
     error::JsNativeError,
@@ -38,8 +36,9 @@ pub(super) fn default_case<const UPPER: bool>(
     if text.is_latin1() {
         return latin1_case::<UPPER>(string, context);
     } else if !UPPER && let crate::string::JsStrVariant::Utf16(units) = text.variant() {
-        for block in units.chunks(CASE_CHUNK) {
-            if context.requires_execution_checkpoints() {
+        let check_scan = context.requires_execution_checkpoints() && units.len() > CASE_CHUNK;
+        for (index, block) in units.chunks(CASE_CHUNK).enumerate() {
+            if check_scan && index != 0 {
                 context.check_deadline_and_interrupt()?;
             }
             // Final sigma is the only contextual default mapping. Preserve
@@ -47,13 +46,36 @@ pub(super) fn default_case<const UPPER: bool>(
             if block.contains(&0x03A3) {
                 return map_segments::<true>(text, context, |segment, output| {
                     output.context.charge_native_work(segment.len() as u64)?;
-                    output.append_str(&segment.cow_to_lowercase())
+                    append_lowercase_segment(segment, output)
                 });
             }
         }
     }
 
     scalar_case::<UPPER>(text, context)
+}
+
+fn append_lowercase_segment(segment: &str, output: &mut CaseOutput<'_>) -> JsResult<()> {
+    fn changes_when_lowercased(c: char) -> bool {
+        !std::iter::once(c).eq(c.to_lowercase())
+    }
+
+    // A mapping at either end of the segment makes the rest of the scan
+    // unnecessary. Check the remaining code points only if both ends match.
+    let mut chars = segment.chars();
+    let needs_mapping = chars.next().is_some_and(changes_when_lowercased)
+        || chars.next_back().is_some_and(changes_when_lowercased)
+        || chars.any(changes_when_lowercased);
+    if needs_mapping {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The scan already proved that lowercasing changes the segment"
+        )]
+        let mapped = segment.to_lowercase();
+        output.append_segment(&mapped)
+    } else {
+        output.append_segment(segment)
+    }
 }
 
 fn scalar_case<const UPPER: bool>(text: JsStr<'_>, context: &mut Context) -> JsResult<JsString> {
@@ -90,11 +112,11 @@ fn scalar_case<const UPPER: bool>(text: JsStr<'_>, context: &mut Context) -> JsR
 fn latin1_case<const UPPER: bool>(string: JsString, context: &mut Context) -> JsResult<JsString> {
     let text = string.as_str();
     let bytes = text.as_latin1().expect("the input is Latin-1");
-    let metered = context.requires_execution_checkpoints();
+    let check_scan = context.requires_execution_checkpoints() && bytes.len() > CASE_CHUNK;
     let mut ascii = true;
     let mut changes = false;
     for block in bytes.chunks(CASE_CHUNK) {
-        if metered {
+        if check_scan {
             context.check_deadline_and_interrupt()?;
         }
         ascii &= block.is_ascii();
@@ -114,7 +136,7 @@ fn latin1_case<const UPPER: bool>(string: JsString, context: &mut Context) -> Js
     });
     if let Some(table) = table {
         for block in bytes.chunks(CASE_CHUNK) {
-            if metered {
+            if check_scan {
                 context.check_deadline_and_interrupt()?;
             }
             for &byte in block {
@@ -133,7 +155,7 @@ fn latin1_case<const UPPER: bool>(string: JsString, context: &mut Context) -> Js
     context.charge_native_work(bytes.len() as u64)?;
     let mut output = Latin1JsStringBuilder::with_capacity(bytes.len());
     for block in bytes.chunks(CASE_CHUNK) {
-        if metered {
+        if check_scan {
             context.check_deadline_and_interrupt()?;
         }
         let start = output.len();
@@ -191,16 +213,17 @@ fn map_segments<const SPLIT_AT_SPACE: bool>(
     context: &mut Context,
     mut transform: impl FnMut(&str, &mut CaseOutput<'_>) -> JsResult<()>,
 ) -> JsResult<JsString> {
+    let check_scan = context.requires_execution_checkpoints() && text.len() > CASE_CHUNK;
     let mut output = CaseOutput::new(text.len(), context);
     let mut segment = std::string::String::new();
     for (i, point) in text.code_points().enumerate() {
-        if output.metered && i % CASE_CHUNK == 0 {
+        if check_scan && i != 0 && i % CASE_CHUNK == 0 {
             output.context.check_deadline_and_interrupt()?;
         }
         match point {
             CodePoint::Unicode(c) => {
                 segment.push(c);
-                if SPLIT_AT_SPACE && output.metered && c == ' ' && segment.len() >= CASE_CHUNK {
+                if SPLIT_AT_SPACE && check_scan && c == ' ' && segment.len() >= CASE_CHUNK {
                     transform(&segment, &mut output)?;
                     segment.clear();
                 }
@@ -268,6 +291,31 @@ impl<'a> CaseOutput<'a> {
         self.check_length(2)?;
         self.builder.extend_from_slice(c.encode_utf16(&mut [0; 2]));
         self.checkpoint()
+    }
+
+    /// Encodes a complete contextual mapping in bounded blocks. Short runs,
+    /// including those next to lone surrogates, fit the per-character path.
+    fn append_segment(&mut self, text: &str) -> JsResult<()> {
+        const BUFFER_LEN: usize = 512;
+        if text.len() < BUFFER_LEN {
+            return self.append_str(text);
+        }
+
+        let mut units = text.encode_utf16();
+        let mut buffer = [0; BUFFER_LEN];
+        loop {
+            let mut count = 0;
+            for (slot, unit) in buffer.iter_mut().zip(units.by_ref()) {
+                *slot = unit;
+                count += 1;
+            }
+            self.check_length(count as u64)?;
+            self.builder.extend_from_slice(&buffer[..count]);
+            self.checkpoint()?;
+            if count < buffer.len() {
+                return Ok(());
+            }
+        }
     }
 
     fn append_str(&mut self, text: &str) -> JsResult<()> {

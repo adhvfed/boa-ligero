@@ -574,6 +574,10 @@ fn default_case_mappings_preserve_context_and_code_units() {
         TestAction::assert(
             r#""a\uD800\u{10428}é\uDC00".toUpperCase() === "A\uD800\u{10400}É\uDC00""#,
         ),
+        TestAction::assert(
+            r#"("AΣ " + "A".repeat(508) + "\u{10400}Σ").toLowerCase()
+                === "aς " + "a".repeat(508) + "\u{10428}ς""#,
+        ),
         TestAction::assert(r#""\u03a3".toLowerCase() === "\u03c3""#),
     ]);
 }
