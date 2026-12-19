@@ -384,6 +384,21 @@ fn json_parse_array_with_reviver() {
 }
 
 #[test]
+fn json_parse_nested_arrays_preserve_reviver_source() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        const sources = [];
+        const result = JSON.parse('[[-0,1e+2],true,"\\ud800",null]', function (key, value, context) {
+            if (Object.hasOwn(context, 'source')) sources.push(context.source);
+            return key === '1' && Object.is(this[0], -0) ? undefined : value;
+        });
+        Object.is(result[0][0], -0) && result[0].length === 2 &&
+            !Object.hasOwn(result[0], 1) && result[1] === true &&
+            result[2].charCodeAt(0) === 0xd800 && result[3] === null &&
+            sources.join('|') === '-0|1e+2|true|"\\ud800"|null'
+    "#})]);
+}
+
+#[test]
 fn json_parse_object_with_reviver() {
     run_test_actions([
         TestAction::run(indoc! {r#"

@@ -6,7 +6,7 @@
 use crate::{
     Context, JsError, JsString, JsValue,
     builtins::{Array, OrdinaryObject},
-    object::JsObject,
+    object::{DenseElementVec, JsObject},
     property::PropertyKey,
     string::{JsStr, JsStrVariant},
     vm::NATIVE_WORK_CHUNK,
@@ -105,7 +105,7 @@ pub(super) fn parse(
 /// An array or object that is open, with the values that it has so far.
 enum Open {
     Array {
-        values: Vec<JsValue>,
+        values: DenseElementVec,
         nodes: Vec<JsonNode>,
     },
     Object {
@@ -255,7 +255,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                         }
                     } else {
                         open.push(Open::Array {
-                            values: Vec::new(),
+                            values: DenseElementVec::new(),
                             nodes: Vec::new(),
                         });
                         continue;
@@ -302,7 +302,8 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 let Some(Open::Array { values, nodes }) = open.pop() else {
                                     unreachable!("the last open item is an array");
                                 };
-                                let array = Array::create_array_from_list(values, self.context);
+                                let array =
+                                    Array::create_array_from_dense_elements(values, self.context);
                                 self.count_value()?;
                                 item = Item {
                                     node: self
