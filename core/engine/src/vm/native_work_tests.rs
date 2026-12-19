@@ -403,11 +403,22 @@ fn stopped_collection_iterator_retains_its_cursor_and_lock() {
 #[test]
 fn case_conversion_stops_and_charges_a_scan_even_for_unchanged_text() {
     assert_stops_at_limits("var s = 'x'.repeat(2 ** 22);", "s.toLowerCase()");
+    assert_stops_at_limits("var s = 'Ā'.repeat(2 ** 20);", "s.toUpperCase()");
     assert_stops_at_limits("var s = 'ΣΑ'.repeat(2 ** 21);", "s.toLowerCase()");
     assert_charges(
         "var a = 'x'; var b = 'X'.repeat(1024);",
         ("a.toLowerCase()", 1),
         ("b.toLowerCase()", 2048),
+    );
+    assert_charges(
+        "var a = 'Ā'; var b = 'Ā'.repeat(1024);",
+        ("a.toLowerCase()", 2),
+        ("b.toLowerCase()", 2048),
+    );
+    assert_charges(
+        "var a = 'Σ'; var b = 'Σ'.repeat(1024);",
+        ("a.toLowerCase()", 4),
+        ("b.toLowerCase()", 4096),
     );
 }
 

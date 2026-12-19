@@ -1,5 +1,9 @@
 use std::sync::LazyLock;
 
+use icu_casemap::{CaseMapper, CaseMapperBorrowed};
+use icu_locale_core::LanguageIdentifier;
+use writeable::Writeable;
+
 use crate::{
     Context, JsResult, JsStr, JsString,
     error::JsNativeError,
@@ -35,21 +39,44 @@ pub(super) fn default_case<const UPPER: bool>(
     let text = string.as_str();
     if text.is_latin1() {
         return latin1_case::<UPPER>(string, context);
-    } else if !UPPER && let crate::string::JsStrVariant::Utf16(units) = text.variant() {
+    }
+
+    let mut has_sigma = false;
+    if !UPPER && let crate::string::JsStrVariant::Utf16(units) = text.variant() {
         let check_scan = context.requires_execution_checkpoints() && units.len() > CASE_CHUNK;
         for (index, block) in units.chunks(CASE_CHUNK).enumerate() {
             if check_scan && index != 0 {
                 context.check_deadline_and_interrupt()?;
             }
-            // Final sigma is the only contextual default mapping. Preserve
-            // the whole context when delegating it to Rust's string mapping.
+            // Final sigma is the only contextual default mapping.
             if block.contains(&0x03A3) {
-                return map_segments::<true>(text, context, |segment, output| {
-                    output.context.charge_native_work(segment.len() as u64)?;
-                    append_lowercase_segment(segment, output)
-                });
+                has_sigma = true;
+                break;
             }
         }
+    }
+
+    // ICU4X 2.4 supplies Unicode 18 data on older toolchains. Use the root
+    // locale and compiled data for default case conversion.
+    if char::UNICODE_VERSION.0 < 18 {
+        return map_segments::<true>(text, context, |segment, output| {
+            if has_sigma {
+                output.context.charge_native_work(segment.len() as u64)?;
+            }
+            append_icu_segment::<UPPER>(
+                segment,
+                CaseMapper::new(),
+                &LanguageIdentifier::UNKNOWN,
+                output,
+            )
+        });
+    }
+
+    if has_sigma {
+        return map_segments::<true>(text, context, |segment, output| {
+            output.context.charge_native_work(segment.len() as u64)?;
+            append_lowercase_segment(segment, output)
+        });
     }
 
     scalar_case::<UPPER>(text, context)
@@ -180,28 +207,35 @@ fn latin1_case<const UPPER: bool>(string: JsString, context: &mut Context) -> Js
 #[cfg(feature = "intl")]
 pub(super) fn locale_case<const UPPER: bool>(
     text: JsStr<'_>,
-    mapper: icu_casemap::CaseMapperBorrowed<'_>,
-    locale: &icu_locale::LanguageIdentifier,
+    mapper: CaseMapperBorrowed<'_>,
+    locale: &LanguageIdentifier,
     context: &mut Context,
 ) -> JsResult<JsString> {
-    use writeable::Writeable;
-
     context.charge_native_work(text.len() as u64)?;
     map_segments::<false>(text, context, |segment, output| {
         output.context.charge_native_work(segment.len() as u64)?;
-        let mut sink = LocalizedCaseOutput {
-            output,
-            error: None,
-        };
-        let result = if UPPER {
-            mapper.uppercase(segment, locale).write_to(&mut sink)
-        } else {
-            mapper.lowercase(segment, locale).write_to(&mut sink)
-        };
-        result.map_err(|_| {
-            sink.error
-                .expect("the case writer reports the engine error")
-        })
+        append_icu_segment::<UPPER>(segment, mapper, locale, output)
+    })
+}
+
+fn append_icu_segment<const UPPER: bool>(
+    segment: &str,
+    mapper: CaseMapperBorrowed<'_>,
+    locale: &LanguageIdentifier,
+    output: &mut CaseOutput<'_>,
+) -> JsResult<()> {
+    let mut sink = IcuCaseOutput {
+        output,
+        error: None,
+    };
+    let result = if UPPER {
+        mapper.uppercase(segment, locale).write_to(&mut sink)
+    } else {
+        mapper.lowercase(segment, locale).write_to(&mut sink)
+    };
+    result.map_err(|_| {
+        sink.error
+            .expect("the case writer reports the engine error")
     })
 }
 
@@ -339,14 +373,12 @@ impl<'a> CaseOutput<'a> {
     }
 }
 
-#[cfg(feature = "intl")]
-struct LocalizedCaseOutput<'a, 'context> {
+struct IcuCaseOutput<'a, 'context> {
     output: &'a mut CaseOutput<'context>,
     error: Option<crate::JsError>,
 }
 
-#[cfg(feature = "intl")]
-impl std::fmt::Write for LocalizedCaseOutput<'_, '_> {
+impl std::fmt::Write for IcuCaseOutput<'_, '_> {
     fn write_char(&mut self, c: char) -> std::fmt::Result {
         self.output.append_char(c).map_err(|error| {
             self.error = Some(error);

@@ -597,6 +597,18 @@ fn default_case_mappings_preserve_context_and_code_units() {
     ]);
 }
 
+#[test]
+fn default_case_uses_unicode_18_supplementary_mappings_and_sigma_context() {
+    run_test_actions([
+        TestAction::assert(r#""\u{1DF41}\uDC00\u{1DF95}".toUpperCase() === "\u{1DF40}\uDC00SS""#),
+        TestAction::assert(r#""AΣ\u{1DF40}".toLowerCase() === "aσ\u{1DF41}""#),
+        TestAction::assert(
+            r#""\u{1DF40}Σ\uD800\u{1DF40}".toLowerCase() === "\u{1DF41}ς\uD800\u{1DF41}""#,
+        ),
+        TestAction::assert(r#""Iİ".toLowerCase() === "ii\u0307""#),
+    ]);
+}
+
 #[cfg(feature = "intl_bundled")]
 #[test]
 fn locale_case_mappings_preserve_context_and_lone_surrogates() {
