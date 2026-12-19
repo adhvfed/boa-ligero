@@ -1000,6 +1000,9 @@ impl JsObject {
                     value.expect("a data slot has a value").clone()
                 }),
             PropertyNameKind::KeyAndValue => {
+                const ENTRY_WORK: usize = 64;
+                const ENTRIES_PER_CHECK: usize = NATIVE_WORK_CHUNK / ENTRY_WORK;
+
                 let Some(entries) =
                     self.collect_named_enumerable::<true, _>(context, |key, value| {
                         [
@@ -1012,8 +1015,6 @@ impl JsObject {
                 };
 
                 // Array allocation can collect. The source and its shape are no longer borrowed.
-                const ENTRY_WORK: usize = 64;
-                const ENTRIES_PER_CHECK: usize = NATIVE_WORK_CHUNK / ENTRY_WORK;
                 context
                     .charge_native_work((entries.len() as u64).saturating_mul(ENTRY_WORK as u64))?;
                 let check =
@@ -1037,14 +1038,15 @@ impl JsObject {
         context: &mut Context,
         mut collect: impl FnMut(&JsString, Option<&JsValue>) -> T,
     ) -> JsResult<Option<Vec<T>>> {
+        const SLOT_WORK: usize = 16;
+        const SLOTS_PER_CHECK: usize = NATIVE_WORK_CHUNK / SLOT_WORK;
+
         let object = self.borrow();
         let properties = object.properties();
         if !properties.indexed_properties.is_known_empty() {
             return Ok(None);
         }
 
-        const SLOT_WORK: usize = 16;
-        const SLOTS_PER_CHECK: usize = NATIVE_WORK_CHUNK / SLOT_WORK;
         properties.shape.with_named_slots(|slots| {
             let slots = slots.iter();
             let slot_count = slots.len();
