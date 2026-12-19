@@ -9,6 +9,38 @@ use crate::{
 };
 use indoc::indoc;
 
+/// Keep JavaScript positions exact. With native backtraces, validate the Rust
+/// source positions without tying these tests to particular lines of Rust.
+pub(crate) fn stack_without_rust_positions(stack: &str) -> String {
+    if !cfg!(feature = "native-backtrace") {
+        return stack.to_owned();
+    }
+    let mut result = String::with_capacity(stack.len());
+    for line in stack.split_inclusive('\n') {
+        assert!(!line.trim_end().ends_with(" (native)"), "{line}");
+        if let Some((name, location)) = line.split_once(" (native at ") {
+            let location = location.trim_end().strip_suffix(')').expect("native frame");
+            let mut parts = location.rsplitn(3, ':');
+            for part in ["column", "line"] {
+                let number = parts.next().expect(part).parse::<u32>().expect(part);
+                assert!(number > 0, "{line}");
+            }
+            assert!(
+                parts.next().is_some_and(|path| path.ends_with(".rs")),
+                "{line}"
+            );
+            result.push_str(name);
+            result.push_str(" (native)");
+            if line.ends_with('\n') {
+                result.push('\n');
+            }
+        } else {
+            result.push_str(line);
+        }
+    }
+    result
+}
+
 /// Run each `(path, code)` in order in one context. Returns the error that the last one
 /// throws, or else the value that it stores in `caught` once the jobs have run.
 fn thrown(sources: &[(&str, &str)]) -> JsError {
@@ -272,10 +304,13 @@ fn the_stack_property_names_the_native_function_that_threw() {
         )
         .expect("the script runs");
     assert_eq!(
-        stack,
-        JsValue::from(js_string!(
-            "    at keys (native)\n    at f (app.js:2:20)\n    at <main> (app.js:4:2)\n"
-        ))
+        stack_without_rust_positions(
+            &stack
+                .as_string()
+                .expect("stack string")
+                .to_std_string_escaped()
+        ),
+        "    at keys (native)\n    at f (app.js:2:20)\n    at <main> (app.js:4:2)\n"
     );
 }
 
@@ -368,7 +403,7 @@ fn a_native_function_in_a_callback_of_a_native_function_has_its_own_frame() {
             "<main> app.js:4:2"
         ]
     );
-    let text = error.to_string();
+    let text = stack_without_rust_positions(&error.to_string());
     assert!(
         text.ends_with(
             "(app.js:2:35)\n    at parse (native)\n    at <anonymous> (app.js:2:35)\n    \
@@ -389,7 +424,7 @@ fn a_native_function_without_a_name_is_anonymous_in_the_text() {
     let PromiseState::Rejected(reason) = promise.state() else {
         panic!("the module throws");
     };
-    let text = JsError::from_opaque(reason).to_string();
+    let text = stack_without_rust_positions(&JsError::from_opaque(reason).to_string());
     assert!(text.ends_with("\n    at <anonymous> (native)"), "{text}");
 }
 

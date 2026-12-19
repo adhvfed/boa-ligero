@@ -452,6 +452,10 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
     ];
     for (script, expected) in cases {
-        assert_eq!(uncaught(script), expected, "{script}");
+        assert_eq!(
+            crate::error::stack_tests::stack_without_rust_positions(&uncaught(script)),
+            expected,
+            "{script}"
+        );
     }
 }

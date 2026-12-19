@@ -161,7 +161,7 @@ fn date_to_locale_string() {
 
             let result = date.toLocaleString('en-US', { dateStyle: 'short', timeZone: 'UTC' });
         "}),
-        TestAction::assert_eq("result === '4/12/21'", true),
+        TestAction::assert_eq("result", js_string!("4/12/21")),
     ]);
     run_test_actions([
         TestAction::run(indoc! {"
@@ -170,7 +170,7 @@ fn date_to_locale_string() {
 
             let result = date.toLocaleString('en-US', { timeStyle: 'short', timeZone: 'UTC' });
         "}),
-        TestAction::assert_eq("result === '6:07\u{202f}AM'", true),
+        TestAction::assert_eq("result", js_string!("6:07 AM")),
     ]);
     // Local Date components must match Intl.DateTimeFormat with omitted timeZone under any host TZ.
     run_test_actions([
@@ -179,8 +179,8 @@ fn date_to_locale_string() {
             let dateResult = localDate.toLocaleString('en-US', { dateStyle: 'short' });
             let timeResult = localDate.toLocaleString('en-US', { timeStyle: 'short' });
         "}),
-        TestAction::assert_eq("dateResult === '4/12/21'", true),
-        TestAction::assert_eq("timeResult === '6:07\u{202f}AM'", true),
+        TestAction::assert_eq("dateResult", js_string!("4/12/21")),
+        TestAction::assert_eq("timeResult", js_string!("6:07 AM")),
     ]);
 }
 

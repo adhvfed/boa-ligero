@@ -1,7 +1,7 @@
 //! Error-related types and conversions.
 
 #[cfg(test)]
-mod stack_tests;
+pub(crate) mod stack_tests;
 #[cfg(test)]
 mod tests;
 
