@@ -11,7 +11,6 @@
 
 use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Trace};
-use thin_vec::ThinVec;
 
 use crate::{
     Context, JsArgs, JsExpect, JsResult, JsString,
@@ -20,8 +19,7 @@ use crate::{
     error::JsNativeError,
     js_string,
     object::{
-        CONSTRUCTOR, DenseElementVec, DenseI32Vec, IndexedProperties, IndexedPropertiesRef, JsData,
-        JsObject,
+        CONSTRUCTOR, DenseElementVec, IndexedProperties, IndexedPropertiesRef, JsData, JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor, ordinary_define_own_property,
@@ -2447,25 +2445,10 @@ impl Array {
         if start > dense_len {
             return Ok(false);
         }
-        if end > dense_len {
-            let constructors = context.intrinsics().constructors();
-            let array_prototype = constructors.array().prototype();
-            let object_prototype = constructors.object().prototype();
-            let has_no_elements = |object: &JsObject| {
-                object
-                    .borrow()
-                    .properties()
-                    .indexed_properties
-                    .is_known_empty()
-            };
-            if !o.extensible()
-                || o.prototype().as_ref() != Some(&array_prototype)
-                || array_prototype.prototype().as_ref() != Some(&object_prototype)
-                || !has_no_elements(&array_prototype)
-                || !has_no_elements(&object_prototype)
-            {
-                return Ok(false);
-            }
+        if end > dense_len
+            && (!o.extensible() || !Self::has_index_free_array_prototypes(o, context))
+        {
+            return Ok(false);
         }
         // The work of each chunk is charged before it is done, so a deadline
         // or budget can stop the fill between two chunks, like a `Set` that
@@ -2614,7 +2597,7 @@ impl Array {
         let count = final_.saturating_sub(k);
 
         if count != 0
-            && let Some(array) = Self::slice_dense(&o, k as usize, final_ as usize, context)?
+            && let Some(array) = Self::slice_own_data(&o, k as usize, final_ as usize, context)?
         {
             return Ok(array.into());
         }
@@ -2649,10 +2632,9 @@ impl Array {
         Ok(a.into())
     }
 
-    /// Copies a fully occupied range from a plain array into a fresh array.
-    /// The caller has completed index coercion. Any missing own element must
-    /// fall back so inherited reads stay observable.
-    fn slice_dense(
+    /// Copy a range of own indexed data. Missing elements bypass the generic
+    /// property lookup only if the built-in prototype chain has no indices.
+    fn slice_own_data(
         source: &JsObject,
         start: usize,
         end: usize,
@@ -2663,77 +2645,48 @@ impl Array {
         }
         let elements = source.borrow();
         let indexed = &elements.properties().indexed_properties;
-        if indexed.dense_len().is_none_or(|len| end > len)
+        let packed = indexed.dense_len().is_some_and(|len| end <= len);
+        if (!packed
+            && (matches!(indexed.as_ref(), IndexedPropertiesRef::SparseProperty(_))
+                || !Self::has_index_free_array_prototypes(source, context)))
             || !Self::has_pristine_species(source, context)
         {
             return Ok(None);
         }
 
-        let range = start..end;
-        let result = match indexed.as_ref() {
-            IndexedPropertiesRef::DenseI32(values) => {
-                IndexedProperties::dense_i32(Self::copy_dense_elements(
-                    &values[range],
-                    context,
-                    DenseI32Vec::with_capacity,
-                    DenseI32Vec::extend_from_slice,
-                )?)
-            }
-            IndexedPropertiesRef::DenseF64(values) => {
-                IndexedProperties::dense_f64(Self::copy_dense_elements(
-                    &values[range],
-                    context,
-                    ThinVec::with_capacity,
-                    ThinVec::extend_from_slice,
-                )?)
-            }
-            IndexedPropertiesRef::DenseElement(values)
-            | IndexedPropertiesRef::DenseReadOnlyElement(values) => {
-                IndexedProperties::dense_element(Self::copy_dense_elements(
-                    &values[range],
-                    context,
-                    DenseElementVec::with_capacity,
-                    DenseElementVec::extend_from_slice,
-                )?)
-            }
-            _ => unreachable!("the range was checked against dense storage"),
+        let len = end - start;
+        context.consume_loop_iterations(len as u64)?;
+        let result = if packed {
+            indexed.slice_dense(start, end, context)?
+        } else {
+            indexed.slice_data(start, end, context)?
         };
         drop(elements);
-
         Ok(Some(
             context
                 .intrinsics()
                 .templates()
                 .array()
-                .create_with_indexed_properties(Array, [JsValue::new(end - start)], result),
+                .create_with_indexed_properties(Array, [JsValue::new(len)], result),
         ))
     }
 
-    fn copy_dense_elements<T, V>(
-        elements: &[T],
-        context: &mut Context,
-        with_capacity: impl FnOnce(usize) -> V,
-        mut extend: impl FnMut(&mut V, &[T]),
-    ) -> JsResult<V> {
-        let len = elements.len();
-        let element_size = size_of::<T>();
-        context.consume_loop_iterations(len as u64)?;
-        context.charge_native_work((len as u64).saturating_mul(element_size as u64))?;
-        let mut result = with_capacity(len);
-        if context.requires_execution_checkpoints() {
-            for (i, chunk) in elements
-                .chunks(NATIVE_WORK_CHUNK / element_size)
-                .enumerate()
-            {
-                if i != 0 {
-                    context.check_deadline_and_interrupt()?;
-                }
-                extend(&mut result, chunk);
-            }
-        } else {
-            extend(&mut result, elements);
-        }
-        Ok(result)
+    fn has_index_free_array_prototypes(source: &JsObject, context: &Context) -> bool {
+        let constructors = context.intrinsics().constructors();
+        let array_prototype = constructors.array().prototype();
+        let object_prototype = constructors.object().prototype();
+        let has_no_elements = |object: &JsObject| {
+            object
+                .borrow()
+                .properties()
+                .indexed_properties
+                .is_known_empty()
+        };
+        source.prototype().as_ref() == Some(&array_prototype)
+            && array_prototype.prototype().as_ref() == Some(&object_prototype)
+            && object_prototype.prototype().is_none()
+            && has_no_elements(&array_prototype)
+            && has_no_elements(&object_prototype)
     }
 
     /// [`Array.prototype.toLocaleString ( [ locales [ , options ] ] )`][spec].

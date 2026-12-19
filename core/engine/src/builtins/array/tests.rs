@@ -806,6 +806,10 @@ fn mutation_and_copy_traversals_respect_loop_iteration_limit() {
             RuntimeLimitError::LoopIteration,
         ),
         TestAction::assert_runtime_limit_error(
+            "(function () { const a = []; a[10000] = 1; return a.slice(); })()",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert_runtime_limit_error(
             "Array.prototype.toReversed.call({ length: 4 })",
             RuntimeLimitError::LoopIteration,
         ),
@@ -1001,6 +1005,95 @@ fn slice_copies_dense_values_without_losing_observable_fallbacks() {
             })()
         "#}),
     ]);
+}
+
+#[test]
+fn slice_preserves_holes_across_bitmap_words_and_sparse_ends() {
+    run_test_actions([
+        TestAction::assert(indoc! {r#"
+            (function () {
+                const object = {};
+                const a = Array.from({length: 260}, (_, i) => i);
+                for (let i = 1; i < a.length; i += 3) delete a[i];
+                a[64] = object;
+                for (const [start, end] of [[0, 64], [1, 64], [63, 130], [64, 128],
+                                             [65, 192], [127, 128], [129, 259], [190, 254]]) {
+                    const part = a.slice(start, end);
+                    if (part.length !== end - start) return false;
+                    for (let i = 0; i < part.length; i++) {
+                        if (Object.hasOwn(part, i) !== Object.hasOwn(a, start + i)
+                            || part[i] !== a[start + i]) return false;
+                    }
+                }
+                return a.slice(63, 66)[1] === object;
+            })()
+        "#}),
+        TestAction::assert(indoc! {r#"
+            (function () {
+                const a = [];
+                a[65536] = "first";
+                a[4294967294] = "last";
+                const narrow = a.slice(-4);
+                const moderate = [];
+                moderate[65536] = "first";
+                moderate[262144] = "last";
+                const broad = moderate.slice(3);
+                const tail = new Array(501).slice(498);
+                return narrow.length === 4 && Object.keys(narrow).join() === "3"
+                    && narrow[3] === "last" && broad.length === 262142
+                    && Object.keys(broad).join() === "65533,262141"
+                    && broad[65533] === "first" && broad[262141] === "last"
+                    && tail.length === 3 && Object.keys(tail).length === 0;
+            })()
+        "#}),
+        TestAction::assert(indoc! {r#"
+            (function () {
+                const a = [1, 2, 3];
+                delete a[1];
+                let reads = 0;
+                const copy = a.slice(0, {valueOf() {
+                    Object.defineProperty(Object.prototype, "1", {
+                        configurable: true,
+                        get() { if (this === a) reads++; return 9; }
+                    });
+                    return 3;
+                }});
+                delete Object.prototype[1];
+                const sparse = [];
+                Object.defineProperty(sparse, 4096, { get() { reads++; return 8; } });
+                const item = sparse.slice(4095);
+                return copy[1] === 9 && Object.hasOwn(copy, 1) && item[1] === 8 && reads === 2;
+            })()
+        "#}),
+    ]);
+}
+
+#[test]
+fn a_compact_window_of_sparse_elements_regains_dense_storage() {
+    use crate::{Context, Source, object::IndexedPropertiesRef};
+
+    let mut context = Context::default();
+    let packed = context
+        .eval(Source::from_bytes(
+            "var a = Array.from({ length: 128 }, (_, i) => i); a[10000] = 1; a.slice(8, 120)",
+        ))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert!(matches!(
+        packed.borrow().properties().indexed_properties.as_ref(),
+        IndexedPropertiesRef::DenseI32(values) if values.len() == 112
+    ));
+
+    let holey = context
+        .eval(Source::from_bytes("delete a[63]; a.slice(8, 120)"))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert!(matches!(
+        holey.borrow().properties().indexed_properties.as_ref(),
+        IndexedPropertiesRef::HoleyElement(_)
+    ));
 }
 
 #[test]

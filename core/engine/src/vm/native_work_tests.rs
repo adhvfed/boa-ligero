@@ -311,6 +311,14 @@ fn dense_slice_stops_and_charges_the_bytes_it_copies() {
 }
 
 #[test]
+fn holey_slice_stops_during_a_large_bitmap_copy() {
+    assert_stops_at_limits(
+        "var a = Array(32768).fill(1); for (let i = 1; i < a.length; i += 3) delete a[i];",
+        "a.slice(1)",
+    );
+}
+
+#[test]
 fn keyed_collection_compaction_stops_before_changing_the_collection() {
     for (constructor, insert) in [("Map", "set(i, i)"), ("Set", "add(i)")] {
         let mut context = Context::default();

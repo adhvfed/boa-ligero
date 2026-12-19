@@ -1,8 +1,9 @@
 //! Contiguous storage for indexed properties with absent indices.
 
-use super::IndexedProperties;
-use crate::JsValue;
+use super::{DenseI32Vec, IndexedProperties};
+use crate::{Context, JsResult, JsValue, vm::NATIVE_WORK_CHUNK};
 use boa_gc::{Finalize, Trace};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 /// The most consecutive absent indices one insertion can create. Storage up
 /// to this length can have any number of absent indices.
@@ -27,6 +28,49 @@ pub struct HoleyElements {
 }
 
 impl HoleyElements {
+    /// A range within a sparse array can be compact even when the source
+    /// cannot. Keep dense windows on the same path as other dense arrays.
+    pub(super) fn from_sliced_sparse(
+        values: FxHashMap<u32, JsValue>,
+        len: usize,
+        context: &mut Context,
+    ) -> JsResult<IndexedProperties> {
+        let count = values.len();
+        if count.saturating_mul(MIN_DENSITY) < len {
+            return Ok(IndexedProperties::sparse_element(values));
+        }
+
+        context.charge_native_work((len as u64).saturating_mul(16))?;
+        let metered = context.requires_execution_checkpoints();
+        let mut elements = IndexedProperties::dense_i32(DenseI32Vec::with_capacity(len));
+        let holes = len - count;
+        let mut present = if holes == 0 {
+            Vec::new()
+        } else {
+            vec![0; len.div_ceil(WORD_BITS)]
+        };
+        let zero = JsValue::new(0);
+        for index in 0..len {
+            if metered && index != 0 && index % (NATIVE_WORK_CHUNK / 16) == 0 {
+                context.check_deadline_and_interrupt()?;
+            }
+            let value = values.get(&(index as u32));
+            if value.is_some() && holes != 0 {
+                present[index / WORD_BITS] |= 1 << (index % WORD_BITS);
+            }
+            let pushed = elements.push_dense(value.unwrap_or(&zero));
+            debug_assert!(pushed, "new storage remains dense");
+        }
+        if holes == 0 {
+            return Ok(elements);
+        }
+        Ok(IndexedProperties::holey_element(Self {
+            elements,
+            present,
+            holes,
+        }))
+    }
+
     /// Whether `key` can extend contiguous storage with `count` properties.
     pub(super) fn can_extend(len: usize, count: usize, key: u32) -> bool {
         let key = key as usize;
@@ -160,6 +204,86 @@ impl HoleyElements {
             next: 0,
             remaining: self.count(),
         }
+    }
+
+    pub(super) fn slice_data(
+        &self,
+        start: usize,
+        end: usize,
+        context: &mut Context,
+    ) -> JsResult<IndexedProperties> {
+        let end = end.min(self.len());
+        if start >= end {
+            return Ok(IndexedProperties::default());
+        }
+
+        let len = end - start;
+        let words = len.div_ceil(WORD_BITS);
+        let first_word = start / WORD_BITS;
+        let shift = start % WORD_BITS;
+        let metered = context.requires_execution_checkpoints();
+        let check_interval = NATIVE_WORK_CHUNK / 64;
+        context.charge_native_work((words as u64).saturating_mul(24))?;
+        let mut present = Vec::with_capacity(words);
+        let mut last_word = None;
+        let mut count = 0;
+        let tail = len % WORD_BITS;
+        for i in 0..words {
+            if metered && i != 0 && i % check_interval == 0 {
+                context.check_deadline_and_interrupt()?;
+            }
+            let source = first_word + i;
+            let mut word = self.present[source] >> shift;
+            if shift != 0 {
+                word |= self.present.get(source + 1).copied().unwrap_or(0) << (WORD_BITS - shift);
+            }
+            if i + 1 == words && tail != 0 {
+                word &= (1 << tail) - 1;
+            }
+            if word != 0 {
+                last_word = Some(i);
+                count += word.count_ones() as usize;
+            }
+            present.push(word);
+        }
+
+        // The array keeps the requested length, but this storage ends at the
+        // last present index, even when the requested range has trailing holes.
+        let Some(last_word) = last_word else {
+            return Ok(IndexedProperties::default());
+        };
+        present.truncate(last_word + 1);
+        let len = (last_word + 1) * WORD_BITS - present[last_word].leading_zeros() as usize;
+        if !is_dense_enough(len, count) {
+            context.charge_native_work((count as u64).saturating_mul(16))?;
+            let mut sparse = FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
+            for (i, mut word) in present.into_iter().enumerate() {
+                if metered && i != 0 && i % check_interval == 0 {
+                    context.check_deadline_and_interrupt()?;
+                }
+                while word != 0 {
+                    let index = i * WORD_BITS + word.trailing_zeros() as usize;
+                    let value = self
+                        .elements
+                        .dense_value((start + index) as u32)
+                        .expect("present bitmap entry has a value");
+                    sparse.insert(index as u32, value);
+                    word &= word - 1;
+                }
+            }
+            return Ok(IndexedProperties::sparse_element(sparse));
+        }
+
+        let elements = self.elements.slice_dense(start, start + len, context)?;
+        let holes = len - count;
+        if holes == 0 {
+            return Ok(elements);
+        }
+        Ok(IndexedProperties::holey_element(Self {
+            elements,
+            present,
+            holes,
+        }))
     }
 }
 

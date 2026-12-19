@@ -8,9 +8,10 @@ use super::{
     },
 };
 use crate::{
-    JsValue,
+    Context, JsResult, JsValue,
     builtins::{Number, array::ArraySearch},
     property::PropertyDescriptorBuilder,
+    vm::NATIVE_WORK_CHUNK,
 };
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
@@ -849,6 +850,140 @@ impl IndexedProperties {
             return Self::default();
         }
         Self::dense_element(elements)
+    }
+
+    /// Copy indexed data in `start..end` into a fresh zero-based store.
+    /// The caller must exclude accessor descriptors and inherited reads.
+    pub(crate) fn slice_data(
+        &self,
+        start: usize,
+        end: usize,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        match self.as_ref() {
+            IndexedPropertiesRef::HoleyElement(values) => values.slice_data(start, end, context),
+            IndexedPropertiesRef::SparseElement(values) => {
+                Self::slice_sparse(values, start, end, context)
+            }
+            IndexedPropertiesRef::SparseProperty(_) => {
+                unreachable!("indexed descriptors are observable")
+            }
+            _ => {
+                let end = end.min(self.dense_len().expect("dense indexed properties"));
+                if start >= end {
+                    return Ok(Self::default());
+                }
+                self.slice_dense(start, end, context)
+            }
+        }
+    }
+
+    /// Copy a range already checked to be entirely covered by dense storage.
+    pub(crate) fn slice_dense(
+        &self,
+        start: usize,
+        end: usize,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let range = start..end;
+        Ok(match self.as_ref() {
+            IndexedPropertiesRef::DenseI32(values) => Self::dense_i32(Self::copy_dense_elements(
+                &values[range],
+                context,
+                DenseI32Vec::with_capacity,
+                DenseI32Vec::extend_from_slice,
+            )?),
+            IndexedPropertiesRef::DenseF64(values) => Self::dense_f64(Self::copy_dense_elements(
+                &values[range],
+                context,
+                ThinVec::with_capacity,
+                ThinVec::extend_from_slice,
+            )?),
+            IndexedPropertiesRef::DenseElement(values)
+            | IndexedPropertiesRef::DenseReadOnlyElement(values) => {
+                Self::dense_element(Self::copy_dense_elements(
+                    &values[range],
+                    context,
+                    DenseElementVec::with_capacity,
+                    DenseElementVec::extend_from_slice,
+                )?)
+            }
+            _ => unreachable!("expected dense indexed properties"),
+        })
+    }
+
+    fn copy_dense_elements<T, V>(
+        elements: &[T],
+        context: &mut Context,
+        with_capacity: impl FnOnce(usize) -> V,
+        mut extend: impl FnMut(&mut V, &[T]),
+    ) -> JsResult<V> {
+        let len = elements.len();
+        let element_size = size_of::<T>();
+        context.charge_native_work((len as u64).saturating_mul(element_size as u64))?;
+        let mut result = with_capacity(len);
+        if context.requires_execution_checkpoints() {
+            for (i, chunk) in elements
+                .chunks(NATIVE_WORK_CHUNK / element_size)
+                .enumerate()
+            {
+                if i != 0 {
+                    context.check_deadline_and_interrupt()?;
+                }
+                extend(&mut result, chunk);
+            }
+        } else {
+            extend(&mut result, elements);
+        }
+        Ok(result)
+    }
+
+    fn slice_sparse(
+        values: &FxHashMap<u32, JsValue>,
+        start: usize,
+        end: usize,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let mut copied = FxHashMap::default();
+        let (start, end) = (start as u32, end as u32);
+        let metered = context.requires_execution_checkpoints();
+        let check_interval = NATIVE_WORK_CHUNK / 16;
+        let mut last = 0;
+        let mut copy = |key, value: &JsValue| {
+            let index = key - start;
+            last = last.max(index);
+            copied.insert(index, value.clone());
+        };
+
+        // For a narrow interval it is cheaper to probe the keys directly
+        // than to scan every bucket of the sparse table.
+        let range = start..end;
+        let count = range.len();
+        context.charge_native_work((count.min(values.capacity()) as u64).saturating_mul(16))?;
+        if count < values.capacity() {
+            for (i, key) in range.enumerate() {
+                if metered && i != 0 && i % check_interval == 0 {
+                    context.check_deadline_and_interrupt()?;
+                }
+                if let Some(value) = values.get(&key) {
+                    copy(key, value);
+                }
+            }
+        } else {
+            for (i, (&key, value)) in values.iter().enumerate() {
+                if metered && i != 0 && i % check_interval == 0 {
+                    context.check_deadline_and_interrupt()?;
+                }
+                if range.contains(&key) {
+                    copy(key, value);
+                }
+            }
+        }
+        if copied.is_empty() {
+            Ok(Self::default())
+        } else {
+            HoleyElements::from_sliced_sparse(copied, last as usize + 1, context)
+        }
     }
 
     #[inline]
