@@ -1,5 +1,7 @@
 use std::sync::LazyLock;
 
+use cow_utils::CowUtils;
+
 use crate::{
     Context, JsResult, JsStr, JsString,
     error::JsNativeError,
@@ -45,7 +47,7 @@ pub(super) fn default_case<const UPPER: bool>(
             if block.contains(&0x03A3) {
                 return map_segments::<true>(text, context, |segment, output| {
                     output.context.charge_native_work(segment.len() as u64)?;
-                    output.append_str(&segment.to_lowercase())
+                    output.append_str(&segment.cow_to_lowercase())
                 });
             }
         }
