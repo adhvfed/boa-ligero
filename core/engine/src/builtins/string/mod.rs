@@ -1658,9 +1658,7 @@ impl String {
         let pos = if num_pos.is_nan() {
             IntegerOrInfinity::PositiveInfinity
         } else {
-            JsValue::new(num_pos)
-                .to_integer_or_infinity(context)
-                .js_expect("Already called `to_number so this must not fail.")?
+            IntegerOrInfinity::from(num_pos)
         };
 
         // 7. Let len be the length of S.
@@ -1674,28 +1672,39 @@ impl String {
         }
 
         // 10. Let searchLen be the length of searchStr.
-        let search_len = search_str.len();
+        let string = string.as_str();
+        let search = search_str.as_str();
+        let search_len = search.len();
 
-        if let Some(end) = len.checked_sub(search_len) {
-            // 11. For each non-negative integer i starting with start such that i ≤ len - searchLen, in descending order, do
-            // Each comparison is charged as up to `search_len` code units of
-            // work, in chunks of positions, before the chunk runs.
-            let positions_per_charge = (NATIVE_WORK_CHUNK / search_len).max(1);
-            let mut above = min(start, end) + 1;
-            while above > 0 {
-                let below = above.saturating_sub(positions_per_charge);
-                context.charge_native_work(((above - below) * search_len) as u64)?;
-                for i in (below..above).rev() {
-                    // a. Let candidate be the substring of S from i to i + searchLen.
-                    let candidate = string.get_expect(i..i + search_len);
+        // 11. Search the candidates from start in descending order.
+        if !context.requires_execution_checkpoints() {
+            return Ok(string
+                .last_index_of(search, start)
+                .map_or(-1, |i| i as i64)
+                .into());
+        }
+        let Some(last) = len.checked_sub(search_len) else {
+            return Ok(JsValue::new(-1));
+        };
 
-                    // b. If candidate is the same sequence of code units as searchStr, return 𝔽(i).
-                    if candidate == search_str {
-                        return Ok(i.into());
-                    }
+        // Keep charging by candidate, before each chunk. Each window includes the
+        // final `search_len - 1` code units needed to finish matches at its edge.
+        let positions_per_charge = (NATIVE_WORK_CHUNK / search_len).max(1);
+        let mut above = min(start, last) + 1;
+        while above > 0 {
+            let below = above.saturating_sub(positions_per_charge);
+            let positions = above - below;
+            context.charge_native_work((positions * search_len) as u64)?;
+            let window = string.get_expect(below..above + (search_len - 1));
+            if positions == 1 {
+                // Comparing one candidate needs no search setup, even for very long needles.
+                if window == search {
+                    return Ok(below.into());
                 }
-                above = below;
+            } else if let Some(found) = window.last_index_of(search, positions - 1) {
+                return Ok((below + found).into());
             }
+            above = below;
         }
 
         // 12. Return -1𝔽.

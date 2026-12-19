@@ -240,7 +240,7 @@ impl<'a> JsStr<'a> {
         // 8. Return -1.
         // Both searches take time linear in the length of the string and of
         // the search value.
-        if from_index >= len {
+        if search_value.len() > len.saturating_sub(from_index) {
             return None;
         }
         let found = match (self.variant(), search_value.variant()) {
@@ -256,14 +256,46 @@ impl<'a> JsStr<'a> {
                 memchr::memmem::find(&text[from_index..], &search)
             }
             (JsStrVariant::Utf16(text), JsStrVariant::Latin1(search)) => {
-                let search: Vec<u16> = search.iter().copied().map(u16::from).collect();
-                find_code_units(&text[from_index..], &search)
+                find_code_units::<false, _, _>(&text[from_index..], search)
             }
             (JsStrVariant::Utf16(text), JsStrVariant::Utf16(search)) => {
-                find_code_units(&text[from_index..], search)
+                find_code_units::<false, _, _>(&text[from_index..], search)
             }
         };
         found.map(|i| i + from_index)
+    }
+
+    /// Returns the last occurrence of `search` starting at or before `from_index`,
+    /// in UTF-16 code units. The starting position is clamped to the string length.
+    #[inline]
+    #[must_use]
+    pub fn last_index_of(&self, search: JsStr<'_>, from_index: usize) -> Option<usize> {
+        let len = self.len();
+        if search.is_empty() {
+            return Some(from_index.min(len));
+        }
+        let start = from_index.min(len.checked_sub(search.len())?);
+        let end = start + search.len();
+        match (self.variant(), search.variant()) {
+            (JsStrVariant::Latin1(text), JsStrVariant::Latin1([unit])) => {
+                memchr::memrchr(*unit, &text[..end])
+            }
+            (JsStrVariant::Latin1(text), JsStrVariant::Latin1(search)) => {
+                rfind_latin1(&text[..end], search)
+            }
+            (JsStrVariant::Latin1(text), JsStrVariant::Utf16(search)) => {
+                if search.iter().any(|&unit| unit > 0xFF) {
+                    return None;
+                }
+                find_code_units::<true, _, _>(&text[..end], search)
+            }
+            (JsStrVariant::Utf16(text), JsStrVariant::Latin1(search)) => {
+                find_code_units::<true, _, _>(&text[..end], search)
+            }
+            (JsStrVariant::Utf16(text), JsStrVariant::Utf16(search)) => {
+                find_code_units::<true, _, _>(&text[..end], search)
+            }
+        }
     }
 
     /// Abstract operation `CodePointAt( string, position )`.
@@ -698,27 +730,113 @@ impl<'a> JsSliceIndex<'a> for std::ops::RangeFull {
     }
 }
 
-/// The index of the first occurrence of `search` in `text`, which must not be
-/// empty. Knuth-Morris-Pratt search, which jumps to the next occurrence of the
-/// first code unit whenever no partial match is open, so it is linear in the
-/// length of both and fast when the first code unit is rare.
-fn find_code_units(text: &[u16], search: &[u16]) -> Option<usize> {
-    let first = *search.first()?;
-    if search.len() > text.len() {
-        return None;
+const REVERSE_PREFILTER_ATTEMPTS: usize = 8;
+
+/// Tries the last candidate, then uses the final byte to screen a bounded number
+/// of candidates before falling back to the linear substring search.
+fn rfind_latin1(text: &[u8], search: &[u8]) -> Option<usize> {
+    if text.ends_with(search) {
+        return Some(text.len() - search.len());
     }
+    let (last, head) = search.split_last()?;
+    let mut end = text.len() - 1;
+    for _ in 0..REVERSE_PREFILTER_ATTEMPTS {
+        let start = memchr::memrchr(*last, &text[head.len()..end])?;
+        end = start + head.len();
+        if &text[start..end] == head {
+            return Some(start);
+        }
+    }
+    memchr::memmem::rfind(&text[..end], search)
+}
+
+/// Searches complete code units in reverse. The branchless block check can
+/// vectorize, and the scalar check locates the last match within that block.
+fn rposition_code_unit<T: Copy + Into<u16>>(text: &[T], unit: u16) -> Option<usize> {
+    let (&last, rest) = text.split_last()?;
+    if last.into() == unit {
+        return Some(rest.len());
+    }
+    let (head, blocks) = rest.as_rchunks::<32>();
+    for (index, block) in blocks.iter().enumerate().rev() {
+        if block
+            .iter()
+            .fold(false, |found, &x| found | (x.into() == unit))
+        {
+            return block
+                .iter()
+                .rposition(|&x| x.into() == unit)
+                .map(|offset| head.len() + index * block.len() + offset);
+        }
+    }
+    head.iter().rposition(|&x| x.into() == unit)
+}
+
+/// Knuth–Morris–Pratt search over code units, in either direction. When no partial
+/// match is open, jump to the next occurrence of the first code unit in search order.
+/// The caller checks that the needle is nonempty and fits in the text.
+fn find_code_units<const REVERSE: bool, T: Copy + Into<u16>, S: Copy + Into<u16>>(
+    text: &[T],
+    search: &[S],
+) -> Option<usize> {
+    let unit_at = |index: usize| -> u16 {
+        if REVERSE {
+            search[search.len() - 1 - index].into()
+        } else {
+            search[index].into()
+        }
+    };
+    let first = unit_at(0);
     if search.len() == 1 {
-        return text.iter().position(|&unit| unit == first);
+        return if REVERSE {
+            rposition_code_unit(text, first)
+        } else {
+            text.iter().position(|&unit| unit.into() == first)
+        };
     }
+
+    // Find common matches and misses before allocating the prefix table. Each
+    // candidate consumes its final code unit, so the fallback only searches
+    // the candidates that the prefilter has not checked.
+    let text = if REVERSE {
+        let head = &search[..search.len() - 1];
+        let mut end = text.len();
+        for _ in 0..REVERSE_PREFILTER_ATTEMPTS {
+            let start = rposition_code_unit(&text[head.len()..end], first)?;
+            end = start + head.len();
+            if text[start..end]
+                .iter()
+                .zip(head)
+                .all(|(&text_unit, &search_unit)| text_unit.into() == search_unit.into())
+            {
+                return Some(start);
+            }
+        }
+        if end < search.len() {
+            return None;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+
     // `longest[i]`: the length of the longest proper prefix of
-    // `search[..=i]` that is also its suffix.
-    let mut longest = vec![0; search.len()];
+    // `search[..=i]` that is also its suffix, in the search direction.
+    let mut stack = [0; 32];
+    let mut heap;
+    let longest = if let Some(longest) = stack.get_mut(..search.len()) {
+        longest
+    } else {
+        heap = vec![0; search.len()];
+        &mut heap
+    };
     let mut matched = 0;
-    for (i, &unit) in search.iter().enumerate().skip(1) {
-        while matched > 0 && unit != search[matched] {
+    for i in 1..search.len() {
+        let unit = unit_at(i);
+        while matched > 0 && unit != unit_at(matched) {
             matched = longest[matched - 1];
         }
-        if unit == search[matched] {
+        if unit == unit_at(matched) {
             matched += 1;
         }
         longest[i] = matched;
@@ -728,18 +846,30 @@ fn find_code_units(text: &[u16], search: &[u16]) -> Option<usize> {
     let mut i = 0;
     while i < text.len() {
         if matched == 0 {
-            i += text[i..].iter().position(|&unit| unit == first)?;
+            i = if REVERSE {
+                text.len() - 1 - rposition_code_unit(&text[..text.len() - i], first)?
+            } else {
+                i + text[i..].iter().position(|&unit| unit.into() == first)?
+            };
         }
-        let unit = text[i];
-        while matched > 0 && unit != search[matched] {
+        let unit = if REVERSE {
+            text[text.len() - 1 - i].into()
+        } else {
+            text[i].into()
+        };
+        while matched > 0 && unit != unit_at(matched) {
             matched = longest[matched - 1];
         }
-        if unit == search[matched] {
+        if unit == unit_at(matched) {
             matched += 1;
         }
         i += 1;
         if matched == search.len() {
-            return Some(i - search.len());
+            return Some(if REVERSE {
+                text.len() - i
+            } else {
+                i - search.len()
+            });
         }
     }
     None

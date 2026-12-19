@@ -240,6 +240,28 @@ fn last_index_of_stops() {
 }
 
 #[test]
+fn reverse_string_search_finds_a_match_across_a_checkpoint_boundary() {
+    let mut context = Context::default();
+    let positions = super::NATIVE_WORK_CHUNK / 2;
+    eval(
+        &mut context,
+        &format!(r"var s = 'x'.repeat(16) + '\uD800\uDC00' + 'x'.repeat({positions});"),
+    );
+    context.set_instruction_budget(super::NATIVE_WORK_CHUNK);
+    for search in [
+        r"s.lastIndexOf('\uD800\uDC00')",
+        r"s.lastIndexOf('\uD800\uDC00', s.length - 3)",
+        r"s.lastIndexOf('\uD800\uDC00', 16)",
+    ] {
+        assert_eq!(eval(&mut context, search), JsValue::new(16));
+    }
+    assert_eq!(
+        eval(&mut context, r"s.lastIndexOf('\uD800\uDC00', 15)"),
+        JsValue::new(-1)
+    );
+}
+
+#[test]
 fn a_string_search_stops_and_charges_the_code_units_it_scans() {
     let setup = "var s = 'x'.repeat(2 ** 22);";
     assert_stops_at_limits(setup, "s.indexOf('y')");

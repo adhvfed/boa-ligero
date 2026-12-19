@@ -641,12 +641,13 @@ fn index_of_by_definition(text: &[u16], search: &[u16], from: usize) -> Option<u
 }
 
 #[test]
-fn index_of_matches_its_definition() {
+fn string_search_matches_its_definition() {
     // Small alphabets make many partial matches, which the search has to undo.
-    let alphabets: [&[u16]; 3] = [
+    let alphabets: [&[u16]; 4] = [
         &[0x61, 0x62],
         &[0x61, 0x62, 0x100],
         &[0x61, 0xFF, 0x100, 0x101],
+        &[0x00, 0xD800, 0xDC00, 0x00D8],
     ];
     let mut seed = 0x2545_F491_u32;
     let mut next = move |bound: usize| {
@@ -654,17 +655,6 @@ fn index_of_matches_its_definition() {
         seed ^= seed >> 17;
         seed ^= seed << 5;
         seed as usize % bound
-    };
-    let as_string = |units: &[u16]| {
-        if units.iter().all(|&unit| unit <= 0xFF) {
-            let bytes: Vec<u8> = units
-                .iter()
-                .map(|&unit| u8::try_from(unit).expect("checked to be Latin-1"))
-                .collect();
-            JsString::from(JsStr::latin1(&bytes))
-        } else {
-            JsString::from(units)
-        }
     };
     for _ in 0..20_000 {
         let alphabet = alphabets[next(alphabets.len())];
@@ -676,17 +666,73 @@ fn index_of_matches_its_definition() {
             .collect();
         let from = next(text.len() + 3);
         let expected = index_of_by_definition(&text, &search, from);
-        // Each text and search value as Latin-1 when it fits, and as UTF-16.
-        for text_string in [as_string(&text), JsString::from(&*text)] {
-            for search_string in [as_string(&search), JsString::from(&*search)] {
+        let expected_last = (0..=from.min(text.len()))
+            .rev()
+            .find(|&i| text[i..].starts_with(&search));
+
+        // Use borrowed views to force each representation and avoid interning.
+        let narrow_text: Option<Vec<_>> =
+            text.iter().map(|&unit| u8::try_from(unit).ok()).collect();
+        let narrow_search: Option<Vec<_>> =
+            search.iter().map(|&unit| u8::try_from(unit).ok()).collect();
+        let text_variants = [
+            Some(JsStr::utf16(&text)),
+            narrow_text.as_deref().map(JsStr::latin1),
+        ];
+        let search_variants = [
+            Some(JsStr::utf16(&search)),
+            narrow_search.as_deref().map(JsStr::latin1),
+        ];
+        for text_view in text_variants.into_iter().flatten() {
+            for search_view in search_variants.into_iter().flatten() {
                 assert_eq!(
-                    text_string.index_of(search_string.as_str(), from),
+                    text_view.index_of(search_view, from),
                     expected,
+                    "{text:?} {search:?} {from}"
+                );
+                assert_eq!(
+                    text_view.last_index_of(search_view, from),
+                    expected_last,
                     "{text:?} {search:?} {from}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn reverse_search_handles_long_partial_matches_over_code_units() {
+    let mut text = vec![0xD800; 4096];
+    text[0] = 0xDC00;
+    text[1000] = 0xDC00;
+    let text = JsStr::utf16(&text);
+    let mut needle = vec![0xD800; 250];
+    needle[0] = 0xDC00;
+    let needle = JsStr::utf16(&needle);
+
+    assert_eq!(text.last_index_of(needle, usize::MAX), Some(1000));
+    assert_eq!(text.last_index_of(needle, 1000), Some(1000));
+    assert_eq!(text.last_index_of(needle, 999), Some(0));
+    assert_eq!(
+        text.last_index_of(JsStr::utf16(&[0xDC00]), 4094),
+        Some(1000)
+    );
+    assert_eq!(text.last_index_of(JsStr::latin1(b"\xd8"), usize::MAX), None);
+}
+
+#[test]
+fn reverse_latin1_search_continues_past_false_candidates() {
+    let mut text = b"abz".to_vec();
+    text.extend_from_slice(&b"xbz".repeat(40));
+    let text = JsStr::latin1(&text);
+    let needle = JsStr::latin1(b"abz");
+
+    assert_eq!(text.last_index_of(needle, usize::MAX), Some(0));
+    assert_eq!(text.last_index_of(needle, 12), Some(0));
+    assert_eq!(
+        text.get(1..).unwrap().last_index_of(needle, usize::MAX),
+        None
+    );
 }
 
 #[test]
