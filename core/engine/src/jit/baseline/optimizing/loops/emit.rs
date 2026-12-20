@@ -539,15 +539,57 @@ impl<'a> Emitter<'a, '_> {
         Some(variable)
     }
 
-    fn operand_variable(&mut self, slot: usize, kind: Kind) -> Option<Variable> {
+    fn callee_reg_var_at(&mut self, depth: usize, register: usize, kind: Kind) -> Option<Variable> {
         let (lane, ty) = kind.lane()?;
-        if let Some(callee) = self.callee_stack.last_mut() {
-            if let Some(variable) = callee.callee_operands[slot][lane] {
-                return Some(variable);
-            }
-            let variable = self.builder.declare_var(ty);
-            callee.callee_operands[slot][lane] = Some(variable);
+        if let Some(variable) = self.callee_stack[depth].callee_regs[register][lane] {
             return Some(variable);
+        }
+        let variable = self.builder.declare_var(ty);
+        self.callee_stack[depth].callee_regs[register][lane] = Some(variable);
+        Some(variable)
+    }
+
+    fn callee_operand_var_at(&mut self, depth: usize, slot: usize, kind: Kind) -> Option<Variable> {
+        let (lane, ty) = kind.lane()?;
+        if let Some(variable) = self.callee_stack[depth].callee_operands[slot][lane] {
+            return Some(variable);
+        }
+        let variable = self.builder.declare_var(ty);
+        self.callee_stack[depth].callee_operands[slot][lane] = Some(variable);
+        Some(variable)
+    }
+
+    fn callee_acc_var_at(&mut self, depth: usize, kind: Kind) -> Option<Variable> {
+        let (lane, ty) = kind.lane()?;
+        if let Some(variable) = self.callee_stack[depth].callee_acc[lane] {
+            return Some(variable);
+        }
+        let variable = self.builder.declare_var(ty);
+        self.callee_stack[depth].callee_acc[lane] = Some(variable);
+        Some(variable)
+    }
+
+    fn get_callee_reg_at(&mut self, depth: usize, register: usize, kind: Kind) -> Option<Value> {
+        let var = self.callee_reg_var_at(depth, register, kind)?;
+        let raw = self.builder.use_var(var);
+        Some(self.builder.func.dfg.resolve_aliases(raw))
+    }
+
+    fn get_callee_operand_at(&mut self, depth: usize, slot: usize, kind: Kind) -> Option<Value> {
+        let var = self.callee_operand_var_at(depth, slot, kind)?;
+        let raw = self.builder.use_var(var);
+        Some(self.builder.func.dfg.resolve_aliases(raw))
+    }
+
+    fn get_callee_acc_at(&mut self, depth: usize, kind: Kind) -> Option<Value> {
+        let var = self.callee_acc_var_at(depth, kind)?;
+        let raw = self.builder.use_var(var);
+        Some(self.builder.func.dfg.resolve_aliases(raw))
+    }
+
+    fn operand_variable(&mut self, slot: usize, kind: Kind) -> Option<Variable> {
+        if let Some(depth) = self.callee_stack.len().checked_sub(1) {
+            return self.callee_operand_var_at(depth, slot, kind);
         }
         self.outer_operand_variable(slot, kind)
     }
@@ -572,14 +614,8 @@ impl<'a> Emitter<'a, '_> {
     }
 
     fn variable(&mut self, register: usize, kind: Kind) -> Option<Variable> {
-        let (lane, ty) = kind.lane()?;
-        if let Some(callee) = self.callee_stack.last_mut() {
-            if let Some(variable) = callee.callee_regs[register][lane] {
-                return Some(variable);
-            }
-            let variable = self.builder.declare_var(ty);
-            callee.callee_regs[register][lane] = Some(variable);
-            return Some(variable);
+        if let Some(depth) = self.callee_stack.len().checked_sub(1) {
+            return self.callee_reg_var_at(depth, register, kind);
         }
         self.outer_variable(register, kind)
     }
@@ -1518,14 +1554,12 @@ impl<'a> Emitter<'a, '_> {
     }
 
     fn callee_acc_var(&mut self, kind: Kind) -> Option<Variable> {
-        let (lane, ty) = kind.lane()?;
-        let callee = self.callee_stack.last_mut().expect("active callee");
-        if let Some(variable) = callee.callee_acc[lane] {
-            return Some(variable);
-        }
-        let variable = self.builder.declare_var(ty);
-        callee.callee_acc[lane] = Some(variable);
-        Some(variable)
+        let depth = self
+            .callee_stack
+            .len()
+            .checked_sub(1)
+            .expect("active callee");
+        self.callee_acc_var_at(depth, kind)
     }
 
     fn set_callee_acc(&mut self, kind: Kind, value: Option<Value>) {
@@ -2674,13 +2708,7 @@ impl<'a> Emitter<'a, '_> {
                     let regs_slot = self.ensure_deopt_callee_regs_slot(anc, reg_count);
                     self.builder.ins().stack_addr(types::I64, regs_slot, 0)
                 });
-                let val = kind
-                    .lane()
-                    .and_then(|(lane, _)| self.callee_stack[anc].callee_regs[register][lane])
-                    .map(|var| {
-                        let raw = self.builder.use_var(var);
-                        self.builder.func.dfg.resolve_aliases(raw)
-                    });
+                let val = self.get_callee_reg_at(anc, register, kind);
                 let (bits, owner) = self.box_fast_value(kind, val, false);
                 self.store_native_value(ptr, register, bits, owner);
             }
@@ -2688,24 +2716,12 @@ impl<'a> Emitter<'a, '_> {
                 let ops_slot = self.ensure_deopt_callee_operands_slot(anc);
                 let ptr = self.builder.ins().stack_addr(types::I64, ops_slot, 0);
                 for (slot, &kind) in frame_ops.iter().enumerate().take(ops_len) {
-                    let val = kind
-                        .lane()
-                        .and_then(|(lane, _)| self.callee_stack[anc].callee_operands[slot][lane])
-                        .map(|var| {
-                            let raw = self.builder.use_var(var);
-                            self.builder.func.dfg.resolve_aliases(raw)
-                        });
+                    let val = self.get_callee_operand_at(anc, slot, kind);
                     let (bits, owner) = self.box_fast_value(kind, val, false);
                     self.store_native_value(ptr, slot, bits, owner);
                 }
             }
-            let acc_val = acc_kind
-                .lane()
-                .and_then(|(lane, _)| self.callee_stack[anc].callee_acc[lane])
-                .map(|var| {
-                    let raw = self.builder.use_var(var);
-                    self.builder.func.dfg.resolve_aliases(raw)
-                });
+            let acc_val = self.get_callee_acc_at(anc, acc_kind);
             let (acc_bits, acc_owner) = self.box_fast_value(acc_kind, acc_val, false);
             self.kill_dead_callee_uniform_regs(anc, callee_live);
             let callee_pc_val = self.builder.ins().iconst(types::I32, i64::from(callee_pc));
@@ -2913,13 +2929,7 @@ impl<'a> Emitter<'a, '_> {
                 let Some(kind) = kind else {
                     continue;
                 };
-                let val = kind
-                    .lane()
-                    .and_then(|(lane, _)| self.callee_stack[depth].callee_regs[register][lane])
-                    .map(|var| {
-                        let raw = self.builder.use_var(var);
-                        self.builder.func.dfg.resolve_aliases(raw)
-                    });
+                let val = self.get_callee_reg_at(depth, register, kind);
                 let (bits, owner) = self.box_fast_value(kind, val, false);
                 self.store_native_value(ptr, register, bits, owner);
             }
@@ -3070,13 +3080,7 @@ impl<'a> Emitter<'a, '_> {
                 let regs_slot = self.ensure_deopt_callee_regs_slot(leaf_depth, reg_count);
                 self.builder.ins().stack_addr(types::I64, regs_slot, 0)
             });
-            let val = kind
-                .lane()
-                .and_then(|(lane, _)| self.callee_stack[leaf_depth].callee_regs[register][lane])
-                .map(|var| {
-                    let raw = self.builder.use_var(var);
-                    self.builder.func.dfg.resolve_aliases(raw)
-                });
+            let val = self.get_callee_reg_at(leaf_depth, register, kind);
             let (bits, owner) = self.box_fast_value(kind, val, false);
             self.store_native_value(ptr, register, bits, owner);
         }
@@ -3085,25 +3089,13 @@ impl<'a> Emitter<'a, '_> {
             let ops_slot = self.ensure_deopt_callee_operands_slot(leaf_depth);
             let ptr = self.builder.ins().stack_addr(types::I64, ops_slot, 0);
             for (slot, &kind) in callee_operands.iter().enumerate().take(ops_len) {
-                let val = kind
-                    .lane()
-                    .and_then(|(lane, _)| self.callee_stack[leaf_depth].callee_operands[slot][lane])
-                    .map(|var| {
-                        let raw = self.builder.use_var(var);
-                        self.builder.func.dfg.resolve_aliases(raw)
-                    });
+                let val = self.get_callee_operand_at(leaf_depth, slot, kind);
                 let (bits, owner) = self.box_fast_value(kind, val, false);
                 self.store_native_value(ptr, slot, bits, owner);
             }
         }
 
-        let acc_val = acc_kind
-            .lane()
-            .and_then(|(lane, _)| self.callee_stack[leaf_depth].callee_acc[lane])
-            .map(|var| {
-                let raw = self.builder.use_var(var);
-                self.builder.func.dfg.resolve_aliases(raw)
-            });
+        let acc_val = self.get_callee_acc_at(leaf_depth, acc_kind);
         let (acc_bits, acc_owner) = self.box_fast_value(acc_kind, acc_val, false);
         self.kill_dead_callee_uniform_regs(leaf_depth, callee_live);
         let failure_code = match failure {

@@ -8585,3 +8585,58 @@ fn polymorphic_shape_specialization_and_short_circuit_jump_threading() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn inlined_rotated_callee_deopt_with_non_uniform_register_kind() {
+    const SOURCE: &str = r#"
+        function straight1(n, x, y) {
+            let t = 0, u = 0.25;
+            for (let i = 0; i < n; i++) {
+                u = (i + 1 - n) * x;
+            }
+            return t + u;
+        }
+
+        function step(i, inc) {
+            return i + inc;
+        }
+
+        function nestedUpdate(n, x, inc) {
+            let t = 0, u = 0.5;
+            for (let i = 0; i < n; i = step(i, inc)) {
+                u = (i + 1 - n) * x;
+            }
+            return t + u;
+        }
+
+        function runDirect() {
+            let result = 0;
+            for (let call = 0; call < 90; call++) {
+                result += straight1(10, call === 85 ? 1000000000 : 256, 4294967295);
+            }
+            return result;
+        }
+
+        function runNested() {
+            let result = 0;
+            for (let call = 0; call < 90; call++) {
+                result += nestedUpdate(8, 256, call === 85 ? 2147483647 : 1);
+            }
+            return result;
+        }
+
+        [runDirect(), runNested()].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(
+        stats.loop_compiled >= 2 && stats.loop_entries >= 2,
+        "{stats:?}"
+    );
+}
