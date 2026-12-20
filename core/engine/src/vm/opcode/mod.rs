@@ -599,7 +599,7 @@ impl Bytecode {
         }
         #[cfg(feature = "trace")]
         {
-            let _ = transfer_image;
+            drop(transfer_image);
             Self {
                 register_bound,
                 canonical: canonical.as_ref().into(),
