@@ -188,6 +188,42 @@ impl<R> Tokenizer<R> for NumberLiteral {
     where
         R: ReadChar,
     {
+        // Fast path for simple decimal integers (`0`..`999_999_999`) without
+        // allocating a heap `Vec<u8>`.
+        if self.init.is_ascii_digit()
+            && let Some(bytes) = cursor.peek_slice_bytes()
+        {
+            if self.init == b'0' {
+                if bytes.first().copied().is_none_or(|b| {
+                    b < 0x80 && !b.is_ascii_alphanumeric() && !matches!(b, b'.' | b'_' | b'$')
+                }) {
+                    return Ok(Token::new_by_position_group(
+                        TokenKind::NumericLiteral(Numeric::Integer(0)),
+                        start_pos,
+                        cursor.pos_group(),
+                    ));
+                }
+            } else {
+                let mut val = i32::from(self.init - b'0');
+                let mut len = 0usize;
+                let max_extra = bytes.len().min(8);
+                while len < max_extra && bytes[len].is_ascii_digit() {
+                    val = val * 10 + i32::from(bytes[len] - b'0');
+                    len += 1;
+                }
+                if bytes.get(len).copied().is_none_or(|b| {
+                    b < 0x80 && !b.is_ascii_alphanumeric() && !matches!(b, b'.' | b'_' | b'$')
+                }) {
+                    cursor.advance_ascii(len);
+                    return Ok(Token::new_by_position_group(
+                        TokenKind::NumericLiteral(Numeric::Integer(val)),
+                        start_pos,
+                        cursor.pos_group(),
+                    ));
+                }
+            }
+        }
+
         let mut buf = vec![self.init];
 
         // Default assume the number is a base 10 integer.

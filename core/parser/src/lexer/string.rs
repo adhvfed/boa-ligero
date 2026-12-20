@@ -76,6 +76,30 @@ impl<R> Tokenizer<R> for StringLiteral {
     where
         R: ReadChar,
     {
+        // Fast path for unescaped ASCII string literals on a byte slice:
+        // intern directly from `&str` without copying into a `Vec<u16>`.
+        if let Some(bytes) = cursor.peek_slice_bytes() {
+            let quote = match self.terminator {
+                StringTerminator::SingleQuote => b'\'',
+                StringTerminator::DoubleQuote => b'"',
+            };
+            if let Some(len) = bytes
+                .iter()
+                .position(|&b| b == quote || b == b'\\' || b == b'\n' || b == b'\r' || b >= 0x80)
+                && bytes[len] == quote
+            {
+                // SAFETY: Every byte in `bytes[..len]` is `< 0x80` (valid ASCII/UTF-8).
+                let content = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+                let sym = interner.get_or_intern(content);
+                cursor.advance_ascii(len + 1);
+                return Ok(Token::new(
+                    TokenKind::string_literal(sym, EscapeSequence::empty()),
+                    Span::new(start_pos.position(), cursor.pos()),
+                    LinearSpan::new(start_pos.linear_position(), cursor.linear_pos()),
+                ));
+            }
+        }
+
         let (lit, span, escape_sequence) = Self::take_string_characters(
             cursor,
             start_pos.position(),

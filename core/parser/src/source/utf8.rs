@@ -113,6 +113,11 @@ impl ReadChar for UTF8SliceInput<'_> {
     }
 
     #[inline]
+    fn full_bytes(&self) -> Option<&[u8]> {
+        Some(self.input)
+    }
+
+    #[inline]
     fn skip_bytes(&mut self, n: usize) {
         self.index += n;
     }

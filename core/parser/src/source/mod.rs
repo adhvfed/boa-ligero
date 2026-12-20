@@ -153,6 +153,12 @@ pub trait ReadChar {
         None
     }
 
+    /// Returns the full underlying byte slice if the input is a UTF-8 byte slice.
+    #[doc(hidden)]
+    fn full_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Skips `n` bytes of the input.
     ///
     /// Only called with a length of ASCII bytes taken from

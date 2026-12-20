@@ -13,6 +13,10 @@ pub(super) struct Cursor<R> {
     strict: bool,
     peeked: [Option<u32>; 4],
     source_collector: SourceText,
+    /// When reading a UTF-8 byte slice whose consumed prefix so far is pure
+    /// ASCII, tracks the consumed byte count so we skip writing to
+    /// `source_collector` on every character and materialize it once at the end.
+    deferred_ascii_end: Option<usize>,
     linear_offset: usize,
     identifier_buffer: String,
     string_buffer: Vec<u16>,
@@ -34,7 +38,10 @@ impl<R> Cursor<R> {
     /// Gets the current linear position of the cursor in the source code.
     #[inline]
     pub(super) fn linear_pos(&self) -> LinearPosition {
-        LinearPosition::new(self.linear_offset + self.source_collector.cur_linear_position().pos())
+        let len = self
+            .deferred_ascii_end
+            .unwrap_or_else(|| self.source_collector.cur_linear_position().pos());
+        LinearPosition::new(self.linear_offset + len)
     }
 
     /// Sets a base UTF-16 offset added to all reported linear positions.
@@ -43,7 +50,17 @@ impl<R> Cursor<R> {
         self.linear_offset = offset;
     }
 
-    pub(super) fn take_source(&mut self) -> SourceText {
+    pub(super) fn take_source(&mut self) -> SourceText
+    where
+        R: ReadChar,
+    {
+        if let Some(end) = self.deferred_ascii_end.take()
+            && let Some(full) = self.iter.full_bytes()
+        {
+            let mut source = SourceText::with_capacity(end);
+            source.collect_ascii(&full[..end]);
+            return source;
+        }
         let replace_with = SourceText::with_capacity(0);
         std::mem::replace(&mut self.source_collector, replace_with)
     }
@@ -86,20 +103,69 @@ impl<R> Cursor<R> {
 impl<R: ReadChar> Cursor<R> {
     /// Creates a new Lexer cursor.
     pub(super) fn new(inner: R) -> Self {
+        let has_full_bytes = inner.full_bytes().is_some();
         Self {
             pos: Position::new(1, 1),
             strict: false,
             module: false,
             peeked: [None; 4],
-            source_collector: match inner.utf16_len_hint() {
-                0 => SourceText::default(),
-                len => SourceText::with_capacity(len),
+            source_collector: if has_full_bytes {
+                SourceText::with_capacity(0)
+            } else {
+                match inner.utf16_len_hint() {
+                    0 => SourceText::default(),
+                    len => SourceText::with_capacity(len),
+                }
             },
+            deferred_ascii_end: has_full_bytes.then_some(0),
             linear_offset: 0,
             identifier_buffer: String::new(),
             string_buffer: Vec::new(),
             iter: inner,
         }
+    }
+
+    #[inline(never)]
+    fn materialize_deferred_source(&mut self) {
+        if let Some(end) = self.deferred_ascii_end.take()
+            && let Some(full) = self.iter.full_bytes()
+        {
+            let mut collector = SourceText::with_capacity(full.len());
+            collector.collect_ascii(&full[..end]);
+            self.source_collector = collector;
+        }
+    }
+
+    /// Returns the remaining raw input bytes if no characters are buffered in
+    /// `peeked` and the reader is backed by a UTF-8 byte slice.
+    #[inline]
+    pub(super) fn peek_slice_bytes(&self) -> Option<&[u8]> {
+        if self.peeked[0].is_some() {
+            return None;
+        }
+        self.iter.remaining_bytes()
+    }
+
+    /// Advances the cursor by `len` ASCII bytes that contain no line
+    /// terminators, updating position and source tracking in one step.
+    ///
+    /// Caller must ensure `self.peeked[0].is_none()` and that the next `len`
+    /// bytes of `self.iter.remaining_bytes()` are ASCII without `\n` or `\r`.
+    #[inline]
+    pub(super) fn advance_ascii(&mut self, len: usize) {
+        debug_assert!(self.peeked[0].is_none());
+        if len == 0 {
+            return;
+        }
+        if let Some(end) = &mut self.deferred_ascii_end {
+            *end += len;
+        } else if let Some(bytes) = self.iter.remaining_bytes() {
+            self.source_collector.collect_ascii(&bytes[..len]);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let column = self.pos.column_number() + len as u32;
+        self.pos = Position::new(self.pos.line_number(), column);
+        self.iter.skip_bytes(len);
     }
 
     /// Takes the buffer that holds the name of the identifier being lexed.
@@ -165,7 +231,11 @@ impl<R: ReadChar> Cursor<R> {
             "an ASCII run cannot contain a line terminator"
         );
         each(run);
-        self.source_collector.collect_ascii(run);
+        if let Some(end) = &mut self.deferred_ascii_end {
+            *end += len;
+        } else {
+            self.source_collector.collect_ascii(run);
+        }
         #[allow(clippy::cast_possible_truncation)]
         let column = self.pos.column_number() + len as u32;
         self.pos = Position::new(self.pos.line_number(), column);
@@ -186,9 +256,24 @@ impl<R: ReadChar> Cursor<R> {
     }
 
     /// Peeks the next UTF-8 character in u32 code point.
+    #[inline]
     pub(super) fn peek_char(&mut self) -> Result<Option<u32>, Error> {
         if let Some(c) = self.peeked[0] {
             return Ok(Some(c));
+        }
+
+        // Fast path for ASCII byte slices: peek without mutating `self.peeked`,
+        // keeping slice-based run scanners enabled for the following token.
+        if let Some(bytes) = self.iter.remaining_bytes() {
+            return match bytes.first() {
+                Some(&b) if b < 0x80 => Ok(Some(u32::from(b))),
+                None => Ok(None),
+                Some(_) => {
+                    let next = self.iter.next_char()?;
+                    self.peeked[0] = next;
+                    Ok(next)
+                }
+            };
         }
 
         let next = self.iter.next_char()?;
@@ -293,7 +378,11 @@ impl<R: ReadChar> Cursor<R> {
             } else {
                 self.iter.skip_bytes(1);
             }
-            self.source_collector.collect_code_point(c);
+            if let Some(end) = &mut self.deferred_ascii_end {
+                *end += 1;
+            } else {
+                self.source_collector.collect_code_point(c);
+            }
             self.next_column();
             return Ok(Some(c));
         }
@@ -313,7 +402,14 @@ impl<R: ReadChar> Cursor<R> {
         };
 
         if let Some(ch) = ch {
-            self.source_collector.collect_code_point(ch);
+            if ch < 0x80
+                && let Some(end) = &mut self.deferred_ascii_end
+            {
+                *end += 1;
+            } else {
+                self.materialize_deferred_source();
+                self.source_collector.collect_code_point(ch);
+            }
         }
 
         match ch {
@@ -321,9 +417,17 @@ impl<R: ReadChar> Cursor<R> {
                 // Try to take a newline if it's next, for windows "\r\n" newlines
                 // Otherwise, treat as a Mac OS9 bare '\r' newline
                 if self.peek_char()? == Some(0xA) {
-                    self.peeked[0] = None;
-                    self.peeked.rotate_left(1);
-                    self.source_collector.collect_code_point(0xA);
+                    if self.peeked[0].is_some() {
+                        self.peeked[0] = None;
+                        self.peeked.rotate_left(1);
+                    } else {
+                        self.iter.skip_bytes(1);
+                    }
+                    if let Some(end) = &mut self.deferred_ascii_end {
+                        *end += 1;
+                    } else {
+                        self.source_collector.collect_code_point(0xA);
+                    }
                 }
                 self.next_line();
             }

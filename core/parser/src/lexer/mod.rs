@@ -275,6 +275,59 @@ impl<R> Lexer<R> {
     where
         R: ReadChar,
     {
+        // Fast ASCII slice path: skip leading spaces/tabs and handle single-char
+        // punctuators and unescaped ASCII identifiers directly on the input
+        // slice with zero buffer copies.
+        if self.get_goal() != InputElement::HashbangOrRegExp
+            && let Some(bytes) = self.cursor.peek_slice_bytes()
+        {
+            let ws_len = bytes
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t')
+                .unwrap_or(bytes.len());
+            if ws_len > 0 {
+                self.cursor.advance_ascii(ws_len);
+            }
+            if let Some(bytes) = self.cursor.peek_slice_bytes()
+                && let Some(&first) = bytes.first()
+            {
+                if let Some(punctuator) = single_char_punctuator(u32::from(first)) {
+                    let start = self.cursor.pos_group();
+                    self.cursor.advance_ascii(1);
+                    *out = Some(Token::new_by_position_group(
+                        punctuator.into(),
+                        start,
+                        self.cursor.pos_group(),
+                    ));
+                    return Ok(());
+                }
+                if Identifier::is_ascii_identifier_start(first) {
+                    let len = 1 + bytes[1..]
+                        .iter()
+                        .position(|&b| !Identifier::is_ascii_identifier_part(b))
+                        .unwrap_or(bytes.len() - 1);
+                    let next_byte = bytes.get(len).copied();
+                    if next_byte.is_none_or(|b| b < 0x80 && b != b'\\') {
+                        let start = self.cursor.pos_group();
+                        // SAFETY: `bytes[..len]` are all ASCII identifier bytes.
+                        let name = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+                        let token_kind = Identifier::classify_ascii(name, interner);
+                        self.cursor.advance_ascii(len);
+                        let token = Token::new_by_position_group(
+                            token_kind,
+                            start,
+                            self.cursor.pos_group(),
+                        );
+                        if let TokenKind::Keyword((Keyword::Super, _)) = token.kind() {
+                            self.super_positions.push(token.span().start());
+                        }
+                        *out = Some(token);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let mut start = self.cursor.pos_group();
         let Some(mut next_ch) = self.cursor.next_char()? else {
             *out = None;
@@ -445,7 +498,10 @@ impl<R> Lexer<R> {
         TemplateLiteral.lex(&mut self.cursor, start, interner)
     }
 
-    pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
+    pub(super) fn take_source(&mut self) -> boa_ast::SourceText
+    where
+        R: ReadChar,
+    {
         self.cursor.take_source()
     }
 }

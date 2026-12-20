@@ -409,16 +409,23 @@ impl Interner {
         let mut utf16_scratch = core::mem::take(&mut self.utf16_scratch);
         utf8_scratch.clear();
         utf16_scratch.clear();
-        let (utf8, utf16) = match string {
+        let (utf8, utf16, is_latin1) = match string {
             JStrRef::Utf8(s) => {
-                utf16_scratch.extend(s.encode_utf16());
-                (Some(s), &utf16_scratch[..])
+                if s.is_ascii() {
+                    utf16_scratch.extend(s.as_bytes().iter().map(|&b| u16::from(b)));
+                    (Some(s), &utf16_scratch[..], true)
+                } else {
+                    utf16_scratch.extend(s.encode_utf16());
+                    let latin1 = utf16_scratch.iter().all(|&c| c <= 0xFF);
+                    (Some(s), &utf16_scratch[..], latin1)
+                }
             }
             JStrRef::Utf16(s) => {
                 let is_utf8 = char::decode_utf16(s.iter().copied())
                     .try_for_each(|c| c.map(|c| utf8_scratch.push(c)))
                     .is_ok();
-                (is_utf8.then_some(&utf8_scratch[..]), s)
+                let latin1 = s.iter().all(|&c| c <= 0xFF);
+                (is_utf8.then_some(&utf8_scratch[..]), s, latin1)
             }
         };
         // We need a way to check for the strings that can be interned by `utf16_interner` but
@@ -438,7 +445,7 @@ impl Interner {
 
         assert_eq!(index, utf16_index);
 
-        self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
+        self.latin1_flags.push(is_latin1);
 
         self.utf8_scratch = utf8_scratch;
         self.utf16_scratch = utf16_scratch;

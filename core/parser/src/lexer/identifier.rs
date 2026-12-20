@@ -81,10 +81,36 @@ impl Identifier {
 }
 
 impl Identifier {
+    /// Checks if an ASCII byte is an `IdentifierStartChar`.
+    #[inline]
+    pub(super) const fn is_ascii_identifier_start(byte: u8) -> bool {
+        byte.is_ascii_alphabetic() || byte == b'$' || byte == b'_'
+    }
+
     /// Checks if an ASCII character is an `IdentifierPartChar`.
     #[inline]
-    const fn is_ascii_identifier_part(byte: u8) -> bool {
+    pub(super) const fn is_ascii_identifier_part(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'$' || byte == b'_'
+    }
+
+    /// Classifies an unescaped ASCII identifier slice without allocating or
+    /// copying into the cursor scratch buffer.
+    #[inline]
+    pub(super) fn classify_ascii(name: &str, interner: &mut Interner) -> TokenKind {
+        match name.parse() {
+            Ok(keyword) => TokenKind::Keyword((keyword, false)),
+            Err(_) if name == "true" => {
+                TokenKind::BooleanLiteral((true, ContainsEscapeSequence(false)))
+            }
+            Err(_) if name == "false" => {
+                TokenKind::BooleanLiteral((false, ContainsEscapeSequence(false)))
+            }
+            Err(_) if name == "null" => TokenKind::NullLiteral(ContainsEscapeSequence(false)),
+            Err(_) => TokenKind::IdentifierName((
+                interner.get_or_intern(name),
+                ContainsEscapeSequence(false),
+            )),
+        }
     }
 }
 
