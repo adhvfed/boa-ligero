@@ -624,18 +624,18 @@ impl Emitter<'_, '_> {
         }
     }
 
+    /// Invalidates cached mutable global slot values after `compact_loop_roots`
+    /// truncates `ObjectRoots`/`OwnedRoots`. Leaves `const_global_valid_mask`,
+    /// `known_valid_masks.const_global`, and `realm_poison_clear` intact because
+    /// constant global snapshots are primitives or pinned in `dependencies.global_values`
+    /// and `compact_loop_roots` never mutates shapes, globals, or binding environments.
     pub(super) fn clobber_global_value_slots(&mut self) {
-        self.known_valid_masks.const_global = 0;
-        self.known_valid_masks.realm_poison_clear = false;
-        if self.global_values.is_empty() && self.const_global_valid_mask.is_none() {
+        if self.global_values.is_empty() {
             return;
         }
         let zero = self.builder.ins().iconst(WORD, 0);
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
-        }
-        if let Some(mask_var) = self.const_global_valid_mask {
-            self.builder.def_var(mask_var, zero);
         }
     }
 

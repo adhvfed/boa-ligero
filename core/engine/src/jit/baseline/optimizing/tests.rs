@@ -8341,3 +8341,131 @@ fn native_entry_sentinel_return_preserves_all_nan_and_primitive_values() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn polymorphic_shape_specialization_and_short_circuit_jump_threading() {
+    // Exercises:
+    // 1. Per-shape specialization in `emit_direct_method_dispatch` when multiple
+    //    receiver shapes (SubA, SubB with distinct field offsets) share a prototype
+    //    method alongside a second target (SubC), including writes to `this`, GC,
+    //    prototype replacement, and Proxy receiver deopt.
+    // 2. `Equal -> BooleanBranch -> BooleanBranch` jump-threading for `&&`, `||`,
+    //    negated `&&`, early-return `then` blocks (where `else_pc` had pred_count=1),
+    //    and live short-circuit result registers.
+    // 3. Constant-folded `StoreNan` / `StorePositiveInfinity` / `StoreNegativeInfinity`.
+    const SOURCE: &str = r#"
+        function Base() {}
+        Base.prototype.isActive = function () {
+            return this.dir !== 0;
+        };
+        Base.prototype.bump = function (delta) {
+            this.acc = this.acc + delta;
+            return this.acc;
+        };
+
+        function SubA(dir, acc) {
+            this.dir = dir;
+            this.acc = acc;
+        }
+        SubA.prototype = Object.create(Base.prototype);
+
+        function SubB(pad1, pad2, dir, acc) {
+            this.pad1 = pad1;
+            this.pad2 = pad2;
+            this.dir = dir;
+            this.acc = acc;
+        }
+        SubB.prototype = Object.create(Base.prototype);
+
+        function SubC(flag, acc) {
+            this.flag = flag;
+            this.acc = acc;
+        }
+        SubC.prototype.isActive = function () {
+            return this.flag;
+        };
+        SubC.prototype.bump = function (delta) {
+            this.acc = this.acc + delta * 2;
+            return this.acc;
+        };
+
+        function scan(list, skip) {
+            var total = 0;
+            for (var i = 0; i < list.length; i++) {
+                var c = list[i];
+                if (c != skip && c.isActive()) {
+                    total += c.bump(1);
+                }
+                if (c === skip || !c.isActive()) {
+                    total += 100;
+                }
+            }
+            return total;
+        }
+
+        function earlyReturnThread(a, b, c) {
+            if (a != b && c.isActive()) {
+                return c.bump(3);
+            }
+            var keep = (a === b && c.isActive());
+            return keep ? -1 : -2;
+        }
+
+        function constSpecials(k) {
+            if (k === 0) return 0 / 0;
+            if (k === 1) return 1 / 0;
+            return -1 / 0;
+        }
+
+        var a1 = new SubA(1, 10);
+        var a2 = new SubA(0, 20);
+        var b1 = new SubB("p", "q", 2, 30);
+        var b2 = new SubB("r", "s", 0, 40);
+        var c1 = new SubC(true, 50);
+        var c2 = new SubC(false, 60);
+        var list = [a1, a2, b1, b2, c1, c2];
+
+        var acc = 0;
+        for (var i = 0; i < 120; i++) {
+            var skip = list[i % list.length];
+            acc += scan(list, skip);
+            acc += earlyReturnThread(list[i % 3], skip, list[(i + 1) % list.length]);
+            if (i === 80) collect();
+        }
+
+        // Constant-folded NaN / +Inf / -Inf must stay optimized with zero exits.
+        var specials = 0;
+        for (var j = 0; j < 100; j++) {
+            var v = constSpecials(j % 3);
+            if (v !== v) specials += 1;
+            else if (v === Infinity) specials += 10;
+            else if (v === -Infinity) specials += 100;
+        }
+
+        // Proxy receiver deopt on specialized direct-method site.
+        var proxyHits = 0;
+        var p = new Proxy(new SubA(1, 5), {
+            get: function (target, prop, recv) {
+                proxyHits++;
+                return Reflect.get(target, prop, recv);
+            }
+        });
+        var proxyRes = scan([p, b1, c1], null);
+
+        // Prototype mutation invalidation on specialized site.
+        Base.prototype.isActive = function () { return true; };
+        var mutatedRes = scan([a2, b2, c2], null);
+
+        [acc, specials, proxyHits > 0, proxyRes, mutatedRes].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

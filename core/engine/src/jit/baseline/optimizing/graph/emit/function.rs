@@ -1655,7 +1655,7 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (batch_end - 1, &ops[batch_end - 1], false, fell)
+                (batch_end - 1, &ops[batch_end - 1], None, fell)
             } else if let Some(fusion) = leaf_object_literal_fusion {
                 let end_idx = fusion.end_index;
                 skip_until = end_idx + 1;
@@ -1667,7 +1667,7 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (end_idx, &ops[end_idx], false, fell)
+                (end_idx, &ops[end_idx], None, fell)
             } else if let Some(fusion) = deferred_object_literal_fusion {
                 let end_idx = fusion.def1_index;
                 skip_until = end_idx + 1;
@@ -1679,7 +1679,7 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (end_idx, &ops[end_idx], false, fell)
+                (end_idx, &ops[end_idx], None, fell)
             } else if let Some((target, slot_index)) = literal_slot_fusion {
                 skip_until = op_index + 2;
                 let fell = self.emit_literal_slot_fusion(
@@ -1691,7 +1691,7 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (op_index + 1, &ops[op_index + 1], false, fell)
+                (op_index + 1, &ops[op_index + 1], None, fell)
             } else if let Some(call_index) = direct_method_fusion {
                 skip_until = call_index + 1;
                 let fell = self.emit_direct_method_call_fusion(
@@ -1702,7 +1702,7 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (call_index, &ops[call_index], false, fell)
+                (call_index, &ops[call_index], None, fell)
             } else if let Some(fusion) = ternary_load_fusion {
                 skip_until = fusion.b_load_idx + 1;
                 self.emit_ternary_load_fusion(
@@ -1713,11 +1713,16 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (fusion.b_load_idx, &ops[fusion.b_load_idx], false, true)
+                (fusion.b_load_idx, &ops[fusion.b_load_idx], None, true)
             } else if let Some((target_pc, jump_on_neq, target_const, fallthrough_const)) =
                 equal_branch_fusion
             {
                 skip_until = op_index + 2;
+                if Some(target_pc) != ops[op_index + 1].target
+                    && let Ok(final_idx) = ops.binary_search_by_key(&target_pc, |o| o.pc)
+                {
+                    pred_count[final_idx] = pred_count[final_idx].saturating_add(1);
+                }
                 if let Some(key) = self.emit_equal_branch_fusion(
                     &frame,
                     op_index,
@@ -1731,7 +1736,7 @@ impl Emitter<'_, '_> {
                 ) {
                     equal_branch_const_refinement = Some((key, jump_on_neq));
                 }
-                (op_index + 1, &ops[op_index + 1], true, true)
+                (op_index + 1, &ops[op_index + 1], Some(target_pc), true)
             } else if let Some(&peel) = for_loop_peels.get(&op_index) {
                 let pre_peel_roots = (self.object_roots_emitted, self.owned_roots_emitted);
                 let pre_peel_vk = self.value_knowledge.clone();
@@ -1827,9 +1832,14 @@ impl Emitter<'_, '_> {
                     peel_body_known_arrays = Some(body_known_arrays);
                     self.builder.ins().jump(frame.blocks[&peel.body_pc], &[]);
                     let _ = peel.exit_pc;
-                    (peel.branch_idx, &ops[peel.branch_idx], jt, ft)
+                    (
+                        peel.branch_idx,
+                        &ops[peel.branch_idx],
+                        jt.then_some(ops[peel.branch_idx].target).flatten(),
+                        ft,
+                    )
                 } else {
-                    (op_index, operation, false, false)
+                    (op_index, operation, None, false)
                 }
             } else {
                 let (jt, ft) = self.operation(
@@ -1840,7 +1850,12 @@ impl Emitter<'_, '_> {
                     check_preemption,
                     loop_site,
                 );
-                (op_index, operation, jt, ft)
+                (
+                    op_index,
+                    operation,
+                    jt.then_some(operation.target).flatten(),
+                    ft,
+                )
             };
             let mut push_masks = |succ_pc: u32, masks: KnownValidMasks| {
                 if succ_pc > end_op.pc && !opaque.contains(&succ_pc) {
@@ -1855,16 +1870,14 @@ impl Emitter<'_, '_> {
                         .or_insert(edge_masks);
                 }
             };
-            if jumped_target && let Some(target_pc) = end_op.target {
+            if let Some(target_pc) = jumped_target {
                 push_masks(target_pc, self.known_valid_masks);
             }
             if fell_through {
                 push_masks(end_op.next, self.known_valid_masks);
             }
-            let target_pc = jumped_target
-                .then_some(end_op.target)
-                .flatten()
-                .filter(|&succ_pc| succ_pc > end_op.pc && !opaque.contains(&succ_pc));
+            let target_pc =
+                jumped_target.filter(|&succ_pc| succ_pc > end_op.pc && !opaque.contains(&succ_pc));
             let next_pc = fell_through
                 .then_some(end_op.next)
                 .filter(|&succ_pc| succ_pc > end_op.pc && !opaque.contains(&succ_pc));

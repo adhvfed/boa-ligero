@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) struct DispatchArm {
+    block: Block,
+    target_idx: usize,
+    arm_shape: Option<usize>,
+    elided_bits: Option<u64>,
+}
+
 impl Emitter<'_, '_> {
     /// The caller cannot collect a closure and reuse its address. Only carry
     /// captured slot batches across iterations when all calls inline leaves,
@@ -254,28 +261,34 @@ impl Emitter<'_, '_> {
             },
         };
         let method_dispatch = site.method.map(|method| &frame.methods[&method.pc]);
-        let arms = targets
-            .iter()
-            .map(|_| self.builder.create_block())
-            .collect::<Vec<_>>();
-        let has_direct_method = direct_method.is_some();
-        let arm_reachable = if let Some(direct) = direct_method {
+        let (dispatch_arms, has_direct_method) = if let Some(direct) = direct_method {
             let method = method_dispatch.expect("direct method fusion requires method dispatch");
-            Some(self.emit_direct_method_dispatch(frame, &direct, method, first + 1, &arms))
+            let arms = self.emit_direct_method_dispatch(frame, &direct, method, targets, first + 1);
+            (arms, true)
         } else {
-            None
+            let arms = targets
+                .iter()
+                .enumerate()
+                .map(|(index, _)| DispatchArm {
+                    block: self.builder.create_block(),
+                    target_idx: index,
+                    arm_shape: method_dispatch.and_then(|m| m.arm_shapes[index]),
+                    elided_bits: method_dispatch.and_then(|m| m.elided[index].map(|(b, _)| b)),
+                })
+                .collect::<Vec<_>>();
+            (arms, false)
         };
         let all_paths_selected =
             !site.boundary && method_dispatch.is_some_and(|m| m.all_paths_selected.get());
         if !has_direct_method && let Some(method) = method_dispatch {
             let selector = self.builder.use_var(method.selector);
             if all_paths_selected {
-                if arms.len() == 1 {
-                    self.builder.ins().jump(arms[0], &[]);
+                if dispatch_arms.len() == 1 {
+                    self.builder.ins().jump(dispatch_arms[0].block, &[]);
                 } else {
-                    for index in 0..(arms.len() - 1) {
-                        let next = if index + 2 == arms.len() {
-                            arms[arms.len() - 1]
+                    for index in 0..(dispatch_arms.len() - 1) {
+                        let next = if index + 2 == dispatch_arms.len() {
+                            dispatch_arms[dispatch_arms.len() - 1].block
                         } else {
                             self.builder.create_block()
                         };
@@ -283,10 +296,14 @@ impl Emitter<'_, '_> {
                             self.builder
                                 .ins()
                                 .icmp_imm(IntCC::Equal, selector, (index + 1) as i64);
-                        self.builder
-                            .ins()
-                            .brif(matches, arms[index], &[], next, &[]);
-                        if index + 2 < arms.len() {
+                        self.builder.ins().brif(
+                            matches,
+                            dispatch_arms[index].block,
+                            &[],
+                            next,
+                            &[],
+                        );
+                        if index + 2 < dispatch_arms.len() {
                             self.builder.switch_to_block(next);
                         }
                     }
@@ -294,13 +311,17 @@ impl Emitter<'_, '_> {
             } else {
                 let by_identity = self.builder.create_block();
                 self.builder.set_cold_block(by_identity);
-                if arms.len() == 1 {
-                    self.builder
-                        .ins()
-                        .brif(selector, arms[0], &[], by_identity, &[]);
+                if dispatch_arms.len() == 1 {
+                    self.builder.ins().brif(
+                        selector,
+                        dispatch_arms[0].block,
+                        &[],
+                        by_identity,
+                        &[],
+                    );
                 } else {
-                    for (index, &arm) in arms.iter().enumerate() {
-                        let next = if index + 1 == arms.len() {
+                    for (index, arm) in dispatch_arms.iter().enumerate() {
+                        let next = if index + 1 == dispatch_arms.len() {
                             by_identity
                         } else {
                             self.builder.create_block()
@@ -309,8 +330,8 @@ impl Emitter<'_, '_> {
                             self.builder
                                 .ins()
                                 .icmp_imm(IntCC::Equal, selector, (index + 1) as i64);
-                        self.builder.ins().brif(matches, arm, &[], next, &[]);
-                        if index + 1 < arms.len() {
+                        self.builder.ins().brif(matches, arm.block, &[], next, &[]);
+                        if index + 1 < dispatch_arms.len() {
                             self.builder.switch_to_block(next);
                         }
                     }
@@ -330,7 +351,9 @@ impl Emitter<'_, '_> {
                 let hit = self.builder.ins().band(valid, same);
                 let validate = self.builder.create_block();
                 self.builder.set_cold_block(validate);
-                self.builder.ins().brif(hit, arms[0], &[], validate, &[]);
+                self.builder
+                    .ins()
+                    .brif(hit, dispatch_arms[0].block, &[], validate, &[]);
                 self.builder.switch_to_block(validate);
                 // Failed validation exits the frame. A different instance of
                 // the same bytecode must resolve its own captured bindings.
@@ -348,7 +371,7 @@ impl Emitter<'_, '_> {
                 .count();
             let all_have_primary = primary_count == targets.len();
             let mut seen_primary = 0usize;
-            for (&arm, target) in arms.iter().zip(targets) {
+            for (arm, target) in dispatch_arms.iter().zip(targets) {
                 if let Some(primary_bits) = target.function().primary_callee_bits {
                     seen_primary += 1;
                     let other = self.builder.create_block();
@@ -360,7 +383,7 @@ impl Emitter<'_, '_> {
                         function.bits,
                         primary_bits as i64,
                     );
-                    self.builder.ins().brif(matches, arm, &[], other, &[]);
+                    self.builder.ins().brif(matches, arm.block, &[], other, &[]);
                     self.builder.switch_to_block(other);
                 } else if is_fast_self(target) {
                     seen_primary += 1;
@@ -372,7 +395,7 @@ impl Emitter<'_, '_> {
                         self.builder
                             .ins()
                             .icmp(IntCC::Equal, function.bits, frame.inputs[1].bits);
-                    self.builder.ins().brif(matches, arm, &[], other, &[]);
+                    self.builder.ins().brif(matches, arm.block, &[], other, &[]);
                     self.builder.switch_to_block(other);
                 }
             }
@@ -430,7 +453,7 @@ impl Emitter<'_, '_> {
                 object,
                 JsObject::JIT_ORDINARY_CODE_OFFSET as i32,
             );
-            for (index, (&arm, target)) in arms.iter().zip(targets).enumerate() {
+            for (index, (arm, target)) in dispatch_arms.iter().zip(targets).enumerate() {
                 if method_dispatch.is_some_and(|m| m.elided[index].is_some()) {
                     continue;
                 }
@@ -440,10 +463,10 @@ impl Emitter<'_, '_> {
                     code,
                     target.function().code_raw as i64,
                 );
-                self.builder.ins().brif(matches, arm, &[], other, &[]);
+                self.builder.ins().brif(matches, arm.block, &[], other, &[]);
                 self.builder.switch_to_block(other);
             }
-            for (index, (&arm, target)) in arms.iter().zip(targets).enumerate() {
+            for (index, (arm, target)) in dispatch_arms.iter().zip(targets).enumerate() {
                 if method_dispatch.is_some_and(|m| m.elided[index].is_some()) {
                     continue;
                 }
@@ -451,7 +474,7 @@ impl Emitter<'_, '_> {
                 if lazy != 0 {
                     let other = self.builder.create_block();
                     let matches = self.builder.ins().icmp_imm(IntCC::Equal, code, lazy as i64);
-                    self.builder.ins().brif(matches, arm, &[], other, &[]);
+                    self.builder.ins().brif(matches, arm.block, &[], other, &[]);
                     self.builder.switch_to_block(other);
                 }
             }
@@ -467,8 +490,9 @@ impl Emitter<'_, '_> {
             });
         let preserve_inline_cache = preserve_state;
         let preserve_known_masks = preserve_state;
-        let export_inline_cache =
-            preserve_known_masks && targets.len() == 1 && matches!(targets[0], Call::Inline(..));
+        let export_inline_cache = preserve_known_masks
+            && dispatch_arms.len() == 1
+            && matches!(targets[dispatch_arms[0].target_idx], Call::Inline(..));
         let entry_known_masks = self.known_valid_masks;
         let mut merged_known_masks: Option<KnownValidMasks> = None;
         let mut saved_cache = if preserve_inline_cache {
@@ -495,11 +519,9 @@ impl Emitter<'_, '_> {
         };
         let mut any_allocated = !preserve_inline_cache;
         let call_epoch = self.clobber_epoch;
-        for (index, (arm, target)) in arms.into_iter().zip(targets).enumerate() {
-            if arm_reachable.as_ref().is_some_and(|reach| !reach[index]) {
-                continue;
-            }
-            self.builder.switch_to_block(arm);
+        for arm in dispatch_arms {
+            let target = &targets[arm.target_idx];
+            self.builder.switch_to_block(arm.block);
             if targets.len() > 1 {
                 self.event(4);
             }
@@ -509,35 +531,36 @@ impl Emitter<'_, '_> {
             if all_paths_selected
                 && let Some(method) = method_dispatch
                 && method.load_epoch.get() == Some(call_epoch)
-                && let Some(arm_shape) = method.arm_shapes[index]
             {
-                let shape_const = self.word(arm_shape);
-                self.nonzero.push(shape_const);
-                let ordinary_writes = method.verified_ordinary_writes.get();
-                if let Some(this_facts) = input_facts.first().copied().flatten() {
-                    self.builder.def_var(this_facts.shape, shape_const);
-                    if ordinary_writes && let Some(ws) = this_facts.write_shape {
-                        self.builder.def_var(ws, shape_const);
-                    }
-                } else if !input_facts.is_empty() && matches!(target, Call::Inline(..)) {
-                    let synth = ReceiverFacts::new(self.builder, ordinary_writes);
-                    let zero = self.word(0);
-                    self.builder.def_var(synth.shape, shape_const);
-                    self.builder.def_var(synth.data, zero);
-                    if let Some(ws) = synth.write_shape {
-                        self.builder.def_var(ws, shape_const);
-                    }
-                    for var in synth.variables() {
-                        self.facts.push(var);
-                    }
-                    let mut facts = input_facts.clone();
-                    facts[0] = Some(synth);
-                    arm_input_facts_override = Some(facts);
-                }
                 if !input_types.is_empty() && input_types[0] != KnownType::Object {
                     let mut types = input_types.clone();
                     types[0] = KnownType::Object;
                     arm_input_types_override = Some(types);
+                }
+                if let Some(arm_shape) = arm.arm_shape {
+                    let shape_const = self.word(arm_shape);
+                    self.nonzero.push(shape_const);
+                    let ordinary_writes = method.verified_ordinary_writes.get();
+                    if let Some(this_facts) = input_facts.first().copied().flatten() {
+                        self.builder.def_var(this_facts.shape, shape_const);
+                        if ordinary_writes && let Some(ws) = this_facts.write_shape {
+                            self.builder.def_var(ws, shape_const);
+                        }
+                    } else if !input_facts.is_empty() && matches!(target, Call::Inline(..)) {
+                        let synth = ReceiverFacts::new(self.builder, ordinary_writes);
+                        let zero = self.word(0);
+                        self.builder.def_var(synth.shape, shape_const);
+                        self.builder.def_var(synth.data, zero);
+                        if let Some(ws) = synth.write_shape {
+                            self.builder.def_var(ws, shape_const);
+                        }
+                        for var in synth.variables() {
+                            self.facts.push(var);
+                        }
+                        let mut facts = input_facts.clone();
+                        facts[0] = Some(synth);
+                        arm_input_facts_override = Some(facts);
+                    }
                 }
             }
             if preserve_inline_cache
@@ -569,7 +592,7 @@ impl Emitter<'_, '_> {
                 input_types: arm_input_types_override.as_deref().unwrap_or(&input_types),
                 ..entry
             };
-            if let Some((entry_bits, _)) = method_dispatch.and_then(|m| m.elided[index]) {
+            if let Some(entry_bits) = arm.elided_bits {
                 let mut arm_inputs = inputs.clone();
                 arm_inputs[1] = Pair {
                     bits: self.word(entry_bits as usize),
@@ -747,9 +770,11 @@ impl Emitter<'_, '_> {
         frame: &Frame<'_>,
         direct: &DirectMethodLoad,
         method: &MethodDispatch<'_>,
+        targets: &[Call],
         callee_slot: usize,
-        arms: &[Block],
-    ) -> Vec<bool> {
+    ) -> Vec<DispatchArm> {
+        const MAX_SHAPE_SPECIALIZE_OPS: usize = 64;
+
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let ic = &frame.function.code().ic[direct.ic_index];
@@ -802,9 +827,41 @@ impl Emitter<'_, '_> {
                 false,
             )
         };
-        let mut arm_reachable = vec![false; arms.len()];
+        let entry_targets: Vec<usize> = inherited
+            .iter()
+            .map(|entry| {
+                method
+                    .targets
+                    .iter()
+                    .position(|target| {
+                        runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                            == Some(target.function().key)
+                    })
+                    .expect("direct method dispatch verified target match")
+            })
+            .collect();
+        let mut target_shape_counts = vec![0usize; targets.len()];
+        for &target_idx in &entry_targets {
+            target_shape_counts[target_idx] += 1;
+        }
+        let specialize_target: Vec<bool> = targets
+            .iter()
+            .enumerate()
+            .map(|(target_idx, target)| {
+                target_shape_counts[target_idx] >= 2
+                    && inherited.len() <= 4
+                    && matches!(
+                        target,
+                        Call::Inline(callee, _)
+                            if (callee.plan.reads_this || callee.plan.writes_this)
+                                && callee.plan.operations.len() <= MAX_SHAPE_SPECIALIZE_OPS
+                    )
+            })
+            .collect();
+        let mut shared_arm_idx: Vec<Option<usize>> = vec![None; targets.len()];
+        let mut dispatch_arms: Vec<DispatchArm> = Vec::with_capacity(inherited.len());
         let mut single_inherited_bit = None;
-        for (idx, entry) in inherited.iter().enumerate() {
+        for (idx, (entry, &target_idx)) in inherited.iter().zip(&entry_targets).enumerate() {
             let hit = self.create_block();
             let other = self.create_block();
             if idx + 1 == inherited.len() {
@@ -816,15 +873,6 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::Equal, shape, entry.receiver_shape() as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let target_idx = method
-                .targets
-                .iter()
-                .position(|target| {
-                    runtime::Key::from_value(&entry.value, target.function().key.arguments)
-                        == Some(target.function().key)
-                })
-                .expect("direct method dispatch verified target match");
-            arm_reachable[target_idx] = true;
             let entry_bits = entry.value_bits();
             let elide_callee = method.elided_target(target_idx, entry_bits);
             let bit_mask = self.inherited_values[&inherited_value_key(entry)];
@@ -851,7 +899,30 @@ impl Emitter<'_, '_> {
                 let expected = self.word(entry_bits as usize);
                 frame.operands[callee_slot].set(self.builder, Pair { bits: expected });
             }
-            self.builder.ins().jump(arms[target_idx], &[]);
+            let arm_block = if specialize_target[target_idx] {
+                let block = self.builder.create_block();
+                dispatch_arms.push(DispatchArm {
+                    block,
+                    target_idx,
+                    arm_shape: Some(entry.receiver_shape()),
+                    elided_bits: elide_callee.then_some(entry_bits),
+                });
+                block
+            } else if let Some(existing) = shared_arm_idx[target_idx] {
+                dispatch_arms[existing].block
+            } else {
+                let block = self.builder.create_block();
+                let pos = dispatch_arms.len();
+                dispatch_arms.push(DispatchArm {
+                    block,
+                    target_idx,
+                    arm_shape: method.arm_shapes[target_idx],
+                    elided_bits: method.elided[target_idx].map(|(b, _)| b),
+                });
+                shared_arm_idx[target_idx] = Some(pos);
+                block
+            };
+            self.builder.ins().jump(arm_block, &[]);
             self.builder.switch_to_block(other);
         }
         self.builder.ins().jump(fallback, &[]);
@@ -864,7 +935,7 @@ impl Emitter<'_, '_> {
         method.all_paths_selected.set(true);
         method.verified_ordinary_writes.set(ordinary_writes);
         method.load_epoch.set(Some(self.clobber_epoch));
-        arm_reachable
+        dispatch_arms
     }
 
     pub(super) fn emit_self_tail_call(

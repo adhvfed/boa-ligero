@@ -1057,10 +1057,41 @@ impl Emitter<'_, '_> {
         if live_target && live_next {
             return None;
         }
+        // Thread `Equal(r) -> BooleanBranch(r, sense) -> join_pc` when `join_pc` is
+        // itself `BooleanBranch(r, sense2)` and `r` is dead on the threaded target
+        // (the standard bytecode lowering of `if (a == b && c)` and `if (a == b || c)`).
+        let mut resolved_target = target_pc;
+        let mut resolved_target_const = live_target.then_some(sense);
+        if live_target
+            && let Ok(t_idx) = ops.binary_search_by_key(&target_pc, |o| o.pc)
+            && frame.can_return[t_idx]
+            && !opaque.contains(&target_pc)
+            && !backward_targets.contains(&target_pc)
+            && !loop_sites.contains_key(&target_pc)
+            && !frame.merge_resets.contains_key(&target_pc)
+            && let Step::Primitive(Primitive::BooleanBranch(src2, sense2)) = ops[t_idx].step
+            && u32::from(src2) == u32::from(dst)
+        {
+            let threaded = if sense == sense2 {
+                ops[t_idx].target
+            } else {
+                Some(ops[t_idx].next)
+            };
+            if let Some(final_pc) = threaded
+                && final_pc > branch_op.pc
+                && frame.blocks.contains_key(&final_pc)
+                && !frame.virtual_edges.contains_key(&(t_idx, final_pc))
+                && !frame.virtual_edges.contains_key(&(branch_idx, final_pc))
+                && (frame.function.plan.live_registers(final_pc) & dst_bit) == 0
+            {
+                resolved_target = final_pc;
+                resolved_target_const = None;
+            }
+        }
         Some((
-            target_pc,
+            resolved_target,
             invert ^ !sense,
-            live_target.then_some(sense),
+            resolved_target_const,
             live_next.then_some(!sense),
         ))
     }
