@@ -411,7 +411,7 @@ impl<T> Object<T> {
         unsafe {
             let props = &raw mut (*dst).properties;
             (&raw mut (*props).indexed_properties).write(indexed_properties);
-            (&raw mut (*props).shape).write(shape);
+            (&raw mut (*props).shape).write(shape::ObjectShape::from_shape(shape));
             (&raw mut (*props).storage).write(storage);
             (&raw mut (*dst).data).write(ObjectData::new(data));
         }
@@ -617,11 +617,10 @@ impl<T: ?Sized> Object<T> {
             }
         }
 
+        // `self.properties.shape` holds an uncounted `SharedShape` (no-op) or counted `UniqueShape`.
+        // Finalize before constructing `cursor` so `cursor` never escapes to the stack.
+        self.properties.shape.finalize_in_sweep(cascade);
         let mut cursor = cascade.cursor();
-        // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
-        self.properties
-            .shape
-            .finalize_with_cascade_cursor(&mut cursor);
 
         let len = self.properties.storage.len();
         if len > 0 {
@@ -793,11 +792,10 @@ impl<T: ?Sized> Object<T> {
             }
         }
 
+        // `self.properties.shape` holds an uncounted `SharedShape` (no-op) or counted `UniqueShape`.
+        // Finalize before constructing `cursor` so `cursor` never escapes to the stack.
+        self.properties.shape.finalize_in_sweep(cascade);
         let mut cursor = cascade.cursor();
-        // `self.properties.shape` holds only a `Gc<...>` whose `Drop` is a no-op during sweep.
-        self.properties
-            .shape
-            .finalize_with_cascade_cursor(&mut cursor);
 
         let start = self.properties.storage.as_mut_ptr();
         let len = self.properties.storage.len();
@@ -863,7 +861,7 @@ impl<T: ?Sized> Object<T> {
     #[inline]
     #[must_use]
     pub const fn shape(&self) -> &Shape {
-        &self.properties.shape
+        self.properties.shape.as_shape()
     }
 
     /// Returns the data of the object.

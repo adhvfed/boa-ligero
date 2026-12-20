@@ -538,3 +538,56 @@ fn diverse_keys_keep_live_transitions_but_do_not_share_private_layouts() {
     boa_gc::force_collect();
     assert!((0..256).any(|_| append(258).is_shared()));
 }
+
+#[test]
+fn uncounted_shared_shape_on_old_object_survives_minor_and_full_gc_then_collects() {
+    use super::WeakSharedShape;
+    use crate::{Context, JsValue, builtins::object::OrdinaryObject};
+
+    let mut ctx = Context::default();
+    let proto = ctx.intrinsics().constructors().object().prototype();
+    let obj = JsObject::from_proto_and_data_with_shared_shape(
+        ctx.root_shape(),
+        proto.clone(),
+        OrdinaryObject,
+    )
+    .upcast();
+    // Promote `obj` to the old generation first.
+    boa_gc::force_collect();
+
+    // Transition `obj` to a fresh SharedShape that has no external counted handles.
+    let key = PropertyKey::from(crate::js_string!("uncounted_prop"));
+    obj.create_data_property_or_throw(key.clone(), JsValue::new(42), &mut ctx)
+        .expect("define property");
+    let weak_shape = obj
+        .borrow()
+        .shape()
+        .to_shared()
+        .map(|s| WeakSharedShape::from(&s))
+        .expect("shared shape");
+
+    // Allocate young garbage to trigger minor collections while `obj` (old) holds only an
+    // uncounted edge to the fresh SharedShape.
+    for _ in 0..8_000 {
+        drop(JsObject::from_proto_and_data_with_shared_shape(
+            ctx.root_shape(),
+            proto.clone(),
+            OrdinaryObject,
+        ));
+    }
+    assert!(weak_shape.is_upgradable());
+    assert_eq!(
+        obj.get(key.clone(), &mut ctx).expect("get"),
+        JsValue::new(42)
+    );
+
+    // Full GC must keep the shape alive via Phase 2 marking from `obj`.
+    boa_gc::force_collect();
+    assert!(weak_shape.is_upgradable());
+    assert_eq!(obj.get(key, &mut ctx).expect("get"), JsValue::new(42));
+
+    // Dropping the last referencing object lets full GC sweep the unreachable SharedShape.
+    drop(obj);
+    boa_gc::force_collect();
+    assert!(!weak_shape.is_upgradable());
+}

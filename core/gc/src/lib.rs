@@ -468,6 +468,18 @@ impl StrongBuf {
     }
 
     #[inline]
+    fn pop(&mut self) -> Option<GcErasedPointer> {
+        if self.cur == self.base {
+            return None;
+        }
+        // SAFETY: `cur > base` within the owned allocation.
+        unsafe {
+            self.cur = self.cur.sub(1);
+            Some(self.cur.read())
+        }
+    }
+
+    #[inline]
     fn push(&mut self, ptr: GcErasedPointer) {
         let cur = self.cur;
         if cur != self.end {
@@ -1310,6 +1322,26 @@ impl Allocator {
         } else {
             Self::alloc_boxed(GcBox::new(value), can_resurrect)
         }
+    }
+
+    /// Moves a freshly allocated non-resurrecting box from the tip of `strongs` directly into
+    /// `old_strongs` with `NO_PRE_SWEEP_BIT` and the current old-gen `mark_bit` set.
+    ///
+    /// # Safety
+    ///
+    /// `node` must be the box most recently allocated into `strongs` with no intervening
+    /// collection or allocation, and its vtable must have `can_resurrect() == false`.
+    pub(crate) unsafe fn promote_fresh_to_old_no_pre_sweep(node: GcErasedPointer) {
+        with_gc(|gc| {
+            let mut gc = gc.borrow_mut();
+            let popped = gc.strongs.pop();
+            debug_assert_eq!(popped, Some(node));
+            // SAFETY: `node` is a freshly allocated, live `GcBox`.
+            let header = unsafe { GcHeader::from_erased(&node) };
+            header.set_no_pre_sweep();
+            header.mark_and_reset_with(gc.mark_bit);
+            gc.old_strongs.push(node);
+        });
     }
 
     /// Allocate a new non-resurrecting garbage collected value to the Garbage Collector's heap.

@@ -1,7 +1,7 @@
 use super::{
     DenseElementVec, DenseI32Vec, JsPrototype, ObjectStorage, PropertyDescriptor, PropertyKey,
     shape::{
-        ChangeTransitionAction, RootShape, Shape, UniqueShape,
+        ChangeTransitionAction, ObjectShape, RootShape, Shape, UniqueShape,
         property_table::PropertyTableInner,
         shared_shape::TransitionKey,
         slot::{Slot, SlotAttributes, SlotIndex},
@@ -2083,7 +2083,7 @@ pub struct PropertyMap {
     /// Properties stored with integers as keys.
     pub(crate) indexed_properties: IndexedProperties,
 
-    pub(crate) shape: Shape,
+    pub(crate) shape: ObjectShape,
     pub(crate) storage: ObjectStorage,
 }
 
@@ -2131,7 +2131,7 @@ impl PropertyMap {
     pub fn new(shape: Shape, indexed_properties: IndexedProperties) -> Self {
         Self {
             indexed_properties,
-            shape,
+            shape: ObjectShape::from_shape(shape),
             storage: ObjectStorage::default(),
         }
     }
@@ -2275,7 +2275,7 @@ impl PropertyMap {
         if self.shape.has_inline_storage() && self.storage.is_inline() {
             shape.set_inline_storage(true);
         }
-        self.shape = shape;
+        self.shape = ObjectShape::from_shape(shape);
     }
 
     /// Overwrites named property slot `index` and records its representation on

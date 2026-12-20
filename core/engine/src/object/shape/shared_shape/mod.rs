@@ -626,7 +626,10 @@ impl SharedShape {
     fn new(inner: Inner) -> Self {
         Self {
             // SAFETY: `Inner` contains only `Gc`/`WeakGc`/primitive fields with no custom `Finalize`.
-            inner: unsafe { Gc::new_non_resurrecting(inner) },
+            // `NO_PRE_SWEEP_BIT` keeps `SharedShape` alive across Phase 0.5 pre-sweep even when
+            // only uncounted `PropertyMap` (`ObjectShape`) edges reference it; full Phase 2 mark
+            // still traces every live object's shape.
+            inner: unsafe { Gc::new_non_resurrecting_no_pre_sweep(inner) },
         }
     }
 

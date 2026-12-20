@@ -1810,11 +1810,9 @@ impl Emitter<'_, '_> {
                     );
                 }
 
-                // Retain destination shape before any mutation so refcount overflow
-                // falls back cleanly without leaving partial state.
-                let after_gc_box = self.word(tr.after_shape());
-                self.retain_gc_box(after_gc_box, fallback);
-
+                // `PropertyMap` stores `SharedShape` as an uncounted GC-graph edge (kept alive
+                // by `self.dependencies.write_transitions` and full Phase 2 mark), so transitions
+                // between shared shapes require no shape RC updates.
                 let (slot_base, slot_offset) = if let Some(object) = inline_object {
                     (
                         object,
@@ -1847,8 +1845,6 @@ impl Emitter<'_, '_> {
                 );
                 self.builder.switch_to_block(tr_commit);
 
-                let before_shape = self.word(tr.before_shape());
-                self.release_gc_box(before_shape);
                 let next_len = self
                     .builder
                     .ins()
@@ -1862,6 +1858,7 @@ impl Emitter<'_, '_> {
                             .expect("all_exact implies non-mixed transition"),
                     )
                 } else {
+                    let after_gc_box = self.word(tr.after_shape());
                     let inline_bit = self
                         .builder
                         .ins()

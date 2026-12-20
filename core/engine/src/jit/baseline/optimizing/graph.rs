@@ -8710,9 +8710,9 @@ impl ObjectLiteralMeta {
 
     #[cold]
     #[inline(never)]
-    fn observe_bits_cold(&self, shape: &Shape, values: &[u64]) {
-        shape.with_shared(|s| s.observe_slot_bits_slice(values));
-        let (min_u, span_u) = shape_rep_bounds(shape, values.len());
+    fn observe_bits_2_cold(&self, shape: &Shape, a: u64, b: u64) {
+        shape.with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
+        let (min_u, span_u) = shape_rep_bounds(shape, 2);
         self.rep_min.set(min_u);
         self.rep_span.set(span_u);
     }
@@ -8992,7 +8992,7 @@ extern "C" fn new_object_literal_2(
     {
         let rep_min = meta_ref.rep_min.get();
         if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > meta_ref.rep_span.get() {
-            meta_ref.observe_bits_cold(shape, &[a, b]);
+            meta_ref.observe_bits_2_cold(shape, a, b);
         }
         unsafe {
             if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
@@ -11822,7 +11822,7 @@ extern "C" fn construct_initialized_direct(
             let mut this_ref = this_obj.try_borrow_mut().ok()?;
             let properties = this_ref.properties_mut();
             properties.storage = storage;
-            properties.shape = final_shape.clone();
+            properties.set_shape(final_shape.clone());
         }
         if meta.fast_cache.get().is_none()
             && let Some(chain_cell) = chain_cell
@@ -11993,7 +11993,7 @@ extern "C" fn construct_initialized_apply_forward(
             let mut this_ref = this_obj.try_borrow_mut().ok()?;
             let properties = this_ref.properties_mut();
             properties.storage = storage;
-            properties.shape = final_shape.clone();
+            properties.set_shape(final_shape.clone());
         }
 
         if meta.fast_cache.get().is_none()
@@ -12138,10 +12138,20 @@ pub(super) struct MaterializeTemplate {
 impl MaterializeTemplate {
     #[cold]
     #[inline(never)]
-    fn observe_bits_cold(&self, values: &[u64]) {
+    fn observe_bits_2_cold(&self, a: u64, b: u64) {
         self.final_shape
-            .with_shared(|s| s.observe_slot_bits_slice(values));
-        let (min_u, span_u) = shape_rep_bounds(&self.final_shape, values.len());
+            .with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
+        let (min_u, span_u) = shape_rep_bounds(&self.final_shape, 2);
+        self.rep_min.set(min_u);
+        self.rep_span.set(span_u);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe_bits_3_cold(&self, a: u64, b: u64, c: u64) {
+        self.final_shape
+            .with_shared(|s| s.observe_slot_bits_slice(&[a, b, c]));
+        let (min_u, span_u) = shape_rep_bounds(&self.final_shape, 3);
         self.rep_min.set(min_u);
         self.rep_span.set(span_u);
     }
@@ -12827,7 +12837,7 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     {
         let rep_min = tpl_ref.rep_min.get();
         if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > tpl_ref.rep_span.get() {
-            tpl_ref.observe_bits_cold(&[a, b]);
+            tpl_ref.observe_bits_2_cold(a, b);
         }
         unsafe {
             if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
@@ -12888,7 +12898,7 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
     {
         let rep_min = tpl_ref.rep_min.get();
         if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > tpl_ref.rep_span.get() {
-            tpl_ref.observe_bits_cold(&[a, b]);
+            tpl_ref.observe_bits_2_cold(a, b);
         }
         unsafe {
             let dst = payload.cast::<u64>();
@@ -12952,7 +12962,7 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
             .max(c.wrapping_sub(rep_min))
             > tpl_ref.rep_span.get()
         {
-            tpl_ref.observe_bits_cold(&[a, b, c]);
+            tpl_ref.observe_bits_3_cold(a, b, c);
         }
         unsafe {
             if max_abc >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
@@ -13022,7 +13032,7 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
             .max(c.wrapping_sub(rep_min))
             > tpl_ref.rep_span.get()
         {
-            tpl_ref.observe_bits_cold(&[a, b, c]);
+            tpl_ref.observe_bits_3_cold(a, b, c);
         }
         unsafe {
             let dst = payload.cast::<u64>();

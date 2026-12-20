@@ -227,6 +227,33 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
     }
 
+    /// Constructs a new non-resurrecting `Gc<T>` that is exempt from Phase 0.5 zero-RC pre-sweep
+    /// and cascade-drop, so uncounted GC-graph edges that still mark `T` during Phase 2 remain
+    /// valid until full sweep.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`Self::new_non_resurrecting`].
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub unsafe fn new_non_resurrecting_no_pre_sweep(value: T) -> Self
+    where
+        T: Sized,
+    {
+        let inner_ptr = Allocator::alloc_gc_value_non_resurrecting(value);
+        // SAFETY: `inner_ptr` was just allocated into `strongs` as non-resurrecting; promoting
+        // it directly to `old_strongs` with `NO_PRE_SWEEP_BIT` keeps it alive across minor
+        // collections and Phase 0.5 pre-sweep even when referenced only by uncounted GC-graph
+        // edges from old objects, while full Phase 2/3 mark-and-sweep still collects it.
+        unsafe { Allocator::promote_fresh_to_old_no_pre_sweep(inner_ptr.cast()) };
+
+        Self {
+            inner_ptr,
+            marker: PhantomData,
+        }
+    }
+
     /// Allocates a value and uninitialized trailing storage in a single arena slot.
     ///
     /// The trailing storage stays allocated until both the box and the lease are gone.

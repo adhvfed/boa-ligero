@@ -322,15 +322,6 @@ impl Shape {
         self.inner
             .with_gc_erased(|erased| unsafe { cursor.enqueue_gc_erased_unchecked(erased) });
     }
-
-    /// Finalizes this shape's underlying GC handle directly through `cursor`.
-    #[cfg(not(feature = "trace"))]
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
-        self.inner
-            .with_gc_erased(|erased| cursor.finalize_likely_shared_erased(erased));
-    }
 }
 
 #[cfg(all(
@@ -450,6 +441,14 @@ impl Shape {
     }
 
     /// Add a property to this shape. The key must be absent from the layout.
+    #[cfg(any(
+        test,
+        all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )
+    ))]
     pub(crate) fn insert_property_transition(&mut self, key: TransitionKey) {
         let inline = self.inner.has_inline_storage();
         if self.is_shared() {
@@ -657,6 +656,258 @@ impl From<SharedShape> for Shape {
     fn from(shape: SharedShape) -> Self {
         Self {
             inner: Inner::from_shared(shape),
+        }
+    }
+}
+
+/// Shape slot stored inside a [`PropertyMap`](super::PropertyMap).
+///
+/// Shares the exact 8-byte tagged pointer layout of [`Shape`], but holds [`SharedShape`] as an
+/// **uncounted** GC-graph edge while keeping [`UniqueShape`] counted:
+/// - `SharedShape::Inner` is allocated with `NO_PRE_SWEEP_BIT`, so Phase 0.5 zero-RC pre-sweep
+///   and cascade-drop never collect it while live objects reference it.
+/// - `Trace::trace` / `trace_unchecked` still mark `SharedShape::Inner` during Phase 2 so live
+///   objects keep their shared shapes alive across full GC, while unreachable shared shapes are
+///   still swept in Phase 3.
+/// - `Drop`, `Trace::trace_non_roots`, `Trace::run_finalizer`, and `finalize_with_cascade_cursor`
+///   all skip `SharedShape` completely, eliminating per-object shape RC traffic on alloc,
+///   transition, trace-non-roots, and sweep.
+///
+/// Only implements `Deref<Target = Shape>` (never `DerefMut`), preventing `&mut Shape` mutation
+/// from running `Shape::drop` on an uncounted `SharedShape`.
+#[repr(transparent)]
+pub(crate) struct ObjectShape {
+    raw: NonNull<u8>,
+}
+
+const _: () = {
+    assert!(size_of::<ObjectShape>() == size_of::<Shape>());
+    assert!(align_of::<ObjectShape>() == align_of::<Shape>());
+};
+
+impl ObjectShape {
+    /// Converts a counted [`Shape`] into an [`ObjectShape`], releasing the temporary RC on
+    /// [`SharedShape`] while transferring ownership of [`UniqueShape`].
+    ///
+    /// Callers constructing a `PropertyMap` on the Rust stack before `Gc` allocation must keep a
+    /// counted [`Shape`] alive across any operation that can trigger GC.
+    #[inline]
+    pub(crate) fn from_shape(shape: Shape) -> Self {
+        let shape = ManuallyDrop::new(shape);
+        let raw = shape.inner.0;
+        if (raw.addr().get() & Inner::UNIQUE_TAG_BIT) == 0 {
+            // `shape` owns a counted `SharedShape`; drop it so `ObjectShape` holds an
+            // uncounted GC-graph edge. `Gc::drop` cannot trigger GC.
+            drop(ManuallyDrop::into_inner(shape));
+        }
+        Self { raw }
+    }
+
+    /// Creates an inline-tagged uncounted [`ObjectShape`] from a live borrowed shared [`Shape`]
+    /// without touching its reference count (for `JitInlineTemplate` header initialization).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn from_shared_inline_borrowed(shape: &Shape) -> Self {
+        debug_assert!(shape.is_shared());
+        // SAFETY: Setting bit 1 on an 8-byte-aligned non-null pointer preserves non-nullness and provenance.
+        let raw = unsafe {
+            NonNull::new_unchecked(
+                shape
+                    .inner
+                    .0
+                    .as_ptr()
+                    .map_addr(|a| a | Inner::INLINE_STORAGE_BIT),
+            )
+        };
+        Self { raw }
+    }
+
+    /// Borrows this slot as `&Shape` without altering reference counts.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) const fn as_shape(&self) -> &Shape {
+        // SAFETY: `ObjectShape` and `Shape` are both `#[repr(transparent)]` over `NonNull<u8>`
+        // with identical tag bits, and `&Shape` cannot drop or mutate the underlying pointer.
+        unsafe { &*std::ptr::from_ref(self).cast::<Shape>() }
+    }
+
+    /// Returns a properly counted owned [`Shape`].
+    #[inline]
+    pub(crate) fn clone_shape(&self) -> Shape {
+        self.as_shape().clone()
+    }
+
+    #[inline]
+    pub(crate) fn set_inline_storage(&mut self, inline: bool) {
+        let ptr = self.raw.as_ptr().map_addr(|a| {
+            if inline {
+                a | Inner::INLINE_STORAGE_BIT
+            } else {
+                a & !Inner::INLINE_STORAGE_BIT
+            }
+        });
+        // SAFETY: Setting or clearing bit 1 on an 8-byte-aligned non-null pointer preserves provenance.
+        self.raw = unsafe { NonNull::new_unchecked(ptr) };
+    }
+
+    /// Performs an in-place insert-property transition, replacing `self` with the next shape while
+    /// preserving `INLINE_STORAGE_BIT`.
+    pub(crate) fn insert_property_transition(&mut self, key: TransitionKey) {
+        let inline = self.as_shape().has_inline_storage();
+        if self.as_shape().is_shared() {
+            let mut next = self
+                .as_shape()
+                .with_shared(|shape| match shape.try_insert_property_transition(key) {
+                    Ok(next) if next.transition_count() < Shape::TRANSITION_COUNT_MAX => {
+                        Shape::from(next)
+                    }
+                    Ok(next) => Shape::from(next.to_unique()),
+                    Err(key) => {
+                        let unique = shape.to_unique();
+                        unique.insert_property_transition(key);
+                        Shape::from(unique)
+                    }
+                })
+                .unwrap_or_else(|| unreachable!());
+            if inline {
+                next.set_inline_storage(true);
+            }
+            *self = Self::from_shape(next);
+        } else {
+            self.as_shape()
+                .with_unique(|shape| shape.insert_property_transition(key));
+        }
+    }
+
+    /// Marks this shape's underlying GC box without checking mark-stack capacity.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `cursor` has capacity for at least 1 entry.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn trace_unchecked(&self, cursor: &mut boa_gc::MarkCursor<'_>) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.as_shape().trace_unchecked(cursor) };
+    }
+
+    /// Finalizes this shape's underlying GC handle during sweep.
+    ///
+    /// Shared shapes are uncounted edges and require no finalization work.
+    /// Takes `&CascadeSink` (not `&mut CascadeCursor`) so callers keep their
+    /// `CascadeCursor` entirely in registers without spilling to the stack.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn finalize_in_sweep(&self, cascade: &boa_gc::CascadeSink) {
+        #[cold]
+        #[inline(never)]
+        fn finalize_unique(raw: NonNull<u8>, cascade: &boa_gc::CascadeSink) {
+            // SAFETY: Bit 0 == 1 guarantees `untagged` is a live counted `UniqueShape`.
+            let untagged =
+                unsafe { NonNull::new_unchecked(raw.as_ptr().map_addr(|a| a & !Inner::TAG_MASK)) };
+            let erased: ManuallyDrop<boa_gc::GcErased> = unsafe { std::mem::transmute(untagged) };
+            let mut cursor = cascade.cursor();
+            cursor.finalize_likely_shared_erased(&erased);
+            cursor.finish();
+        }
+
+        if (self.raw.addr().get() & Inner::UNIQUE_TAG_BIT) != 0 {
+            finalize_unique(self.raw, cascade);
+        }
+    }
+}
+
+impl std::ops::Deref for ObjectShape {
+    type Target = Shape;
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.as_shape()
+    }
+}
+
+impl Default for ObjectShape {
+    #[inline]
+    fn default() -> Self {
+        Self::from_shape(Shape::default())
+    }
+}
+
+impl From<Shape> for ObjectShape {
+    #[inline]
+    fn from(shape: Shape) -> Self {
+        Self::from_shape(shape)
+    }
+}
+
+impl From<SharedShape> for ObjectShape {
+    #[inline]
+    fn from(shape: SharedShape) -> Self {
+        Self::from_shape(Shape::from(shape))
+    }
+}
+
+impl From<UniqueShape> for ObjectShape {
+    #[inline]
+    fn from(shape: UniqueShape) -> Self {
+        Self::from_shape(Shape::from(shape))
+    }
+}
+
+impl Debug for ObjectShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Debug::fmt(self.as_shape(), f)
+    }
+}
+
+impl Drop for ObjectShape {
+    #[inline]
+    fn drop(&mut self) {
+        if (self.raw.addr().get() & Inner::UNIQUE_TAG_BIT) != 0 {
+            // SAFETY: Bit 0 == 1 guarantees `self` owns a counted `UniqueShape`.
+            let untagged = unsafe {
+                NonNull::new_unchecked(self.raw.as_ptr().map_addr(|a| a & !Inner::TAG_MASK))
+            };
+            drop(unsafe { std::mem::transmute::<NonNull<u8>, UniqueShape>(untagged) });
+        }
+    }
+}
+
+impl Finalize for ObjectShape {}
+
+// SAFETY: `trace` marks both `SharedShape` and `UniqueShape`; `trace_non_roots` and
+// `run_finalizer` visit only counted `UniqueShape` edges, matching `ObjectShape`'s RC invariant.
+unsafe impl Trace for ObjectShape {
+    #[inline]
+    fn needs_finalize_resurrection_check() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        // SAFETY: Both `SharedShape` and `UniqueShape` must be marked when reachable from live objects.
+        unsafe { Trace::trace(self.as_shape(), tracer) };
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        if (self.raw.addr().get() & Inner::UNIQUE_TAG_BIT) != 0 {
+            // SAFETY: Only `UniqueShape` holds a counted `Gc` edge from `ObjectShape`.
+            unsafe { Trace::trace_non_roots(self.as_shape()) };
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn run_finalizer(&self) {
+        if (self.raw.addr().get() & Inner::UNIQUE_TAG_BIT) != 0 {
+            Trace::run_finalizer(self.as_shape());
         }
     }
 }

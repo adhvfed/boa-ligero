@@ -558,6 +558,9 @@ impl<T: NativeObject> VTableObject<T> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn alloc_gc(object: Object<T>, vtable: &'static InternalObjectMethods) -> Gc<Self> {
+        // Keep any uncounted `SharedShape` rooted on the Rust stack across `Gc` allocation,
+        // which may trigger a full collection before `object` enters the GC heap.
+        let _keep_shape = object.properties.shape.clone_shape();
         let value = Self {
             object: ManuallyDrop::new(GcRefCell::new_with_tag(vtable_tag(vtable), object)),
         };
@@ -700,7 +703,6 @@ impl JsObject {
 ))]
 pub(crate) struct JitInlineTemplate<T: NativeObject> {
     pub(super) layout: boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
-    shape_gc_ptr: usize,
     inline_capacity: usize,
     pub(super) words: [u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()],
 }
@@ -751,28 +753,28 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         let mut words = [0u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()];
         let base = NonNull::from(&mut words).cast::<u8>();
         // SAFETY: The aligned buffer holds exactly the extended header. Plain
-        // ZSTs share the erased layout and GC semantics. The raw shape copy is
-        // never dropped and the default indexed storage owns no allocation.
+        // ZSTs share the erased layout and GC semantics. The uncounted `SharedShape`
+        // pointer is kept alive by the enclosing JIT metadata and never dropped here,
+        // and the default indexed storage owns no allocation.
         unsafe {
             let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
                 VTableObject<T>,
                 ErasedVTableObject,
             >(base);
-            let mut template_shape = std::ptr::read(shape);
-            template_shape.set_inline_storage(true);
-            VTableObject::write_parts_in_place(
-                dst,
-                vtable,
-                template_shape,
-                ObjectStorage::jit_inline_prototype_with_capacity(initial_slots, inline_capacity),
-                IndexedProperties::default(),
-                true,
-                data,
-            );
+            let cell_ptr = (&raw mut (*dst).object).cast::<GcRefCell<Object<T>>>();
+            let obj_ptr = GcRefCell::init_tag_borrow_and_value_ptr(cell_ptr, vtable_tag(vtable));
+            let props = &raw mut (*obj_ptr).properties;
+            let mut storage =
+                ObjectStorage::jit_inline_prototype_with_capacity(initial_slots, inline_capacity);
+            storage.set_extensible(true);
+            (&raw mut (*props).indexed_properties).write(IndexedProperties::default());
+            (&raw mut (*props).shape)
+                .write(crate::object::shape::ObjectShape::from_shared_inline_borrowed(shape));
+            (&raw mut (*props).storage).write(storage);
+            (&raw mut (*obj_ptr).data).write(ObjectData::new(data));
         }
         Some(Self {
             layout,
-            shape_gc_ptr,
             inline_capacity,
             words,
         })
@@ -793,17 +795,11 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         if gc.is_null() {
             return None;
         }
-        let rc = (self.shape_gc_ptr + JsObject::JIT_REF_COUNT_OFFSET) as *mut u32;
-        // SAFETY: The enclosing metadata keeps the shared shape alive.
-        let count = unsafe { *rc };
-        if (count & JsObject::JIT_REF_COUNT_MASK) >= JsObject::JIT_REF_COUNT_MASK - 1 {
-            return None;
-        }
         // SAFETY: The caller supplies the thread's unborrowed collector. The
-        // reservation cannot trigger GC, and the layout includes the payload.
+        // reservation cannot trigger GC, the layout includes the payload, and
+        // `PropertyMap` stores `SharedShape` as an uncounted GC-graph edge.
         unsafe {
             let slot = boa_gc::jit::try_alloc_fast_slot(gc, layout)?;
-            *rc = count + 1;
             let base = slot.as_ptr();
             std::ptr::copy_nonoverlapping(
                 self.words.as_ptr().cast::<u8>(),
@@ -819,7 +815,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
     }
 
     /// Reserves an unrooted object and returns its base and uninitialized property slots.
-    /// Failure leaves the collector and shape reference count untouched.
+    /// Failure leaves the collector untouched.
     ///
     /// # Safety
     ///
@@ -833,8 +829,9 @@ impl<T: NativeObject> JitInlineTemplate<T> {
     }
 
     /// Reserves an unrooted object specializing for exact `SLOTS` trailing capacity so
-    /// the arena size class folds to a compile-time constant in hot helpers, falling
-    /// back to `self.layout` when the template carries slack inline capacity.
+    /// the arena size class folds to a compile-time constant in hot helpers, returning
+    /// `None` when the template carries slack inline capacity so callers tail-call their
+    /// slow path without spilling registers across an extra out-of-line call.
     ///
     /// # Safety
     ///
@@ -852,8 +849,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
             // SAFETY: `self.layout == exact`, so `exact` matches the template's exact capacity.
             return unsafe { self.try_allocate_with_layout(gc, &exact) };
         }
-        // SAFETY: Forwarded to caller's contract.
-        unsafe { self.try_allocate_with_layout(gc, &self.layout) }
+        None
     }
 }
 

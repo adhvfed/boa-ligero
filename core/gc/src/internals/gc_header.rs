@@ -15,12 +15,16 @@ pub(crate) const DROPPED_MASK: u32 = MARK_BITS;
 pub(crate) const DROPPED_BOXED_MASK: u32 = DROPPED_MASK | 1;
 
 /// Bit 30 of `ref_count`: set iff this box's vtable has `can_resurrect() == true`.
+/// Bit 29 of `ref_count`: set iff this box may carry uncounted GC-graph edges and therefore
+/// must not be dropped by Phase 0.5 zero-RC pre-sweep or cascade-drop (collected only by full
+/// mark-and-sweep).
 ///
 /// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
 /// increments (whose overflow guard triggers at `new_rc <= 0`, i.e., `0x7fff_ffff -> 0x8000_0000`),
-/// while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect()`.
+/// while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect() && !no_pre_sweep`.
 pub(crate) const CAN_RESURRECT_BIT: u32 = 1 << (u32::BITS - 2);
-pub(crate) const REF_COUNT_MASK: u32 = CAN_RESURRECT_BIT - 1;
+pub(crate) const NO_PRE_SWEEP_BIT: u32 = 1 << (u32::BITS - 3);
+pub(crate) const REF_COUNT_MASK: u32 = NO_PRE_SWEEP_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +94,12 @@ impl GcHeader {
             }),
             non_root_count: Cell::new(0),
         }
+    }
+
+    /// Marks this header as exempt from Phase 0.5 zero-RC pre-sweep and cascade-drop.
+    #[inline]
+    pub(crate) fn set_no_pre_sweep(&self) {
+        self.ref_count.set(self.ref_count.get() | NO_PRE_SWEEP_BIT);
     }
 
     /// Returns whether this box's finalizer may resurrect dead allocations.
@@ -439,6 +449,38 @@ mod tests {
         header.mark();
         header.unmark();
         assert_eq!(header.non_root_count(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "too many references to a gc allocation")]
+    fn inc_ref_panics_no_pre_sweep() {
+        let header = GcHeader::new();
+        header.ref_count.set(NO_PRE_SWEEP_BIT | REF_COUNT_MASK);
+
+        header.inc_ref_count();
+    }
+
+    #[test]
+    fn no_pre_sweep_skips_pre_sweep_and_cascade_without_resurrecting() {
+        let header = GcHeader::new();
+        header.set_no_pre_sweep();
+        assert!(!header.can_resurrect());
+        assert_eq!(header.ref_count(), 1);
+        assert!(header.is_rooted());
+
+        // Decrementing the last counted reference succeeds inline and never signals zero-RC cascade.
+        assert!(header.try_dec_shared_ref_count());
+        assert_eq!(header.ref_count(), 0);
+        assert!(!header.is_rooted());
+        assert_eq!(header.pre_sweep_state(MARK_A), PreSweepState::UnmarkedKeep);
+
+        // Re-acquiring from zero RC works and dec_ref_count_with_non_root_count also never signals zero.
+        header.inc_ref_count();
+        assert_eq!(header.ref_count(), 1);
+        let (is_zero, nrc) = header.dec_ref_count_with_non_root_count();
+        assert!(!is_zero);
+        assert_eq!(nrc, 0);
+        assert_eq!(header.ref_count(), 0);
     }
 
     /// Verifies `debug_assert!` panics if `inc_non_root_count` exceeds `ref_count`.
