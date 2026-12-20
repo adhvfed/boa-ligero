@@ -3446,7 +3446,40 @@ fn string_prototype_loads_and_char_intrinsics_handle_utf16_oob_and_mutations() {
         "48480|22440|65,233,20013,55357,56832,90|A,é,中,55357,56832,Z|true,true,true,true,97,97,98,97,99,98|true,true,true,true,a,a,b,a,c|121|x|907|705|P4|806|1|97",
     );
     assert!(stats.entries >= 60, "{stats:?}");
-    assert!(stats.inlined >= 300, "{stats:?}");
+    assert!(stats.inlined + stats.loop_iterations >= 300, "{stats:?}");
+}
+
+#[test]
+fn loop_kernel_fixed_holder_shape_guard_does_not_bail_on_pointer_low_byte() {
+    // Regression test for `emit_verified_fixed_holder`: loading an unmasked `I8`
+    // from `PropertyMap::shape` compared `addr & 0xff` against `JIT_SHARED_TAG` (0)
+    // or `JIT_UNIQUE_TAG` (1), causing fixed-holder loops (such as global reads and
+    // `String.prototype` lookups in crypto) to bail out ~99.6% of the time.
+    const SOURCE: &str = r#"
+        var globalMask = 0x3fff;
+        var globalShift = 14;
+        function accumulate(arr, n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const v = arr[i];
+                sum += (v & globalMask) + (v >> globalShift);
+            }
+            return sum;
+        }
+        const data = [];
+        for (let i = 0; i < 64; i++) {
+            data.push((i * 1021) + 7);
+        }
+        let total = 0;
+        for (let r = 0; r < 80; r++) {
+            total += accumulate(data, data.length);
+        }
+        String(total);
+    "#;
+    let stats = differential(SOURCE, "42813200");
+    assert!(stats.loop_compiled >= 1, "{stats:?}");
+    assert!(stats.loop_iterations >= 1000, "{stats:?}");
+    assert_eq!(stats.loop_exits, 0, "{stats:?}");
 }
 
 #[test]
