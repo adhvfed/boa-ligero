@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use boa_ast::LinearSpan;
 use boa_gc::{Finalize, Trace};
@@ -15,14 +15,14 @@ impl Inner {
 #[derive(Default, Trace, Finalize, Clone)]
 pub(crate) struct SourceText {
     #[unsafe_ignore_trace]
-    source_text: Option<Rc<Inner>>,
+    source_text: Option<Arc<Inner>>,
 }
 
 impl SourceText {
     #[must_use]
     pub(crate) fn new(source_text: boa_ast::SourceText) -> Self {
         Self {
-            source_text: Some(Rc::new(Inner::new(source_text))),
+            source_text: Some(Arc::new(Inner::new(source_text))),
         }
     }
 
@@ -78,6 +78,13 @@ impl SpannedSourceText {
     #[must_use]
     pub(crate) fn source_text(&self) -> SourceText {
         self.source_text.clone()
+    }
+
+    /// Returns the linear span within the source text, if present.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn span(&self) -> Option<LinearSpan> {
+        self.span
     }
 
     /// Test if the span is empty.

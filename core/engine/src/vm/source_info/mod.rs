@@ -2,6 +2,7 @@ use std::{
     fmt::Display,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use boa_ast::Position;
@@ -72,7 +73,7 @@ struct Inner {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SourceMap {
     /// The number of checkpoints, then the checkpoints, then the entries.
-    encoded: Box<[u8]>,
+    encoded: Arc<[u8]>,
     path: SourcePath,
 }
 
@@ -118,9 +119,19 @@ impl SourceMap {
         encoded.extend_from_slice(&table);
         encoded.extend_from_slice(&stream);
         Self {
-            encoded: encoded.into_boxed_slice(),
+            encoded: encoded.into(),
             path,
         }
+    }
+
+    /// Returns the shared encoded source-map byte buffer.
+    pub(crate) fn encoded(&self) -> &Arc<[u8]> {
+        &self.encoded
+    }
+
+    /// Reconstructs a [`SourceMap`] sharing an existing encoded buffer.
+    pub(crate) const fn from_encoded(encoded: Arc<[u8]>, path: SourcePath) -> Self {
+        Self { encoded, path }
     }
 
     /// Returns the size of the encoded entries in bytes.

@@ -25,7 +25,6 @@ use std::ops::ControlFlow;
 use std::{
     cell::{Cell, OnceCell},
     ptr::NonNull,
-    rc::Rc,
 };
 use thin_vec::ThinVec;
 
@@ -237,7 +236,7 @@ impl BytecodeEmitter {
     /// Convert the [`BytecodeEmitter`] into a [`Bytecode`] instance.
     pub(crate) fn into_bytecode(self) -> Bytecode {
         #[cfg(not(feature = "trace"))]
-        let canonical: Rc<[u8]> = self.bytes.into();
+        let canonical: std::sync::Arc<[u8]> = self.bytes.into();
         #[cfg(feature = "trace")]
         let canonical = self.bytes.into_boxed_slice();
 
@@ -247,7 +246,7 @@ impl BytecodeEmitter {
             for (pc, opcode) in self.transfers {
                 bytes[pc] = opcode.encode();
             }
-            Rc::<[u8]>::from(bytes)
+            std::sync::Arc::<[u8]>::from(bytes)
         });
         Bytecode {
             register_bound: self.register_bound,
@@ -481,19 +480,26 @@ impl BytecodeEmitter {
     }
 }
 
+/// Thread-safe shared bytecode buffers exported for [`crate::CompiledScript`].
+pub(crate) struct BytecodeSnapshot {
+    pub(crate) register_bound: u32,
+    pub(crate) canonical: std::sync::Arc<[u8]>,
+    pub(crate) transfer_image: Option<std::sync::Arc<[u8]>>,
+}
+
 #[derive(Clone, Debug)]
 /// The bytecode representation of a codeblock.
 pub(crate) struct Bytecode {
     /// One more than the highest register that any instruction names.
     register_bound: u32,
     #[cfg(not(feature = "trace"))]
-    canonical: Rc<[u8]>,
+    canonical: std::sync::Arc<[u8]>,
     #[cfg(feature = "trace")]
     canonical: Box<[u8]>,
     #[cfg(not(feature = "trace"))]
     interpreter_bytes: Cell<NonNull<[u8]>>,
     #[cfg(not(feature = "trace"))]
-    transfer_image: Option<Rc<[u8]>>,
+    transfer_image: Option<std::sync::Arc<[u8]>>,
     #[cfg(not(feature = "trace"))]
     register_blocks: OnceCell<Option<Box<register_blocks::RegisterBlocks>>>,
     #[cfg(not(feature = "trace"))]
@@ -550,15 +556,68 @@ impl Bytecode {
         }
     }
 
+    /// Exports thread-safe shared bytecode buffers for [`crate::CompiledScript`].
+    pub(crate) fn snapshot_parts(&self) -> BytecodeSnapshot {
+        #[cfg(not(feature = "trace"))]
+        {
+            BytecodeSnapshot {
+                register_bound: self.register_bound,
+                canonical: std::sync::Arc::clone(&self.canonical),
+                transfer_image: self.transfer_image.clone(),
+            }
+        }
+        #[cfg(feature = "trace")]
+        {
+            BytecodeSnapshot {
+                register_bound: self.register_bound,
+                canonical: std::sync::Arc::from(self.canonical.as_ref()),
+                transfer_image: None,
+            }
+        }
+    }
+
+    /// Reconstructs a [`Bytecode`] from thread-safe shared buffers.
+    pub(crate) fn from_snapshot_parts(snapshot: BytecodeSnapshot) -> Self {
+        let BytecodeSnapshot {
+            register_bound,
+            canonical,
+            transfer_image,
+        } = snapshot;
+        #[cfg(not(feature = "trace"))]
+        {
+            let interpreter_bytes = Cell::new(NonNull::from(
+                transfer_image.as_deref().unwrap_or(&canonical),
+            ));
+            Self {
+                register_bound,
+                canonical,
+                interpreter_bytes,
+                transfer_image,
+                register_blocks: OnceCell::new(),
+                short_method: OnceCell::new(),
+            }
+        }
+        #[cfg(feature = "trace")]
+        {
+            let _ = transfer_image;
+            Self {
+                register_bound,
+                canonical: canonical.as_ref().into(),
+            }
+        }
+    }
+
     /// Replace an opcode of the same width while the compiler owns this bytecode.
     pub(crate) fn patch_opcode(&mut self, pc: usize, opcode: Opcode) {
         #[cfg(not(feature = "trace"))]
         {
             assert!(self.register_blocks.get().is_none());
-            let bytes = Rc::get_mut(&mut self.canonical).expect("the compiler owns this bytecode");
+            let bytes = std::sync::Arc::get_mut(&mut self.canonical)
+                .expect("the compiler owns this bytecode");
             bytes[pc] = opcode.encode();
             let active = if let Some(image) = self.transfer_image.as_mut() {
-                let image = Rc::get_mut(image).expect("the compiler owns the interpreter image");
+                let image = std::sync::Arc::get_mut(image)
+                    .expect("the compiler owns the interpreter image");
                 image[pc] = opcode.encode();
                 image
             } else {
@@ -581,10 +640,16 @@ impl Bytecode {
             .expect("compiled forwarding plan");
         let image = self
             .transfer_image
-            .get_or_insert_with(|| Rc::from(self.canonical.as_ref()));
-        let bytes = Rc::get_mut(image).expect("the compiler owns the interpreter image");
-        bytes[0] = apply_forward::ENTRY.encode();
-        self.interpreter_bytes.set(NonNull::from(&*bytes));
+            .get_or_insert_with(|| std::sync::Arc::from(self.canonical.as_ref()));
+        if image.first().copied() != Some(apply_forward::ENTRY.encode()) {
+            if std::sync::Arc::strong_count(image) > 1 {
+                *image = std::sync::Arc::from(image.as_ref());
+            }
+            let bytes =
+                std::sync::Arc::get_mut(image).expect("the compiler owns the interpreter image");
+            bytes[0] = apply_forward::ENTRY.encode();
+        }
+        self.interpreter_bytes.set(NonNull::from(&**image));
     }
 
     fn apply_forwarding(&self) -> Option<&apply_forward::ApplyForward> {

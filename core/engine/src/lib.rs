@@ -88,6 +88,7 @@ pub mod bigint;
 pub mod builtins;
 pub mod bytecompiler;
 pub mod class;
+mod compiled_script;
 pub mod context;
 pub mod environments;
 pub mod error;
@@ -130,7 +131,7 @@ pub mod prelude {
         module::{IntoJsModule, Module},
         native_function::NativeFunction,
         object::{JsData, JsObject, NativeObject},
-        script::Script,
+        script::{CompiledScript, Script},
         string::{JsStr, JsString},
         symbol::JsSymbol,
         value::{JsValue, JsVariant, js_object, js_value},

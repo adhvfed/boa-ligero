@@ -27,6 +27,8 @@ use crate::{
     vm::{ActiveRunnable, CallFrame, CallFrameFlags, CodeBlock},
 };
 
+pub use crate::compiled_script::CompiledScript;
+
 /// ECMAScript's [**Script Record**][spec].
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-script-records
@@ -71,6 +73,26 @@ struct Inner {
 }
 
 impl Script {
+    /// Creates a shareable [`Script`] directly from a pre-compiled [`CodeBlock`].
+    pub(crate) fn from_compiled_codeblock(
+        code: Gc<CodeBlock>,
+        realm: Realm,
+        source_text: SourceText,
+        path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            inner: Gc::new(Inner {
+                realm,
+                phase: GcRefCell::new(ScriptPhase::Codeblock(code)),
+                source_text,
+                loaded_modules: GcRefCell::default(),
+                host_defined: HostDefined::default(),
+                path,
+                shareable: true,
+            }),
+        }
+    }
+
     /// Consumes this `Script` and returns its aligned raw `GcBox` pointer address.
     #[inline]
     pub(crate) fn into_raw_addr(self) -> usize {

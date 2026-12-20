@@ -38,6 +38,22 @@ impl JsBigInt {
         value.into()
     }
 
+    /// Borrows the underlying `num_bigint::BigInt`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_raw(&self) -> &RawBigInt {
+        &self.inner
+    }
+
+    /// Wraps an owned `num_bigint::BigInt` into a [`JsBigInt`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_raw_bigint(raw: RawBigInt) -> Self {
+        Self {
+            inner: Rc::new(raw),
+        }
+    }
+
     /// Create a [`JsBigInt`] with value `0`.
     #[inline]
     #[must_use]

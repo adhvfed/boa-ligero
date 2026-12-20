@@ -1086,3 +1086,190 @@ impl<'a> arbitrary::Arbitrary<'a> for FunctionScopes {
         })
     }
 }
+
+/// Thread-safe representation of a binding or identifier name stored in a
+/// portable scope snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortableScopeName {
+    /// Latin-1 encoded string bytes.
+    Latin1(Box<[u8]>),
+    /// UTF-16 encoded string code units.
+    Utf16(Box<[u16]>),
+}
+
+impl PortableScopeName {
+    /// Converts a [`JsString`] into a `Send + Sync` portable name.
+    #[must_use]
+    pub fn from_js_string(s: &JsString) -> Self {
+        match s.as_str().variant() {
+            boa_string::JsStrVariant::Latin1(bytes) => Self::Latin1(bytes.into()),
+            boa_string::JsStrVariant::Utf16(units) => Self::Utf16(units.into()),
+        }
+    }
+
+    /// Reconstructs a [`JsString`] on the current thread.
+    #[must_use]
+    pub fn to_js_string(&self) -> JsString {
+        match self {
+            Self::Latin1(bytes) => JsString::from(boa_string::JsStr::latin1(bytes)),
+            Self::Utf16(units) => JsString::from(boa_string::JsStr::utf16(units)),
+        }
+    }
+}
+
+/// Thread-safe snapshot of a [`BindingLocator`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableBindingLocator {
+    name: PortableScopeName,
+    scope: u32,
+    binding_index: u32,
+    unique_scope_id: u32,
+}
+
+impl BindingLocator {
+    /// Converts this locator into a `Send + Sync` portable representation.
+    #[must_use]
+    pub fn to_portable(&self) -> PortableBindingLocator {
+        PortableBindingLocator {
+            name: PortableScopeName::from_js_string(&self.name),
+            scope: self.scope,
+            binding_index: self.binding_index,
+            unique_scope_id: self.unique_scope_id,
+        }
+    }
+}
+
+impl PortableBindingLocator {
+    /// Reconstructs a [`BindingLocator`] on the current thread.
+    #[must_use]
+    pub fn to_locator(&self) -> BindingLocator {
+        BindingLocator {
+            name: self.name.to_js_string(),
+            scope: self.scope,
+            binding_index: self.binding_index,
+            unique_scope_id: self.unique_scope_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PortableBinding {
+    name: PortableScopeName,
+    hash: u64,
+    index: u32,
+    flags: BindingFlags,
+}
+
+#[derive(Clone, Debug)]
+struct PortableScope {
+    unique_id: u32,
+    outer: Option<usize>,
+    index: u32,
+    function: bool,
+    this_escaped: bool,
+    super_or_new_target_used: bool,
+    bindings: Box<[PortableBinding]>,
+}
+
+/// A `Send + Sync` snapshot of a [`Scope`] DAG that preserves parent sharing
+/// and scope IDs across threads and contexts.
+#[derive(Clone, Debug, Default)]
+pub struct PortableScopeTable {
+    scopes: Box<[PortableScope]>,
+    next_unique_id: u32,
+}
+
+/// Builder that deduplicates [`Scope`]s by identity while exporting a
+/// [`PortableScopeTable`].
+#[derive(Debug, Default)]
+pub struct PortableScopeTableBuilder {
+    scopes: Vec<PortableScope>,
+    seen: rustc_hash::FxHashMap<*const Inner, usize>,
+    next_unique_id: u32,
+}
+
+impl PortableScopeTableBuilder {
+    /// Interns `scope` and its entire outer chain, returning the index of `scope`.
+    pub fn intern(&mut self, scope: &Scope) -> usize {
+        let ptr = Rc::as_ptr(&scope.inner);
+        if let Some(&idx) = self.seen.get(&ptr) {
+            return idx;
+        }
+        let outer = scope.inner.outer.as_ref().map(|parent| self.intern(parent));
+        let ctr = scope.inner.context.unique_id_ctr.get();
+        self.next_unique_id = self.next_unique_id.max(ctr).max(scope.inner.unique_id);
+        let bindings = scope
+            .inner
+            .bindings
+            .borrow()
+            .list
+            .iter()
+            .map(|b| PortableBinding {
+                name: PortableScopeName::from_js_string(&b.name),
+                hash: b.hash,
+                index: b.index,
+                flags: b.flags,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let idx = self.scopes.len();
+        self.scopes.push(PortableScope {
+            unique_id: scope.inner.unique_id,
+            outer,
+            index: scope.inner.index.get(),
+            function: scope.inner.function,
+            this_escaped: scope.inner.this_escaped.get(),
+            super_or_new_target_used: scope.inner.super_or_new_target_used.get(),
+            bindings,
+        });
+        self.seen.insert(ptr, idx);
+        idx
+    }
+
+    /// Finalizes the [`PortableScopeTable`].
+    #[must_use]
+    pub fn finish(self) -> PortableScopeTable {
+        PortableScopeTable {
+            scopes: self.scopes.into_boxed_slice(),
+            next_unique_id: self.next_unique_id,
+        }
+    }
+}
+
+impl PortableScopeTable {
+    /// Reconstructs all scopes in this table on the current thread, preserving
+    /// their outer chain and shared [`ScopeContext`].
+    #[must_use]
+    pub fn instantiate(&self) -> Vec<Scope> {
+        let context = Rc::new(ScopeContext {
+            unique_id_ctr: Cell::new(self.next_unique_id),
+        });
+        let mut out: Vec<Scope> = Vec::with_capacity(self.scopes.len());
+        for entry in &self.scopes {
+            let outer = entry.outer.map(|idx| out[idx].clone());
+            let mut bindings = Bindings::default();
+            bindings.list.reserve(entry.bindings.len());
+            for b in &entry.bindings {
+                bindings.push(Binding {
+                    name: b.name.to_js_string(),
+                    hash: b.hash,
+                    index: b.index,
+                    flags: b.flags,
+                });
+            }
+            out.push(Scope {
+                inner: Rc::new(Inner {
+                    unique_id: entry.unique_id,
+                    outer,
+                    index: Cell::new(entry.index),
+                    bindings: RefCell::new(bindings),
+                    function: entry.function,
+                    this_escaped: Cell::new(entry.this_escaped),
+                    super_or_new_target_used: Cell::new(entry.super_or_new_target_used),
+                    context: Rc::clone(&context),
+                }),
+            });
+        }
+        out
+    }
+}
