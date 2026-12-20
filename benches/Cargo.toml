@@ -42,3 +42,7 @@ path = "src/bin/bench-compare-runner.rs"
 [[bin]]
 name = "shape-memory"
 path = "src/bin/shape-memory.rs"
+
+[[bin]]
+name = "embedder-bench"
+path = "src/bin/embedder-bench.rs"
