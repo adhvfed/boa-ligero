@@ -8666,7 +8666,7 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
         ("true", JsValue::from(true), SlotRep::NonOwning),
         ("null", JsValue::null(), SlotRep::NonOwning),
         ("undefined", JsValue::undefined(), SlotRep::NonOwning),
-        ("object", JsValue::from(obj), SlotRep::Any),
+        ("object", JsValue::from(obj), SlotRep::Object),
         (
             "string",
             JsValue::from(JsString::from("hello")),
@@ -8678,9 +8678,9 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
 
     for (label, value, exact_rep) in cases.iter().chain(std::iter::once(&bigint_case)) {
         let bits = value.jit_bits();
-        let (own, ni, nn) = JsValue::slot_rep_violations_bits(bits);
+        let (own, ni, nn, no) = JsValue::slot_rep_violations_bits(bits);
         let derived = if own {
-            SlotRep::Any
+            if !no { SlotRep::Object } else { SlotRep::Any }
         } else if nn {
             SlotRep::NonOwning
         } else if ni {
@@ -8689,12 +8689,13 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
             SlotRep::Int32
         };
         assert_eq!(derived, *exact_rep, "slot_rep_violations_bits for {label}");
-        assert_eq!(value.slot_rep_violations(), (own, ni, nn), "{label}");
+        assert_eq!(value.slot_rep_violations(), (own, ni, nn, no), "{label}");
 
         for rep in [
             SlotRep::Int32,
             SlotRep::Number,
             SlotRep::NonOwning,
+            SlotRep::Object,
             SlotRep::Any,
         ] {
             let expected_accept = rep.join(*exact_rep) == rep;
@@ -8877,6 +8878,57 @@ fn shared_shape_slot_rep_widening_invalidation_and_gc_integrity() {
         let minI32 = -2147483648;
         let one = 1;
         out.push(Object.is(-zero, -0), -minI32, -one, +one, +"42");
+
+        // SlotRep::Object specialization: object-only field dereference, equality,
+        // object-to-object overwrite under GC, and widening Object -> null / string / int32.
+        function Holder(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        function derefAndEq(h) {
+            let same = h.a === h.b;
+            let truthy = h.a ? 1 : 0;
+            return (h.a.n + h.b.n) + (same ? 100 : 0) + truthy;
+        }
+        function swapA(h, next) {
+            h.a = next;
+            return h.a;
+        }
+        let leaf1 = { n: 10 };
+        let leaf2 = { n: 20 };
+        let h1 = new Holder(leaf1, leaf2);
+        let h2 = new Holder(leaf1, leaf1);
+        for (let i = 0; i < 80; i++) {
+            swapA(h1, (i & 1) === 0 ? { n: i } : leaf1);
+            derefAndEq(h1);
+            derefAndEq(h2);
+        }
+        collect();
+        out.push(derefAndEq(h1), derefAndEq(h2));
+        // Widen Holder.a from Object -> Any via null, string, and int32.
+        swapA(h1, null);
+        out.push(h1.a === null, Boolean(h1.a));
+        swapA(h1, "obj_to_str_" + 7);
+        collect();
+        out.push(h1.a, typeof h1.a);
+        swapA(h1, 123);
+        out.push(h1.a + 1);
+
+        // Literal { obj, num } widening from (Object, Int32) -> (Any, Int32).
+        function makePair(o, n) {
+            return { obj: o, num: n };
+        }
+        function readPair(p) {
+            return (p.obj ? p.obj.n : -1) + p.num;
+        }
+        let accPair = 0;
+        for (let i = 0; i < 80; i++) {
+            accPair += readPair(makePair(leaf2, i));
+        }
+        let nullPair = makePair(null, 5);
+        let strPair = makePair("s" + 9, 5);
+        collect();
+        out.push(accPair, readPair(nullPair), typeof strPair.obj);
 
         out.join("|");
     "#;

@@ -3754,10 +3754,9 @@ impl Plan {
                             && (own.len() == 1 || !own.is_full())
                             && ic.native_inherited_slots().is_empty()
                         {
-                            let rep = own.iter().fold(
-                                crate::object::shape::shared_shape::SlotRep::Int32,
-                                |acc, e| acc.join(e.slot_rep()),
-                            );
+                            let rep = own[1..]
+                                .iter()
+                                .fold(own[0].slot_rep(), |acc, e| acc.join(e.slot_rep()));
                             if rep != crate::object::shape::shared_shape::SlotRep::Any {
                                 for entry in &own {
                                     emit::record_field_rep_dep(
@@ -3776,6 +3775,9 @@ impl Plan {
                                     }
                                     crate::object::shape::shared_shape::SlotRep::NonOwning => {
                                         KnownType::NonOwning
+                                    }
+                                    crate::object::shape::shared_shape::SlotRep::Object => {
+                                        KnownType::Object
                                     }
                                     crate::object::shape::shared_shape::SlotRep::Any => {
                                         KnownType::Any
@@ -8593,32 +8595,43 @@ extern "C" fn new_empty_object(
     unsafe { (&*activation).push_object(object) }
 }
 
-fn shape_rep_limit(shape: &Shape, count: usize) -> i64 {
+/// Returns the intersection `[min, min + span]` of modular unsigned bounds
+/// accepted by every slot `0..count` of `shape` without widening its
+/// [`SlotRep`]. Returns the impossible bound `(JIT_SYMBOL_TAG, 0)` when any
+/// slot is unobserved or the per-slot intervals are disjoint.
+fn shape_rep_bounds(shape: &Shape, count: usize) -> (u64, u64) {
     let n = count.min(64);
     if n == 0 {
-        return i64::MAX;
+        return (i64::MIN.cast_unsigned(), u64::MAX);
     }
-    let all_bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
     shape
         .with_shared(|s| {
-            if (s.owning_slots() & all_bits) == all_bits {
-                i64::MAX
-            } else if (s.non_number_slots() & all_bits) == all_bits {
-                JsValue::JIT_FIRST_POINTER_TAG.cast_signed()
-            } else if (s.non_int32_slots() & all_bits) == all_bits {
-                JsValue::JIT_BOOLEAN_TAG.cast_signed()
-            } else {
-                i64::MIN
+            let observed = s.owning_slots() | s.non_object_slots();
+            let mut lo = i64::MIN;
+            let mut hi = i64::MAX;
+            for i in 0..n {
+                if (observed & (1u64 << i)) == 0 {
+                    return (JsValue::JIT_SYMBOL_TAG, 0);
+                }
+                let (s_lo, s_hi) = s.slot_rep(i as u32).jit_signed_bounds();
+                lo = lo.max(s_lo);
+                hi = hi.min(s_hi);
             }
+            if lo > hi {
+                return (JsValue::JIT_SYMBOL_TAG, 0);
+            }
+            let min_u = lo.cast_unsigned();
+            (min_u, hi.cast_unsigned().wrapping_sub(min_u))
         })
-        .unwrap_or(i64::MAX)
+        .unwrap_or((i64::MIN.cast_unsigned(), u64::MAX))
 }
 
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
-    rep_limit: Cell<i64>,
+    rep_min: Cell<u64>,
+    rep_span: Cell<u64>,
     array_index: usize,
     array_slot: u8,
 }
@@ -8640,7 +8653,8 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
-            rep_limit: Cell::new(i64::MIN),
+            rep_min: Cell::new(JsValue::JIT_SYMBOL_TAG),
+            rep_span: Cell::new(0),
             array_index: 0,
             array_slot: 0,
         }
@@ -8654,7 +8668,8 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
-            rep_limit: Cell::new(i64::MIN),
+            rep_min: Cell::new(JsValue::JIT_SYMBOL_TAG),
+            rep_span: Cell::new(0),
             array_index,
             array_slot,
         }
@@ -8664,15 +8679,21 @@ impl ObjectLiteralMeta {
     #[inline(never)]
     fn observe_bits_cold(&self, shape: &Shape, values: &[u64]) {
         shape.with_shared(|s| s.observe_slot_bits_slice(values));
-        self.rep_limit.set(shape_rep_limit(shape, values.len()));
+        let (min_u, span_u) = shape_rep_bounds(shape, values.len());
+        self.rep_min.set(min_u);
+        self.rep_span.set(span_u);
     }
 
+    /// Observes the constant `(Object, String)` field pair of
+    /// `new_object_literal_i32_array_concat3` once and caches `u64::MAX` since
+    /// this site always writes an `Array` (`Object`) and `JsString` (`Any`) into
+    /// its two fixed slots.
     #[cold]
     #[inline(never)]
-    fn observe_two_any_cold(&self, shape: &Shape) {
-        shape.observe_slot_any(0);
-        shape.observe_slot_any(1);
-        self.rep_limit.set(i64::MAX);
+    fn observe_fixed_pair_once_cold(&self, shape: &Shape, b0: u64, b1: u64) {
+        shape.with_shared(|s| s.observe_slot_bits_slice(&[b0, b1]));
+        self.rep_min.set(i64::MIN.cast_unsigned());
+        self.rep_span.set(u64::MAX);
     }
 
     #[inline]
@@ -8947,7 +8968,8 @@ extern "C" fn new_object_literal_2(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        if max_ab >= meta_ref.rep_limit.get() {
+        let rep_min = meta_ref.rep_min.get();
+        if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > meta_ref.rep_span.get() {
             meta_ref.observe_bits_cold(shape, &[a, b]);
         }
         unsafe {
@@ -9102,8 +9124,8 @@ extern "C" fn new_object_literal_i32_array_concat3(
     } else {
         (JsValue::from(string), JsValue::from(array))
     };
-    if meta.rep_limit.get() != i64::MAX {
-        meta.observe_two_any_cold(shape);
+    if meta.rep_span.get() != u64::MAX {
+        meta.observe_fixed_pair_once_cold(shape, v0.jit_bits(), v1.jit_bits());
     }
     // SAFETY: Root capacity was checked before building the fields. Only
     // use an inline template for an exact two-slot literal.
@@ -12086,7 +12108,9 @@ pub(super) struct MaterializeTemplate {
     #[unsafe_ignore_trace]
     pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
     #[unsafe_ignore_trace]
-    rep_limit: Cell<i64>,
+    rep_min: Cell<u64>,
+    #[unsafe_ignore_trace]
+    rep_span: Cell<u64>,
 }
 
 impl MaterializeTemplate {
@@ -12095,8 +12119,9 @@ impl MaterializeTemplate {
     fn observe_bits_cold(&self, values: &[u64]) {
         self.final_shape
             .with_shared(|s| s.observe_slot_bits_slice(values));
-        self.rep_limit
-            .set(shape_rep_limit(&self.final_shape, values.len()));
+        let (min_u, span_u) = shape_rep_bounds(&self.final_shape, values.len());
+        self.rep_min.set(min_u);
+        self.rep_span.set(span_u);
     }
 }
 
@@ -12261,14 +12286,15 @@ impl VirtualConstructMeta {
         let ctor_obj_ptr = (ctor_bits & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
-        let rep_limit = Cell::new(shape_rep_limit(&final_shape, keys.len()));
+        let (rep_min, rep_span) = shape_rep_bounds(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
                 inline_alloc,
-                rep_limit,
+                rep_min: Cell::new(rep_min),
+                rep_span: Cell::new(rep_span),
             },
             base_shape,
             base_shape_addr,
@@ -12415,14 +12441,15 @@ impl VirtualConstructMeta {
             & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
-        let rep_limit = Cell::new(shape_rep_limit(&final_shape, keys.len()));
+        let (rep_min, rep_span) = shape_rep_bounds(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
                 inline_alloc,
-                rep_limit,
+                rep_min: Cell::new(rep_min),
+                rep_span: Cell::new(rep_span),
             },
             base_shape,
             base_shape_addr,
@@ -12763,7 +12790,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        if max_ab >= tpl_ref.rep_limit.get() {
+        let rep_min = tpl_ref.rep_min.get();
+        if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > tpl_ref.rep_span.get() {
             tpl_ref.observe_bits_cold(&[a, b]);
         }
         unsafe {
@@ -12823,8 +12851,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        let max_ab = (a as i64).max(b as i64);
-        if max_ab >= tpl_ref.rep_limit.get() {
+        let rep_min = tpl_ref.rep_min.get();
+        if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > tpl_ref.rep_span.get() {
             tpl_ref.observe_bits_cold(&[a, b]);
         }
         unsafe {
@@ -12883,7 +12911,12 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
-        if max_abc >= tpl_ref.rep_limit.get() {
+        let rep_min = tpl_ref.rep_min.get();
+        if a.wrapping_sub(rep_min)
+            .max(b.wrapping_sub(rep_min))
+            .max(c.wrapping_sub(rep_min))
+            > tpl_ref.rep_span.get()
+        {
             tpl_ref.observe_bits_cold(&[a, b, c]);
         }
         unsafe {
@@ -12948,8 +12981,12 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
-        let max_abc = (a as i64).max(b as i64).max(c as i64);
-        if max_abc >= tpl_ref.rep_limit.get() {
+        let rep_min = tpl_ref.rep_min.get();
+        if a.wrapping_sub(rep_min)
+            .max(b.wrapping_sub(rep_min))
+            .max(c.wrapping_sub(rep_min))
+            > tpl_ref.rep_span.get()
+        {
             tpl_ref.observe_bits_cold(&[a, b, c]);
         }
         unsafe {

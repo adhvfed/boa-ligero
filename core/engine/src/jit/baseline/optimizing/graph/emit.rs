@@ -170,6 +170,8 @@ pub(in super::super) struct FieldRepDep {
     pub(in super::super) req_int32: u64,
     #[unsafe_ignore_trace]
     pub(in super::super) req_number: u64,
+    #[unsafe_ignore_trace]
+    pub(in super::super) req_object: u64,
 }
 
 impl FieldRepDep {
@@ -178,6 +180,7 @@ impl FieldRepDep {
         (self.shape.owning_slots() & self.req_non_owning) == 0
             && (self.shape.non_int32_slots() & self.req_int32) == 0
             && (self.shape.non_number_slots() & self.req_number) == 0
+            && (self.shape.non_object_slots() & self.req_object) == 0
     }
 }
 
@@ -192,10 +195,11 @@ pub(super) fn record_field_rep_dep(
         return;
     }
     let bit = 1u64 << index;
-    let (req_own, req_i32, req_num) = match rep {
-        SlotRep::Int32 => (bit, bit, bit),
-        SlotRep::Number => (bit, 0, bit),
-        SlotRep::NonOwning => (bit, 0, 0),
+    let (req_own, req_i32, req_num, req_obj) = match rep {
+        SlotRep::Int32 => (bit, bit, bit, 0),
+        SlotRep::Number => (bit, 0, bit, 0),
+        SlotRep::NonOwning => (bit, 0, 0, 0),
+        SlotRep::Object => (0, 0, 0, bit),
         SlotRep::Any => return,
     };
     let addr = shape.to_addr_usize();
@@ -203,12 +207,14 @@ pub(super) fn record_field_rep_dep(
         existing.req_non_owning |= req_own;
         existing.req_int32 |= req_i32;
         existing.req_number |= req_num;
+        existing.req_object |= req_obj;
     } else {
         deps.push(FieldRepDep {
             shape: shape.clone(),
             req_non_owning: req_own,
             req_int32: req_i32,
             req_number: req_num,
+            req_object: req_obj,
         });
     }
 }

@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevSlotKind {
+    Any,
+    NonOwning,
+    Object,
+}
+
 impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_const_property(
@@ -566,9 +573,14 @@ impl Emitter<'_, '_> {
             && inherited.is_empty()
             && !own.is_empty()
             && !has_string_proto
+            && own.iter().all(|e| e.slot_rep().is_non_owning());
+        let all_own_object = speculate_ic
+            && inherited.is_empty()
+            && !own.is_empty()
+            && !has_string_proto
             && own
                 .iter()
-                .all(|e| e.slot_rep() != crate::object::shape::shared_shape::SlotRep::Any);
+                .all(|e| e.slot_rep() == crate::object::shape::shared_shape::SlotRep::Object);
         if all_own_non_owning {
             for entry in &own {
                 self.record_field_rep(
@@ -577,11 +589,21 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::NonOwning,
                 );
             }
+        } else if all_own_object {
+            for entry in &own {
+                self.record_field_rep(
+                    entry.shared_shape(),
+                    entry.index,
+                    crate::object::shape::shared_shape::SlotRep::Object,
+                );
+            }
         }
+        let skip_retain_on_load =
+            all_own_non_owning || (all_own_object && (self.no_gc || no_gc_object));
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
         } else if let Some(object) = inline_object {
-            if !transient && own_slots == slots && !all_own_non_owning {
+            if !transient && own_slots == slots && !skip_retain_on_load {
                 let block = self.builder.create_block();
                 self.builder.append_block_param(block, WORD);
                 inline_retain = Some(block);
@@ -706,8 +728,13 @@ impl Emitter<'_, '_> {
         self.dependencies.inherited_slots.extend(inherited);
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
-        if transient || all_own_non_owning {
+        if transient || skip_retain_on_load {
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            self.builder.ins().jump(joined, &[bits.into()]);
+        } else if all_own_object {
+            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+            self.borrow_object(bits, miss);
+            self.event(5);
             self.builder.ins().jump(joined, &[bits.into()]);
         } else {
             self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
@@ -721,7 +748,13 @@ impl Emitter<'_, '_> {
         if let Some(retain_blk) = inline_retain {
             self.builder.switch_to_block(retain_blk);
             let bits = self.builder.block_params(retain_blk)[0];
-            self.retain_loaded_bits_no_gc(bits, no_gc_object, joined, miss);
+            if all_own_object {
+                self.borrow_object(bits, miss);
+                self.event(5);
+                self.builder.ins().jump(joined, &[bits.into()]);
+            } else {
+                self.retain_loaded_bits_no_gc(bits, no_gc_object, joined, miss);
+            }
         }
         self.builder.switch_to_block(fallback);
         if speculate_ic {
@@ -1277,7 +1310,12 @@ impl Emitter<'_, '_> {
         cold_rc: bool,
         done: Block,
     ) {
-        self.emit_write_slot_at(slot, 0, src, src_kind, prev_non_owning, cold_rc, done);
+        let prev_kind = if prev_non_owning {
+            PrevSlotKind::NonOwning
+        } else {
+            PrevSlotKind::Any
+        };
+        self.emit_write_slot_at(slot, 0, src, src_kind, prev_kind, cold_rc, done);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1287,12 +1325,12 @@ impl Emitter<'_, '_> {
         offset: i32,
         src: Pair,
         src_kind: WriteSrcKind,
-        prev_non_owning: bool,
+        prev_kind: PrevSlotKind,
         cold_rc: bool,
         done: Block,
     ) {
         let cold_rc = cold_rc || src_kind == WriteSrcKind::NonOwning;
-        let previous = (!prev_non_owning).then(|| {
+        let previous = (prev_kind != PrevSlotKind::NonOwning).then(|| {
             self.builder
                 .ins()
                 .load(WORD, MemFlags::trusted(), base, offset)
@@ -1304,6 +1342,37 @@ impl Emitter<'_, '_> {
             // A primitive overwrite already needs just the old ownership test.
             let unchanged = self.builder.ins().icmp(IntCC::Equal, src.bits, old);
             self.check(unchanged, done);
+        }
+
+        if prev_kind == PrevSlotKind::Object && src_kind == WriteSrcKind::Object {
+            let old = previous.expect("PrevSlotKind::Object loads old value");
+            let fallback = self.builder.create_block();
+            self.builder.set_cold_block(fallback);
+            let prev_cold = self.cold;
+            if cold_rc {
+                self.cold = true;
+            }
+            self.retain_object(src.bits, fallback);
+            self.cold = prev_cold;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), src.bits, base, offset);
+            self.release_object(old);
+            self.builder.ins().jump(done, &[]);
+
+            self.builder.switch_to_block(fallback);
+            let slot = if offset == 0 {
+                base
+            } else {
+                self.builder.ins().iadd_imm(base, i64::from(offset))
+            };
+            self.invoke(
+                self.signatures.write_slot,
+                write_slot as *const () as usize,
+                &[slot, src.bits],
+            );
+            self.builder.ins().jump(done, &[]);
+            return;
         }
 
         // Signed ordering places primitives below objects and other owning
@@ -1457,6 +1526,18 @@ impl Emitter<'_, '_> {
                 );
                 self.check(is_owning, fail);
             }
+            SlotRep::Object => {
+                if src_ty.is_object() {
+                    return;
+                }
+                let tag = self.tag(src_bits);
+                let not_obj = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                );
+                self.check(not_obj, fail);
+            }
         }
     }
 
@@ -1509,14 +1590,24 @@ impl Emitter<'_, '_> {
             None
         };
         let cold_rc = !ic.observed_owning_write();
-        let all_own_non_owning = speculate_ic
+        let all_own_non_owning =
+            speculate_ic && !own.is_empty() && own.iter().all(|e| e.slot_rep().is_non_owning());
+        let all_own_object = speculate_ic
             && !own.is_empty()
             && own
                 .iter()
-                .all(|e| e.slot_rep() != crate::object::shape::shared_shape::SlotRep::Any);
-        let own_prev_non_owning = prev_non_owning || all_own_non_owning;
+                .all(|e| e.slot_rep() == crate::object::shape::shared_shape::SlotRep::Object);
+        let own_prev_kind = if prev_non_owning || all_own_non_owning {
+            PrevSlotKind::NonOwning
+        } else if all_own_object {
+            PrevSlotKind::Object
+        } else {
+            PrevSlotKind::Any
+        };
         let own_src_kind = if all_own_non_owning {
             WriteSrcKind::NonOwning
+        } else if all_own_object {
+            WriteSrcKind::Object
         } else {
             src_kind
         };
@@ -1738,10 +1829,12 @@ impl Emitter<'_, '_> {
                         (tr.index as usize * size_of::<JsValue>()) as i32,
                     )
                 };
-                let tr_src_kind = if after_rep == crate::object::shape::shared_shape::SlotRep::Any {
-                    src_kind
-                } else {
+                let tr_src_kind = if after_rep.is_non_owning() {
                     WriteSrcKind::NonOwning
+                } else if after_rep == crate::object::shape::shared_shape::SlotRep::Object {
+                    WriteSrcKind::Object
+                } else {
+                    src_kind
                 };
                 let tr_commit = self.create_block();
                 self.emit_write_new_slot_at(
@@ -1837,13 +1930,13 @@ impl Emitter<'_, '_> {
                     offset,
                     src,
                     own_src_kind,
-                    own_prev_non_owning,
+                    own_prev_kind,
                     cold_rc,
                     done,
                 );
             } else {
                 let slot = self.builder.block_params(slots_block)[0];
-                self.emit_write_slot(slot, src, own_src_kind, own_prev_non_owning, cold_rc, done);
+                self.emit_write_slot_at(slot, 0, src, own_src_kind, own_prev_kind, cold_rc, done);
             }
         }
         self.builder.switch_to_block(fallback);

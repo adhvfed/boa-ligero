@@ -289,9 +289,16 @@ impl NativeOwnCache {
         let Some(shape) = shape.to_shared() else {
             return false;
         };
-        let (min_signed, max_signed) = shape.slot_rep(slot.index).jit_signed_bounds();
-        let min_bits = min_signed.cast_unsigned();
-        let span_bits = max_signed.cast_unsigned().wrapping_sub(min_bits);
+        let (min_bits, span_bits) = if slot.index < 64
+            && ((shape.owning_slots() | shape.non_object_slots()) & (1u64 << slot.index)) == 0
+        {
+            (JsValue::JIT_SYMBOL_TAG, 0)
+        } else {
+            let (min_signed, max_signed) = shape.slot_rep(slot.index).jit_signed_bounds();
+            let min_bits = min_signed.cast_unsigned();
+            let span_bits = max_signed.cast_unsigned().wrapping_sub(min_bits);
+            (min_bits, span_bits)
+        };
         *self.owner.borrow_mut() = Some(shape.clone());
         self.slot.set(NativeOwnSlot {
             shape: shape.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET,
