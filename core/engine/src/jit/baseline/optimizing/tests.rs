@@ -8993,3 +8993,89 @@ fn speculative_length_i32_handles_arrays_strings_huge_lengths_and_custom_objects
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn known_number_equality_fast_path_matches_interpreter_across_int32_and_float_edges() {
+    const SOURCE: &str = r#"
+        function Box(v) {
+            this.v = v;
+        }
+        // Widen `Box.v` to `SlotRep::Number` (both Int32 and Float64 observed).
+        let seedI = new Box(2);
+        let seedF = new Box(2.5);
+
+        function cmpConstBranch(b) {
+            let r = 0;
+            if (b.v == 2) r |= 1;
+            if (b.v != 2) r |= 2;
+            if (b.v === 0) r |= 4;
+            if (b.v !== 0) r |= 8;
+            if (b.v === -2147483648) r |= 16;
+            return r;
+        }
+        function cmpConstVal(b) {
+            return (b.v == 2) + ":" + (b.v != 2) + ":" + (b.v === 0) + ":" + (b.v !== 0);
+        }
+        function cmpTwoNumbers(a, b) {
+            let eq = (a.v == b.v) ? 1 : 0;
+            let seq = (a.v === b.v) ? 2 : 0;
+            let neq = (a.v != b.v) ? 4 : 0;
+            let sneq = (a.v !== b.v) ? 8 : 0;
+            return eq | seq | neq | sneq;
+        }
+        function cmpNumberAny(a, x) {
+            return ((a.v === x) ? 1 : 0) | ((a.v !== x) ? 2 : 0);
+        }
+        function bitAndThenEq(b) {
+            return (b.v & 4) != 0 || (b.v == 2);
+        }
+
+        // Warm all functions on Int32 values so optimizing JIT specializes them.
+        for (let i = 0; i < 80; i++) {
+            cmpConstBranch(seedI);
+            cmpConstVal(seedI);
+            cmpTwoNumbers(seedI, seedI);
+            cmpNumberAny(seedI, 2);
+            bitAndThenEq(seedI);
+        }
+
+        let numVals = [
+            0,
+            -0.0,
+            2,
+            4.0 / 2.0,
+            2.5,
+            3,
+            4,
+            NaN,
+            Infinity,
+            -Infinity,
+            2147483648.0,
+            -2147483648,
+        ];
+        let boxes = numVals.map(function (v) { return new Box(v); });
+        let anyVals = [0, -0.0, 2, 2.0, 2.5, NaN, "2", true, false, null, undefined, {}];
+
+        let out = [];
+        for (let i = 0; i < boxes.length; i++) {
+            out.push(cmpConstBranch(boxes[i]), cmpConstVal(boxes[i]), bitAndThenEq(boxes[i]));
+            for (let j = 0; j < boxes.length; j++) {
+                out.push(cmpTwoNumbers(boxes[i], boxes[j]));
+            }
+            for (let j = 0; j < anyVals.length; j++) {
+                out.push(cmpNumberAny(boxes[i], anyVals[j]));
+            }
+        }
+        out.push(seedF.v);
+        out.join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 4 && stats.entries >= 300, "{stats:?}");
+}

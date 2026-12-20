@@ -60,6 +60,15 @@ impl Emitter<'_, '_> {
         if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
             return i32_val;
         }
+        if ty.is_number() && !ty.is_float() {
+            let is_float = self.builder.ins().icmp_imm(
+                IntCC::SignedLessThan,
+                pair.bits,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(is_float, miss);
+            return self.builder.ins().ireduce(types::I32, pair.bits);
+        }
         self.integer(pair, miss)
     }
 
@@ -79,7 +88,17 @@ impl Emitter<'_, '_> {
         if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
             return i32_val;
         }
-        let val = self.integer(pair, miss);
+        let val = if ty.is_number() && !ty.is_float() {
+            let is_float = self.builder.ins().icmp_imm(
+                IntCC::SignedLessThan,
+                pair.bits,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            self.check(is_float, miss);
+            self.builder.ins().ireduce(types::I32, pair.bits)
+        } else {
+            self.integer(pair, miss)
+        };
         self.value_knowledge.int32.insert(pair.bits, val);
         val
     }
@@ -130,7 +149,28 @@ impl Emitter<'_, '_> {
         if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
             return i32_val;
         }
-        self.numeric_int32(pair, miss)
+        self.numeric_int32(pair, ty.is_number(), miss)
+    }
+
+    /// Converts a `KnownType::Number` operand to `f64` inside the cold float
+    /// fallback block after `read_i32` branched out. When `other_is_i32` is
+    /// true, only this operand could have triggered the branch, so it is
+    /// already guaranteed to hold an unboxed IEEE-754 `f64`.
+    pub(super) fn read_f64_after_int32_fail(
+        &mut self,
+        slot: RegSlot,
+        ty: KnownType,
+        other_is_i32: bool,
+        miss: Block,
+    ) -> Value {
+        if other_is_i32 && ty.is_number() && !ty.is_int32() && !ty.is_float() {
+            let pair = slot.get_pair(self.builder);
+            return self
+                .builder
+                .ins()
+                .bitcast(types::F64, MemFlags::new(), pair.bits);
+        }
+        self.read_f64(slot, ty, miss)
     }
 
     pub(super) fn read_f64(&mut self, slot: RegSlot, ty: KnownType, miss: Block) -> Value {
@@ -297,13 +337,23 @@ impl Emitter<'_, '_> {
         self.builder.block_params(joined)[0]
     }
 
-    pub(super) fn numeric_int32(&mut self, value: Pair, miss: Block) -> Value {
-        let tag = self.tag(value.bits);
+    pub(super) fn numeric_int32(&mut self, value: Pair, known_number: bool, miss: Block) -> Value {
         let integer = self.builder.ins().ireduce(types::I32, value.bits);
-        let is_integer =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_INT32_TAG));
+        let (is_integer, tag) = if known_number {
+            let is_integer = self.builder.ins().icmp_imm(
+                IntCC::SignedGreaterThanOrEqual,
+                value.bits,
+                JsValue::JIT_INT32_TAG as i64,
+            );
+            (is_integer, None)
+        } else {
+            let tag = self.tag(value.bits);
+            let is_integer =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_INT32_TAG));
+            (is_integer, Some(tag))
+        };
         let double = self.builder.create_block();
         self.builder.set_cold_block(double);
         let joined = self.builder.create_block();
@@ -313,12 +363,14 @@ impl Emitter<'_, '_> {
             .brif(is_integer, joined, &[integer.into()], double, &[]);
         self.builder.switch_to_block(double);
         let prev_cold = std::mem::replace(&mut self.cold, true);
-        let non_number = self.builder.ins().icmp_imm(
-            IntCC::SignedGreaterThan,
-            tag,
-            jit_tag(JsValue::JIT_INT32_TAG),
-        );
-        self.check(non_number, miss);
+        if let Some(tag) = tag {
+            let non_number = self.builder.ins().icmp_imm(
+                IntCC::SignedGreaterThan,
+                tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
+            );
+            self.check(non_number, miss);
+        }
         let number = self
             .builder
             .ins()

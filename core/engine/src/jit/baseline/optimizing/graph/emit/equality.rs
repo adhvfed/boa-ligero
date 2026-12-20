@@ -155,14 +155,38 @@ impl Emitter<'_, '_> {
             return self.builder.ins().icmp(int_cc, left.bits, right.bits);
         }
         if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
-            let left = self.read_f64(left_slot, left_ty, miss);
-            let right = self.read_f64(right_slot, right_ty, miss);
             let float_cc = if invert {
                 FloatCC::NotEqual
             } else {
                 FloatCC::Equal
             };
-            return self.builder.ins().fcmp(float_cc, left, right);
+            if left_ty.is_float() || right_ty.is_float() {
+                let left = self.read_f64(left_slot, left_ty, miss);
+                let right = self.read_f64(right_slot, right_ty, miss);
+                return self.builder.ins().fcmp(float_cc, left, right);
+            }
+            // At least one operand is `KnownType::Number` (dynamically Int32 or
+            // Float64) and neither is statically Float. Keep Int32 on the fast
+            // path and put Float64 in a cold block, matching `arithmetic.rs`.
+            let float = self.builder.create_block();
+            self.builder.set_cold_block(float);
+            let joined = self.builder.create_block();
+            self.builder.append_block_param(joined, types::I8);
+            let left = self.read_i32(left_slot, left_ty, float);
+            let right = self.read_i32(right_slot, right_ty, float);
+            let result = self.builder.ins().icmp(int_cc, left, right);
+            self.builder.ins().jump(joined, &[result.into()]);
+            self.builder.switch_to_block(float);
+            self.with_cold(|this| {
+                let left =
+                    this.read_f64_after_int32_fail(left_slot, left_ty, right_ty.is_int32(), miss);
+                let right =
+                    this.read_f64_after_int32_fail(right_slot, right_ty, left_ty.is_int32(), miss);
+                let result = this.builder.ins().fcmp(float_cc, left, right);
+                this.builder.ins().jump(joined, &[result.into()]);
+            });
+            self.builder.switch_to_block(joined);
+            return self.builder.block_params(joined)[0];
         }
         if matches!(mode, Equality::Strict | Equality::Value)
             && (left_ty.is_word_eq() || right_ty.is_word_eq())
@@ -237,6 +261,38 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
                 return Some(key);
             }
+        }
+        if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
+            if left_ty.is_int32() && right_ty.is_int32() {
+                let left = self.read_i32(left_slot, left_ty, miss);
+                let right = self.read_i32(right_slot, right_ty, miss);
+                let eq = self.builder.ins().icmp(IntCC::Equal, left, right);
+                self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+                return const_key;
+            }
+            if left_ty.is_float() || right_ty.is_float() {
+                let left = self.read_f64(left_slot, left_ty, miss);
+                let right = self.read_f64(right_slot, right_ty, miss);
+                let eq = self.builder.ins().fcmp(FloatCC::Equal, left, right);
+                self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+                return const_key;
+            }
+            let float = self.builder.create_block();
+            self.builder.set_cold_block(float);
+            let left = self.read_i32(left_slot, left_ty, float);
+            let right = self.read_i32(right_slot, right_ty, float);
+            let eq = self.builder.ins().icmp(IntCC::Equal, left, right);
+            self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+            self.builder.switch_to_block(float);
+            self.with_cold(|this| {
+                let left =
+                    this.read_f64_after_int32_fail(left_slot, left_ty, right_ty.is_int32(), miss);
+                let right =
+                    this.read_f64_after_int32_fail(right_slot, right_ty, left_ty.is_int32(), miss);
+                let eq = this.builder.ins().fcmp(FloatCC::Equal, left, right);
+                this.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+            });
+            return const_key;
         }
         if matches!(mode, Equality::Strict)
             && ((left_ty.is_int32() && !right_ty.is_number())
@@ -491,10 +547,32 @@ impl Emitter<'_, '_> {
                 .ins()
                 .brif(is_num, num_block, &[], joined, &[non_num_res.into()]);
             self.builder.switch_to_block(num_block);
-            let known_f64 = self.read_f64(known_slot, known_ty, miss);
-            let other_f64 = self.number_unchecked(other);
-            let eq = self.builder.ins().fcmp(float_cc, known_f64, other_f64);
-            self.builder.ins().jump(joined, &[eq.into()]);
+            if known_ty.is_float() {
+                let known_f64 = self.read_f64(known_slot, known_ty, miss);
+                let other_f64 = self.number_unchecked(other);
+                let eq = self.builder.ins().fcmp(float_cc, known_f64, other_f64);
+                self.builder.ins().jump(joined, &[eq.into()]);
+            } else {
+                let float = self.builder.create_block();
+                self.builder.set_cold_block(float);
+                let lhs_int = self.read_i32(known_slot, known_ty, float);
+                let other_is_float = self.builder.ins().icmp_imm(
+                    IntCC::SignedLessThan,
+                    other.bits,
+                    JsValue::JIT_INT32_TAG as i64,
+                );
+                self.check(other_is_float, float);
+                let rhs_int = self.builder.ins().ireduce(types::I32, other.bits);
+                let eq = self.builder.ins().icmp(int_cc, lhs_int, rhs_int);
+                self.builder.ins().jump(joined, &[eq.into()]);
+                self.builder.switch_to_block(float);
+                self.with_cold(|this| {
+                    let lhs_float = this.read_f64(known_slot, known_ty, miss);
+                    let rhs_float = this.number_unchecked(other);
+                    let eq = this.builder.ins().fcmp(float_cc, lhs_float, rhs_float);
+                    this.builder.ins().jump(joined, &[eq.into()]);
+                });
+            }
             self.builder.switch_to_block(joined);
             return self.builder.block_params(joined)[0];
         }
