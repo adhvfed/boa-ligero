@@ -430,12 +430,26 @@ impl Emitter<'_, '_> {
                     let argc = frame.inputs.len().saturating_sub(2) as i32;
                     reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
                 } else {
+                    let speculate_i32 = is_speculative_length_i32(
+                        self.allow_speculate_ic,
+                        &self.ic_fallback_sites,
+                        frame.function,
+                        op.pc,
+                        index,
+                    );
                     let src_alias = self.alias_for_class(frame, src_class);
                     let cached_len = if src_alias != 0 && !self.slot_cache.is_empty() {
                         self.slot_cache
                             .get(&(src_alias, StaticJsStrings::LENGTH))
                             .copied()
-                            .filter(|entry| entry.kind == SlotCacheKind::Rooted || entry.non_owning)
+                            .filter(|entry| {
+                                (entry.kind == SlotCacheKind::Rooted || entry.non_owning)
+                                    && (!speculate_i32
+                                        || self
+                                            .value_knowledge
+                                            .int32
+                                            .contains_key(&entry.value.bits))
+                            })
                     } else {
                         None
                     };
@@ -450,11 +464,13 @@ impl Emitter<'_, '_> {
                             .then(|| self.builder.declare_var(types::I8));
                         let value = self.load_length(
                             frame.function,
+                            op.pc,
                             index,
                             receiver,
                             reg_ty(src).is_object(),
                             known_array,
                             record_var,
+                            speculate_i32,
                             miss,
                         );
                         if let Some(var) = record_var {

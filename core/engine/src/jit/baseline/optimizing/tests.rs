@@ -8944,3 +8944,52 @@ fn shared_shape_slot_rep_widening_invalidation_and_gc_integrity() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn speculative_length_i32_handles_arrays_strings_huge_lengths_and_custom_objects() {
+    const SOURCE: &str = r#"
+        function sumLen(x) {
+            let s = 0;
+            for (let i = 0; i < x.length; i++) {
+                s += i;
+            }
+            return s;
+        }
+        function getLen(x) {
+            return x.length;
+        }
+        let arr = [1, 2, 3, 4, 5];
+        let out = [];
+        for (let i = 0; i < 80; i++) {
+            sumLen(arr);
+            getLen(arr);
+            getLen("hello");
+        }
+        out.push(sumLen(arr), getLen(arr), getLen("hello"), getLen(""));
+
+        // Transition speculative Int32 length site to huge array (> i32::MAX),
+        // plain objects with numeric/string/getter lengths, and TypedArray.
+        let huge = [];
+        huge.length = 0x80000000;
+        out.push(getLen(huge));
+        out.push(getLen({ length: 7 }), getLen({ length: "abc" }), getLen({ get length() { return 99; } }));
+        out.push(getLen(new Int32Array(6)));
+        out.push(sumLen({ length: 4 }), sumLen("abcd"));
+        // Verify subsequent calls after fallback still match interpreter cleanly.
+        for (let i = 0; i < 40; i++) {
+            getLen(arr);
+            getLen({ length: i });
+        }
+        out.push(getLen(arr), getLen({ length: 12 }));
+        out.join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

@@ -104,11 +104,13 @@ impl Emitter<'_, '_> {
     pub(super) fn load_length(
         &mut self,
         function: &Gc<Function>,
+        pc: u32,
         index: usize,
         receiver: Pair,
         known_object: bool,
         known_array: Option<KnownArray>,
         record_var: Option<Variable>,
+        speculate_i32: bool,
         miss: Block,
     ) -> Pair {
         const STORAGE_OFFSET: i32 =
@@ -145,6 +147,14 @@ impl Emitter<'_, '_> {
         let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
         self.check(empty, slow);
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
+        if speculate_i32 {
+            let tag = self.tag(bits);
+            let not_i32 =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, tag, jit_tag(JsValue::JIT_INT32_TAG));
+            self.check(not_i32, fallback);
+        }
         self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(slow);
@@ -153,32 +163,50 @@ impl Emitter<'_, '_> {
             length as *const () as usize,
             &[receiver.bits],
         );
-        let missing =
+        if speculate_i32 {
+            let tag = self.tag(bits);
+            let not_i32 =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, tag, jit_tag(JsValue::JIT_INT32_TAG));
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
-        self.builder
-            .ins()
-            .brif(missing, fallback, &[], joined, &[bits.into()]);
-        self.builder.switch_to_block(fallback);
-        let prev_cold = std::mem::replace(&mut self.cold, true);
-        let (value, _) = self.load(
-            function,
-            None,
-            index,
-            receiver,
-            known_object,
-            None,
-            None,
-            false,
-            false,
-            false,
-            miss,
-        );
-        self.cold = prev_cold;
-        self.builder.ins().jump(joined, &[value.bits.into()]);
+                .brif(not_i32, fallback, &[], joined, &[bits.into()]);
+            self.builder.switch_to_block(fallback);
+            self.emit_ic_deopt(function, pc, false, miss);
+        } else {
+            let missing =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+            self.builder
+                .ins()
+                .brif(missing, fallback, &[], joined, &[bits.into()]);
+            self.builder.switch_to_block(fallback);
+            let prev_cold = std::mem::replace(&mut self.cold, true);
+            let (value, _) = self.load(
+                function,
+                None,
+                index,
+                receiver,
+                known_object,
+                None,
+                None,
+                false,
+                false,
+                false,
+                miss,
+            );
+            self.cold = prev_cold;
+            self.builder.ins().jump(joined, &[value.bits.into()]);
+        }
         self.builder.switch_to_block(joined);
-        Pair::block_params(self.builder, joined)
+        let result = Pair::block_params(self.builder, joined);
+        if speculate_i32 {
+            let raw = self.builder.ins().ireduce(types::I32, result.bits);
+            self.value_knowledge.int32.insert(result.bits, raw);
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]

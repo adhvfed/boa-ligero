@@ -3415,7 +3415,7 @@ impl ValueTypes {
                 .get(arg + 2)
                 .copied()
                 .unwrap_or_else(|| KnownType::Const(JsValue::undefined().jit_bits())),
-            Step::Load(..) => self
+            Step::Load(..) | Step::Length(..) => self
                 .load_results
                 .get(&op.pc)
                 .copied()
@@ -3714,9 +3714,25 @@ impl Plan {
                 {
                     let ty = KnownType::Const(JsValue::new(argc as i32).jit_bits());
                     state[reg(dst)] = ty;
-                    if matches!(op.step, Step::Load(..)) {
-                        load_results.insert(op.pc, ty);
-                    }
+                    load_results.insert(op.pc, ty);
+                }
+                Step::Length(dst, _, ic_index) => {
+                    let speculate_i32 = field_reps.as_ref().is_some_and(|fr| {
+                        is_speculative_length_i32(
+                            fr.allow_speculate_ic,
+                            fr.ic_fallback_sites,
+                            function,
+                            op.pc,
+                            ic_index,
+                        )
+                    });
+                    let ty = if speculate_i32 {
+                        KnownType::Int32
+                    } else {
+                        KnownType::Any
+                    };
+                    state[reg(dst)] = ty;
+                    load_results.insert(op.pc, ty);
                 }
                 Step::Load(dst, src, ic_index) => {
                     let mut loaded = KnownType::Any;
@@ -6413,6 +6429,23 @@ fn inline_budget(tier: &Tier, function: &Function, loop_root: bool) -> usize {
         MAX_EXPANDED_BYTECODES
     };
     base.max(function.plan.operations.len() + extra)
+}
+
+pub(super) fn is_speculative_length_i32(
+    allow_speculate_ic: bool,
+    ic_fallback_sites: &FxHashSet<(u64, u32)>,
+    function: &Function,
+    pc: u32,
+    index: usize,
+) -> bool {
+    allow_speculate_ic
+        && !ic_fallback_sites.contains(&(function.code().debug_id, pc))
+        && function.code().ic.get(index).is_none_or(|ic| {
+            !ic.megamorphic.get()
+                && !ic.has_observed_inherited()
+                && ic.native_own_snapshots().is_empty()
+                && ic.native_inherited_slots().is_empty()
+        })
 }
 
 pub(super) fn is_speculative_store_ic(
