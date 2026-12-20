@@ -9761,7 +9761,10 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
         && let Some(lhs_shared) = lhs_borrow.shape().to_shared()
         && lhs_shared.prototype().as_ref() == Some(&expected)
     {
-        let lhs_shape_id = lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+        let mut lhs_shape_id = lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+        if lhs_borrow.shape().has_inline_storage() {
+            lhs_shape_id |= Shape::JIT_INLINE_STORAGE_BIT;
+        }
         *cache.lhs_hit_owner.borrow_mut() = Some(lhs_shared.clone());
         cache.slot.set(InstanceOfSlot {
             lhs_hit_shape: lhs_shape_id,
@@ -9775,11 +9778,11 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
         Some(true) => 1,
         Some(false) => {
             if proto_matches && current_slot.lhs_miss_shape == 0 && lhs_ordinary_proto {
-                let miss_shared = lhs_obj
-                    .try_borrow()
-                    .ok()
-                    .and_then(|borrow| borrow.shape().to_shared());
-                if let Some(lhs_shared) = miss_shared {
+                let miss_shared = lhs_obj.try_borrow().ok().and_then(|borrow| {
+                    let inline = borrow.shape().has_inline_storage();
+                    borrow.shape().to_shared().map(|s| (s, inline))
+                });
+                if let Some((lhs_shared, lhs_inline)) = miss_shared {
                     let chain = match lhs_shared.prototype() {
                         Some(first) => {
                             let mut chain_len = 0usize;
@@ -9811,8 +9814,11 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
                         None => Some(ChainCell::empty()),
                     };
                     if let Some(cell) = chain {
-                        let lhs_shape_id =
+                        let mut lhs_shape_id =
                             lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+                        if lhs_inline {
+                            lhs_shape_id |= Shape::JIT_INLINE_STORAGE_BIT;
+                        }
                         let valid_ptr = cell.valid_ptr() as usize;
                         *cache.lhs_miss_owner.borrow_mut() = Some(lhs_shared);
                         *cache.lhs_miss_chain.borrow_mut() = Some(cell);

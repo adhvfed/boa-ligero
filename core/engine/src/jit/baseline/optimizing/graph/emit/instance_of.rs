@@ -273,7 +273,7 @@ impl Emitter<'_, '_> {
         let lhs_obj = self
             .builder
             .ins()
-            .band_imm(lhs.bits, JsValue::JIT_POINTER_MASK as i64);
+            .iadd_imm(lhs.bits, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
         let loop_head = self.builder.create_block();
         self.builder.set_cold_block(loop_head);
         self.builder.append_block_param(loop_head, WORD);
@@ -352,16 +352,8 @@ impl Emitter<'_, '_> {
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
         if let Some(facts) = lhs_facts {
-            let lhs_data = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                lhs_obj,
-                STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
-            );
             self.nonzero.push(lhs_shape);
-            self.nonzero.push(lhs_data);
             self.builder.def_var(facts.shape, lhs_shape);
-            self.builder.def_var(facts.data, lhs_data);
             if let Some(write_shape) = facts.write_shape {
                 let is_ordinary_vtable = self.builder.ins().icmp_imm(
                     IntCC::Equal,
@@ -380,10 +372,6 @@ impl Emitter<'_, '_> {
 
         self.builder.switch_to_block(have_lhs_shape);
         let lhs_raw_shape = self.builder.block_params(have_lhs_shape)[0];
-        let lhs_shape = self
-            .builder
-            .ins()
-            .band_imm(lhs_raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let cached_hit_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -394,7 +382,7 @@ impl Emitter<'_, '_> {
         let hit_1hop = self
             .builder
             .ins()
-            .icmp(IntCC::Equal, lhs_shape, cached_hit_shape);
+            .icmp(IntCC::Equal, lhs_raw_shape, cached_hit_shape);
         let check_miss = self.builder.create_block();
         self.builder
             .ins()
@@ -407,10 +395,10 @@ impl Emitter<'_, '_> {
             slot_addr,
             offset_of!(InstanceOfSlot, lhs_miss_shape) as i32,
         );
-        let hit_miss_shape = self
-            .builder
-            .ins()
-            .icmp(IntCC::Equal, lhs_shape, cached_miss_shape);
+        let hit_miss_shape =
+            self.builder
+                .ins()
+                .icmp(IntCC::Equal, lhs_raw_shape, cached_miss_shape);
         let slow_walk = self.builder.create_block();
         self.builder.set_cold_block(slow_walk);
         if bit_entry.is_some() {
@@ -442,6 +430,10 @@ impl Emitter<'_, '_> {
         }
 
         self.builder.switch_to_block(slow_walk);
+        let lhs_shape = self
+            .builder
+            .ins()
+            .band_imm(lhs_raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let slow_lhs_tag = self.builder.ins().band_imm(lhs_shape, Shape::JIT_TAG_MASK);
         let slow_not_shared =
             self.builder

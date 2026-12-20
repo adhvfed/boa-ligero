@@ -639,7 +639,7 @@ impl Emitter<'_, '_> {
                                     )))
                             && (!is_len || !entry.is_index_or_length)
                     });
-                    if target_alias != 0 && (src_rooted || stored_slot.is_some()) {
+                    if target_alias != 0 && (src_rooted || stored_slot) {
                         let kind = if src_rooted {
                             SlotCacheKind::Rooted
                         } else {

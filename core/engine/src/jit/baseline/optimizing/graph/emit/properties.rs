@@ -387,21 +387,9 @@ impl Emitter<'_, '_> {
                         matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                     })
                 }));
-        let (shape, inline_slot_base, prepared_opt) = if inherited_only && !needs_data {
-            (
-                self.read_receiver_shape(
-                    fallback,
-                    receiver.bits,
-                    facts,
-                    receiver_vtable,
-                    known_object,
-                    check_tag,
-                ),
-                None,
-                None,
-            )
-        } else if all_inline {
-            let (shape, slot_base) = self.read_receiver_inline_data(
+        let (shape, inline_object, prepared_opt) = if (inherited_only && !needs_data) || all_inline
+        {
+            let shape = self.read_receiver_shape(
                 fallback,
                 receiver.bits,
                 facts,
@@ -409,7 +397,9 @@ impl Emitter<'_, '_> {
                 known_object,
                 check_tag,
             );
-            (shape, Some(slot_base), None)
+            let inline_object = (all_inline && !own.is_empty())
+                .then(|| self.verified_object_ptr(receiver.bits, known_object));
+            (shape, inline_object, None)
         } else {
             let prepared = self.read_receiver_with_unique(
                 fallback,
@@ -446,12 +436,6 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            if let Some(slot_base) = inline_slot_base
-                && let Some(f) = facts
-            {
-                self.nonzero.push(slot_base);
-                self.builder.def_var(f.data, slot_base);
-            }
             let method_index = method.and_then(|method| {
                 method.targets.iter().position(|target| {
                     runtime::Key::from_value(&entry.value, target.function().key.arguments)
@@ -576,9 +560,15 @@ impl Emitter<'_, '_> {
             }
             self.builder.switch_to_block(other);
         }
+        let mut inline_retain = None;
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
-        } else if let Some(slot_base) = inline_slot_base {
+        } else if let Some(object) = inline_object {
+            if !transient && own_slots == slots {
+                let block = self.builder.create_block();
+                self.builder.append_block_param(block, WORD);
+                inline_retain = Some(block);
+            }
             for (idx, entry) in own.iter().enumerate() {
                 let hit = self.create_block();
                 let other = self.create_block();
@@ -591,16 +581,19 @@ impl Emitter<'_, '_> {
                         .icmp_imm(IntCC::Equal, shape, entry.shape_inline() as i64);
                 self.builder.ins().brif(matches, hit, &[], other, &[]);
                 self.builder.switch_to_block(hit);
-                if let Some(f) = facts {
-                    self.nonzero.push(slot_base);
-                    self.builder.def_var(f.data, slot_base);
-                }
-                let slot = self.builder.ins().iadd_imm(
-                    slot_base,
-                    (entry.index as usize * size_of::<JsValue>()) as i64,
-                );
+                let offset = (JsObject::JIT_PAYLOAD_OFFSET
+                    + entry.index as usize * size_of::<JsValue>())
+                    as i32;
+                let bits = self
+                    .builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), object, offset);
                 self.event(10);
-                self.builder.ins().jump(own_slots, &[slot.into()]);
+                if let Some(retain_blk) = inline_retain {
+                    self.builder.ins().jump(retain_blk, &[bits.into()]);
+                } else {
+                    self.builder.ins().jump(joined, &[bits.into()]);
+                }
                 self.builder.switch_to_block(other);
             }
             if speculate_ic {
@@ -707,6 +700,11 @@ impl Emitter<'_, '_> {
             let slot = self.builder.block_params(own_slots)[0];
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
             self.builder.ins().jump(joined, &[bits.into()]);
+        }
+        if let Some(retain_blk) = inline_retain {
+            self.builder.switch_to_block(retain_blk);
+            let bits = self.builder.block_params(retain_blk)[0];
+            self.retain_loaded_bits_no_gc(bits, no_gc_object, joined, miss);
         }
         self.builder.switch_to_block(fallback);
         if speculate_ic {
@@ -1184,9 +1182,10 @@ impl Emitter<'_, '_> {
     /// Initializes a brand-new (uninitialized) property slot during an inline
     /// shape transition, retaining `src` if owning without loading or dropping
     /// any previous slot value.
-    fn emit_write_new_slot(
+    fn emit_write_new_slot_at(
         &mut self,
-        slot: Value,
+        base: Value,
+        offset: i32,
         src: Pair,
         src_kind: WriteSrcKind,
         cold_rc: bool,
@@ -1195,7 +1194,7 @@ impl Emitter<'_, '_> {
         if matches!(src_kind, WriteSrcKind::NonOwning | WriteSrcKind::Nullish) {
             self.builder
                 .ins()
-                .store(MemFlags::trusted(), src.bits, slot, 0);
+                .store(MemFlags::trusted(), src.bits, base, offset);
             self.builder.ins().jump(done, &[]);
             return;
         }
@@ -1212,7 +1211,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(primitive);
             self.builder
                 .ins()
-                .store(MemFlags::trusted(), src.bits, slot, 0);
+                .store(MemFlags::trusted(), src.bits, base, offset);
             self.builder.ins().jump(done, &[]);
             self.builder.switch_to_block(owned);
 
@@ -1234,10 +1233,15 @@ impl Emitter<'_, '_> {
         self.cold = prev_cold;
         self.builder
             .ins()
-            .store(MemFlags::trusted(), src.bits, slot, 0);
+            .store(MemFlags::trusted(), src.bits, base, offset);
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(fallback);
+        let slot = if offset == 0 {
+            base
+        } else {
+            self.builder.ins().iadd_imm(base, i64::from(offset))
+        };
         self.invoke(
             self.signatures.write_slot,
             write_new_slot as *const () as usize,
@@ -1256,9 +1260,26 @@ impl Emitter<'_, '_> {
         cold_rc: bool,
         done: Block,
     ) {
+        self.emit_write_slot_at(slot, 0, src, src_kind, prev_non_owning, cold_rc, done);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_write_slot_at(
+        &mut self,
+        base: Value,
+        offset: i32,
+        src: Pair,
+        src_kind: WriteSrcKind,
+        prev_non_owning: bool,
+        cold_rc: bool,
+        done: Block,
+    ) {
         let cold_rc = cold_rc || src_kind == WriteSrcKind::NonOwning;
-        let previous =
-            (!prev_non_owning).then(|| self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0));
+        let previous = (!prev_non_owning).then(|| {
+            self.builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), base, offset)
+        });
         if let Some(old) = previous
             && src_kind != WriteSrcKind::NonOwning
         {
@@ -1276,7 +1297,7 @@ impl Emitter<'_, '_> {
             (WriteSrcKind::NonOwning | WriteSrcKind::Nullish, None) => {
                 self.builder
                     .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                    .store(MemFlags::trusted(), src.bits, base, offset);
                 self.builder.ins().jump(done, &[]);
                 return;
             }
@@ -1296,7 +1317,7 @@ impl Emitter<'_, '_> {
                 self.builder.switch_to_block(primitive);
                 self.builder
                     .ins()
-                    .store(MemFlags::trusted(), src.bits, slot, 0);
+                    .store(MemFlags::trusted(), src.bits, base, offset);
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(owned);
             }
@@ -1334,7 +1355,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(overwrite);
             self.builder
                 .ins()
-                .store(MemFlags::trusted(), src.bits, slot, 0);
+                .store(MemFlags::trusted(), src.bits, base, offset);
             self.builder.ins().jump(release, &[]);
             self.builder.switch_to_block(retain);
         }
@@ -1348,7 +1369,7 @@ impl Emitter<'_, '_> {
         }
         self.builder
             .ins()
-            .store(MemFlags::trusted(), src.bits, slot, 0);
+            .store(MemFlags::trusted(), src.bits, base, offset);
         if let Some(old) = previous {
             if let Some(release) = release {
                 let owns = is_owning(self.builder, old);
@@ -1360,6 +1381,11 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(fallback);
+        let slot = if offset == 0 {
+            base
+        } else {
+            self.builder.ins().iadd_imm(base, i64::from(offset))
+        };
         self.invoke(
             self.signatures.write_slot,
             write_slot as *const () as usize,
@@ -1381,7 +1407,7 @@ impl Emitter<'_, '_> {
         prev_non_owning: bool,
         facts: Option<ReceiverFacts>,
         miss: Block,
-    ) -> Option<Value> {
+    ) -> bool {
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
@@ -1417,9 +1443,22 @@ impl Emitter<'_, '_> {
         };
         let cold_rc = !ic.observed_owning_write();
         let needs_own_slots = !own.is_empty() || !speculate_ic;
+        let uniform_own_offset = (speculate_ic
+            && !own.is_empty()
+            && own.iter().all(|entry| entry.index == own[0].index))
+        .then(|| {
+            let base = if all_inline {
+                JsObject::JIT_PAYLOAD_OFFSET
+            } else {
+                0
+            };
+            (base + own[0].index as usize * size_of::<JsValue>()) as i32
+        });
         let slots = needs_own_slots.then(|| {
             let block = self.builder.create_block();
-            self.builder.append_block_param(block, WORD);
+            if uniform_own_offset.is_none() {
+                self.builder.append_block_param(block, WORD);
+            }
             block
         });
         let proven_ordinary_by_shape = speculate_ic
@@ -1428,8 +1467,8 @@ impl Emitter<'_, '_> {
             && transitions
                 .iter()
                 .all(NativeWriteTransition::is_ordinary_vtable);
-        let (shape, inline_slot_base, prepared_opt) = if all_inline {
-            let (shape, slot_base) = self.write_receiver_inline_data(
+        let (shape, inline_object, prepared_opt) = if all_inline {
+            let (shape, object) = self.write_receiver_inline_object(
                 fallback,
                 target.bits,
                 facts,
@@ -1437,7 +1476,7 @@ impl Emitter<'_, '_> {
                 known_object,
                 false,
             );
-            (shape, Some(slot_base), None)
+            (shape, Some(object), None)
         } else {
             let prepared = self.write_receiver(
                 fallback,
@@ -1475,30 +1514,29 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let slot = if let Some(slot_base) = inline_slot_base {
-                if let Some(f) = facts {
-                    self.nonzero.push(slot_base);
-                    self.builder.def_var(f.data, slot_base);
-                }
-                self.builder.ins().iadd_imm(
-                    slot_base,
-                    (entry.index as usize * size_of::<JsValue>()) as i64,
-                )
-            } else {
-                prepared_opt
-                    .expect("non-inline write prepares receiver")
-                    .indexed_slot(self.builder, entry.index)
-            };
             self.clobber_shared_global_values_for(entry.shape(), entry.index);
             if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&entry.shape()) {
                 self.bump_const_gen();
             } else {
                 self.spec_written_shapes.push(entry.shape());
             }
-            self.builder.ins().jump(
-                slots.expect("own snapshots require slots block"),
-                &[slot.into()],
-            );
+            let slots_block = slots.expect("own snapshots require slots block");
+            if uniform_own_offset.is_some() {
+                self.builder.ins().jump(slots_block, &[]);
+            } else {
+                let slot = if let Some(object) = inline_object {
+                    self.builder.ins().iadd_imm(
+                        object,
+                        (JsObject::JIT_PAYLOAD_OFFSET + entry.index as usize * size_of::<JsValue>())
+                            as i64,
+                    )
+                } else {
+                    prepared_opt
+                        .expect("non-inline write prepares receiver")
+                        .indexed_slot(self.builder, entry.index)
+                };
+                self.builder.ins().jump(slots_block, &[slot.into()]);
+            }
             self.builder.switch_to_block(other);
         }
         if !transitions.is_empty() {
@@ -1511,11 +1549,9 @@ impl Emitter<'_, '_> {
                 + offset_of!(PropertyMap, storage)
                 + ObjectStorage::CAPACITY_OFFSET) as i32;
 
-            let non_inline_object = inline_slot_base.is_none().then(|| {
-                self.builder
-                    .ins()
-                    .band_imm(target.bits, JsValue::JIT_POINTER_MASK as i64)
-            });
+            let non_inline_object = inline_object
+                .is_none()
+                .then(|| self.verified_object_ptr(target.bits, known_object));
             for (idx, tr) in transitions.iter().enumerate() {
                 let tr_hit = self.create_block();
                 let tr_other = self.create_block();
@@ -1535,13 +1571,9 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(matches, tr_hit, &[], tr_other, &[]);
                 self.builder.switch_to_block(tr_hit);
 
-                let object = if let Some(slot_base) = inline_slot_base {
-                    self.builder
-                        .ins()
-                        .iadd_imm(slot_base, -(JsObject::JIT_PAYLOAD_OFFSET as i64))
-                } else {
-                    non_inline_object.expect("non-inline transition masks target bits")
-                };
+                let object = inline_object.unwrap_or_else(|| {
+                    non_inline_object.expect("non-inline transition computes object pointer")
+                });
 
                 if let Some(chain_ptr) = tr.chain_valid_ptr() {
                     let cell_addr = self.word(chain_ptr as usize);
@@ -1589,17 +1621,29 @@ impl Emitter<'_, '_> {
                 let after_gc_box = self.word(tr.after_shape());
                 self.retain_gc_box(after_gc_box, fallback);
 
-                let slot = if let Some(slot_base) = inline_slot_base {
-                    self.builder
-                        .ins()
-                        .iadd_imm(slot_base, (tr.index as usize * size_of::<JsValue>()) as i64)
+                let (slot_base, slot_offset) = if let Some(object) = inline_object {
+                    (
+                        object,
+                        (JsObject::JIT_PAYLOAD_OFFSET + tr.index as usize * size_of::<JsValue>())
+                            as i32,
+                    )
                 } else {
-                    prepared_opt
-                        .expect("non-inline transition prepares receiver")
-                        .indexed_slot(self.builder, tr.index)
+                    (
+                        prepared_opt
+                            .expect("non-inline transition prepares receiver")
+                            .data,
+                        (tr.index as usize * size_of::<JsValue>()) as i32,
+                    )
                 };
                 let tr_commit = self.create_block();
-                self.emit_write_new_slot(slot, src, src_kind, cold_rc, tr_commit);
+                self.emit_write_new_slot_at(
+                    slot_base,
+                    slot_offset,
+                    src,
+                    src_kind,
+                    cold_rc,
+                    tr_commit,
+                );
                 self.builder.switch_to_block(tr_commit);
 
                 let before_shape = self.word(tr.before_shape());
@@ -1642,10 +1686,7 @@ impl Emitter<'_, '_> {
                 if let Some(f) = facts {
                     self.nonzero.push(after_shape);
                     self.builder.def_var(f.shape, after_shape);
-                    if let Some(slot_base) = inline_slot_base {
-                        self.nonzero.push(slot_base);
-                        self.builder.def_var(f.data, slot_base);
-                    } else if let Some(prepared) = prepared_opt {
+                    if let Some(prepared) = prepared_opt {
                         self.builder.def_var(f.data, prepared.data);
                     }
                     if let Some(ws) = f.write_shape {
@@ -1674,13 +1715,29 @@ impl Emitter<'_, '_> {
             self.dependencies.caches.push(cache);
         }
         self.dependencies.own_snapshots.extend(own);
-        let own_slot_val = slots.map(|slots_block| {
+        if let Some(slots_block) = slots {
             self.builder.switch_to_block(slots_block);
-            let slot = self.builder.block_params(slots_block)[0];
             self.event(9);
-            self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
-            slot
-        });
+            if let Some(offset) = uniform_own_offset {
+                let base = inline_object.unwrap_or_else(|| {
+                    prepared_opt
+                        .expect("non-inline write prepares receiver")
+                        .data
+                });
+                self.emit_write_slot_at(
+                    base,
+                    offset,
+                    src,
+                    src_kind,
+                    prev_non_owning,
+                    cold_rc,
+                    done,
+                );
+            } else {
+                let slot = self.builder.block_params(slots_block)[0];
+                self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
+            }
+        }
         self.builder.switch_to_block(fallback);
         self.with_cold(|this| {
             if speculate_ic {
@@ -1727,10 +1784,6 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(ws, shape_const);
             }
         }
-        if speculate_ic && !has_transitions {
-            own_slot_val
-        } else {
-            None
-        }
+        speculate_ic && !has_transitions && slots.is_some()
     }
 }

@@ -17,6 +17,16 @@ impl Emitter<'_, '_> {
         self.retain_slot_impl(slot, joined, miss, self.cold, self.no_gc || no_gc_object);
     }
 
+    pub(super) fn retain_loaded_bits_no_gc(
+        &mut self,
+        bits: Value,
+        no_gc_object: bool,
+        joined: Block,
+        miss: Block,
+    ) {
+        self.retain_loaded_bits_impl(bits, joined, miss, self.cold, self.no_gc || no_gc_object);
+    }
+
     pub(super) fn retain_slot_impl(
         &mut self,
         slot: Value,
@@ -26,6 +36,17 @@ impl Emitter<'_, '_> {
         no_gc_object: bool,
     ) {
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        self.retain_loaded_bits_impl(bits, joined, miss, cold, no_gc_object);
+    }
+
+    pub(super) fn retain_loaded_bits_impl(
+        &mut self,
+        bits: Value,
+        joined: Block,
+        miss: Block,
+        cold: bool,
+        no_gc_object: bool,
+    ) {
         if no_gc_object {
             let fast = self.primitive_or_object(bits);
             let clone = self.builder.create_block();

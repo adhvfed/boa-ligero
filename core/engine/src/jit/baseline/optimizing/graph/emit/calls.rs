@@ -811,40 +811,24 @@ impl Emitter<'_, '_> {
                 || method.targets.iter().any(|target| {
                     matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                 }));
-        let (shape, inline_slot_base) = if all_inline && needs_data {
-            let (shape, slot_base) = self.read_receiver_inline_data(
+        let shape = if needs_data && !all_inline {
+            self.read_receiver(
                 fallback,
                 direct.receiver.bits,
                 direct.facts,
                 receiver_vtable,
                 direct.known_object,
                 false,
-            );
-            (shape, Some(slot_base))
-        } else if needs_data {
-            (
-                self.read_receiver(
-                    fallback,
-                    direct.receiver.bits,
-                    direct.facts,
-                    receiver_vtable,
-                    direct.known_object,
-                    false,
-                )
-                .shape,
-                None,
             )
+            .shape
         } else {
-            (
-                self.read_receiver_shape(
-                    fallback,
-                    direct.receiver.bits,
-                    direct.facts,
-                    receiver_vtable,
-                    direct.known_object,
-                    false,
-                ),
-                None,
+            self.read_receiver_shape(
+                fallback,
+                direct.receiver.bits,
+                direct.facts,
+                receiver_vtable,
+                direct.known_object,
+                false,
             )
         };
         let cmp_shape = if all_exact {
@@ -927,12 +911,6 @@ impl Emitter<'_, '_> {
                 self.builder.ins().jump(verified, &[]);
 
                 self.builder.switch_to_block(verified);
-            }
-            if let Some(slot_base) = inline_slot_base
-                && let Some(f) = direct.facts
-            {
-                self.nonzero.push(slot_base);
-                self.builder.def_var(f.data, slot_base);
             }
             self.event(7);
             if !elide_callee {

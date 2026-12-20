@@ -1008,7 +1008,7 @@ impl Emitter<'_, '_> {
         if known_object {
             self.builder
                 .ins()
-                .band_imm(boxed, JsValue::JIT_POINTER_MASK as i64)
+                .iadd_imm(boxed, -(JsValue::JIT_FIRST_POINTER_TAG as i64))
         } else {
             // A boxed object occupies the contiguous range from its tag
             // through tag | POINTER_MASK. Wrapping subtraction gives the
