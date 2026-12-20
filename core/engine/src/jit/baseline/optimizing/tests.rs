@@ -8264,3 +8264,80 @@ fn inline_shape_transition_stores_polymorphic_setters_non_extensible_and_gc() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn native_entry_sentinel_return_preserves_all_nan_and_primitive_values() {
+    // Verifies that the register-returned `Entry` ABI (`DEOPT_SENTINEL = u64::MAX`)
+    // never collides with NaN (including arithmetic 0/0, -NaN, Float64Array
+    // all-ones payload 0xFFFF_FFFF_FFFF_FFFF), -0, ±Infinity, booleans, null,
+    // undefined, strings, BigInts, or objects across self-recursive calls and
+    // native constructor calls.
+    const SOURCE: &str = r#"
+        var buf = new ArrayBuffer(8);
+        var u32 = new Uint32Array(buf);
+        var f64 = new Float64Array(buf);
+        u32[0] = 0xffffffff;
+        u32[1] = 0xffffffff;
+        var allOnesNan = f64[0];
+
+        function recNan(n, kind) {
+            if (n <= 0) {
+                if (kind === 0) return n / n;
+                if (kind === 1) return -(n / n);
+                if (kind === 2) return allOnesNan;
+                if (kind === 3) return -0;
+                if (kind === 4) return -Infinity;
+                if (kind === 5) return null;
+                if (kind === 6) return undefined;
+                return { k: kind };
+            }
+            var sub = recNan(n - 1, kind);
+            if (n === 999) return 0;
+            return sub;
+        }
+
+        function BigCtor(a, b, c) {
+            this.sum = a + b + c;
+            if (a < 0) return { override: b };
+        }
+
+        var out = [];
+        for (var w = 0; w < 8; w++) {
+            recNan(0, w);
+        }
+        for (var i = 0; i < 160; i++) {
+            var k = i & 7;
+            var r = recNan(3, k);
+            if (i >= 152) {
+                if (typeof r === "number") {
+                    out.push(Object.is(r, -0) ? "-0" : String(r));
+                } else if (r && typeof r === "object") {
+                    out.push("obj:" + r.k);
+                } else {
+                    out.push(String(r));
+                }
+            }
+        }
+        var c1 = new BigCtor(1, 2, 3);
+        var c2 = new BigCtor(-1, 42, 0);
+        out.push(c1.sum, c2.override);
+        out.join("|");
+    "#;
+    assert_ne!(JsValue::nan().jit_bits(), super::DEOPT_SENTINEL);
+    assert_ne!(
+        JsValue::new(f64::from_bits(u64::MAX)).jit_bits(),
+        super::DEOPT_SENTINEL
+    );
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(
+        stats.compiled >= 1 && stats.entries >= 60 && stats.direct >= 100 && stats.exits == 0,
+        "{stats:?}"
+    );
+}

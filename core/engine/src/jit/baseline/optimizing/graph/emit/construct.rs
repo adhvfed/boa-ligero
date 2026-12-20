@@ -779,7 +779,6 @@ impl Emitter<'_, '_> {
                 let undefined = self.word(JsValue::undefined().jit_bits() as usize);
                 let first_arg = inputs.get(2).map_or(undefined, |value| value.bits);
                 let second_arg = inputs.get(3).map_or(undefined, |value| value.bits);
-                let result = self.call_result.values(self.builder, 1);
                 let caller_stack = callers
                     .iter()
                     .map(|s| unsafe { (*s.function).frame_stack() })
@@ -807,7 +806,6 @@ impl Emitter<'_, '_> {
                         inputs[0].bits,
                         first_arg,
                         second_arg,
-                        result,
                         depth,
                     ],
                 );
@@ -829,11 +827,16 @@ impl Emitter<'_, '_> {
                         );
                     }
                 }
-                let status = self.builder.inst_results(call)[0];
+                let returned = self.builder.inst_results(call)[0];
+                let deopted = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    returned,
+                    runtime::DEOPT_SENTINEL as i64,
+                );
                 let failed = self.builder.create_block();
                 self.builder.set_cold_block(failed);
                 let complete = self.builder.create_block();
-                self.builder.ins().brif(status, complete, &[], failed, &[]);
+                self.builder.ins().brif(deopted, failed, &[], complete, &[]);
                 self.builder.switch_to_block(failed);
                 if pure {
                     self.invoke(
@@ -853,8 +856,7 @@ impl Emitter<'_, '_> {
                     self.finish_exit(ctor_exit.as_ref(), &mut FxHashMap::default());
                 }
                 self.builder.switch_to_block(complete);
-                let value = Pair::load(self.builder, result, 0);
-                self.builder.ins().jump(ctor_returned, &[value.bits.into()]);
+                self.builder.ins().jump(ctor_returned, &[returned.into()]);
             }
             _ => unreachable!("mismatched construct dispatch"),
         }

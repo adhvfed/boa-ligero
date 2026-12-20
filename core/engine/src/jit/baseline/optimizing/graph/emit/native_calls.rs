@@ -201,7 +201,6 @@ impl Emitter<'_, '_> {
         let undefined = self.word(JsValue::undefined().jit_bits() as usize);
         let first = inputs.get(2).map_or(undefined, |value| value.bits);
         let second = inputs.get(3).map_or(undefined, |value| value.bits);
-        let result = self.call_result.values(self.builder, 1);
         self.event(1);
         let args = [
             self.activation,
@@ -209,7 +208,6 @@ impl Emitter<'_, '_> {
             inputs[0].bits,
             first,
             second,
-            result,
             depth,
         ];
         let pre_call_gen = (matches!(clobber, CallClobber::Full)
@@ -306,16 +304,20 @@ impl Emitter<'_, '_> {
                 );
             }
         }
-        let status = self.builder.inst_results(call)[0];
+        let returned = self.builder.inst_results(call)[0];
+        let deopted =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, returned, runtime::DEOPT_SENTINEL as i64);
         let failed = self.builder.create_block();
         self.builder.set_cold_block(failed);
         let complete = self.builder.create_block();
-        self.builder.ins().brif(status, complete, &[], failed, &[]);
+        self.builder.ins().brif(deopted, failed, &[], complete, &[]);
         self.builder.switch_to_block(failed);
         self.emit_materialize_vclosure_chain(false);
         self.finish_exit(caller_exit, &mut FxHashMap::default());
         self.builder.switch_to_block(complete);
-        let value = Pair::load(self.builder, result, 0);
+        let value = Pair { bits: returned };
         let value = if let Some((object_base, owned_base)) = root_bases {
             self.release_call_roots(value, object_base, owned_base)
         } else {
@@ -372,8 +374,8 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn failed(&mut self) {
-        let code = self.builder.ins().iconst(types::I8, 0);
-        self.builder.ins().return_(&[code]);
+        let sentinel = self.word(runtime::DEOPT_SENTINEL as usize);
+        self.builder.ins().return_(&[sentinel]);
     }
 
     pub(super) fn event(&mut self, event: i64) {

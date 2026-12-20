@@ -58,7 +58,17 @@ const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS + 1);
 
-type Entry = extern "C" fn(*mut Activation, *const Value, u64, u64, u64, *mut Value, usize) -> u8;
+/// Sentinel returned by [`Entry`] to indicate guard deopt / exit rather than a
+/// completed JavaScript return value.
+///
+/// No valid NaN-boxed [`JsValue`] can encode `u64::MAX`: all non-float tags have
+/// sign bit `0` (`0x7FF9..=0x7FFF`) and all IEEE-754 `NaN` values are canonicalized
+/// to positive quiet `NaN` (`0x7FF8_0000_0000_0000`).
+const DEOPT_SENTINEL: u64 = u64::MAX;
+
+/// Entry ABI for optimized functions:
+/// `(activation, input_ptr, this, arg0, arg1, depth) -> bits_or_deopt`.
+type Entry = extern "C" fn(*mut Activation, *const Value, u64, u64, u64, usize) -> u64;
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -2248,20 +2258,18 @@ fn try_fast_construct(
     let root_base = unsafe { (*activation).roots.len.get() };
     let exit_base = unsafe { (*activation).exit_frames.len() };
     let saved_call_exit = unsafe { (*activation).call_exit.take() };
-    let mut ctor_result = Value::undefined();
-    let completed = (ctor_artifact.entry)(
+    let returned_bits = (ctor_artifact.entry)(
         activation,
         inputs.as_ptr(),
         inputs[0].bits,
         inputs[2].bits,
         inputs[3].bits,
-        &raw mut ctor_result,
         native_depth + 1,
     );
     unsafe { restore_nested_budget(activation, prev_budget) };
     let samples = ctor_artifact.samples.get().saturating_add(1);
     ctor_artifact.samples.set(samples);
-    if completed == 0 {
+    if returned_bits == DEOPT_SENTINEL {
         let tail_call_bounced =
             unsafe { std::mem::replace(&mut (*activation).tail_call_bounced, false) };
         unsafe {
@@ -2291,7 +2299,7 @@ fn try_fast_construct(
     // SAFETY: `ctor_result` was initialized by the constructor artifact while
     // `inputs` and the activation roots remain live.
     let constructed = if returns_result {
-        let returned = unsafe { ctor_result.clone_value() };
+        let returned = unsafe { Value::from_bits(returned_bits).clone_value() };
         if returned.is_object() {
             returned
         } else {
@@ -2501,17 +2509,10 @@ extern "C" fn call_native_vm_frame(
     };
     // SAFETY: `entry` is a live `Entry` pointer loaded from `NativeTarget`.
     let entry_fn: Entry = unsafe { std::mem::transmute(entry) };
-    let completed = entry_fn(
-        activation,
-        inputs,
-        this_input.bits,
-        first,
-        second,
-        result,
-        depth,
-    );
+    let returned_bits = entry_fn(activation, inputs, this_input.bits, first, second, depth);
     unsafe { (*activation).active_environments = prev_envs };
-    if completed != 0 {
+    if returned_bits != DEOPT_SENTINEL {
+        unsafe { result.write(Value::from_bits(returned_bits)) };
         return 1;
     }
     let unwound = unsafe { (*activation).boundary.as_ref() }
@@ -2726,14 +2727,12 @@ fn try_fast_call(
 
     let object_base = unsafe { (*(*activation).objects).len.get() };
     let root_base = unsafe { (*activation).roots.len.get() };
-    let mut callee_result = Value::undefined();
-    let completed = (callee_artifact.entry)(
+    let returned_bits = (callee_artifact.entry)(
         activation,
         inputs.as_ptr().cast::<Value>(),
         unsafe { inputs[0].assume_init_ref().bits },
         unsafe { inputs[2].assume_init_ref().bits },
         unsafe { inputs[3].assume_init_ref().bits },
-        &raw mut callee_result,
         native_depth + 1,
     );
 
@@ -2745,7 +2744,7 @@ fn try_fast_call(
         }
     }
 
-    if completed == 0 {
+    if returned_bits == DEOPT_SENTINEL {
         let boundary = unsafe { (*activation).boundary.as_mut() }.expect("materializing entry");
         if may_materialize {
             if boundary.outcome.is_some() && !boundary.resumed_nested {
@@ -2890,9 +2889,9 @@ fn try_fast_call(
         .samples
         .set(callee_artifact.samples.get().saturating_add(1));
     callee_artifact.misses.set(0);
-    // SAFETY: `callee_result` was initialized by the callee artifact while
+    // SAFETY: `returned_bits` was returned by the callee artifact while
     // `inputs` and the activation roots remain live.
-    let returned = unsafe { callee_result.clone_value() };
+    let returned = unsafe { Value::from_bits(returned_bits).clone_value() };
     unsafe {
         (*(*activation).objects).len.set(object_base);
         (*activation).roots.truncate(root_base);
@@ -5749,15 +5748,13 @@ impl PreparedEntry {
             let value = slot.write(ManuallyDrop::new(unsafe { ptr::read(value) }));
             *input = Value::borrowed(value);
         }
-        let mut result = Value::undefined();
-        let completed = with_roots(objects, || {
+        let returned_bits = with_roots(objects, || {
             (artifact.entry)(
                 ptr::from_mut(activation),
                 inputs.as_ptr(),
                 inputs[0].bits,
                 inputs[2].bits,
                 inputs[3].bits,
-                &raw mut result,
                 1,
             )
         });
@@ -5785,10 +5782,10 @@ impl PreparedEntry {
             resumed_nested = boundary.resumed_nested;
             boundary.remove_frame(ctx);
         }
-        if completed != 0 {
+        if returned_bits != DEOPT_SENTINEL {
             // SAFETY: the VM inputs and activation roots are both still live.
             return Some(finish(
-                Execution::Return(unsafe { result.clone_value() }),
+                Execution::Return(unsafe { Value::from_bits(returned_bits).clone_value() }),
                 activation,
             ));
         }

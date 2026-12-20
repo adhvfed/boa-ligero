@@ -406,12 +406,8 @@ pub(in super::super) fn compile(
         .func
         .signature
         .params
-        .extend([AbiParam::new(WORD); 7]);
-    context
-        .func
-        .signature
-        .returns
-        .push(AbiParam::new(types::I8));
+        .extend([AbiParam::new(WORD); 6]);
+    context.func.signature.returns.push(AbiParam::new(WORD));
     let (predeclared_id, self_func) = if selected.has_self_recursion {
         let id = module
             .declare_function(
@@ -430,15 +426,7 @@ pub(in super::super) fn compile(
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
-    let &[
-        activation,
-        input_ptr,
-        receiver,
-        first,
-        second,
-        result,
-        depth,
-    ] = builder.block_params(entry)
+    let &[activation, input_ptr, receiver, first, second, depth] = builder.block_params(entry)
     else {
         unreachable!()
     };
@@ -725,9 +713,7 @@ pub(in super::super) fn compile(
     let spec_written_global_slots = emitter.spec_written_global_slots;
     let primary_holder_key = emitter.primary_holder.map(|(hkey, _)| hkey);
     let value = Pair::block_params(&builder, returns);
-    value.store(&mut builder, result, 0);
-    let done = builder.ins().iconst(types::I8, 1);
-    builder.ins().return_(&[done]);
+    builder.ins().return_(&[value.bits]);
     builder.seal_all_blocks();
     builder.finalize();
     if fold_known_branches(&mut context.func, &nonzero) {

@@ -86,7 +86,7 @@ impl Signatures {
             write_indexed: signature(&[WORD, WORD, types::I32, WORD, WORD], Some(types::I8)),
             truth: signature(&[WORD], Some(types::I8)),
             equal: signature(&[WORD, WORD, types::I8], Some(types::I8)),
-            call: signature(&[WORD; 7], Some(types::I8)),
+            call: signature(&[WORD; 6], Some(WORD)),
             call_native_vm_frame: signature(&[WORD; 6], Some(types::I8)),
             new_object_literal_leaf: signature(&[WORD; 6], Some(WORD)),
             runtime_call: signature(&[WORD; 5], Some(types::I8)),
