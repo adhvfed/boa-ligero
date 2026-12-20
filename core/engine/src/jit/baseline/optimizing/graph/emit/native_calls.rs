@@ -237,6 +237,7 @@ impl Emitter<'_, '_> {
             self.builder.ins().call(func_ref, &args)
         };
         self.restore_remaining_stack(saved_remaining);
+        self.mark_field_rep_dirty_any();
         match clobber {
             CallClobber::Full => {
                 self.clobber_after_native_call_full(pre_call_gen);
@@ -414,6 +415,9 @@ impl Emitter<'_, '_> {
         }
         if forgets_facts(helper) {
             self.clobber();
+        }
+        if may_widen_field_rep(helper) {
+            self.mark_field_rep_dirty_any();
         }
         call
     }

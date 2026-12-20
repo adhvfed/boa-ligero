@@ -58,29 +58,30 @@ use super::{
     },
     ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache, ClassOrigin,
     ConcatThird, ConstructKind, ConstructSite, DirectConstructMeta, DirectInitConstructMeta,
-    Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FloatDemandHint,
-    FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic, KnownType, LazyEnvArgs,
-    LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, ObjectLiteralMeta, Operation, OrdinaryConstructSite,
-    RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache, UniqueOwnSlot, VClosureAbs,
-    ValueClasses, ValueTypes, VirtualClosureSite, VirtualConstructGuard, VirtualConstructMeta,
-    VirtualStateTable, VirtualTypeContext, VirtualTypeTarget, array_pop, array_push,
-    array_push_dense_grow, binding_env_poison_flag, captured_slot, concat_string_range,
-    concat_strings, concat_strings_3, concat_strings_3_into_slot, construct_initialized_direct,
-    construct_initialized_direct_2, construct_ordinary_receiver, def_var_binding,
-    define_own_property, drop_lazy_vm_env, equal, fetch_captured_slots_batch_cached, float_rem,
-    frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function, global,
-    global_declarative_slot, init_frame_binding, init_frame_bindings_batch, instance_of,
-    is_speculative_store_ic, is_tail_return_after_call, length, materialize_lazy_vm_env,
-    materialize_live_virtual_object, materialize_live_virtual_object_2,
-    materialize_live_virtual_object_2_prim, materialize_live_virtual_object_3,
-    materialize_live_virtual_object_3_prim, materialize_live_virtual_object_state,
-    materialize_virtual_arguments, materialize_virtual_closure, materialize_virtual_object,
-    materialize_virtual_object_state, math_pow, math_random, new_array, new_array_one,
-    new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
-    new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
-    push_array, read, read_indexed, read_unique, string_char_at, string_char_code_at,
-    to_string_primitive, truthy, type_name_index, type_of, write, write_captured, write_global,
-    write_global_declarative, write_indexed, write_new_slot, write_slot,
+    Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FieldRepContext,
+    FloatDemandHint, FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic, KnownType,
+    LazyEnvArgs, LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, MaterializeTemplate, ObjectLiteralMeta,
+    Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache,
+    UniqueOwnSlot, VClosureAbs, ValueClasses, ValueTypes, VirtualClosureSite,
+    VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable, VirtualTypeContext,
+    VirtualTypeTarget, array_pop, array_push, array_push_dense_grow, binding_env_poison_flag,
+    captured_slot, concat_string_range, concat_strings, concat_strings_3,
+    concat_strings_3_into_slot, construct_initialized_direct, construct_initialized_direct_2,
+    construct_ordinary_receiver, def_var_binding, define_own_property, drop_lazy_vm_env, equal,
+    fetch_captured_slots_batch_cached, float_rem, frame_binding_env_poison_flag,
+    frame_captured_slot, frame_write_captured, get_function, global, global_declarative_slot,
+    init_frame_binding, init_frame_bindings_batch, instance_of, is_speculative_store_ic,
+    is_tail_return_after_call, length, materialize_lazy_vm_env, materialize_live_virtual_object,
+    materialize_live_virtual_object_2, materialize_live_virtual_object_2_prim,
+    materialize_live_virtual_object_3, materialize_live_virtual_object_3_prim,
+    materialize_live_virtual_object_state, materialize_virtual_arguments,
+    materialize_virtual_closure, materialize_virtual_object, materialize_virtual_object_state,
+    math_pow, math_random, new_array, new_array_one, new_empty_object, new_i32_array,
+    new_i32_array_into_slot, new_object_literal, new_object_literal_2, new_object_literal_2_deopt,
+    new_object_literal_i32_array_concat3, push_array, read, read_indexed, read_unique,
+    string_char_at, string_char_code_at, to_string_primitive, truthy, type_name_index, type_of,
+    verify_field_reps, write, write_captured, write_global, write_global_declarative,
+    write_indexed, write_new_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -156,6 +157,60 @@ struct ConstMaskCache {
     instanceof_mask: u64,
     vconstruct_mask: u64,
     primary_holder_data: u64,
+}
+
+/// A compiled artifact's assumption about the per-slot representations of one
+/// [`SharedShape`].
+#[derive(Clone, Trace, Finalize)]
+pub(in super::super) struct FieldRepDep {
+    pub(in super::super) shape: SharedShape,
+    #[unsafe_ignore_trace]
+    pub(in super::super) req_non_owning: u64,
+    #[unsafe_ignore_trace]
+    pub(in super::super) req_int32: u64,
+    #[unsafe_ignore_trace]
+    pub(in super::super) req_number: u64,
+}
+
+impl FieldRepDep {
+    #[inline]
+    pub(super) fn is_valid(&self) -> bool {
+        (self.shape.owning_slots() & self.req_non_owning) == 0
+            && (self.shape.non_int32_slots() & self.req_int32) == 0
+            && (self.shape.non_number_slots() & self.req_number) == 0
+    }
+}
+
+pub(super) fn record_field_rep_dep(
+    deps: &mut Vec<FieldRepDep>,
+    shape: &SharedShape,
+    index: u32,
+    rep: crate::object::shape::shared_shape::SlotRep,
+) {
+    use crate::object::shape::shared_shape::SlotRep;
+    if index >= 64 || rep == SlotRep::Any {
+        return;
+    }
+    let bit = 1u64 << index;
+    let (req_own, req_i32, req_num) = match rep {
+        SlotRep::Int32 => (bit, bit, bit),
+        SlotRep::Number => (bit, 0, bit),
+        SlotRep::NonOwning => (bit, 0, 0),
+        SlotRep::Any => return,
+    };
+    let addr = shape.to_addr_usize();
+    if let Some(existing) = deps.iter_mut().find(|d| d.shape.to_addr_usize() == addr) {
+        existing.req_non_owning |= req_own;
+        existing.req_int32 |= req_i32;
+        existing.req_number |= req_num;
+    } else {
+        deps.push(FieldRepDep {
+            shape: shape.clone(),
+            req_non_owning: req_own,
+            req_int32: req_i32,
+            req_number: req_num,
+        });
+    }
 }
 
 #[derive(Default, Trace, Finalize)]
@@ -263,6 +318,13 @@ pub(in super::super) struct Dependencies {
     const_globals: Vec<(usize, u32)>,
     #[unsafe_ignore_trace]
     const_mask_cache: Option<Box<Cell<ConstMaskCache>>>,
+    #[allow(
+        clippy::box_collection,
+        reason = "the Vec address is embedded in generated code before Dependencies is moved into Artifact"
+    )]
+    field_reps: Box<Vec<FieldRepDep>>,
+    #[unsafe_ignore_trace]
+    field_rep_verified_gen: Box<Cell<u64>>,
 }
 
 impl Dependencies {
@@ -295,6 +357,27 @@ impl Dependencies {
                 .iter()
                 .any(|target| !target.is_no_gc_active())
             || self.shape_targets.iter().any(|target| !target.is_active())
+            || self.has_invalid_field_reps()
+    }
+
+    /// Returns `true` if any [`SharedShape`] slot-representation assumption
+    /// embedded in this artifact has been widened since compilation.
+    pub(in super::super) fn has_invalid_field_reps(&self) -> bool {
+        if self.field_reps.is_empty() {
+            return false;
+        }
+        let cur = crate::object::shape::shared_shape::FIELD_REP_GEN
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.field_rep_verified_gen.get() == cur {
+            return false;
+        }
+        for dep in self.field_reps.iter() {
+            if !dep.is_valid() {
+                return true;
+            }
+        }
+        self.field_rep_verified_gen.set(cur);
+        false
     }
 
     pub(in super::super) fn calls_target(&self, target: &Rc<NativeTarget>) -> bool {
@@ -453,6 +536,11 @@ pub(in super::super) fn compile(
     };
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
+    let dependencies = Dependencies::default();
+    dependencies.field_rep_verified_gen.set(
+        crate::object::shape::shared_shape::FIELD_REP_GEN
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
     let mut emitter = Emitter {
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,
@@ -471,7 +559,9 @@ pub(in super::super) fn compile(
         spec_written_global_slots: Vec::new(),
         cold: false,
         staged_init_all_primitive: true,
-        dependencies: Dependencies::default(),
+        dependencies,
+        potential_field_rep_shapes: Vec::new(),
+        field_rep_dirty: FieldRepDirty::None,
         profiling: tier.profile.is_some(),
         // A loop that runs longer than the root areas have room for would
         // otherwise leave optimized code in its first call.
@@ -554,8 +644,14 @@ pub(in super::super) fn compile(
         deferred_literal_exit: None,
     };
     emitter.predeclare_global_values(function, selected);
+    emitter.predeclare_field_reps(function, selected);
     let self_return_type = {
         let root_opaque = plan_opaque_pcs(function, selected);
+        let mut fr = FieldRepContext {
+            allow_speculate_ic: emitter.allow_speculate_ic,
+            ic_fallback_sites: &emitter.ic_fallback_sites,
+            deps: &mut emitter.dependencies.field_reps,
+        };
         if selected.has_self_recursion {
             let mut current = KnownType::Bottom;
             let mut converged = false;
@@ -572,6 +668,7 @@ pub(in super::super) fn compile(
                         current,
                         FloatDemandHint::default(),
                         None,
+                        Some(&mut fr),
                     )
                     .return_type()
                     .kind();
@@ -604,6 +701,7 @@ pub(in super::super) fn compile(
                     KnownType::Any,
                     FloatDemandHint::default(),
                     None,
+                    Some(&mut fr),
                 )
                 .return_type()
                 .kind();
@@ -1015,4 +1113,110 @@ struct Emitter<'a, 'b> {
     vclosure_targets: FxHashMap<u32, VClosureTailTarget>,
     /// Active deferred 2-field object literal state, materialized on cold caller exits.
     deferred_literal_exit: Option<DeferredLiteralExit>,
+    /// `SharedShape` addresses (`to_addr_usize()`) whose `SlotRep` may be relied
+    /// upon by this artifact, pre-scanned before emission.
+    potential_field_rep_shapes: Vec<usize>,
+    /// Tracks whether the current op executed a JS-reentrant or shape-widening
+    /// operation so the enclosing op emits a `FIELD_REP_GEN` check before
+    /// continuing to `op.next`.
+    field_rep_dirty: FieldRepDirty,
+}
+
+#[derive(Clone, Default)]
+pub(super) enum FieldRepDirty {
+    #[default]
+    None,
+    Shapes(Vec<SharedShape>),
+    Any,
+}
+
+impl FieldRepDirty {
+    pub(super) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+impl Emitter<'_, '_> {
+    pub(super) fn record_field_rep(
+        &mut self,
+        shape: &SharedShape,
+        index: u32,
+        rep: crate::object::shape::shared_shape::SlotRep,
+    ) {
+        record_field_rep_dep(&mut self.dependencies.field_reps, shape, index, rep);
+    }
+
+    pub(super) fn mark_field_rep_dirty_any(&mut self) {
+        self.field_rep_dirty = FieldRepDirty::Any;
+    }
+
+    pub(super) fn mark_field_rep_dirty_shape(&mut self, shape: Option<SharedShape>) {
+        let Some(shape) = shape else {
+            return;
+        };
+        match &mut self.field_rep_dirty {
+            FieldRepDirty::Any => {}
+            FieldRepDirty::None => self.field_rep_dirty = FieldRepDirty::Shapes(vec![shape]),
+            FieldRepDirty::Shapes(shapes) => {
+                let addr = shape.to_addr_usize();
+                if !shapes.iter().any(|s| s.to_addr_usize() == addr) {
+                    shapes.push(shape);
+                }
+            }
+        }
+    }
+
+    pub(super) fn flush_field_rep_dirty(&mut self, miss: Block) {
+        let dirty = std::mem::take(&mut self.field_rep_dirty);
+        if !dirty.is_none() {
+            self.emit_field_rep_check_point(miss, &dirty);
+        }
+    }
+
+    pub(super) fn emit_field_rep_check_point(&mut self, miss: Block, dirty: &FieldRepDirty) {
+        if !self.allow_speculate_ic || self.potential_field_rep_shapes.is_empty() || dirty.is_none()
+        {
+            return;
+        }
+        if let FieldRepDirty::Shapes(shapes) = dirty
+            && !shapes
+                .iter()
+                .any(|s| s.reaches_any_shape(&self.potential_field_rep_shapes))
+        {
+            return;
+        }
+        let gen_ptr =
+            std::ptr::from_ref(&crate::object::shape::shared_shape::FIELD_REP_GEN) as usize;
+        let cache_ptr = std::ptr::from_ref(&*self.dependencies.field_rep_verified_gen) as usize;
+        let deps_ptr = std::ptr::from_ref(&*self.dependencies.field_reps) as usize;
+        let gen_addr = self.word(gen_ptr);
+        let cur_gen = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gen_addr, 0);
+        let cache_addr = self.word(cache_ptr);
+        let verified_gen = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), cache_addr, 0);
+        let changed = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, cur_gen, verified_gen);
+        let verify_blk = self.builder.create_block();
+        self.builder.set_cold_block(verify_blk);
+        let cont_blk = self.create_block();
+        self.builder
+            .ins()
+            .brif(changed, verify_blk, &[], cont_blk, &[]);
+        self.builder.switch_to_block(verify_blk);
+        let deps_word = self.word(deps_ptr);
+        let ok = self.helper(
+            self.signatures.verify_field_reps,
+            verify_field_reps as *const () as usize,
+            &[deps_word, cache_addr],
+        );
+        self.builder.ins().brif(ok, cont_blk, &[], miss, &[]);
+        self.builder.switch_to_block(cont_blk);
+    }
 }

@@ -810,6 +810,7 @@ impl Emitter<'_, '_> {
                     ],
                 );
                 self.restore_remaining_stack(saved_remaining);
+                self.mark_field_rep_dirty_any();
                 self.clobber_after_native_call_full(pre_call_gen);
                 if let Some((prev, prev_env)) = prev_active {
                     self.builder.ins().store(

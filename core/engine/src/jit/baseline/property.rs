@@ -107,6 +107,17 @@ impl Access {
         if self.write {
             let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
             emitter.require(writable, 1);
+            let register = emitter.register(registers, self.value);
+            let incoming = emitter.load(types::I64, register, 0);
+            let min_bits = emitter.load(types::I64, cached, offset_of!(NativeOwnSlot, min_bits));
+            let span_bits = emitter.load(types::I64, cached, offset_of!(NativeOwnSlot, span_bits));
+            let delta = emitter.builder.ins().isub(incoming, min_bits);
+            let out_of_range =
+                emitter
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, delta, span_bits);
+            emitter.require(out_of_range, 0);
         }
 
         let index = emitter.cached_index(cached);
@@ -643,6 +654,7 @@ impl WriteReceiver {
         builder: &mut FunctionBuilder<'_>,
         miss: Block,
         cache: &NativeOwnCache,
+        incoming: Value,
     ) -> Value {
         let mut emitter = Emitter {
             builder,
@@ -657,6 +669,14 @@ impl WriteReceiver {
         emitter.require_shape(clean_shape, expected);
         let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
         emitter.require(writable, 1);
+        let min_bits = emitter.load(types::I64, cached, offset_of!(NativeOwnSlot, min_bits));
+        let span_bits = emitter.load(types::I64, cached, offset_of!(NativeOwnSlot, span_bits));
+        let delta = emitter.builder.ins().isub(incoming, min_bits);
+        let out_of_range = emitter
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, delta, span_bits);
+        emitter.require(out_of_range, 0);
         let index = emitter.cached_index(cached);
         emitter.data_slot(self.data, index)
     }

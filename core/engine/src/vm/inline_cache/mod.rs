@@ -1020,15 +1020,25 @@ impl InlineCache {
         object: &mut ErasedObject,
         value: JsValue,
     ) -> Result<(), JsValue> {
-        let slot = self.with_entry_or_megamorphic(object.shape(), |entry| {
+        let slot_info = self.with_entry_or_megamorphic(object.shape(), |entry| {
             let attributes = entry.slot.attributes;
             (!attributes.contains(SlotAttributes::PROTOTYPE)
                 && attributes.contains(SlotAttributes::WRITABLE))
-            .then_some(entry.slot.index as usize)
+            .then_some(entry.slot)
         });
-        if let Some(slot) = slot {
+        if let Some(slot_info) = slot_info {
             self.observe_write_value(&value);
-            object.properties_mut().storage[slot] = value;
+            object
+                .properties_mut()
+                .write_slot(slot_info.index as usize, value);
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            if self.has_native_own.get() {
+                self.update_native_own(object.shape(), slot_info);
+            }
             return Ok(());
         }
 

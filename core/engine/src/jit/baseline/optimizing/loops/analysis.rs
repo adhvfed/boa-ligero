@@ -1618,6 +1618,16 @@ impl Layout {
             return Err(Rejection::MutableProp);
         }
         let idx = self.mutable_props.len() as u8;
+        if joined == Kind::Double
+            && let Ok(borrowed) = obj.try_borrow()
+            && let Some(slot) = borrowed
+                .shape()
+                .lookup(&crate::property::PropertyKey::from(name.clone()))
+        {
+            borrowed
+                .shape()
+                .with_shared(|s| s.observe_slot_non_int32(slot.index));
+        }
         self.mutable_props
             .try_push(MutableProp {
                 object,

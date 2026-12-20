@@ -213,6 +213,7 @@ impl Emitter<'_, '_> {
                     slot.set_pair(self.builder, value);
                 }
             }
+            self.emit_field_rep_check_point(frame.misses[&first_exit], &FieldRepDirty::Any);
             self.builder.ins().jump(frame.blocks[&first_exit], &[]);
 
             self.builder.switch_to_block(slow_dispatch);
@@ -281,7 +282,23 @@ impl Emitter<'_, '_> {
 
             self.builder.switch_to_block(switch_block);
         }
+        let deopt_dispatch = self.builder.create_block();
+        self.builder.set_cold_block(deopt_dispatch);
+        self.emit_field_rep_check_point(deopt_dispatch, &FieldRepDirty::Any);
         dispatch.emit(self.builder, resume, interpret);
+
+        self.builder.switch_to_block(deopt_dispatch);
+        let mut miss_dispatch = Switch::new();
+        for (index, pc) in site.operation_pcs().enumerate().skip(1) {
+            miss_dispatch.set_entry((index + 1) as u128, frame.misses[&pc]);
+        }
+        for (index, pc) in site.exit_pcs().enumerate() {
+            miss_dispatch.set_entry((op_count + index + 1) as u128, frame.misses[&pc]);
+        }
+        for (index, pc) in site.operation_pcs().chain(site.exit_pcs()).enumerate() {
+            miss_dispatch.set_entry((preempt_base + index) as u128, frame.misses[&pc]);
+        }
+        miss_dispatch.emit(self.builder, resume, frame.misses[&site.header]);
 
         self.builder.switch_to_block(interpret);
     }

@@ -8640,3 +8640,255 @@ fn inlined_rotated_callee_deopt_with_non_uniform_register_kind() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
+    use crate::{
+        JsBigInt, JsObject, JsString, JsSymbol, JsValue, object::shape::shared_shape::SlotRep,
+    };
+
+    let obj = JsObject::with_null_proto();
+    let sym = JsSymbol::new(Some(JsString::from("rep_sym"))).expect("sym");
+    let cases: [(&str, JsValue, SlotRep); 19] = [
+        ("-0.0", JsValue::from(-0.0_f64), SlotRep::Number),
+        ("+0.0", JsValue::from(0.0_f64), SlotRep::Number),
+        ("-1.0", JsValue::from(-1.0_f64), SlotRep::Number),
+        ("1.5", JsValue::from(1.5_f64), SlotRep::Number),
+        ("NaN", JsValue::nan(), SlotRep::Number),
+        ("+Inf", JsValue::from(f64::INFINITY), SlotRep::Number),
+        ("-Inf", JsValue::from(f64::NEG_INFINITY), SlotRep::Number),
+        ("i32::MIN", JsValue::from(i32::MIN), SlotRep::Int32),
+        ("-1", JsValue::from(-1_i32), SlotRep::Int32),
+        ("0", JsValue::from(0_i32), SlotRep::Int32),
+        ("1", JsValue::from(1_i32), SlotRep::Int32),
+        ("i32::MAX", JsValue::from(i32::MAX), SlotRep::Int32),
+        ("false", JsValue::from(false), SlotRep::NonOwning),
+        ("true", JsValue::from(true), SlotRep::NonOwning),
+        ("null", JsValue::null(), SlotRep::NonOwning),
+        ("undefined", JsValue::undefined(), SlotRep::NonOwning),
+        ("object", JsValue::from(obj), SlotRep::Any),
+        (
+            "string",
+            JsValue::from(JsString::from("hello")),
+            SlotRep::Any,
+        ),
+        ("symbol", JsValue::from(sym), SlotRep::Any),
+    ];
+    let bigint_case = ("bigint", JsValue::from(JsBigInt::from(42)), SlotRep::Any);
+
+    for (label, value, exact_rep) in cases.iter().chain(std::iter::once(&bigint_case)) {
+        let bits = value.jit_bits();
+        let (own, ni, nn) = JsValue::slot_rep_violations_bits(bits);
+        let derived = if own {
+            SlotRep::Any
+        } else if nn {
+            SlotRep::NonOwning
+        } else if ni {
+            SlotRep::Number
+        } else {
+            SlotRep::Int32
+        };
+        assert_eq!(derived, *exact_rep, "slot_rep_violations_bits for {label}");
+        assert_eq!(value.slot_rep_violations(), (own, ni, nn), "{label}");
+
+        for rep in [
+            SlotRep::Int32,
+            SlotRep::Number,
+            SlotRep::NonOwning,
+            SlotRep::Any,
+        ] {
+            let expected_accept = rep.join(*exact_rep) == rep;
+            let (min_s, max_s) = rep.jit_signed_bounds();
+            let signed_ok = (bits as i64) >= min_s && (bits as i64) <= max_s;
+            let min_u = min_s.cast_unsigned();
+            let span_u = max_s.cast_unsigned().wrapping_sub(min_u);
+            let modular_ok = bits.wrapping_sub(min_u) <= span_u;
+            assert_eq!(
+                signed_ok, expected_accept,
+                "signed bounds mismatch for {label} under {rep:?}"
+            );
+            assert_eq!(
+                modular_ok, expected_accept,
+                "modular range mismatch for {label} under {rep:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_shape_slot_rep_widening_invalidation_and_gc_integrity() {
+    const SOURCE: &str = r#"
+        function Box(x, y) {
+            this.x = x;
+            this.y = y;
+        }
+
+        function readAdd(b) {
+            return b.x + b.y;
+        }
+
+        function eqOne(b) {
+            return b.x == 1 ? 10 : 20;
+        }
+
+        function writeX(b, v) {
+            b.x = v;
+            return b.x;
+        }
+
+        // Progressive widening: Int32 -> Number (-0.0, 1.5, NaN) -> NonOwning (bool/null/undef) -> Any (string/object).
+        let out = [];
+        let b1 = new Box(1, -1);
+        let b2 = new Box(2, 3);
+        for (let i = 0; i < 80; i++) {
+            writeX(b1, (i & 1) === 0 ? 1 : -1);
+            readAdd(b1);
+            eqOne(b1);
+        }
+        out.push(readAdd(b1), eqOne(b1), eqOne(b2));
+
+        // Widen via store guard to Number (float, -0.0, NaN).
+        writeX(b1, 1.5);
+        out.push(readAdd(b1), eqOne(b1));
+        writeX(b1, -0.0);
+        out.push(Object.is(b1.x, -0));
+        writeX(b1, NaN);
+        out.push(Number.isNaN(readAdd(b1)));
+        writeX(b1, 1.0);
+        out.push(eqOne(b1));
+
+        // Widen to NonOwning (boolean, null, undefined).
+        writeX(b1, true);
+        out.push(readAdd(b1), eqOne(b1));
+        writeX(b1, null);
+        out.push(readAdd(b1), eqOne(b1));
+        writeX(b1, undefined);
+        out.push(Number.isNaN(readAdd(b1)));
+
+        // Widen to Any (dynamically allocated string & object, verified across GC).
+        for (let i = 0; i < 60; i++) {
+            let s = "v" + i;
+            writeX(b1, s);
+            if (i === 59) {
+                collect();
+                out.push(readAdd(b1));
+            }
+        }
+        writeX(b1, { valueOf() { return 42; } });
+        collect();
+        out.push(readAdd(b1));
+
+        // Mid-frame invalidation across uninlined calls, Object.defineProperty, Reflect.set,
+        // and fresh constructor allocation of the same shape without re-executing side effects.
+        function Cell(v) {
+            this.v = v;
+        }
+        let triggerCount = 0;
+        function midCallRead(c, cb) {
+            let before = c.v;
+            cb(c);
+            let after = c.v;
+            return before + ":" + after;
+        }
+        let c1 = new Cell(7);
+        let noop = function (_c) { triggerCount++; };
+        for (let i = 0; i < 80; i++) {
+            midCallRead(c1, noop);
+        }
+        triggerCount = 0;
+        out.push(midCallRead(c1, function (c) { triggerCount++; c.v = 2.5; }), triggerCount);
+
+        let c2 = new Cell(5);
+        function Cell2(v) { this.v = v; }
+        let c2a = new Cell2(5);
+        for (let i = 0; i < 80; i++) {
+            midCallRead(c2a, noop);
+        }
+        triggerCount = 0;
+        out.push(
+            midCallRead(c2a, function (c) {
+                triggerCount++;
+                Object.defineProperty(c, "v", { value: "defprop" });
+            }),
+            triggerCount
+        );
+        collect();
+        out.push(c2a.v);
+
+        function Cell3(v) { this.v = v; }
+        let c3 = new Cell3(9);
+        for (let i = 0; i < 80; i++) {
+            midCallRead(c3, noop);
+        }
+        triggerCount = 0;
+        out.push(
+            midCallRead(c3, function (c) {
+                triggerCount++;
+                Reflect.set(c, "v", "refl");
+            }),
+            triggerCount
+        );
+        collect();
+        out.push(c3.v);
+
+        // Ancestor -> descendant propagation across transition chain S1({a}) -> S2({a, b}).
+        function makeS1(a) {
+            let o = {};
+            o.a = a;
+            return o;
+        }
+        function makeS2(a, b) {
+            let o = makeS1(a);
+            o.b = b;
+            return o;
+        }
+        function sumS2(o) {
+            return o.a + o.b;
+        }
+        let s1 = makeS1(1);
+        let s2 = makeS2(3, 4);
+        for (let i = 0; i < 80; i++) {
+            sumS2(s2);
+        }
+        // Widen ancestor S1.a -> Any, then transition a fresh S1 with string into S2.
+        s1.a = "anc";
+        let s2Wide = makeS2("wide", 2);
+        collect();
+        out.push(sumS2(s2Wide));
+
+        // Transition store guard: S0 -> S1 where S1.k is Int32, then widened via transition store.
+        function addK(o, v) {
+            o.k = v;
+            return o;
+        }
+        function readK(o) {
+            return o.k + 1;
+        }
+        for (let i = 0; i < 80; i++) {
+            let obj = addK({}, i);
+            readK(obj);
+        }
+        let wideTrans = addK({}, "tr_" + 9);
+        collect();
+        out.push(readK(wideTrans));
+
+        // Unary Neg / Pos edge cases (-0, i32::MIN, -1).
+        let zero = 0;
+        let minI32 = -2147483648;
+        let one = 1;
+        out.push(Object.is(-zero, -0), -minI32, -one, +one, +"42");
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

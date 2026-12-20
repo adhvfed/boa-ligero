@@ -138,7 +138,7 @@ impl Frame<'_> {
         if matches!(self.registers[usize::from(operand)], RegSlot::F64(_)) && !ty.is_float() {
             return KnownType::Float;
         }
-        if ty == KnownType::Any {
+        if !matches!(ty, KnownType::Const(_)) {
             let class = self.classes.register(op_index, operand);
             if class != 0
                 && let Some(&const_ty) = self.const_types.borrow().get(&class)

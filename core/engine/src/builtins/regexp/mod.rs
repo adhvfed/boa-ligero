@@ -2564,8 +2564,9 @@ impl RegExp {
         };
 
         if update_last_index {
-            object.properties_mut().storage[0] =
-                JsValue::new(range.as_ref().map_or(0, |range| range.end));
+            object
+                .properties_mut()
+                .write_slot(0, JsValue::new(range.as_ref().map_or(0, |range| range.end)));
         }
         if let Some(range) = range {
             if legacy_enabled {
@@ -2621,7 +2622,9 @@ impl RegExp {
                 .as_i32()
                 .is_some_and(|old| u64::try_from(old) == Ok(last_index))
         {
-            object.properties_mut().storage[0] = JsValue::new(last_index);
+            object
+                .properties_mut()
+                .write_slot(0, JsValue::new(last_index));
         }
         success
     }
@@ -2722,7 +2725,9 @@ impl RegExp {
         let set_last_index = |index, context: &mut Context| -> JsResult<()> {
             // A number needs no user coercion, so the checked shape is still current.
             if numeric_last_index.is_some() {
-                this.borrow_mut().properties_mut().storage[0] = JsValue::new(index);
+                this.borrow_mut()
+                    .properties_mut()
+                    .write_slot(0, JsValue::new(index));
             } else {
                 this.set(js_string!("lastIndex"), index, true, context)?;
             }

@@ -3693,7 +3693,7 @@ extern "C" fn fill_fast_dense(owner: *const JsValue, start: i64, end: i64, value
         return 0;
     }
     if let Some(slot) = new_length {
-        properties.storage[slot] = JsValue::new(end as i32);
+        properties.write_slot(slot, JsValue::new(end as i32));
     }
     1
 }
@@ -3758,7 +3758,7 @@ extern "C" fn fill_fast_dense_view(
         return 0;
     }
     if let Some(slot) = new_length {
-        properties.storage[slot] = JsValue::new(end as i32);
+        properties.write_slot(slot, JsValue::new(end as i32));
     }
     let view = match properties.indexed_properties.as_mut() {
         crate::object::IndexedPropertiesMut::DenseI32(values) => View {
@@ -3911,7 +3911,7 @@ extern "C" fn copy_fast_dense(
             _ => return 0,
         }
         if let DenseGrow::GrowSlot(slot) = grow {
-            properties.storage[slot] = JsValue::new(dst_end as i32);
+            properties.write_slot(slot, JsValue::new(dst_end as i32));
         }
         return 1;
     }
@@ -3988,7 +3988,7 @@ extern "C" fn copy_fast_dense(
         _ => return 0,
     }
     if let DenseGrow::GrowSlot(slot) = grow {
-        dst_props.storage[slot] = JsValue::new(dst_end as i32);
+        dst_props.write_slot(slot, JsValue::new(dst_end as i32));
     }
     1
 }
@@ -4111,7 +4111,7 @@ extern "C" fn append_fast_dense(
         _ => return 0,
     };
     if grows {
-        properties.storage[length_slot_index] = JsValue::new(index + 1);
+        properties.write_slot(length_slot_index, JsValue::new(index + 1));
     }
     // SAFETY: caller provides a writable `View` stack slot.
     unsafe { out_view.write(view) };

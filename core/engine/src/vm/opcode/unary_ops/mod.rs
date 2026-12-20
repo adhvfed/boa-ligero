@@ -43,12 +43,11 @@ pub(crate) struct Pos;
 impl Pos {
     #[inline(always)]
     pub(super) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
-        let v = context
-            .vm
-            .get_register(value.into())
-            .clone()
-            .to_number(context)?
-            .into();
+        let current = context.vm.get_register(value.into());
+        if current.is_number() {
+            return Ok(());
+        }
+        let v = current.clone().to_number(context)?.into();
         context.vm.set_register(value.into(), v);
         Ok(())
     }
@@ -70,12 +69,15 @@ pub(crate) struct Neg;
 impl Neg {
     #[inline(always)]
     pub(super) fn operation(value: RegisterOperand, context: &mut Context) -> JsResult<()> {
-        match context
-            .vm
-            .get_register(value.into())
-            .clone()
-            .to_numeric(context)?
+        let current = context.vm.get_register(value.into());
+        if let Some(n) = current.as_i32()
+            && n != 0
+            && n != i32::MIN
         {
+            context.vm.set_register(value.into(), (-n).into());
+            return Ok(());
+        }
+        match current.clone().to_numeric(context)? {
             Numeric::Number(number) => context.vm.set_register(value.into(), number.neg().into()),
             Numeric::BigInt(bigint) => context
                 .vm

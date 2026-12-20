@@ -73,7 +73,7 @@ fn push(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> 
         let pushed = properties.indexed_properties.push_dense(value);
         debug_assert!(pushed, "dense storage always accepts a push");
     }
-    properties.storage[0] = JsValue::new(new_length);
+    properties.write_slot(0, JsValue::new(new_length));
     Some(JsValue::new(new_length))
 }
 
@@ -89,7 +89,7 @@ fn pop(this: &JsValue, _: &[JsValue], context: &Context) -> Option<JsValue> {
     }
     let properties = array.properties_mut();
     let element = properties.indexed_properties.pop_dense()?;
-    properties.storage[0] = JsValue::new(length as i32 - 1);
+    properties.write_slot(0, JsValue::new(length as i32 - 1));
     Some(element)
 }
 

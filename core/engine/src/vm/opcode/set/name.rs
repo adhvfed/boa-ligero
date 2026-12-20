@@ -159,7 +159,7 @@ impl SetNameGlobal {
                 let slot_index = slot.index as usize;
                 drop(object_borrowed);
                 let mut object_mut = object.borrow_mut();
-                object_mut.properties_mut().storage[slot_index] = value;
+                object_mut.properties_mut().write_slot(slot_index, value);
                 return Ok(());
             }
         }

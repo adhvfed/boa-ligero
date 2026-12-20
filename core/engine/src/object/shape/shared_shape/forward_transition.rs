@@ -164,6 +164,36 @@ impl ForwardTransition {
         }
     }
 
+    /// Collects all currently live forward transition targets (properties,
+    /// prototypes, and integrity transitions) for slot-representation propagation.
+    pub(super) fn live_all_targets(&self, out: &mut Vec<Gc<SharedShapeInner>>) {
+        let Ok(this) = self.inner.try_borrow() else {
+            return;
+        };
+        if let Some(transitions) = this.properties.as_ref() {
+            for weak in transitions.map.values() {
+                if let Some(target) = weak.upgrade() {
+                    out.push(target);
+                }
+            }
+        }
+        if let Some(transitions) = this.prototypes.as_ref() {
+            for weak in transitions.map.values() {
+                if let Some(target) = weak.upgrade() {
+                    out.push(target);
+                }
+            }
+        }
+        if let Some(integrity) = this.integrity.as_ref() {
+            if let Some(target) = integrity.sealed.as_ref().and_then(WeakGc::upgrade) {
+                out.push(target);
+            }
+            if let Some(target) = integrity.frozen.as_ref().and_then(WeakGc::upgrade) {
+                out.push(target);
+            }
+        }
+    }
+
     /// A dynamic insertion may see a different key on every object.
     /// Once a map is full, periodically retry pruning even if no new
     /// transition can be inserted. Live transitions remain reusable.

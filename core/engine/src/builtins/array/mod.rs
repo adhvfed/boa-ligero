@@ -373,7 +373,7 @@ impl Array {
         {
             return false;
         }
-        properties.storage[0] = JsValue::new(len);
+        properties.write_slot(0, JsValue::new(len));
         true
     }
 
@@ -4120,7 +4120,9 @@ fn array_exotic_define_own_property(
                     if new_len >= old_len {
                         if ordinary_define_own_property(obj, key, desc, context)? {
                             let mut borrowed_object = obj.borrow_mut();
-                            borrowed_object.properties_mut().storage[0] = JsValue::new(new_len);
+                            borrowed_object
+                                .properties_mut()
+                                .write_slot(0, JsValue::new(new_len));
                             return Ok(true);
                         }
                         return Ok(false);

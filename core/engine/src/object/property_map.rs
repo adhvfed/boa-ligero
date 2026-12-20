@@ -2201,10 +2201,21 @@ impl PropertyMap {
     /// holds its own inline trailing storage at `JsObject::JIT_PAYLOAD_OFFSET`.
     #[inline]
     pub(crate) fn set_shape(&mut self, mut shape: Shape) {
+        if !self.storage.is_empty() {
+            shape.observe_slot_values(&self.storage);
+        }
         if self.shape.has_inline_storage() && self.storage.is_inline() {
             shape.set_inline_storage(true);
         }
         self.shape = shape;
+    }
+
+    /// Overwrites named property slot `index` and records its representation on
+    /// any shared shape.
+    #[inline]
+    pub(crate) fn write_slot(&mut self, index: usize, value: JsValue) {
+        self.shape.observe_slot_value(index as u32, &value);
+        self.storage[index] = value;
     }
 
     /// Clear `INLINE_STORAGE_BIT` on `self.shape` if `self.storage` moved out of
@@ -2272,8 +2283,12 @@ impl PropertyMap {
                         .map(JsValue::new)
                         .unwrap_or_default();
                 }
+                self.shape.observe_slot_any(slot.index);
+                self.shape.observe_slot_any(slot.index + 1);
             } else {
-                self.storage[index] = property.expect_value().clone();
+                let value = property.expect_value().clone();
+                self.shape.observe_slot_value(slot.index, &value);
+                self.storage[index] = value;
             }
             out_slot.index = slot.index;
             out_slot.attributes =
@@ -2302,8 +2317,9 @@ impl PropertyMap {
                     .unwrap_or_default(),
             );
         } else {
-            self.storage
-                .push(property.value().cloned().unwrap_or_default());
+            let value = property.value().cloned().unwrap_or_default();
+            self.shape.observe_slot_value(out_slot.index, &value);
+            self.storage.push(value);
         }
         self.sync_inline_storage_bit();
 
@@ -2316,10 +2332,12 @@ impl PropertyMap {
             return false;
         }
 
+        let index = self.storage.len() as u32;
         self.append_named_slot(
             key,
             SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
         );
+        self.shape.observe_slot_value(index, value);
         self.storage.push(value.clone());
         self.sync_inline_storage_bit();
         true

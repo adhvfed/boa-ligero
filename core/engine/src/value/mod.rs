@@ -137,6 +137,7 @@ fn float_to_index(float: f64) -> Option<u32> {
 impl JsValue {
     pub(crate) const JIT_KIND_MASK: u64 = inner::InnerValue::JIT_KIND_MASK;
     pub(crate) const JIT_INT32_TAG: u64 = inner::InnerValue::JIT_INT32_TAG;
+    pub(crate) const JIT_BOOLEAN_TAG: u64 = inner::InnerValue::JIT_BOOLEAN_TAG;
     pub(crate) const JIT_NULLISH_TAG: u64 = inner::InnerValue::JIT_NULLISH_TAG;
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = inner::InnerValue::JIT_FIRST_POINTER_TAG;
     pub(crate) const JIT_STRING_TAG: u64 = inner::InnerValue::JIT_STRING_TAG;
@@ -153,6 +154,49 @@ impl JsValue {
     pub(crate) unsafe fn from_jit_primitive(bits: u64) -> Self {
         // SAFETY: the caller supplies a valid non-owning NaN-boxed value.
         Self::from_inner(unsafe { inner::InnerValue::from_jit_primitive(bits) })
+    }
+
+    /// Classifies raw NaN-boxed bits into `(owning, non_int32, non_number)` for
+    /// [`SharedShape`](crate::object::shape::SharedShape) slot-representation tracking.
+    #[inline]
+    pub(crate) const fn slot_rep_violations_bits(bits: u64) -> (bool, bool, bool) {
+        let signed = bits.cast_signed();
+        let owning = signed >= Self::JIT_FIRST_POINTER_TAG.cast_signed();
+        let non_number = signed >= Self::JIT_BOOLEAN_TAG.cast_signed();
+        let non_int32 = (bits & Self::JIT_KIND_MASK) != Self::JIT_INT32_TAG;
+        (owning, non_int32, non_number)
+    }
+}
+
+impl JsValue {
+    /// Classifies this value into `(owning, non_int32, non_number)` for
+    /// [`SharedShape`](crate::object::shape::SharedShape) slot-representation tracking.
+    #[inline]
+    pub(crate) fn slot_rep_violations(&self) -> (bool, bool, bool) {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        {
+            Self::slot_rep_violations_bits(self.jit_bits())
+        }
+        #[cfg(not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )))]
+        {
+            if self.as_i32().is_some() {
+                (false, false, false)
+            } else if self.is_number() {
+                (false, true, false)
+            } else if self.is_boolean() || self.is_null_or_undefined() {
+                (false, true, true)
+            } else {
+                (true, true, true)
+            }
+        }
     }
 }
 

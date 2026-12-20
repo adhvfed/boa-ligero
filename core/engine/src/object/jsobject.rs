@@ -289,6 +289,9 @@ impl<T: NativeObject> VTableObject<T> {
         extensible: bool,
         data: T,
     ) -> Gc<Self> {
+        if !storage.is_empty() {
+            shape.observe_slot_values(&storage);
+        }
         if Self::is_plain_zst() {
             // SAFETY: Plain ZST `VTableObject<T>` has identical layout and trace/finalize/drop
             // semantics to `ErasedVTableObject`; the initializer writes all fields without
@@ -398,6 +401,10 @@ impl<T: NativeObject> VTableObject<T> {
                 } else {
                     ObjectStorage::populate_inline_raw(storage, slots_ptr, inline_slots, values);
                 }
+                let props = &(*inner.object.as_ptr()).properties;
+                if !props.storage.is_empty() {
+                    props.shape.observe_slot_values(&props.storage);
+                }
             }
             inner
         } else {
@@ -463,6 +470,10 @@ impl<T: NativeObject> VTableObject<T> {
             unsafe {
                 let storage = &raw mut (*inner.object.as_ptr()).properties.storage;
                 ObjectStorage::populate_inline_exact_raw(storage, slots_ptr, inline_slots, values);
+                let props = &(*inner.object.as_ptr()).properties;
+                if !props.storage.is_empty() {
+                    props.shape.observe_slot_values(&props.storage);
+                }
             }
             inner
         } else {

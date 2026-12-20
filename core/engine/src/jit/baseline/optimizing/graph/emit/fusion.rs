@@ -208,7 +208,9 @@ impl Emitter<'_, '_> {
             fusion.array_index,
             fusion.array_slot,
         ));
-        let _ = meta.get_or_init(frame.function);
+        let lit_shape = meta
+            .get_or_init(frame.function)
+            .and_then(|(shape, _)| shape.with_shared(Clone::clone));
         let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
         self.dependencies.object_literals.push(meta);
         let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
@@ -225,6 +227,7 @@ impl Emitter<'_, '_> {
             ],
         );
         self.require_nonzero(bits, miss);
+        self.mark_field_rep_dirty_shape(lit_shape);
         self.invalidate_slot_cache_gc();
         let value = Pair { bits };
         frame.registers[usize::from(fusion.obj_reg)].set_pair(self.builder, value);
@@ -237,6 +240,9 @@ impl Emitter<'_, '_> {
         }
         let next = frame.blocks[&end_op.next];
         self.emit_edge_actions(frame, fusion.end_index, end_op.next, miss);
+        if frame.construct_miss.is_none() {
+            self.flush_field_rep_dirty(frame.misses[&end_op.next]);
+        }
         self.builder.ins().jump(next, &[]);
         true
     }
@@ -381,7 +387,9 @@ impl Emitter<'_, '_> {
         }
         let keys = &frame.function.plan.literals[&op.pc];
         let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
-        let _ = meta.get_or_init(frame.function);
+        let lit_shape = meta
+            .get_or_init(frame.function)
+            .and_then(|(shape, _)| shape.with_shared(Clone::clone));
         let meta_ptr = std::ptr::from_ref(&*meta) as usize;
         self.dependencies.object_literals.push(meta);
         let function_ptr = std::ptr::from_ref(&**frame.function) as usize;
@@ -422,6 +430,12 @@ impl Emitter<'_, '_> {
             cold_misses.push((deferred_miss, frame.misses[&step_op.pc], false));
             debug_assert!(fell, "straight-line deferred literal op must fall through");
             self.builder.switch_to_block(step_next);
+            if !self.field_rep_dirty.is_none() {
+                let post_miss = self.builder.create_block();
+                self.builder.set_cold_block(post_miss);
+                self.flush_field_rep_dirty(post_miss);
+                cold_misses.push((post_miss, frame.misses[&step_op.next], false));
+            }
         }
 
         // Record slot0's value into `obj_reg` so it stays GC-rooted across `e1`.
@@ -454,6 +468,12 @@ impl Emitter<'_, '_> {
             cold_misses.push((deferred_miss, frame.misses[&step_op.pc], true));
             debug_assert!(fell, "straight-line deferred literal op must fall through");
             self.builder.switch_to_block(step_next);
+            if !self.field_rep_dirty.is_none() {
+                let post_miss = self.builder.create_block();
+                self.builder.set_cold_block(post_miss);
+                self.flush_field_rep_dirty(post_miss);
+                cold_misses.push((post_miss, frame.misses[&step_op.next], true));
+            }
         }
         self.deferred_literal_exit = prev_deferred;
 
@@ -476,6 +496,7 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(def1_miss);
         self.require_nonzero(bits, def1_miss);
         cold_misses.push((def1_miss, frame.misses[&def1_op.pc], true));
+        self.mark_field_rep_dirty_shape(lit_shape);
 
         self.invalidate_slot_cache_gc();
         obj_slot.set_pair(self.builder, Pair { bits });
@@ -487,6 +508,7 @@ impl Emitter<'_, '_> {
             def1_op.next,
             frame.misses[&def1_op.pc],
         );
+        self.flush_field_rep_dirty(frame.misses[&def1_op.next]);
         self.builder.ins().jump(next, &[]);
 
         // Emit cold deopt materializers; each has a single dominating predecessor.
@@ -814,6 +836,9 @@ impl Emitter<'_, '_> {
             facts,
             load_miss,
         };
+        if frame.construct_miss.is_none() {
+            self.field_rep_dirty = FieldRepDirty::None;
+        }
         let ok = self.call_inner(
             frame,
             call_index,
@@ -831,6 +856,9 @@ impl Emitter<'_, '_> {
         }
         let next = frame.blocks[&call_op.next];
         self.emit_edge_actions(frame, call_index, call_op.next, call_miss);
+        if frame.construct_miss.is_none() {
+            self.flush_field_rep_dirty(frame.misses[&call_op.next]);
+        }
         self.builder.ins().jump(next, &[]);
         true
     }
@@ -1378,7 +1406,7 @@ impl Emitter<'_, '_> {
             return upgraded;
         }
         let facts = frame.receivers.get(&op.pc).copied();
-        let value = self.load(
+        let (value, load_non_owning) = self.load(
             frame.function,
             Some(op.pc),
             ic_index,
@@ -1392,7 +1420,9 @@ impl Emitter<'_, '_> {
             miss,
         );
         if src_alias != 0 {
-            let kind = if !transient && !transient_shared {
+            let kind = if load_non_owning {
+                SlotCacheKind::Rooted
+            } else if !transient && !transient_shared {
                 if no_gc_object && !self.no_gc {
                     SlotCacheKind::NoGcObject
                 } else {
@@ -1412,7 +1442,7 @@ impl Emitter<'_, '_> {
                     kind,
                     is_index_or_length,
                     source_facts: None,
-                    non_owning: false,
+                    non_owning: load_non_owning,
                     dst_alias,
                 },
             );

@@ -430,6 +430,21 @@ impl Shape {
     }
 
     #[inline]
+    pub(crate) fn observe_slot_value(&self, index: u32, value: &crate::JsValue) {
+        self.with_shared(|s| s.observe_slot_value(index, value));
+    }
+
+    #[inline]
+    pub(crate) fn observe_slot_values(&self, values: &[crate::JsValue]) {
+        self.with_shared(|s| s.observe_slot_values(values));
+    }
+
+    #[inline]
+    pub(crate) fn observe_slot_any(&self, index: u32) {
+        self.with_shared(|s| s.observe_slot_any(index));
+    }
+
+    #[inline]
     pub(crate) fn with_unique<R>(&self, f: impl FnOnce(&UniqueShape) -> R) -> Option<R> {
         self.inner.with_unique(f)
     }

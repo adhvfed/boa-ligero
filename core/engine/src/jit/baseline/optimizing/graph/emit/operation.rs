@@ -86,6 +86,9 @@ impl Emitter<'_, '_> {
             |operand: crate::vm::opcode::RegisterOperand| frame.reg_type(op_index, operand);
         let mut next = next_override.or_else(|| frame.blocks.get(&op.next).copied());
         let mut skip_result_reset = false;
+        if frame.construct_miss.is_none() {
+            self.field_rep_dirty = FieldRepDirty::None;
+        }
         match op.step {
             S::This(dst) => {
                 let this = frame.input(self.builder, 0).expect("this input");
@@ -358,7 +361,7 @@ impl Emitter<'_, '_> {
                     } else {
                         let receiver = reg(src).get_pair(self.builder);
                         let facts = frame.receivers.get(&op.pc).copied();
-                        let value = self.load(
+                        let (value, load_non_owning) = self.load(
                             frame.function,
                             Some(op.pc),
                             index,
@@ -371,9 +374,10 @@ impl Emitter<'_, '_> {
                             no_gc_object,
                             miss,
                         );
+                        let dst_non_owning = is_unboxed_primitive || load_non_owning;
                         reg(dst).set_pair(self.builder, value);
                         if src_alias != 0 && method.is_none_or(|m| !m.has_elided()) {
-                            let (cached_value, kind) = if is_unboxed_primitive {
+                            let (cached_value, kind) = if dst_non_owning {
                                 (value, SlotCacheKind::Rooted)
                             } else if !transient && !transient_shared {
                                 (
@@ -412,7 +416,7 @@ impl Emitter<'_, '_> {
                                     kind,
                                     is_index_or_length,
                                     source_facts: dst_facts,
-                                    non_owning: is_unboxed_primitive,
+                                    non_owning: dst_non_owning,
                                     dst_alias,
                                 },
                             );
@@ -611,6 +615,7 @@ impl Emitter<'_, '_> {
                         target,
                         target_known_object,
                         src_pair,
+                        src_ty,
                         src_kind,
                         prev_non_owning,
                         facts,
@@ -668,7 +673,9 @@ impl Emitter<'_, '_> {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
                 let value = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
                     let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
-                    let _ = meta.get_or_init(frame.function);
+                    let lit_shape = meta
+                        .get_or_init(frame.function)
+                        .and_then(|(shape, _)| shape.with_shared(Clone::clone));
                     let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                     self.dependencies.object_literals.push(meta);
                     let bits = self.helper(
@@ -677,6 +684,7 @@ impl Emitter<'_, '_> {
                         &[self.activation, function, meta_ptr],
                     );
                     self.require_nonzero(bits, miss);
+                    self.mark_field_rep_dirty_shape(lit_shape);
                     Pair { bits }
                 } else {
                     let owner = self.helper(
@@ -1629,6 +1637,9 @@ impl Emitter<'_, '_> {
             }
             if next != miss {
                 self.emit_edge_actions(frame, op_index, op.next, miss);
+                if next_override.is_none() && frame.construct_miss.is_none() {
+                    self.flush_field_rep_dirty(frame.misses[&op.next]);
+                }
             }
             self.builder.ins().jump(next, &[]);
             return (false, next != miss);

@@ -4,16 +4,79 @@ pub(crate) mod template;
 #[cfg(test)]
 mod tests;
 
-use std::{cell::OnceCell, hash::Hash, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    hash::Hash,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use bitflags::bitflags;
 use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
 
 use crate::{
-    JsObject,
+    JsObject, JsValue,
     object::{IntegrityLevel, JsPrototype},
     property::PropertyKey,
 };
+
+/// Global monotonic generation bumped whenever any [`SharedShape`] widens one
+/// of its per-slot representation masks (`owning_slots`, `non_int32_slots`, or
+/// `non_number_slots`). Compiled code checks this single pinned counter at
+/// entry and after JS-reentrant calls to validate its slot-representation
+/// assumptions in two instructions on the steady state.
+pub(crate) static FIELD_REP_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotone per-slot representation lattice tracked on [`SharedShape`].
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotRep {
+    /// Every live object with this shape holds a NaN-boxed `Int32` in the slot.
+    Int32,
+    /// Every live object with this shape holds an `Int32` or `Double` in the slot.
+    Number,
+    /// Every live object with this shape holds a non-owning primitive in the slot.
+    NonOwning,
+    /// Arbitrary `JsValue`, accessor slot, or slot index `>= 64`.
+    Any,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl SlotRep {
+    /// Least upper bound in the monotone lattice `Int32 < Number < NonOwning < Any`.
+    #[inline]
+    pub(crate) const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => Self::Any,
+            (Self::NonOwning, _) | (_, Self::NonOwning) => Self::NonOwning,
+            (Self::Number, _) | (_, Self::Number) => Self::Number,
+            (Self::Int32, Self::Int32) => Self::Int32,
+        }
+    }
+
+    /// Returns the inclusive signed `i64` NaN-boxed interval `[min_bits, max_bits]`
+    /// of values that satisfy this representation without widening the shape.
+    #[inline]
+    pub(crate) const fn jit_signed_bounds(self) -> (i64, i64) {
+        match self {
+            Self::Int32 => (
+                JsValue::JIT_INT32_TAG.cast_signed(),
+                JsValue::JIT_BOOLEAN_TAG.cast_signed() - 1,
+            ),
+            Self::Number => (i64::MIN, JsValue::JIT_BOOLEAN_TAG.cast_signed() - 1),
+            Self::NonOwning => (i64::MIN, JsValue::JIT_FIRST_POINTER_TAG.cast_signed() - 1),
+            Self::Any => (i64::MIN, i64::MAX),
+        }
+    }
+}
 
 use self::forward_transition::ForwardTransition;
 
@@ -127,6 +190,24 @@ struct Inner {
 
     /// Flags about the shape.
     flags: ShapeFlags,
+
+    /// Monotone bitmask for slots `0..64` that have ever observed an owning
+    /// value (`Object`/`String`/`Symbol`/`BigInt`) or an accessor descriptor.
+    // SAFETY: Plain integer bitmask, needs no tracing.
+    #[unsafe_ignore_trace]
+    owning_slots: Cell<u64>,
+
+    /// Monotone bitmask for slots `0..64` that have ever observed a non-`Int32`
+    /// value or an accessor descriptor.
+    // SAFETY: Plain integer bitmask, needs no tracing.
+    #[unsafe_ignore_trace]
+    non_int32_slots: Cell<u64>,
+
+    /// Monotone bitmask for slots `0..64` that have ever observed a non-`Number`
+    /// value or an accessor descriptor.
+    // SAFETY: Plain integer bitmask, needs no tracing.
+    #[unsafe_ignore_trace]
+    non_number_slots: Cell<u64>,
 }
 
 impl Inner {
@@ -157,6 +238,218 @@ impl SharedShape {
         not(feature = "jsvalue-enum")
     ))]
     pub(crate) const JIT_VALUE_OFFSET: usize = boa_gc::GcBox::<Inner>::VALUE_OFFSET;
+
+    /// Returns the monotone [`SlotRep`] observed for slot `index` on this shape.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn slot_rep(&self, index: u32) -> SlotRep {
+        if index >= 64 {
+            return SlotRep::Any;
+        }
+        let bit = 1u64 << index;
+        if self.inner.owning_slots.get() & bit != 0 {
+            SlotRep::Any
+        } else if self.inner.non_number_slots.get() & bit != 0 {
+            SlotRep::NonOwning
+        } else if self.inner.non_int32_slots.get() & bit != 0 {
+            SlotRep::Number
+        } else {
+            SlotRep::Int32
+        }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn owning_slots(&self) -> u64 {
+        self.inner.owning_slots.get()
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn non_int32_slots(&self) -> u64 {
+        self.inner.non_int32_slots.get()
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn non_number_slots(&self) -> u64 {
+        self.inner.non_number_slots.get()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen_slots_cold(&self, add_owning: u64, add_non_int32: u64, add_non_num: u64) {
+        let mut changed = false;
+        let mut stack = vec![self.inner.clone()];
+        while let Some(node) = stack.pop() {
+            let old_owning = node.owning_slots.get();
+            let old_non_int32 = node.non_int32_slots.get();
+            let old_non_num = node.non_number_slots.get();
+            let new_owning = old_owning | add_owning;
+            let new_non_int32 = old_non_int32 | add_non_int32;
+            let new_non_num = old_non_num | add_non_num;
+            if new_owning == old_owning
+                && new_non_int32 == old_non_int32
+                && new_non_num == old_non_num
+            {
+                continue;
+            }
+            node.owning_slots.set(new_owning);
+            node.non_int32_slots.set(new_non_int32);
+            node.non_number_slots.set(new_non_num);
+            changed = true;
+            node.forward_transitions.live_all_targets(&mut stack);
+        }
+        if changed {
+            FIELD_REP_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a value written into slot `index`, widening this shape and all
+    /// live forward descendants if the value exceeds the current slot rep.
+    #[inline]
+    pub(crate) fn observe_slot_value(&self, index: u32, value: &JsValue) {
+        if index >= 64 {
+            return;
+        }
+        let bit = 1u64 << index;
+        if self.inner.owning_slots.get() & bit != 0 {
+            return;
+        }
+        let (owning, non_int32, non_number) = value.slot_rep_violations();
+        let add_owning = if owning { bit } else { 0 };
+        let add_non_int32 = if non_int32 { bit } else { 0 };
+        let add_non_num = if non_number { bit } else { 0 };
+        if ((add_owning & !self.inner.owning_slots.get())
+            | (add_non_int32 & !self.inner.non_int32_slots.get())
+            | (add_non_num & !self.inner.non_number_slots.get()))
+            != 0
+        {
+            self.widen_slots_cold(add_owning, add_non_int32, add_non_num);
+        }
+    }
+
+    /// Records a full slice of slot values (slots `0..values.len()`).
+    #[inline]
+    pub(crate) fn observe_slot_values(&self, values: &[JsValue]) {
+        let n = values.len().min(64);
+        if n == 0 {
+            return;
+        }
+        let all_bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        if (self.inner.owning_slots.get() & all_bits) == all_bits {
+            return;
+        }
+        let mut add_owning = 0u64;
+        let mut add_non_int32 = 0u64;
+        let mut add_non_num = 0u64;
+        for (i, value) in values.iter().take(n).enumerate() {
+            let bit = 1u64 << i;
+            let (owning, non_int32, non_number) = value.slot_rep_violations();
+            if owning {
+                add_owning |= bit;
+            }
+            if non_int32 {
+                add_non_int32 |= bit;
+            }
+            if non_number {
+                add_non_num |= bit;
+            }
+        }
+        if ((add_owning & !self.inner.owning_slots.get())
+            | (add_non_int32 & !self.inner.non_int32_slots.get())
+            | (add_non_num & !self.inner.non_number_slots.get()))
+            != 0
+        {
+            self.widen_slots_cold(add_owning, add_non_int32, add_non_num);
+        }
+    }
+
+    /// Raw NaN-boxed counterpart of [`Self::observe_slot_values`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn observe_slot_bits_slice(&self, values: &[u64]) {
+        let n = values.len().min(64);
+        if n == 0 {
+            return;
+        }
+        let all_bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        if (self.inner.owning_slots.get() & all_bits) == all_bits {
+            return;
+        }
+        let mut add_owning = 0u64;
+        let mut add_non_int32 = 0u64;
+        let mut add_non_num = 0u64;
+        for (i, &bits) in values.iter().take(n).enumerate() {
+            let bit = 1u64 << i;
+            let (owning, non_int32, non_number) = JsValue::slot_rep_violations_bits(bits);
+            if owning {
+                add_owning |= bit;
+            }
+            if non_int32 {
+                add_non_int32 |= bit;
+            }
+            if non_number {
+                add_non_num |= bit;
+            }
+        }
+        if ((add_owning & !self.inner.owning_slots.get())
+            | (add_non_int32 & !self.inner.non_int32_slots.get())
+            | (add_non_num & !self.inner.non_number_slots.get()))
+            != 0
+        {
+            self.widen_slots_cold(add_owning, add_non_int32, add_non_num);
+        }
+    }
+
+    /// Marks slot `index` as [`SlotRep::Any`] (e.g., accessor or owning write).
+    #[inline]
+    pub(crate) fn observe_slot_any(&self, index: u32) {
+        if index >= 64 {
+            return;
+        }
+        let bit = 1u64 << index;
+        if self.inner.owning_slots.get() & bit == 0 {
+            self.widen_slots_cold(bit, bit, bit);
+        }
+    }
+
+    /// Marks slot `index` as at least [`SlotRep::Number`] (e.g., `f64` write).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn observe_slot_non_int32(&self, index: u32) {
+        if index >= 64 {
+            return;
+        }
+        let bit = 1u64 << index;
+        if self.inner.non_int32_slots.get() & bit == 0 {
+            self.widen_slots_cold(0, bit, 0);
+        }
+    }
 
     #[cfg(all(
         feature = "jit",
@@ -300,6 +593,9 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             flags,
             transition_count: 0,
+            owning_slots: Cell::new(0),
+            non_int32_slots: Cell::new(0),
+            non_number_slots: Cell::new(0),
         })
     }
 
@@ -338,6 +634,9 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
+            owning_slots: Cell::new(self.inner.owning_slots.get()),
+            non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
+            non_number_slots: Cell::new(self.inner.non_number_slots.get()),
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -383,6 +682,23 @@ impl SharedShape {
             key.attributes,
             self.property_count(),
         );
+        let accessor_bits = if key.attributes.is_accessor_descriptor() {
+            let slot_idx = property_table
+                .inner()
+                .borrow()
+                .keys
+                .get(self.property_count() as usize)
+                .map_or(0, |(_, slot)| slot.index);
+            let b0 = if slot_idx < 64 { 1u64 << slot_idx } else { 0 };
+            let b1 = if slot_idx + 1 < 64 {
+                1u64 << (slot_idx + 1)
+            } else {
+                0
+            };
+            b0 | b1
+        } else {
+            0
+        };
         let new_inner_shape = Inner {
             prototype: self.prototype(),
             forward_transitions: ForwardTransition::default(),
@@ -393,6 +709,9 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::insert_property_transition_from(self.flags()),
+            owning_slots: Cell::new(self.inner.owning_slots.get() | accessor_bits),
+            non_int32_slots: Cell::new(self.inner.non_int32_slots.get() | accessor_bits),
+            non_number_slots: Cell::new(self.inner.non_number_slots.get() | accessor_bits),
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -447,6 +766,9 @@ impl SharedShape {
                 weak_self: OnceCell::new(),
                 transition_count: self.transition_count() + 1,
                 flags: ShapeFlags::configure_property_transition_from(self.flags()),
+                owning_slots: Cell::new(self.inner.owning_slots.get()),
+                non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
+                non_number_slots: Cell::new(self.inner.non_number_slots.get()),
             };
             let shape = Self::new(inner_shape);
 
@@ -514,6 +836,9 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::configure_property_transition_from(self.flags()),
+            owning_slots: Cell::new(self.inner.owning_slots.get()),
+            non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
+            non_number_slots: Cell::new(self.inner.non_number_slots.get()),
         });
         self.forward_transitions()
             .insert_integrity(level, &shape.inner);
@@ -569,6 +894,9 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
+            owning_slots: Cell::new(self.inner.owning_slots.get()),
+            non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
+            non_number_slots: Cell::new(self.inner.non_number_slots.get()),
         })
     }
 
@@ -748,6 +1076,28 @@ impl SharedShape {
     pub(crate) fn to_addr_usize(&self) -> usize {
         let ptr: *const _ = self.inner.as_ref();
         ptr as usize
+    }
+
+    /// Returns `true` if `self` or any live descendant in its forward-transition
+    /// tree matches a shape pointer in `targets`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn reaches_any_shape(&self, targets: &[usize]) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        let mut stack = vec![self.inner.clone()];
+        while let Some(inner) = stack.pop() {
+            let addr = std::ptr::from_ref(inner.as_ref()) as usize;
+            if targets.contains(&addr) {
+                return true;
+            }
+            inner.forward_transitions.live_all_targets(&mut stack);
+        }
+        false
     }
 }
 

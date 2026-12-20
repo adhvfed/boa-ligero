@@ -301,6 +301,11 @@ impl Emitter<'_, '_> {
             }
         }
         let types = if virtuals.is_empty() {
+            let mut fr = FieldRepContext {
+                allow_speculate_ic: self.allow_speculate_ic,
+                ic_fallback_sites: &self.ic_fallback_sites,
+                deps: &mut self.dependencies.field_reps,
+            };
             function.plan.value_types(
                 function,
                 selected,
@@ -311,6 +316,7 @@ impl Emitter<'_, '_> {
                 self.self_return_type,
                 float_demand,
                 None,
+                Some(&mut fr),
             )
         } else {
             let mut external_vobj_ids: FxHashSet<u32> = FxHashSet::default();
@@ -384,6 +390,11 @@ impl Emitter<'_, '_> {
                     field_types: &mut field_types_map,
                     forced_f64: &forced_f64,
                 };
+                let mut fr = FieldRepContext {
+                    allow_speculate_ic: self.allow_speculate_ic,
+                    ic_fallback_sites: &self.ic_fallback_sites,
+                    deps: &mut self.dependencies.field_reps,
+                };
                 final_types = function.plan.value_types(
                     function,
                     selected,
@@ -394,6 +405,7 @@ impl Emitter<'_, '_> {
                     self.self_return_type,
                     float_demand,
                     Some(&mut vctx),
+                    Some(&mut fr),
                 );
                 final_field_types = field_types_map;
                 let mut need_rerun = false;
@@ -783,6 +795,7 @@ impl Emitter<'_, '_> {
                         .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
                 self.check(overflow, misses[&0]);
             }
+            self.emit_field_rep_check_point(misses[&0], &FieldRepDirty::Any);
         }
         let mut backward_targets: FxHashSet<u32> = function
             .plan
@@ -1770,6 +1783,9 @@ impl Emitter<'_, '_> {
                         break;
                     }
                     self.builder.switch_to_block(peel_next);
+                    if frame.construct_miss.is_none() {
+                        self.flush_field_rep_dirty(frame.misses[&peel_op.next]);
+                    }
                 }
                 if ok {
                     let peel_body_entry = self.builder.create_block();

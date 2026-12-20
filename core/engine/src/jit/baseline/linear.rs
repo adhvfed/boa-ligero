@@ -1920,7 +1920,8 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
             if slot.initial_i32.and_then(|old| u64::try_from(old).ok()) != Some(slot.last_index)
                 && let Ok(mut obj) = slot.obj.try_borrow_mut()
             {
-                obj.properties_mut().storage[0] = JsValue::new(slot.last_index);
+                obj.properties_mut()
+                    .write_slot(0, JsValue::new(slot.last_index));
             }
         }
     }

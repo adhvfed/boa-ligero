@@ -74,6 +74,7 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         write_captured as *const () as usize,
         frame_write_captured as *const () as usize,
         runtime::check_preemption as *const () as usize,
+        verify_field_reps as *const () as usize,
         runtime::compact_loop_roots as *const () as usize,
         runtime::release_call_roots as *const () as usize,
         runtime::mark_top_exit_frame_construct as *const () as usize,
@@ -100,6 +101,32 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         return false;
     }
     true
+}
+
+/// Whether calling `helper` may widen arbitrary [`SharedShape`] slot
+/// representations (as opposed to shape-specific allocation helpers handled via
+/// `mark_field_rep_dirty_shape`).
+pub(super) fn may_widen_field_rep(helper: usize) -> bool {
+    if [
+        write as *const () as usize,
+        write_global as *const () as usize,
+        define_own_property as *const () as usize,
+        runtime::call_boundary::<false> as *const () as usize,
+        runtime::call_boundary::<true> as *const () as usize,
+        construct_initialized_direct as *const () as usize,
+        construct_initialized_direct_2 as *const () as usize,
+        runtime::loops::enter_optimized_loop as *const () as usize,
+        materialize_live_virtual_object_state as *const () as usize,
+    ]
+    .contains(&helper)
+    {
+        return true;
+    }
+    #[cfg(not(feature = "trace"))]
+    if helper == construct_initialized_apply_forward as *const () as usize {
+        return true;
+    }
+    false
 }
 
 /// Which activation root buffers a runtime helper receiving `self.activation`
@@ -134,6 +161,7 @@ pub(super) fn helper_root_kind(helper: usize) -> HelperRootKind {
         array_push as *const () as usize,
         array_push_dense_grow as *const () as usize,
         runtime::check_preemption as *const () as usize,
+        verify_field_reps as *const () as usize,
         runtime::compact_loop_roots as *const () as usize,
         runtime::release_call_roots as *const () as usize,
         runtime::profile_event as *const () as usize,

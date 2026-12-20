@@ -57,7 +57,7 @@ impl PushValueToArray {
             if let Some(len) = len
                 && o_mut.properties_mut().indexed_properties.push_dense(&value)
             {
-                o_mut.properties_mut().storage[0] = JsValue::new(len + 1);
+                o_mut.properties_mut().write_slot(0, JsValue::new(len + 1));
                 return Ok(());
             }
         }

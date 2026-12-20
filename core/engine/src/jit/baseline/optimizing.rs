@@ -979,6 +979,9 @@ impl Function {
             return None;
         }
         object.properties().storage.get(slot.index as usize)?;
+        if object.shape().is_shared() {
+            object.shape().observe_slot_any(slot.index);
+        }
         Some(GlobalSlot {
             object: (object_bits & JsValue::JIT_POINTER_MASK) as usize,
             field: NativeNamedSlot::new(object.shape(), slot.index),
@@ -5159,7 +5162,8 @@ impl Tier {
         for other in self.functions.values_mut().flatten() {
             if let Some(other_artifact) = &other.artifact
                 && other_artifact.enabled.get() != 0
-                && other_artifact.dependencies.has_retired_shape_target()
+                && (other_artifact.dependencies.has_retired_shape_target()
+                    || other_artifact.dependencies.has_invalid_field_reps())
             {
                 other_artifact.refresh_call_targets();
                 other.dependency_refresh = true;
@@ -5204,6 +5208,7 @@ impl Tier {
         if artifact.dependencies.has_materialized_pure_target()
             || artifact.dependencies.has_allocating_no_gc_target()
             || artifact.dependencies.has_retired_shape_target()
+            || artifact.dependencies.has_invalid_field_reps()
         {
             return false;
         }
@@ -5357,6 +5362,10 @@ impl Tier {
             self.handle_mutated_global(mutated, entry.key, artifact, from_loop);
             return;
         }
+        if artifact.dependencies.has_invalid_field_reps() {
+            self.handle_invalid_field_reps(entry.key, artifact, from_loop);
+            return;
+        }
         if let Some((code_id, pc, is_store)) = run.deopted_ic
             && self.handle_ic_deopt((code_id, pc), is_store, entry.key, artifact, from_loop)
         {
@@ -5381,6 +5390,38 @@ impl Tier {
                 artifact.retry.set(true);
             }
             artifact.disable();
+        }
+    }
+
+    fn handle_invalid_field_reps(&mut self, entry: Key, artifact: &Artifact, from_loop: bool) {
+        self.stats.exits += 1;
+        let mut hosts: Vec<Key> = self
+            .functions
+            .iter()
+            .filter_map(|(&host_key, slot)| {
+                let host = slot.as_ref()?;
+                let art = host.artifact.as_ref()?;
+                (art.enabled.get() != 0 && art.dependencies.has_invalid_field_reps())
+                    .then_some(host_key)
+            })
+            .collect();
+        if !hosts.contains(&entry) {
+            hosts.push(entry);
+        }
+        for host_key in hosts {
+            if let Some(Some(candidate)) = self.functions.get_mut(&host_key) {
+                if let Some(art) = &candidate.artifact {
+                    art.refresh_call_targets();
+                }
+                if host_key == entry {
+                    artifact.refresh_call_targets();
+                }
+                candidate.allow_feedback_refresh();
+                candidate.next_compile = candidate.calls.saturating_add(1);
+                if from_loop || candidate.function.plan.has_loop_count {
+                    candidate.loop_refresh = true;
+                }
+            }
         }
     }
 

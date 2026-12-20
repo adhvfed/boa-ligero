@@ -3052,6 +3052,8 @@ pub(super) enum KnownType {
     Bool,
     /// Guaranteed `null` or `undefined`.
     Nullish,
+    /// Guaranteed non-owning primitive (`Int32 | Float | Bool | Nullish`).
+    NonOwning,
     /// Guaranteed `JsValue::JIT_FIRST_POINTER_TAG`.
     Object,
     /// Guaranteed `JsValue::JIT_STRING_TAG`.
@@ -3099,6 +3101,20 @@ impl KnownType {
                     Self::Int32 | Self::Float | Self::Number,
                     Self::Int32 | Self::Float | Self::Number,
                 ) => Self::Number,
+                (
+                    Self::Int32
+                    | Self::Float
+                    | Self::Number
+                    | Self::Bool
+                    | Self::Nullish
+                    | Self::NonOwning,
+                    Self::Int32
+                    | Self::Float
+                    | Self::Number
+                    | Self::Bool
+                    | Self::Nullish
+                    | Self::NonOwning,
+                ) => Self::NonOwning,
                 _ => Self::Any,
             },
         }
@@ -3135,7 +3151,7 @@ impl KnownType {
     pub(super) fn is_non_owning(self) -> bool {
         matches!(
             self.kind(),
-            Self::Int32 | Self::Float | Self::Number | Self::Bool | Self::Nullish
+            Self::Int32 | Self::Float | Self::Number | Self::Bool | Self::Nullish | Self::NonOwning
         )
     }
 
@@ -3166,14 +3182,14 @@ impl KnownType {
 
     fn refine_number(self) -> Self {
         match self {
-            Self::Any | Self::Bottom => Self::Number,
+            Self::Any | Self::Bottom | Self::NonOwning => Self::Number,
             other => other,
         }
     }
 
     fn refine_int32(self) -> Self {
         match self {
-            Self::Any | Self::Bottom | Self::Number => Self::Int32,
+            Self::Any | Self::Bottom | Self::NonOwning | Self::Number => Self::Int32,
             other => other,
         }
     }
@@ -3193,6 +3209,14 @@ pub(super) enum RegUnboxedKind {
     I32,
     F64,
     Bool,
+}
+
+/// Context for speculative `SharedShape` field-representation inference during
+/// [`Plan::value_types`].
+pub(super) struct FieldRepContext<'a> {
+    pub(super) allow_speculate_ic: bool,
+    pub(super) ic_fallback_sites: &'a FxHashSet<(u64, u32)>,
+    pub(super) deps: &'a mut Vec<emit::FieldRepDep>,
 }
 
 /// Static metadata for one virtual object class during [`Plan::value_types`].
@@ -3477,6 +3501,7 @@ impl Plan {
         self_return_type: KnownType,
         hint: FloatDemandHint,
         mut vctx: Option<&mut VirtualTypeContext<'_>>,
+        mut field_reps: Option<&mut FieldRepContext<'_>>,
     ) -> ValueTypes {
         let saved_vfields = vctx
             .as_ref()
@@ -3493,6 +3518,7 @@ impl Plan {
             self_return_type,
             &empty_demand,
             vctx.as_deref_mut(),
+            field_reps.as_deref_mut(),
         );
         let demand = self.compute_float_demanded(
             function,
@@ -3523,6 +3549,7 @@ impl Plan {
             self_return_type,
             &demand,
             vctx,
+            field_reps,
         )
     }
 
@@ -3538,6 +3565,7 @@ impl Plan {
         self_return_type: KnownType,
         demand: &FloatDemandState,
         mut vctx: Option<&mut VirtualTypeContext<'_>>,
+        mut field_reps: Option<&mut FieldRepContext<'_>>,
     ) -> ValueTypes {
         let len = self.operations.len();
         let mut entries = vec![[KnownType::Bottom; VALUE_LOCATIONS]; len];
@@ -3707,6 +3735,51 @@ impl Plan {
                                         .get(&vt.id)
                                         .and_then(|fs| fs.get(slot_idx))
                                         .map_or(KnownType::Any, |&(ty, _)| ty)
+                                };
+                            }
+                        }
+                    }
+                    if loaded == KnownType::Any
+                        && let Some(ref mut fr) = field_reps
+                        && fr.allow_speculate_ic
+                        && let Some(ic) = function.code().ic.get(ic_index)
+                        && !ic.megamorphic.get()
+                        && !ic.has_observed_inherited()
+                        && !fr
+                            .ic_fallback_sites
+                            .contains(&(function.code().debug_id, op.pc))
+                    {
+                        let own = ic.native_own_snapshots();
+                        if !own.is_empty()
+                            && (own.len() == 1 || !own.is_full())
+                            && ic.native_inherited_slots().is_empty()
+                        {
+                            let rep = own.iter().fold(
+                                crate::object::shape::shared_shape::SlotRep::Int32,
+                                |acc, e| acc.join(e.slot_rep()),
+                            );
+                            if rep != crate::object::shape::shared_shape::SlotRep::Any {
+                                for entry in &own {
+                                    emit::record_field_rep_dep(
+                                        fr.deps,
+                                        entry.shared_shape(),
+                                        entry.index,
+                                        rep,
+                                    );
+                                }
+                                loaded = match rep {
+                                    crate::object::shape::shared_shape::SlotRep::Int32 => {
+                                        KnownType::Int32
+                                    }
+                                    crate::object::shape::shared_shape::SlotRep::Number => {
+                                        KnownType::Number
+                                    }
+                                    crate::object::shape::shared_shape::SlotRep::NonOwning => {
+                                        KnownType::NonOwning
+                                    }
+                                    crate::object::shape::shared_shape::SlotRep::Any => {
+                                        KnownType::Any
+                                    }
                                 };
                             }
                         }
@@ -4111,6 +4184,7 @@ impl Plan {
                                                 self_return_type,
                                                 callee_hint,
                                                 Some(&mut callee_vctx),
+                                                field_reps.as_deref_mut(),
                                             )
                                             .return_type();
                                         for (id, prev) in before {
@@ -4148,6 +4222,7 @@ impl Plan {
                                                 self_return_type,
                                                 callee_hint,
                                                 None,
+                                                field_reps.as_deref_mut(),
                                             )
                                             .return_type()
                                     }
@@ -4296,6 +4371,7 @@ impl Plan {
                                 self_return_type,
                                 FloatDemandHint::default(),
                                 None,
+                                field_reps.as_deref_mut(),
                             );
                             let ctor_unboxed = ctor_vt.unboxed_registers(
                                 &ctor_fn.plan,
@@ -8517,10 +8593,32 @@ extern "C" fn new_empty_object(
     unsafe { (&*activation).push_object(object) }
 }
 
+fn shape_rep_limit(shape: &Shape, count: usize) -> i64 {
+    let n = count.min(64);
+    if n == 0 {
+        return i64::MAX;
+    }
+    let all_bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    shape
+        .with_shared(|s| {
+            if (s.owning_slots() & all_bits) == all_bits {
+                i64::MAX
+            } else if (s.non_number_slots() & all_bits) == all_bits {
+                JsValue::JIT_FIRST_POINTER_TAG.cast_signed()
+            } else if (s.non_int32_slots() & all_bits) == all_bits {
+                JsValue::JIT_BOOLEAN_TAG.cast_signed()
+            } else {
+                i64::MIN
+            }
+        })
+        .unwrap_or(i64::MAX)
+}
+
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
+    rep_limit: Cell<i64>,
     array_index: usize,
     array_slot: u8,
 }
@@ -8542,6 +8640,7 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
+            rep_limit: Cell::new(i64::MIN),
             array_index: 0,
             array_slot: 0,
         }
@@ -8555,9 +8654,25 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
+            rep_limit: Cell::new(i64::MIN),
             array_index,
             array_slot,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe_bits_cold(&self, shape: &Shape, values: &[u64]) {
+        shape.with_shared(|s| s.observe_slot_bits_slice(values));
+        self.rep_limit.set(shape_rep_limit(shape, values.len()));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe_two_any_cold(&self, shape: &Shape) {
+        shape.observe_slot_any(0);
+        shape.observe_slot_any(1);
+        self.rep_limit.set(i64::MAX);
     }
 
     #[inline]
@@ -8624,7 +8739,7 @@ unsafe fn try_alloc_ordinary_fast_undefined_bits(
 /// On a miss the ordinary allocator takes the same owned values.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
+unsafe fn alloc_fixed_ordinary_bits_inner<const N: usize, const OBSERVE: bool>(
     activation: &Activation,
     shape: &Shape,
     template: Option<&JitInlineTemplate<OrdinaryObject>>,
@@ -8635,6 +8750,9 @@ unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
         // thread's collector. All clones precede the reservation.
         && let Some((slot, payload)) = unsafe { tpl.try_allocate_exact::<N>(activation.fast_gc) }
     {
+        if OBSERVE {
+            shape.observe_slot_values(&fields);
+        }
         // SAFETY: Initialize the N reserved slots and root the object without
         // any intervening allocation or possible unwind.
         unsafe {
@@ -8645,6 +8763,17 @@ unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
     }
     let inline_capacity = template.map_or(N, JitInlineTemplate::inline_capacity);
     alloc_owned_ordinary_bits(activation, shape, inline_capacity, fields)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
+    activation: &Activation,
+    shape: &Shape,
+    template: Option<&JitInlineTemplate<OrdinaryObject>>,
+    fields: [JsValue; N],
+) -> u64 {
+    unsafe { alloc_fixed_ordinary_bits_inner::<N, true>(activation, shape, template, fields) }
 }
 
 #[cold]
@@ -8681,6 +8810,7 @@ unsafe fn alloc_fixed_ordinary<const N: usize>(
     {
         // SAFETY: Initialize the N reserved slots and root the object without
         // any intervening allocation or possible unwind.
+        shape.observe_slot_values(&fields);
         unsafe {
             payload.cast::<[JsValue; N]>().write(fields);
             let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
@@ -8719,6 +8849,12 @@ extern "C" fn new_object_literal_slow(
     let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
         return 0;
     };
+    // `DefineOwnProperty` writes arbitrary literal field values directly into
+    // `storage[slot]` without calling back into Rust, so mark all literal slots
+    // `Any` before returning the uninitialized object.
+    for idx in 0..meta.keys.len() {
+        shape.observe_slot_any(idx as u32);
+    }
     if let Some(tpl) = inline_alloc
         && let Some(bits) =
             unsafe { try_alloc_ordinary_fast_undefined_bits(activation_ref, tpl, meta.keys.len()) }
@@ -8747,12 +8883,15 @@ extern "C" fn new_object_literal(
         return 0;
     }
     let meta_ref = unsafe { &*meta };
-    if let Some((_, Some(tpl))) = meta_ref.cached.get()
-        && let Some(bits) = unsafe {
-            try_alloc_ordinary_fast_undefined_bits(activation_ref, tpl, meta_ref.keys.len())
+    if let Some((shape, Some(tpl))) = meta_ref.cached.get() {
+        for idx in 0..meta_ref.keys.len() {
+            shape.observe_slot_any(idx as u32);
         }
-    {
-        return bits;
+        if let Some(bits) = unsafe {
+            try_alloc_ordinary_fast_undefined_bits(activation_ref, tpl, meta_ref.keys.len())
+        } {
+            return bits;
+        }
     }
     new_object_literal_slow(activation, function, meta)
 }
@@ -8804,10 +8943,13 @@ extern "C" fn new_object_literal_2(
         return new_object_literal_2_slow(activation, function, meta, a, b);
     }
     let meta_ref = unsafe { &*meta };
-    if let Some((_, Some(tpl))) = meta_ref.cached.get()
+    if let Some((shape, Some(tpl))) = meta_ref.cached.get()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
+        if max_ab >= meta_ref.rep_limit.get() {
+            meta_ref.observe_bits_cold(shape, &[a, b]);
+        }
         unsafe {
             if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
                 retain_fast_obj_or_str(a);
@@ -8960,10 +9102,13 @@ extern "C" fn new_object_literal_i32_array_concat3(
     } else {
         (JsValue::from(string), JsValue::from(array))
     };
+    if meta.rep_limit.get() != i64::MAX {
+        meta.observe_two_any_cold(shape);
+    }
     // SAFETY: Root capacity was checked before building the fields. Only
     // use an inline template for an exact two-slot literal.
     unsafe {
-        alloc_fixed_ordinary_bits(
+        alloc_fixed_ordinary_bits_inner::<2, false>(
             activation_ref,
             shape,
             inline_alloc.as_ref().filter(|_| meta.keys.len() == 2),
@@ -9208,7 +9353,9 @@ extern "C" fn push_array(array_bits: u64, bits: u64) -> u8 {
     };
     let value = unsafe { value_from_bits(&bits) };
     if object.properties_mut().indexed_properties.push_dense(value) {
-        object.properties_mut().storage[0] = JsValue::new(next_len);
+        object
+            .properties_mut()
+            .write_slot(0, JsValue::new(next_len));
         return 1;
     }
     0
@@ -9462,6 +9609,29 @@ extern "C" fn write_new_slot(slot: *mut JsValue, bits: u64) {
         let value = Value::from_bits(bits).clone_value();
         slot.write(value);
     }
+}
+
+/// Cold check invoked when `FIELD_REP_GEN` changed since this artifact last
+/// verified its `SharedShape` field-representation assumptions. Returns `1` if
+/// all dependencies still hold (refreshing `cache_ptr`), or `0` to deopt.
+#[cold]
+#[inline(never)]
+pub(super) extern "C" fn verify_field_reps(
+    deps_ptr: *const Vec<emit::FieldRepDep>,
+    cache_ptr: *const Cell<u64>,
+) -> u8 {
+    // SAFETY: Both boxes are owned by the live `Artifact`'s `Dependencies`.
+    let deps = unsafe { &*deps_ptr };
+    let cache = unsafe { &*cache_ptr };
+    let cur = crate::object::shape::shared_shape::FIELD_REP_GEN
+        .load(std::sync::atomic::Ordering::Relaxed);
+    for dep in deps {
+        if !dep.is_valid() {
+            return 0;
+        }
+    }
+    cache.set(cur);
+    1
 }
 
 pub(super) fn binding_env_unpoisoned_ref(
@@ -10460,7 +10630,10 @@ extern "C" fn get_function(
             let constructor = templates
                 .function_with_prototype()
                 .create(ordinary, [length, name, prototype.clone().into()]);
-            prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
+            prototype
+                .borrow_mut()
+                .properties_mut()
+                .write_slot(0, constructor.clone().into());
             constructor
         } else {
             templates.function().create(ordinary, [length, name])
@@ -10519,7 +10692,10 @@ pub(super) extern "C" fn materialize_virtual_closure(
             let constructor = templates
                 .function_with_prototype()
                 .create(ordinary, [length, name, prototype.clone().into()]);
-            prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
+            prototype
+                .borrow_mut()
+                .properties_mut()
+                .write_slot(0, constructor.clone().into());
             constructor
         } else {
             templates.function().create(ordinary, [length, name])
@@ -10772,7 +10948,7 @@ extern "C" fn write_indexed(
         );
     }
     if grows {
-        properties.storage[length_slot_index] = JsValue::new(index + 1);
+        properties.write_slot(length_slot_index, JsValue::new(index + 1));
         let (tag, shape_id) = properties.shape.jit_identity();
         let array_addr = (receiver_ref.jit_bits() & JsValue::JIT_POINTER_MASK) as usize;
         // SAFETY: `activation` stays live for the entire native activation.
@@ -10980,7 +11156,7 @@ extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoM
     let properties = array.properties_mut();
     let pushed = properties.indexed_properties.push_dense(&value);
     debug_assert!(pushed, "dense storage always accepts a push");
-    properties.storage[0] = JsValue::new(new_length);
+    properties.write_slot(0, JsValue::new(new_length));
     JsValue::new(new_length).jit_bits()
 }
 
@@ -11002,7 +11178,7 @@ extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits:
     let pushed = properties.indexed_properties.push_dense(&value);
     debug_assert!(pushed, "dense storage always accepts a push");
     // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
-    properties.storage[0] = unsafe { JsValue::from_jit_primitive(new_len_bits) };
+    properties.write_slot(0, unsafe { JsValue::from_jit_primitive(new_len_bits) });
     new_len_bits
 }
 
@@ -11047,7 +11223,7 @@ extern "C" fn array_pop(
     let Some(element) = properties.indexed_properties.pop_dense() else {
         return 0;
     };
-    properties.storage[0] = JsValue::new(length as i32 - 1);
+    properties.write_slot(0, JsValue::new(length as i32 - 1));
     let bits = element.jit_bits();
     if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
         // SAFETY: activation is live and checked to have root capacity above.
@@ -11902,13 +12078,26 @@ extern "C" fn construct_initialized_apply_forward(
 /// heap object lazily on cold deopt exits.
 #[derive(Finalize, Trace)]
 pub(super) struct MaterializeTemplate {
-    final_shape: Shape,
+    pub(super) final_shape: Shape,
     #[unsafe_ignore_trace]
     pub(super) final_shape_addr: usize,
     #[unsafe_ignore_trace]
     pub(super) keys: Rc<[PropertyKey]>,
     #[unsafe_ignore_trace]
     pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
+    #[unsafe_ignore_trace]
+    rep_limit: Cell<i64>,
+}
+
+impl MaterializeTemplate {
+    #[cold]
+    #[inline(never)]
+    fn observe_bits_cold(&self, values: &[u64]) {
+        self.final_shape
+            .with_shared(|s| s.observe_slot_bits_slice(values));
+        self.rep_limit
+            .set(shape_rep_limit(&self.final_shape, values.len()));
+    }
 }
 
 /// Guard metadata for validating an allocation-elided `FinalShapeInit`
@@ -12072,12 +12261,14 @@ impl VirtualConstructMeta {
         let ctor_obj_ptr = (ctor_bits & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
+        let rep_limit = Cell::new(shape_rep_limit(&final_shape, keys.len()));
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
                 inline_alloc,
+                rep_limit,
             },
             base_shape,
             base_shape_addr,
@@ -12224,12 +12415,14 @@ impl VirtualConstructMeta {
             & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
+        let rep_limit = Cell::new(shape_rep_limit(&final_shape, keys.len()));
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
                 inline_alloc,
+                rep_limit,
             },
             base_shape,
             base_shape_addr,
@@ -12570,6 +12763,9 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
+        if max_ab >= tpl_ref.rep_limit.get() {
+            tpl_ref.observe_bits_cold(&[a, b]);
+        }
         unsafe {
             if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
                 retain_fast_obj_or_str(a);
@@ -12627,6 +12823,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
+        let max_ab = (a as i64).max(b as i64);
+        if max_ab >= tpl_ref.rep_limit.get() {
+            tpl_ref.observe_bits_cold(&[a, b]);
+        }
         unsafe {
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -12683,6 +12883,9 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
+        if max_abc >= tpl_ref.rep_limit.get() {
+            tpl_ref.observe_bits_cold(&[a, b, c]);
+        }
         unsafe {
             if max_abc >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
                 retain_fast_obj_or_str(a);
@@ -12745,6 +12948,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
+        let max_abc = (a as i64).max(b as i64).max(c as i64);
+        if max_abc >= tpl_ref.rep_limit.get() {
+            tpl_ref.observe_bits_cold(&[a, b, c]);
+        }
         unsafe {
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -12795,7 +13002,9 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
         // cannot allocate or trigger GC.
         unsafe {
             for (dst_idx, &src_idx) in entry.slot_order.iter().enumerate() {
-                payload.add(dst_idx).write((&*values.add(src_idx)).clone());
+                let value = (&*values.add(src_idx)).clone();
+                entry.final_shape.observe_slot_value(dst_idx as u32, &value);
+                payload.add(dst_idx).write(value);
             }
             let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
             return activation_ref.push_object_bits_unrooted_raw(bits);

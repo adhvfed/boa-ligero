@@ -244,13 +244,18 @@ impl Emitter<'_, '_> {
 
     fn materialize_fields_inner<T: Copy>(
         &mut self,
-        template: usize,
+        template_addr: usize,
         fields: &[T],
         all_primitive: bool,
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
-        let template = self.word(template);
+        // SAFETY: `template_addr` points to a boxed `MaterializeTemplate` owned by
+        // `self.dependencies.virtual_construct_metas` for the duration of compilation.
+        let template_shape = unsafe { &*(template_addr as *const MaterializeTemplate) }
+            .final_shape
+            .with_shared(Clone::clone);
+        let template = self.word(template_addr);
         let bits = match *fields {
             [a, b] => {
                 let a = load(a, self.builder).bits;
@@ -292,6 +297,7 @@ impl Emitter<'_, '_> {
             }
         };
         self.require_nonzero(bits, miss);
+        self.mark_field_rep_dirty_shape(template_shape);
         Pair { bits }
     }
 
@@ -439,6 +445,9 @@ impl Emitter<'_, '_> {
             if let (Some(dl), Some(state_val)) = (&dst_vobj.states, state_read) {
                 self.builder.def_var(dl.state_var, state_val);
             }
+        }
+        if frame.construct_miss.is_none() {
+            self.flush_field_rep_dirty(frame.misses[&succ_pc]);
         }
     }
 }

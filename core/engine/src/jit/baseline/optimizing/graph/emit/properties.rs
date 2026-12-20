@@ -134,7 +134,7 @@ impl Emitter<'_, '_> {
             self.emit_ic_deopt(function, pc, method.is_some(), miss);
         } else {
             let prev_cold = std::mem::replace(&mut self.cold, true);
-            let slow_val = self.load(
+            let (slow_val, _) = self.load(
                 function, None, index, receiver, false, None, None, false, false, false, miss,
             );
             self.cold = prev_cold;
@@ -214,7 +214,7 @@ impl Emitter<'_, '_> {
         transient_shared: bool,
         no_gc_object: bool,
         miss: Block,
-    ) -> Pair {
+    ) -> (Pair, bool) {
         if let Some(method) = method {
             let no_target = self.word(0);
             self.builder.def_var(method.selector, no_target);
@@ -238,7 +238,8 @@ impl Emitter<'_, '_> {
         let own = ic.native_own_snapshots();
         let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
         let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
-        let allow_ic_retry = method.is_some();
+        let allow_ic_retry =
+            method.is_some() || (!own.is_empty() && own.len() < 4 && inherited.is_empty());
         let speculate_ic = (method.is_some()
             || (self.allow_speculate_ic
                 && (own.len() + inherited.len() == 1
@@ -561,10 +562,26 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(other);
         }
         let mut inline_retain = None;
+        let all_own_non_owning = speculate_ic
+            && inherited.is_empty()
+            && !own.is_empty()
+            && !has_string_proto
+            && own
+                .iter()
+                .all(|e| e.slot_rep() != crate::object::shape::shared_shape::SlotRep::Any);
+        if all_own_non_owning {
+            for entry in &own {
+                self.record_field_rep(
+                    entry.shared_shape(),
+                    entry.index,
+                    crate::object::shape::shared_shape::SlotRep::NonOwning,
+                );
+            }
+        }
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
         } else if let Some(object) = inline_object {
-            if !transient && own_slots == slots {
+            if !transient && own_slots == slots && !all_own_non_owning {
                 let block = self.builder.create_block();
                 self.builder.append_block_param(block, WORD);
                 inline_retain = Some(block);
@@ -689,7 +706,7 @@ impl Emitter<'_, '_> {
         self.dependencies.inherited_slots.extend(inherited);
         self.builder.switch_to_block(slots);
         let slot = self.builder.block_params(slots)[0];
-        if transient {
+        if transient || all_own_non_owning {
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
             self.builder.ins().jump(joined, &[bits.into()]);
         } else {
@@ -767,7 +784,7 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(ws, shape_const);
             }
         }
-        Pair::block_params(self.builder, joined)
+        (Pair::block_params(self.builder, joined), all_own_non_owning)
     }
 
     pub(super) fn emit_virtual_construct_guard(&mut self, meta_idx: usize, miss: Block) {
@@ -1394,6 +1411,55 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(done, &[]);
     }
 
+    fn emit_slot_rep_guard(
+        &mut self,
+        src_bits: Value,
+        src_ty: KnownType,
+        rep: crate::object::shape::shared_shape::SlotRep,
+        fail: Block,
+    ) {
+        use crate::object::shape::shared_shape::SlotRep;
+        match rep {
+            SlotRep::Any => {}
+            SlotRep::Int32 => {
+                if src_ty.is_int32() {
+                    return;
+                }
+                let tag = self.tag(src_bits);
+                let not_i32 = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
+                );
+                self.check(not_i32, fail);
+            }
+            SlotRep::Number => {
+                if src_ty.is_number() {
+                    return;
+                }
+                let signed_tag = self.builder.ins().sshr_imm(src_bits, i64::from(TAG_SHIFT));
+                let not_num = self.builder.ins().icmp_imm(
+                    IntCC::SignedGreaterThanOrEqual,
+                    signed_tag,
+                    jit_tag(JsValue::JIT_BOOLEAN_TAG),
+                );
+                self.check(not_num, fail);
+            }
+            SlotRep::NonOwning => {
+                if src_ty.is_non_owning() {
+                    return;
+                }
+                let signed_tag = self.builder.ins().sshr_imm(src_bits, i64::from(TAG_SHIFT));
+                let is_owning = self.builder.ins().icmp_imm(
+                    IntCC::SignedGreaterThanOrEqual,
+                    signed_tag,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                );
+                self.check(is_owning, fail);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn store(
         &mut self,
@@ -1403,6 +1469,7 @@ impl Emitter<'_, '_> {
         target: Pair,
         known_object: bool,
         src: Pair,
+        src_ty: KnownType,
         src_kind: WriteSrcKind,
         prev_non_owning: bool,
         facts: Option<ReceiverFacts>,
@@ -1442,6 +1509,17 @@ impl Emitter<'_, '_> {
             None
         };
         let cold_rc = !ic.observed_owning_write();
+        let all_own_non_owning = speculate_ic
+            && !own.is_empty()
+            && own
+                .iter()
+                .all(|e| e.slot_rep() != crate::object::shape::shared_shape::SlotRep::Any);
+        let own_prev_non_owning = prev_non_owning || all_own_non_owning;
+        let own_src_kind = if all_own_non_owning {
+            WriteSrcKind::NonOwning
+        } else {
+            src_kind
+        };
         let needs_own_slots = !own.is_empty() || !speculate_ic;
         let uniform_own_offset = (speculate_ic
             && !own.is_empty()
@@ -1514,6 +1592,18 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
+            let entry_rep = entry.slot_rep();
+            if entry_rep != crate::object::shape::shared_shape::SlotRep::Any {
+                if speculate_ic {
+                    self.record_field_rep(entry.shared_shape(), entry.index, entry_rep);
+                }
+                self.emit_slot_rep_guard(
+                    src.bits,
+                    src_ty,
+                    entry_rep,
+                    if speculate_ic { miss } else { fallback },
+                );
+            }
             self.clobber_shared_global_values_for(entry.shape(), entry.index);
             if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&entry.shape()) {
                 self.bump_const_gen();
@@ -1616,6 +1706,19 @@ impl Emitter<'_, '_> {
                 );
                 self.check(full, fallback);
 
+                let after_rep = tr.after_slot_rep();
+                if after_rep != crate::object::shape::shared_shape::SlotRep::Any {
+                    if speculate_ic {
+                        self.record_field_rep(tr.after_shared_shape(), tr.index, after_rep);
+                    }
+                    self.emit_slot_rep_guard(
+                        src.bits,
+                        src_ty,
+                        after_rep,
+                        if speculate_ic { miss } else { fallback },
+                    );
+                }
+
                 // Retain destination shape before any mutation so refcount overflow
                 // falls back cleanly without leaving partial state.
                 let after_gc_box = self.word(tr.after_shape());
@@ -1635,12 +1738,17 @@ impl Emitter<'_, '_> {
                         (tr.index as usize * size_of::<JsValue>()) as i32,
                     )
                 };
+                let tr_src_kind = if after_rep == crate::object::shape::shared_shape::SlotRep::Any {
+                    src_kind
+                } else {
+                    WriteSrcKind::NonOwning
+                };
                 let tr_commit = self.create_block();
                 self.emit_write_new_slot_at(
                     slot_base,
                     slot_offset,
                     src,
-                    src_kind,
+                    tr_src_kind,
                     cold_rc,
                     tr_commit,
                 );
@@ -1705,7 +1813,7 @@ impl Emitter<'_, '_> {
                 let data = self.verified_data(target.bits, facts);
                 WriteReceiver::known(shape, data)
             });
-            let slot = prepared.slot(self.builder, fallback, &cache);
+            let slot = prepared.slot(self.builder, fallback, &cache, src.bits);
             self.clobber_shared_global_values();
             self.bump_const_gen();
             self.builder.ins().jump(
@@ -1728,14 +1836,14 @@ impl Emitter<'_, '_> {
                     base,
                     offset,
                     src,
-                    src_kind,
-                    prev_non_owning,
+                    own_src_kind,
+                    own_prev_non_owning,
                     cold_rc,
                     done,
                 );
             } else {
                 let slot = self.builder.block_params(slots_block)[0];
-                self.emit_write_slot(slot, src, src_kind, prev_non_owning, cold_rc, done);
+                self.emit_write_slot(slot, src, own_src_kind, own_prev_non_owning, cold_rc, done);
             }
         }
         self.builder.switch_to_block(fallback);

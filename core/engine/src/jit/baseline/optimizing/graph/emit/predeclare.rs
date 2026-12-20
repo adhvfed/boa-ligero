@@ -3,6 +3,98 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    /// Pre-scans `function` and all inlined callees for `SharedShape`s whose
+    /// `SlotRep` may be relied upon during emission, so `emit_field_rep_check_point`
+    /// can emit inline `FIELD_REP_GEN` checks before `emit_miss` seals cold blocks
+    /// (and emit zero IR when no narrow `SlotRep` can be used).
+    pub(super) fn predeclare_field_reps(&mut self, function: &Function, selected: &Selected) {
+        use crate::object::shape::shared_shape::SlotRep;
+        fn push_addr(out: &mut Vec<usize>, addr: usize) {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        fn scan(
+            function: &Function,
+            selected: &Selected,
+            ic_fallback_sites: &FxHashSet<(u64, u32)>,
+            out: &mut Vec<usize>,
+        ) {
+            let debug_id = function.code().debug_id;
+            for op in &function.plan.operations {
+                match op.step {
+                    Step::Load(_, _, index) => {
+                        if ic_fallback_sites.contains(&(debug_id, op.pc)) {
+                            continue;
+                        }
+                        let ic = &function.code().ic[index];
+                        if ic.megamorphic.get() || ic.has_observed_inherited() {
+                            continue;
+                        }
+                        let own = ic.native_own_snapshots();
+                        if own.is_empty()
+                            || (own.len() > 1 && own.is_full())
+                            || !ic.native_inherited_slots().is_empty()
+                        {
+                            continue;
+                        }
+                        if own.iter().all(|e| e.slot_rep() != SlotRep::Any) {
+                            for entry in &own {
+                                push_addr(out, entry.shared_shape().to_addr_usize());
+                            }
+                        }
+                    }
+                    Step::Store(_, _, index) => {
+                        if !is_speculative_store_ic(ic_fallback_sites, function, op.pc, index) {
+                            continue;
+                        }
+                        let ic = &function.code().ic[index];
+                        for entry in ic.native_own_snapshots() {
+                            if entry.writable && entry.slot_rep() != SlotRep::Any {
+                                push_addr(out, entry.shared_shape().to_addr_usize());
+                            }
+                        }
+                        if !ic.megamorphic.get() {
+                            for tr in ic.native_write_transitions() {
+                                if tr.after_slot_rep() != SlotRep::Any {
+                                    push_addr(out, tr.after_shared_shape().to_addr_usize());
+                                }
+                            }
+                        }
+                    }
+                    Step::Call(_) => {
+                        if let Some(site) = selected.calls.get(&op.pc) {
+                            for call in &site.targets {
+                                if let Call::Inline(callee, callee_selected) = call {
+                                    scan(callee, callee_selected, ic_fallback_sites, out);
+                                }
+                            }
+                        } else if let Some(site) = selected.virtual_closures.get(&op.pc) {
+                            scan(&site.callee, &site.selected, ic_fallback_sites, out);
+                        }
+                    }
+                    Step::Construct(_) => {
+                        if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
+                            && let Call::Inline(callee, callee_selected) = &site.target
+                        {
+                            scan(callee, callee_selected, ic_fallback_sites, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !self.allow_speculate_ic {
+            return;
+        }
+        scan(
+            function,
+            selected,
+            &self.ic_fallback_sites,
+            &mut self.potential_field_rep_shapes,
+        );
+    }
+
     /// Pre-declares cached global and constant-object slot variables for slots
     /// loaded more than once or inside a loop body, so every `clobber()` /
     /// store / loop backedge sees and invalidates them uniformly.

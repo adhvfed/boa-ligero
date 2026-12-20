@@ -10,6 +10,7 @@ use crate::{
     object::shape::{
         Shape, SharedShape,
         chain::ChainCell,
+        shared_shape::SlotRep,
         slot::{Slot, SlotAttributes},
     },
 };
@@ -118,6 +119,14 @@ pub(crate) struct NativeOwnSnapshot {
 }
 
 impl NativeOwnSnapshot {
+    pub(crate) fn shared_shape(&self) -> &SharedShape {
+        &self.owner
+    }
+
+    pub(crate) fn slot_rep(&self) -> SlotRep {
+        self.owner.slot_rep(self.index)
+    }
+
     pub(crate) fn shape(&self) -> usize {
         self.owner.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
     }
@@ -205,6 +214,14 @@ impl NativeWriteTransition {
     pub(crate) fn chain_valid_ptr(&self) -> Option<*const bool> {
         self.chain.as_ref().map(|cell| cell.valid_ptr())
     }
+
+    pub(crate) fn after_shared_shape(&self) -> &SharedShape {
+        &self.after
+    }
+
+    pub(crate) fn after_slot_rep(&self) -> SlotRep {
+        self.after.slot_rep(self.index)
+    }
 }
 
 /// A fixed data slot guarded by its layout. Unique layouts also carry a
@@ -235,6 +252,11 @@ pub(crate) struct NativeOwnSlot {
     pub(crate) shape: usize,
     pub(crate) index: u32,
     pub(crate) writable: u8,
+    /// Unsigned modular range `(incoming.wrapping_sub(min_bits)) <= span_bits`
+    /// of NaN-boxed values accepted by native writes without widening `shape`'s
+    /// [`SlotRep`].
+    pub(crate) min_bits: u64,
+    pub(crate) span_bits: u64,
 }
 
 #[derive(Debug, Default, Trace, Finalize)]
@@ -267,11 +289,16 @@ impl NativeOwnCache {
         let Some(shape) = shape.to_shared() else {
             return false;
         };
+        let (min_signed, max_signed) = shape.slot_rep(slot.index).jit_signed_bounds();
+        let min_bits = min_signed.cast_unsigned();
+        let span_bits = max_signed.cast_unsigned().wrapping_sub(min_bits);
         *self.owner.borrow_mut() = Some(shape.clone());
         self.slot.set(NativeOwnSlot {
             shape: shape.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET,
             index: slot.index,
             writable: u8::from(slot.attributes.contains(SlotAttributes::WRITABLE)),
+            min_bits,
+            span_bits,
         });
         true
     }

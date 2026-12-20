@@ -3562,7 +3562,10 @@ impl PureMethodLoopPlan {
         let total_iterations = u64::try_from(remaining).ok()?;
 
         context.consume_loop_iterations(total_iterations).ok()?;
-        receiver.borrow_mut().properties_mut().storage[slot_index] = reduced.into();
+        receiver
+            .borrow_mut()
+            .properties_mut()
+            .write_slot(slot_index, reduced.into());
         context.vm.set_register(self.accumulator, reduced.into());
         context.vm.set_register(self.index, limit.into());
         context.vm.frame_mut().pc = self.exit_pc;

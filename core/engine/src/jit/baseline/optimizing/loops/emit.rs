@@ -7238,6 +7238,11 @@ impl<'a> Emitter<'a, '_> {
                     .into_iter()
                     .filter(|entry| entry.writable)
                     .collect();
+                if mp.kind == Kind::Double {
+                    for entry in &own {
+                        entry.shared_shape().observe_slot_non_int32(entry.index);
+                    }
+                }
                 let straight_mp = if let Some(&s) = known_shapes.get(&mp.object) {
                     own.iter()
                         .position(|e| e.shape() == s)
@@ -7292,7 +7297,20 @@ impl<'a> Emitter<'a, '_> {
                             self.builder.ins().jump(slots_blk, &[slot.into()]);
                             self.builder.switch_to_block(other);
                         }
-                        let slot = wr.slot(self.builder, miss, &cache);
+                        let rep_bits = self.builder.ins().iconst(
+                            types::I64,
+                            match mp.kind {
+                                Kind::Int => JsValue::new(0).jit_bits() as i64,
+                                Kind::Double => JsValue::new(0.5).jit_bits() as i64,
+                                Kind::Bool => JsValue::new(false).jit_bits() as i64,
+                                Kind::Undefined => JsValue::undefined().jit_bits() as i64,
+                                Kind::Null => JsValue::null().jit_bits() as i64,
+                                Kind::Object(_) | Kind::String(_) => {
+                                    JsValue::JIT_FIRST_POINTER_TAG as i64
+                                }
+                            },
+                        );
+                        let slot = wr.slot(self.builder, miss, &cache, rep_bits);
                         self.builder.ins().jump(slots_blk, &[slot.into()]);
                         if let Mode::Fast { ref mut deps, .. } = self.mode {
                             deps.caches.push(cache);
