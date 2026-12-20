@@ -121,6 +121,20 @@ impl DenseElementVec {
         Self { ptr }
     }
 
+    /// Creates a `DenseElementVec` with space for at least `capacity` elements
+    /// (`>= 1`) initialized with `first` at index `0`.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity_and_one(capacity: usize, first: JsValue) -> Self {
+        let (ptr, cap) = Self::allocate_raw(capacity.max(1));
+        // SAFETY: `ptr` holds `Header` followed by at least `cap >= 1` writable `JsValue` slots.
+        unsafe {
+            ptr.as_ptr().write(Header { len: 1, cap });
+            ptr.as_ptr().add(1).cast::<JsValue>().write(first);
+        }
+        Self { ptr }
+    }
+
     /// Creates a `DenseElementVec` cloned from `slice`.
     #[inline]
     #[must_use]

@@ -554,26 +554,43 @@ extern "C" fn compact_loop_roots(
                 live_objs.push(bits);
             }
         }
-        let mut write_idx = object_base;
-        if !live_objs.is_empty() {
-            for idx in object_base..obj_prev {
-                // SAFETY: `ObjectRoots` slots hold raw non-dropping object words.
-                let bits = unsafe { objects.slots[idx].get().cast::<u64>().read() };
-                if let Some(pos) = live_objs.iter().position(|&b| b == bits) {
-                    live_objs.swap_remove(pos);
-                    if write_idx != idx {
-                        unsafe {
-                            objects.slots[write_idx].get().cast::<u64>().write(bits);
+        if object_base + live_objs.len() < obj_prev {
+            // `ObjectRoots` stores unowned raw object pointers (`Drop` is a no-op),
+            // so directly writing the deduplicated live set into `object_base..`
+            // strictly shrinks `objects.len` in O(live_objs.len()) without scanning
+            // the entire `object_base..obj_prev` suffix.
+            for (idx, &bits) in live_objs.iter().enumerate() {
+                // SAFETY: `object_base + idx < obj_prev <= MAX_ROOTS`.
+                unsafe {
+                    objects.slots[object_base + idx]
+                        .get()
+                        .cast::<u64>()
+                        .write(bits);
+                }
+            }
+            objects.len.set(object_base + live_objs.len());
+        } else {
+            let mut write_idx = object_base;
+            if !live_objs.is_empty() {
+                for idx in object_base..obj_prev {
+                    // SAFETY: `ObjectRoots` slots hold raw non-dropping object words.
+                    let bits = unsafe { objects.slots[idx].get().cast::<u64>().read() };
+                    if let Some(pos) = live_objs.iter().position(|&b| b == bits) {
+                        live_objs.swap_remove(pos);
+                        if write_idx != idx {
+                            unsafe {
+                                objects.slots[write_idx].get().cast::<u64>().write(bits);
+                            }
                         }
-                    }
-                    write_idx += 1;
-                    if live_objs.is_empty() {
-                        break;
+                        write_idx += 1;
+                        if live_objs.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
+            objects.len.set(write_idx);
         }
-        objects.len.set(write_idx);
     }
 
     let roots = unsafe { &(*activation).roots };

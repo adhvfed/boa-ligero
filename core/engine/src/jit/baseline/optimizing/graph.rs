@@ -8819,17 +8819,6 @@ unsafe fn alloc_fixed_ordinary_bits_inner<const N: usize, const OBSERVE: bool>(
     alloc_owned_ordinary_bits(activation, shape, inline_capacity, fields)
 }
 
-#[allow(clippy::inline_always)]
-#[inline(always)]
-unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
-    activation: &Activation,
-    shape: &Shape,
-    template: Option<&JitInlineTemplate<OrdinaryObject>>,
-    fields: [JsValue; N],
-) -> u64 {
-    unsafe { alloc_fixed_ordinary_bits_inner::<N, true>(activation, shape, template, fields) }
-}
-
 #[cold]
 #[inline(never)]
 fn alloc_owned_ordinary_bits<const N: usize>(
@@ -11230,7 +11219,7 @@ extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits:
         return JsValue::null().jit_bits();
     };
     let properties = array.properties_mut();
-    let pushed = properties.indexed_properties.push_dense(&value);
+    let pushed = properties.indexed_properties.push_dense_owned(value);
     debug_assert!(pushed, "dense storage always accepts a push");
     // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
     properties.write_slot(0, unsafe { JsValue::from_jit_primitive(new_len_bits) });
@@ -12723,6 +12712,24 @@ unsafe fn retain_fast_obj_or_str(bits: u64) {
     }
 }
 
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_slow(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    values: *const JsValue,
+    count: usize,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let template = unsafe { &*template };
+    let slice = unsafe { std::slice::from_raw_parts(values, count) };
+    activation_ref.push_object_bits(JsObject::from_shape_and_values(
+        template.final_shape.clone(),
+        slice.iter().cloned(),
+        OrdinaryObject,
+    ))
+}
+
 /// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
 /// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
 /// `JsValue` into its activation's object roots and returning its tagged bits
@@ -12740,37 +12747,32 @@ pub(super) extern "C" fn materialize_live_virtual_object(
     if activation_ref.objects_is_full() {
         return 0;
     }
-    let template = unsafe { &*template };
-    let slice = unsafe { std::slice::from_raw_parts(values, count) };
-    macro_rules! fixed {
-        ($n:literal) => {
-            alloc_fixed_ordinary_bits::<$n>(
-                activation_ref,
-                &template.final_shape,
-                template.inline_alloc.as_ref(),
-                <&[JsValue; $n]>::try_from(slice)
-                    .expect("matched length")
-                    .clone(),
-            )
-        };
+    let tpl_ref = unsafe { &*template };
+    let words = unsafe { std::slice::from_raw_parts(values.cast::<u64>(), count) };
+    let mut max_word = i64::MIN;
+    for &w in words {
+        max_word = max_word.max(w as i64);
     }
-    unsafe {
-        match slice.len() {
-            1 => fixed!(1),
-            2 => fixed!(2),
-            3 => fixed!(3),
-            4 => fixed!(4),
-            5 => fixed!(5),
-            6 => fixed!(6),
-            7 => fixed!(7),
-            8 => fixed!(8),
-            _ => activation_ref.push_object_bits(JsObject::from_shape_and_values(
-                template.final_shape.clone(),
-                slice.iter().cloned(),
-                OrdinaryObject,
-            )),
+    if max_word < (JsValue::JIT_SYMBOL_TAG as i64)
+        && count == tpl_ref.keys.len()
+        && let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        tpl_ref
+            .final_shape
+            .with_shared(|s| s.observe_slot_bits_slice(words));
+        unsafe {
+            if max_word >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
+                for &w in words {
+                    retain_fast_obj_or_str(w);
+                }
+            }
+            ptr::copy_nonoverlapping(words.as_ptr(), payload.cast::<u64>(), count);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
         }
     }
+    materialize_live_virtual_object_slow(activation, template, values, count)
 }
 
 // All field owners remain live in the caller until this call returns.
