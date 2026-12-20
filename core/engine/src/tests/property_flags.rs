@@ -102,10 +102,14 @@ fn objects_frozen_from_one_shape_share_one_frozen_shape() {
     assert_ne!(a.to_addr_usize(), c.to_addr_usize());
     // One transition from the shape of the plain object.
     for shape in [&a, &c] {
-        let previous = shape
-            .as_shared()
-            .and_then(|shape| shape.previous())
+        let previous_addr = shape
+            .with_shared(|shape| {
+                shape
+                    .previous()
+                    .map(crate::object::shape::SharedShape::to_addr_usize)
+            })
+            .flatten()
             .expect("a shared shape with a previous one");
-        assert_eq!(previous.to_addr_usize(), plain.to_addr_usize());
+        assert_eq!(previous_addr, plain.to_addr_usize());
     }
 }

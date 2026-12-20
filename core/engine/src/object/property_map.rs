@@ -2197,6 +2197,25 @@ impl PropertyMap {
         builder.build()
     }
 
+    /// Replace `self.shape`, preserving `INLINE_STORAGE_BIT` iff this map still
+    /// holds its own inline trailing storage at `JsObject::JIT_PAYLOAD_OFFSET`.
+    #[inline]
+    pub(crate) fn set_shape(&mut self, mut shape: Shape) {
+        if self.shape.has_inline_storage() && self.storage.is_inline() {
+            shape.set_inline_storage(true);
+        }
+        self.shape = shape;
+    }
+
+    /// Clear `INLINE_STORAGE_BIT` on `self.shape` if `self.storage` moved out of
+    /// inline trailing storage.
+    #[inline]
+    pub(crate) fn sync_inline_storage_bit(&mut self) {
+        if self.shape.has_inline_storage() && !self.storage.is_inline() {
+            self.shape.set_inline_storage(false);
+        }
+    }
+
     /// Insert the given property descriptor with the given key [`PropertyMap`].
     pub fn insert(&mut self, key: &PropertyKey, property: PropertyDescriptor) -> bool {
         let mut dummy_slot = Slot::new();
@@ -2225,7 +2244,6 @@ impl PropertyMap {
                     attributes,
                 };
                 let transition = self.shape.change_attributes_transition(key);
-                self.shape = transition.shape;
                 match transition.action {
                     ChangeTransitionAction::Nothing => {}
                     ChangeTransitionAction::Remove => {
@@ -2236,6 +2254,7 @@ impl PropertyMap {
                         self.storage.insert(index, JsValue::undefined());
                     }
                 }
+                self.set_shape(transition.shape);
             }
 
             if attributes.is_accessor_descriptor() {
@@ -2286,6 +2305,7 @@ impl PropertyMap {
             self.storage
                 .push(property.value().cloned().unwrap_or_default());
         }
+        self.sync_inline_storage_bit();
 
         false
     }
@@ -2301,6 +2321,7 @@ impl PropertyMap {
             SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
         );
         self.storage.push(value.clone());
+        self.sync_inline_storage_bit();
         true
     }
 
@@ -2330,7 +2351,8 @@ impl PropertyMap {
             }
             self.storage.remove(slot.index as usize);
 
-            self.shape = self.shape.remove_property_transition(key);
+            let next_shape = self.shape.remove_property_transition(key);
+            self.set_shape(next_shape);
             return true;
         }
 

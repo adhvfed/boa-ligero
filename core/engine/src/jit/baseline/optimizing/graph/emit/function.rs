@@ -491,29 +491,37 @@ impl Emitter<'_, '_> {
                 let variable = self.builder.declare_var(WORD);
                 let zero = self.word(0);
                 self.builder.def_var(variable, zero);
-                let inherited = function.code().ic[load.index].native_inherited_slots();
-                let arm_shapes = site
-                    .targets
-                    .iter()
-                    .map(|target| {
-                        let mut unique_shape: Option<usize> = None;
-                        for entry in &inherited {
-                            if runtime::Key::from_value(
-                                &entry.value,
-                                target.function().key.arguments,
-                            ) == Some(target.function().key)
-                            {
-                                let shape = entry.receiver_shape();
-                                match unique_shape {
-                                    None => unique_shape = Some(shape),
-                                    Some(prev) if prev == shape => {}
-                                    Some(_) => return None,
+                let ic = &function.code().ic[load.index];
+                let own = ic.native_own_snapshots();
+                let inherited = ic.native_inherited_slots();
+                let all_exact = (!own.is_empty() || !inherited.is_empty())
+                    && own.iter().all(NativeOwnSnapshot::is_exact_shape)
+                    && inherited.iter().all(NativeInheritedSlot::is_exact_shape);
+                let arm_shapes = if all_exact {
+                    site.targets
+                        .iter()
+                        .map(|target| {
+                            let mut unique_shape: Option<usize> = None;
+                            for entry in &inherited {
+                                if runtime::Key::from_value(
+                                    &entry.value,
+                                    target.function().key.arguments,
+                                ) == Some(target.function().key)
+                                {
+                                    let shape = entry.exact_receiver_shape()?;
+                                    match unique_shape {
+                                        None => unique_shape = Some(shape),
+                                        Some(prev) if prev == shape => {}
+                                        Some(_) => return None,
+                                    }
                                 }
                             }
-                        }
-                        unique_shape
-                    })
-                    .collect();
+                            unique_shape
+                        })
+                        .collect()
+                } else {
+                    vec![None; site.targets.len()]
+                };
                 let elided = if load.elidable {
                     site.targets
                         .iter()

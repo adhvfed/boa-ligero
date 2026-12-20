@@ -321,7 +321,9 @@ impl IteratorResultTemplate {
 
     #[inline]
     fn property<'a>(&self, properties: &'a PropertyMap, slot: usize) -> Option<&'a JsValue> {
-        let address = properties.shape.as_shared()?.to_addr_usize();
+        let address = properties
+            .shape
+            .with_shared(crate::object::shape::SharedShape::to_addr_usize)?;
         let slot = if address == self.canonical.shape().to_addr_usize() {
             slot
         } else if address == self.reversed.shape().to_addr_usize() {

@@ -1558,7 +1558,7 @@ pub(crate) fn construct_receiver(
         None => {
             let prototype =
                 get_prototype_from_constructor(new_target, StandardConstructors::object, context)?;
-            return Ok(JsObject::from_proto_and_data_with_shared_shape(
+            return Ok(JsObject::from_proto_and_data_with_shared_shape_inline(
                 context.root_shape(),
                 prototype,
                 OrdinaryObject,
@@ -1567,7 +1567,7 @@ pub(crate) fn construct_receiver(
         }
     };
 
-    let this = JsObject::from_proto_and_data_with_shared_shape(
+    let this = JsObject::from_proto_and_data_with_shared_shape_inline(
         context.root_shape(),
         prototype.clone(),
         OrdinaryObject,
@@ -1602,7 +1602,7 @@ pub(crate) fn try_construct_ordinary_receiver(
         Ok(shape) => return Some(JsObject::from_shape_and_data(shape, OrdinaryObject).upcast()),
         Err(prototype) => prototype,
     };
-    let this = JsObject::from_proto_and_data_with_shared_shape(
+    let this = JsObject::from_proto_and_data_with_shared_shape_inline(
         context.root_shape(),
         prototype.clone(),
         OrdinaryObject,

@@ -191,6 +191,191 @@ impl Emitter<'_, '_> {
         ReadReceiver::known(shape, data, shape)
     }
 
+    /// Verifies `bits` and returns `(raw_shape, slot_base)` without loading
+    /// `storage.data`. `slot_base` equals `object + JsObject::JIT_PAYLOAD_OFFSET`
+    /// when newly verified (or reuses cached `facts.data` when already populated).
+    /// Callers must only store `slot_base` into `facts.data` after proving
+    /// `raw_shape` has `INLINE_STORAGE_BIT` set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_receiver_inline_data(
+        &mut self,
+        miss: Block,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+        vtable: ReceiverVtable,
+        known_object: bool,
+        check_tag: bool,
+    ) -> (Value, Value) {
+        let emit_fresh = |builder: &mut FunctionBuilder<'_>| -> (Value, Value, Option<Value>) {
+            match vtable {
+                ReceiverVtable::Checked => {
+                    let (object, shape, vt) = ReadReceiver::emit_shape_only_with_object(
+                        builder,
+                        miss,
+                        bits,
+                        known_object,
+                        check_tag,
+                    );
+                    let slot_base = builder
+                        .ins()
+                        .iadd_imm(object, JsObject::JIT_PAYLOAD_OFFSET as i64);
+                    (shape, slot_base, Some(vt))
+                }
+                ReceiverVtable::OrdinaryWrites => {
+                    let (object, shape) = ReadReceiver::emit_shape_only_ordinary_writes_with_object(
+                        builder,
+                        miss,
+                        bits,
+                        known_object,
+                        check_tag,
+                    );
+                    let slot_base = builder
+                        .ins()
+                        .iadd_imm(object, JsObject::JIT_PAYLOAD_OFFSET as i64);
+                    (shape, slot_base, None)
+                }
+                ReceiverVtable::ProvenByShape => {
+                    let (object, shape) = ReadReceiver::emit_shape_only_no_vtable_with_object(
+                        builder,
+                        miss,
+                        bits,
+                        known_object,
+                        check_tag,
+                    );
+                    let slot_base = builder
+                        .ins()
+                        .iadd_imm(object, JsObject::JIT_PAYLOAD_OFFSET as i64);
+                    (shape, slot_base, None)
+                }
+            }
+        };
+        let Some(facts) = facts else {
+            let (shape, slot_base, _) = emit_fresh(self.builder);
+            return (shape, slot_base);
+        };
+        let known = if vtable != ReceiverVtable::Checked
+            && let Some(write_shape) = facts.write_shape
+        {
+            if vtable == ReceiverVtable::ProvenByShape {
+                self.builder.use_var(facts.shape)
+            } else {
+                self.builder.use_var(write_shape)
+            }
+        } else {
+            self.builder.use_var(facts.shape)
+        };
+        let reuse = self.builder.create_block();
+        let compute_inline = self.builder.create_block();
+        let verify = self.builder.create_block();
+        let ready = self.builder.create_block();
+        for _ in 0..2 {
+            self.builder.append_block_param(ready, WORD);
+        }
+        self.builder.ins().brif(known, reuse, &[], verify, &[]);
+        self.builder.switch_to_block(reuse);
+        let known_data = self.builder.use_var(facts.data);
+        self.builder.ins().brif(
+            known_data,
+            ready,
+            &[known.into(), known_data.into()],
+            compute_inline,
+            &[],
+        );
+        self.builder.switch_to_block(compute_inline);
+        let obj = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        let inline_data = self
+            .builder
+            .ins()
+            .iadd_imm(obj, JsObject::JIT_PAYLOAD_OFFSET as i64);
+        self.builder
+            .ins()
+            .jump(ready, &[known.into(), inline_data.into()]);
+
+        self.builder.switch_to_block(verify);
+        let (fresh_shape, fresh_data, fresh_vt) = emit_fresh(self.builder);
+        if let Some(vt) = fresh_vt
+            && let Some(variable) = facts.write_shape
+        {
+            let ordinary =
+                ReadReceiver::known(fresh_shape, fresh_shape, vt).ordinary_writes(self.builder);
+            let zero = self.word(0);
+            let write_shape = self.builder.ins().select(ordinary, fresh_shape, zero);
+            self.builder.def_var(variable, write_shape);
+        } else if vtable != ReceiverVtable::Checked
+            && let Some(write_shape) = facts.write_shape
+        {
+            self.builder.def_var(write_shape, fresh_shape);
+        }
+        self.nonzero.push(fresh_shape);
+        self.builder.def_var(facts.shape, fresh_shape);
+        self.builder
+            .ins()
+            .jump(ready, &[fresh_shape.into(), fresh_data.into()]);
+
+        self.builder.switch_to_block(ready);
+        let &[shape, slot_base] = self.builder.block_params(ready) else {
+            unreachable!()
+        };
+        self.nonzero.push(shape);
+        self.nonzero.push(slot_base);
+        self.builder.def_var(facts.shape, shape);
+        if vtable != ReceiverVtable::Checked
+            && let Some(write_shape) = facts.write_shape
+        {
+            self.builder.def_var(write_shape, shape);
+        }
+        (shape, slot_base)
+    }
+
+    /// Verifies `bits` for writes and returns `(raw_shape, slot_base)` without
+    /// loading `storage.data`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_receiver_inline_data(
+        &mut self,
+        miss: Block,
+        bits: Value,
+        facts: Option<ReceiverFacts>,
+        proven_by_shape: bool,
+        known_object: bool,
+        check_tag: bool,
+    ) -> (Value, Value) {
+        if proven_by_shape {
+            return self.read_receiver_inline_data(
+                miss,
+                bits,
+                facts,
+                ReceiverVtable::ProvenByShape,
+                known_object,
+                check_tag,
+            );
+        }
+        if facts.is_some_and(|f| f.write_shape.is_some()) {
+            return self.read_receiver_inline_data(
+                miss,
+                bits,
+                facts,
+                ReceiverVtable::OrdinaryWrites,
+                known_object,
+                check_tag,
+            );
+        }
+        let (object, shape) = ReadReceiver::emit_shape_only_ordinary_writes_with_object(
+            self.builder,
+            miss,
+            bits,
+            known_object,
+            check_tag,
+        );
+        let slot_base = self
+            .builder
+            .ins()
+            .iadd_imm(object, JsObject::JIT_PAYLOAD_OFFSET as i64);
+        (shape, slot_base)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_receiver_shape(
         &mut self,

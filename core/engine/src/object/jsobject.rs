@@ -333,7 +333,7 @@ impl<T: NativeObject> VTableObject<T> {
     #[inline]
     fn allocate_parts_with_inline_values(
         vtable: &'static InternalObjectMethods,
-        shape: Shape,
+        mut shape: Shape,
         indexed_properties: IndexedProperties,
         extensible: bool,
         data: T,
@@ -360,6 +360,18 @@ impl<T: NativeObject> VTableObject<T> {
                 };
                 let (storage, slots_ptr) =
                     ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
+                if Self::is_plain_zst() {
+                    #[cfg(all(
+                        feature = "jit",
+                        target_pointer_width = "64",
+                        not(feature = "jsvalue-enum")
+                    ))]
+                    debug_assert_eq!(
+                        slots_ptr as usize - gc_box.as_ptr() as usize,
+                        JsObject::JIT_PAYLOAD_OFFSET
+                    );
+                    shape.set_inline_storage(true);
+                }
                 Self::write_parts_in_place(
                     dst,
                     vtable,
@@ -400,7 +412,7 @@ impl<T: NativeObject> VTableObject<T> {
     #[inline(always)]
     fn allocate_parts_with_exact_inline_values(
         vtable: &'static InternalObjectMethods,
-        shape: Shape,
+        mut shape: Shape,
         extensible: bool,
         data: T,
         inline_slots: usize,
@@ -424,6 +436,18 @@ impl<T: NativeObject> VTableObject<T> {
                 };
                 let (storage, slots_ptr) =
                     ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
+                if Self::is_plain_zst() {
+                    #[cfg(all(
+                        feature = "jit",
+                        target_pointer_width = "64",
+                        not(feature = "jsvalue-enum")
+                    ))]
+                    debug_assert_eq!(
+                        slots_ptr as usize - gc_box.as_ptr() as usize,
+                        JsObject::JIT_PAYLOAD_OFFSET
+                    );
+                    shape.set_inline_storage(true);
+                }
                 Self::write_parts_in_place(
                     dst,
                     vtable,
@@ -460,7 +484,7 @@ impl<T: NativeObject> VTableObject<T> {
     #[inline(always)]
     fn allocate_parts_with_empty_inline_slots(
         vtable: &'static InternalObjectMethods,
-        shape: Shape,
+        mut shape: Shape,
         extensible: bool,
         data: T,
         inline_slots: usize,
@@ -481,7 +505,21 @@ impl<T: NativeObject> VTableObject<T> {
                 } else {
                     Gc::<Self>::alloc_with_trailing_bytes_uninit(bytes, Self::is_non_resurrecting())
                 };
-                let (storage, _) = ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
+                let (storage, slots_ptr) =
+                    ObjectStorage::from_inline_empty_with_ptr(slots, inline_slots);
+                let _ = slots_ptr;
+                if Self::is_plain_zst() {
+                    #[cfg(all(
+                        feature = "jit",
+                        target_pointer_width = "64",
+                        not(feature = "jsvalue-enum")
+                    ))]
+                    debug_assert_eq!(
+                        slots_ptr as usize - gc_box.as_ptr() as usize,
+                        JsObject::JIT_PAYLOAD_OFFSET
+                    );
+                    shape.set_inline_storage(true);
+                }
                 Self::write_parts_in_place(
                     dst,
                     vtable,
@@ -593,10 +631,10 @@ impl JsObject {
         initial_slots: usize,
     ) -> Option<JitInlineTemplate<OrdinaryObject>> {
         let inline_capacity = shape
-            .as_shared()
-            .map_or(initial_slots, |shared| {
+            .with_shared(|shared| {
                 shared.max_observed_inline_slots(ObjectStorage::MAX_INLINE_VALUES)
             })
+            .unwrap_or(initial_slots)
             .max(initial_slots);
         Self::jit_inline_ordinary_template_with_capacity(shape, initial_slots, inline_capacity)
     }
@@ -631,9 +669,10 @@ impl JsObject {
 
     // Only the trailing capacity varies between plain objects. Keep these offsets
     // constant so the hot allocation path can inline the entire header copy.
-    const JIT_PAYLOAD_OFFSET: usize = boa_gc::jit::extended_box_layout::<ErasedVTableObject>(0)
-        .expect("the erased object header fits an arena slot")
-        .payload_offset();
+    pub(crate) const JIT_PAYLOAD_OFFSET: usize =
+        boa_gc::jit::extended_box_layout::<ErasedVTableObject>(0)
+            .expect("the erased object header fits an arena slot")
+            .payload_offset();
     pub(super) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
         + std::mem::offset_of!(PropertyMap, storage)
         + ObjectStorage::DATA_OFFSET;
@@ -651,6 +690,7 @@ impl JsObject {
 pub(crate) struct JitInlineTemplate<T: NativeObject> {
     pub(super) layout: boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
     shape_gc_ptr: usize,
+    inline_capacity: usize,
     pub(super) words: [u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()],
 }
 
@@ -707,10 +747,12 @@ impl<T: NativeObject> JitInlineTemplate<T> {
                 VTableObject<T>,
                 ErasedVTableObject,
             >(base);
+            let mut template_shape = std::ptr::read(shape);
+            template_shape.set_inline_storage(true);
             VTableObject::write_parts_in_place(
                 dst,
                 vtable,
-                std::ptr::read(shape),
+                template_shape,
                 ObjectStorage::jit_inline_prototype_with_capacity(initial_slots, inline_capacity),
                 IndexedProperties::default(),
                 true,
@@ -720,8 +762,14 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         Some(Self {
             layout,
             shape_gc_ptr,
+            inline_capacity,
             words,
         })
+    }
+
+    #[inline]
+    pub(crate) const fn inline_capacity(&self) -> usize {
+        self.inline_capacity
     }
 
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
@@ -842,14 +890,19 @@ impl JsObject {
     #[inline]
     fn ensure_shape_vtable(shape: Shape, vtable: &'static InternalObjectMethods) -> Shape {
         if !std::ptr::eq(vtable, &raw const ORDINARY_INTERNAL_METHODS)
-            && let Some(shared) = shape.as_shared()
-            && shared.is_ordinary_vtable()
+            && let Some(unique) = shape
+                .with_shared(|shared| {
+                    shared.is_ordinary_vtable().then(|| {
+                        debug_assert!(
+                            false,
+                            "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
+                        );
+                        shared.to_unique().into()
+                    })
+                })
+                .flatten()
         {
-            debug_assert!(
-                false,
-                "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
-            );
-            return shared.to_unique().into();
+            return unique;
         }
         shape
     }
@@ -860,14 +913,21 @@ impl JsObject {
         vtable: &'static InternalObjectMethods,
     ) -> Self {
         if !std::ptr::eq(vtable, &raw const ORDINARY_INTERNAL_METHODS)
-            && let Some(shared) = object.properties.shape.as_shared()
-            && shared.is_ordinary_vtable()
+            && let Some(unique) = object
+                .properties
+                .shape
+                .with_shared(|shared| {
+                    shared.is_ordinary_vtable().then(|| {
+                        debug_assert!(
+                            false,
+                            "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
+                        );
+                        shared.to_unique().into()
+                    })
+                })
+                .flatten()
         {
-            debug_assert!(
-                false,
-                "non-ordinary InternalObjectMethods paired with ordinary-vtable SharedShape"
-            );
-            object.properties.shape = shared.to_unique().into();
+            object.properties.set_shape(unique);
         }
         let inner = VTableObject::alloc_gc(object, vtable);
 
@@ -1110,7 +1170,68 @@ impl JsObject {
     /// inline trailing slots for constructor-initialized properties.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) fn from_shape_and_data<T: NativeObject>(shape: Shape, data: T) -> JsObject<T> {
+    pub(crate) fn from_proto_and_data_with_shared_shape_inline<
+        O: Into<Option<Self>>,
+        T: NativeObject,
+    >(
+        root_shape: &RootShape,
+        prototype: O,
+        data: T,
+    ) -> JsObject<T> {
+        let internal_methods = data.internal_methods();
+        let shape = root_shape
+            .shape_for_vtable(internal_methods)
+            .change_prototype_transition(prototype.into())
+            .into();
+        Self::from_shape_and_data(shape, data)
+    }
+
+    /// Computes the inline slot capacity to reserve for a constructor's initial
+    /// `instance_shape`. Callers on hot paths should cache this per constructor
+    /// rather than traversing `SharedShape`'s transition tree on every allocation.
+    #[inline]
+    pub(crate) fn observed_constructor_inline_slots(shape: &Shape) -> usize {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        {
+            shape
+                .with_shared(|shared| {
+                    let observed =
+                        shared.max_observed_inline_slots(ObjectStorage::MAX_INLINE_VALUES);
+                    if observed == 0 {
+                        ObjectStorage::MAX_INLINE_VALUES
+                    } else {
+                        observed.clamp(
+                            ObjectStorage::DEFAULT_INLINE_VALUES,
+                            ObjectStorage::MAX_INLINE_VALUES,
+                        )
+                    }
+                })
+                .unwrap_or(ObjectStorage::DEFAULT_INLINE_VALUES)
+        }
+        #[cfg(not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )))]
+        {
+            let _ = shape;
+            ObjectStorage::DEFAULT_INLINE_VALUES
+        }
+    }
+
+    /// Creates a new extensible object without properties that has `shape`, pre-allocating
+    /// `inline_slots` empty inline trailing slots.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn from_shape_and_data_with_inline_slots<T: NativeObject>(
+        shape: Shape,
+        inline_slots: usize,
+        data: T,
+    ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let shape = Self::ensure_shape_vtable(shape, internal_methods);
         let inner = VTableObject::allocate_parts_with_empty_inline_slots(
@@ -1118,10 +1239,19 @@ impl JsObject {
             shape,
             true,
             data,
-            ObjectStorage::DEFAULT_INLINE_VALUES,
+            inline_slots,
         );
 
         JsObject { inner }
+    }
+
+    /// Creates a new extensible object without properties that has `shape`, pre-allocating
+    /// inline trailing slots for constructor-initialized properties.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn from_shape_and_data<T: NativeObject>(shape: Shape, data: T) -> JsObject<T> {
+        let inline_slots = Self::observed_constructor_inline_slots(&shape);
+        Self::from_shape_and_data_with_inline_slots(shape, inline_slots, data)
     }
 
     /// Creates a new extensible object with `shape`, `data`, and pre-populated named property
@@ -1178,6 +1308,48 @@ impl JsObject {
         }
         let inner = VTableObject::allocate_parts_with_exact_inline_values(
             vtable, shape, true, data, len, values,
+        );
+        JsObject { inner }.upcast()
+    }
+
+    /// Creates a new extensible object with `shape`, `data`, and pre-populated named property
+    /// `values`, reserving up to `inline_capacity` inline trailing slots (clamped to
+    /// `values.len()..=ObjectStorage::MAX_INLINE_VALUES`) so slow constructor fallbacks keep
+    /// the same inline slack as [`JitInlineTemplate`].
+    #[cfg_attr(
+        not(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn from_shape_and_values_with_capacity<T: NativeObject>(
+        shape: Shape,
+        values: impl ExactSizeIterator<Item = JsValue>,
+        inline_capacity: usize,
+        data: T,
+    ) -> Self {
+        let len = values.len();
+        if len == 0 || len > ObjectStorage::MAX_INLINE_VALUES {
+            return Self::from_shape_and_values(shape, values, data);
+        }
+        let capacity = inline_capacity.clamp(len, ObjectStorage::MAX_INLINE_VALUES);
+        if capacity <= len {
+            return Self::from_shape_and_values(shape, values, data);
+        }
+        let vtable = data.internal_methods();
+        let shape = Self::ensure_shape_vtable(shape, vtable);
+        let inner = VTableObject::allocate_parts_with_inline_values(
+            vtable,
+            shape,
+            IndexedProperties::default(),
+            true,
+            data,
+            capacity,
+            false,
+            values,
         );
         JsObject { inner }.upcast()
     }

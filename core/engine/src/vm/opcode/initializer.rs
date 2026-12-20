@@ -432,7 +432,9 @@ impl Initializer {
                 let properties = object.properties_mut();
                 properties.storage.init_empty_from_slice_cloned(&writes);
                 if let Some(shape) = shape {
-                    properties.shape = shape;
+                    properties.set_shape(shape);
+                } else {
+                    properties.sync_inline_storage_bit();
                 }
                 Some(executed)
             }
@@ -487,7 +489,9 @@ impl Initializer {
                             let properties = object.properties_mut();
                             properties.storage.init_empty_from_slice_cloned(&writes);
                             if let Some(shape) = shape {
-                                properties.shape = shape;
+                                properties.set_shape(shape);
+                            } else {
+                                properties.sync_inline_storage_bit();
                             }
                             return Some(executed);
                         }

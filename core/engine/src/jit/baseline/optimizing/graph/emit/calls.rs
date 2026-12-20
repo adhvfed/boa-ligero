@@ -800,6 +800,10 @@ impl Emitter<'_, '_> {
         } else {
             ReceiverVtable::Checked
         };
+        let all_inline =
+            !inherited.is_empty() && inherited.iter().all(NativeInheritedSlot::is_inline_storage);
+        let all_exact =
+            !inherited.is_empty() && inherited.iter().all(NativeInheritedSlot::is_exact_shape);
         let needs_data = direct.facts.is_some()
             && (direct
                 .facts
@@ -807,25 +811,48 @@ impl Emitter<'_, '_> {
                 || method.targets.iter().any(|target| {
                     matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                 }));
-        let shape = if needs_data {
-            self.read_receiver(
+        let (shape, inline_slot_base) = if all_inline && needs_data {
+            let (shape, slot_base) = self.read_receiver_inline_data(
                 fallback,
                 direct.receiver.bits,
                 direct.facts,
                 receiver_vtable,
                 direct.known_object,
                 false,
+            );
+            (shape, Some(slot_base))
+        } else if needs_data {
+            (
+                self.read_receiver(
+                    fallback,
+                    direct.receiver.bits,
+                    direct.facts,
+                    receiver_vtable,
+                    direct.known_object,
+                    false,
+                )
+                .shape,
+                None,
             )
-            .shape
         } else {
-            self.read_receiver_shape(
-                fallback,
-                direct.receiver.bits,
-                direct.facts,
-                receiver_vtable,
-                direct.known_object,
-                false,
+            (
+                self.read_receiver_shape(
+                    fallback,
+                    direct.receiver.bits,
+                    direct.facts,
+                    receiver_vtable,
+                    direct.known_object,
+                    false,
+                ),
+                None,
             )
+        };
+        let cmp_shape = if all_exact {
+            shape
+        } else {
+            self.builder
+                .ins()
+                .band_imm(shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
         };
         let entry_targets: Vec<usize> = inherited
             .iter()
@@ -867,10 +894,17 @@ impl Emitter<'_, '_> {
             if idx + 1 == inherited.len() {
                 self.builder.set_cold_block(other);
             }
+            let expected_shape = if all_exact {
+                entry
+                    .exact_receiver_shape()
+                    .expect("all_exact implies non-mixed receiver shape")
+            } else {
+                entry.receiver_shape()
+            };
             let matches =
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, shape, entry.receiver_shape() as i64);
+                    .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
             let entry_bits = entry.value_bits();
@@ -894,6 +928,12 @@ impl Emitter<'_, '_> {
 
                 self.builder.switch_to_block(verified);
             }
+            if let Some(slot_base) = inline_slot_base
+                && let Some(f) = direct.facts
+            {
+                self.nonzero.push(slot_base);
+                self.builder.def_var(f.data, slot_base);
+            }
             self.event(7);
             if !elide_callee {
                 let expected = self.word(entry_bits as usize);
@@ -904,7 +944,7 @@ impl Emitter<'_, '_> {
                 dispatch_arms.push(DispatchArm {
                     block,
                     target_idx,
-                    arm_shape: Some(entry.receiver_shape()),
+                    arm_shape: all_exact.then_some(expected_shape),
                     elided_bits: elide_callee.then_some(entry_bits),
                 });
                 block

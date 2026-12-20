@@ -48,8 +48,8 @@ impl ObjectTemplate {
     /// of that shape has the template's properties in the template's order.
     pub(crate) fn has_shape(&self, shape: &crate::object::shape::Shape) -> bool {
         shape
-            .as_shared()
-            .is_some_and(|shape| shape.to_addr_usize() == self.shape.to_addr_usize())
+            .with_shared(|shape| shape.to_addr_usize() == self.shape.to_addr_usize())
+            .unwrap_or(false)
     }
 
     /// Returns the inner shape of the [`ObjectTemplate`].

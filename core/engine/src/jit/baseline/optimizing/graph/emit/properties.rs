@@ -320,11 +320,19 @@ impl Emitter<'_, '_> {
                     })
                 })
         });
+        let all_inline = !has_string_proto
+            && (!own.is_empty() || !inherited.is_empty())
+            && own.iter().all(NativeOwnSnapshot::is_inline_storage)
+            && inherited.iter().all(NativeInheritedSlot::is_inline_storage);
+        let all_exact = !has_string_proto
+            && (!own.is_empty() || !inherited.is_empty())
+            && own.iter().all(NativeOwnSnapshot::is_exact_shape)
+            && inherited.iter().all(NativeInheritedSlot::is_exact_shape);
         let mono_shape = if speculate_ic && !has_string_proto {
             if own.len() == 1 && inherited.is_empty() {
-                Some(own[0].shape())
+                own[0].exact_shape()
             } else if inherited.len() == 1 && own.is_empty() {
-                Some(inherited[0].receiver_shape())
+                inherited[0].exact_receiver_shape()
             } else {
                 None
             }
@@ -379,7 +387,7 @@ impl Emitter<'_, '_> {
                         matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                     })
                 }));
-        let (shape, prepared_opt) = if inherited_only && !needs_data {
+        let (shape, inline_slot_base, prepared_opt) = if inherited_only && !needs_data {
             (
                 self.read_receiver_shape(
                     fallback,
@@ -390,7 +398,18 @@ impl Emitter<'_, '_> {
                     check_tag,
                 ),
                 None,
+                None,
             )
+        } else if all_inline {
+            let (shape, slot_base) = self.read_receiver_inline_data(
+                fallback,
+                receiver.bits,
+                facts,
+                receiver_vtable,
+                known_object,
+                check_tag,
+            );
+            (shape, Some(slot_base), None)
         } else {
             let prepared = self.read_receiver_with_unique(
                 fallback,
@@ -401,18 +420,38 @@ impl Emitter<'_, '_> {
                 known_object,
                 check_tag,
             );
-            (prepared.shape, Some(prepared))
+            (prepared.shape, None, Some(prepared))
+        };
+        let cmp_shape = if all_exact || (own.is_empty() && inherited.is_empty()) {
+            shape
+        } else {
+            self.builder
+                .ins()
+                .band_imm(shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
         };
         let mut single_inherited_bit = None;
         for entry in &inherited {
             let hit = self.create_block();
             let other = self.create_block();
+            let expected_shape = if all_exact {
+                entry
+                    .exact_receiver_shape()
+                    .expect("all_exact implies non-mixed receiver shape")
+            } else {
+                entry.receiver_shape()
+            };
             let matches =
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, shape, entry.receiver_shape() as i64);
+                    .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
+            if let Some(slot_base) = inline_slot_base
+                && let Some(f) = facts
+            {
+                self.nonzero.push(slot_base);
+                self.builder.def_var(f.data, slot_base);
+            }
             let method_index = method.and_then(|method| {
                 method.targets.iter().position(|target| {
                     runtime::Key::from_value(&entry.value, target.function().key.arguments)
@@ -539,6 +578,53 @@ impl Emitter<'_, '_> {
         }
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
+        } else if let Some(slot_base) = inline_slot_base {
+            for (idx, entry) in own.iter().enumerate() {
+                let hit = self.create_block();
+                let other = self.create_block();
+                if idx + 1 == own.len() {
+                    self.builder.set_cold_block(other);
+                }
+                let matches =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, shape, entry.shape_inline() as i64);
+                self.builder.ins().brif(matches, hit, &[], other, &[]);
+                self.builder.switch_to_block(hit);
+                if let Some(f) = facts {
+                    self.nonzero.push(slot_base);
+                    self.builder.def_var(f.data, slot_base);
+                }
+                let slot = self.builder.ins().iadd_imm(
+                    slot_base,
+                    (entry.index as usize * size_of::<JsValue>()) as i64,
+                );
+                self.event(10);
+                self.builder.ins().jump(own_slots, &[slot.into()]);
+                self.builder.switch_to_block(other);
+            }
+            if speculate_ic {
+                self.builder.ins().jump(fallback, &[]);
+            } else {
+                let data = self.verified_data(receiver.bits, facts);
+                let prepared = ReadReceiver::known(shape, data, shape);
+                if let Some(try_inherited_cache) = try_inherited_cache {
+                    let slot = prepared.slot(self.builder, try_inherited_cache, &cache);
+                    self.builder.ins().jump(own_slots, &[slot.into()]);
+                    self.builder.switch_to_block(try_inherited_cache);
+                    let inherited_cache = ic.native_inherited_cache();
+                    let slot =
+                        prepared.inherited_cache_slot(self.builder, fallback, &inherited_cache);
+                    self.event(6);
+                    self.builder.ins().jump(slots, &[slot.into()]);
+                    self.dependencies.inherited_caches.push(inherited_cache);
+                    self.dependencies.caches.push(cache);
+                } else {
+                    let slot = prepared.slot(self.builder, fallback, &cache);
+                    self.builder.ins().jump(own_slots, &[slot.into()]);
+                    self.dependencies.caches.push(cache);
+                }
+            }
         } else {
             let prepared = prepared_opt.unwrap_or_else(|| {
                 let data = self.verified_data(receiver.bits, facts);
@@ -551,10 +637,17 @@ impl Emitter<'_, '_> {
                 if idx + 1 == own.len() {
                     self.builder.set_cold_block(other);
                 }
+                let expected_shape = if all_exact {
+                    entry
+                        .exact_shape()
+                        .expect("all_exact implies non-mixed own shape")
+                } else {
+                    entry.shape()
+                };
                 let matches =
                     self.builder
                         .ins()
-                        .icmp_imm(IntCC::Equal, prepared.shape, entry.shape() as i64);
+                        .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
                 self.builder.ins().brif(matches, hit, &[], other, &[]);
                 self.builder.switch_to_block(hit);
                 let slot = prepared.indexed_slot(self.builder, fallback, entry.index);
@@ -852,12 +945,16 @@ impl Emitter<'_, '_> {
                     i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
                 );
                 self.check(borrowed, miss);
-                let actual_shape = self.builder.ins().load(
+                let raw_shape = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
                     target_obj,
                     shape_offset + Shape::JIT_SHARED_POINTER_OFFSET as i32,
                 );
+                let actual_shape = self
+                    .builder
+                    .ins()
+                    .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
                 let wrong_shape = self.builder.ins().icmp_imm(
                     IntCC::NotEqual,
                     actual_shape,
@@ -1303,8 +1400,21 @@ impl Emitter<'_, '_> {
         let speculate_ic = self.allow_speculate_ic
             && is_speculative_store_ic(&self.ic_fallback_sites, function, pc, index);
         let has_transitions = !transitions.is_empty();
-        let mono_shape =
-            (speculate_ic && own.len() == 1 && !has_transitions).then(|| own[0].shape());
+        let all_inline = (!own.is_empty() || has_transitions)
+            && own.iter().all(NativeOwnSnapshot::is_inline_storage)
+            && transitions
+                .iter()
+                .all(NativeWriteTransition::is_inline_storage);
+        let all_exact = (!own.is_empty() || has_transitions)
+            && own.iter().all(NativeOwnSnapshot::is_exact_shape)
+            && transitions
+                .iter()
+                .all(NativeWriteTransition::is_exact_shape);
+        let mono_shape = if speculate_ic && own.len() == 1 && !has_transitions {
+            own[0].exact_shape()
+        } else {
+            None
+        };
         let cold_rc = !ic.observed_owning_write();
         let needs_own_slots = !own.is_empty() || !speculate_ic;
         let slots = needs_own_slots.then(|| {
@@ -1318,27 +1428,67 @@ impl Emitter<'_, '_> {
             && transitions
                 .iter()
                 .all(NativeWriteTransition::is_ordinary_vtable);
-        let prepared = self.write_receiver(
-            fallback,
-            target.bits,
-            facts,
-            proven_ordinary_by_shape,
-            known_object,
-            false,
-        );
+        let (shape, inline_slot_base, prepared_opt) = if all_inline {
+            let (shape, slot_base) = self.write_receiver_inline_data(
+                fallback,
+                target.bits,
+                facts,
+                proven_ordinary_by_shape,
+                known_object,
+                false,
+            );
+            (shape, Some(slot_base), None)
+        } else {
+            let prepared = self.write_receiver(
+                fallback,
+                target.bits,
+                facts,
+                proven_ordinary_by_shape,
+                known_object,
+                false,
+            );
+            (prepared.shape, None, Some(prepared))
+        };
+        let cmp_shape = if all_exact || (own.is_empty() && !has_transitions) {
+            shape
+        } else {
+            self.builder
+                .ins()
+                .band_imm(shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
+        };
         for (idx, entry) in own.iter().enumerate() {
             let hit = self.builder.create_block();
             let other = self.builder.create_block();
             if idx + 1 == own.len() {
                 self.builder.set_cold_block(other);
             }
+            let expected_shape = if all_exact {
+                entry
+                    .exact_shape()
+                    .expect("all_exact implies non-mixed own shape")
+            } else {
+                entry.shape()
+            };
             let matches =
                 self.builder
                     .ins()
-                    .icmp_imm(IntCC::Equal, prepared.shape, entry.shape() as i64);
+                    .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
             self.builder.ins().brif(matches, hit, &[], other, &[]);
             self.builder.switch_to_block(hit);
-            let slot = prepared.indexed_slot(self.builder, entry.index);
+            let slot = if let Some(slot_base) = inline_slot_base {
+                if let Some(f) = facts {
+                    self.nonzero.push(slot_base);
+                    self.builder.def_var(f.data, slot_base);
+                }
+                self.builder.ins().iadd_imm(
+                    slot_base,
+                    (entry.index as usize * size_of::<JsValue>()) as i64,
+                )
+            } else {
+                prepared_opt
+                    .expect("non-inline write prepares receiver")
+                    .indexed_slot(self.builder, entry.index)
+            };
             self.clobber_shared_global_values_for(entry.shape(), entry.index);
             if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&entry.shape()) {
                 self.bump_const_gen();
@@ -1361,23 +1511,37 @@ impl Emitter<'_, '_> {
                 + offset_of!(PropertyMap, storage)
                 + ObjectStorage::CAPACITY_OFFSET) as i32;
 
-            let object = self
-                .builder
-                .ins()
-                .band_imm(target.bits, JsValue::JIT_POINTER_MASK as i64);
+            let non_inline_object = inline_slot_base.is_none().then(|| {
+                self.builder
+                    .ins()
+                    .band_imm(target.bits, JsValue::JIT_POINTER_MASK as i64)
+            });
             for (idx, tr) in transitions.iter().enumerate() {
                 let tr_hit = self.create_block();
                 let tr_other = self.create_block();
                 if idx + 1 == transitions.len() {
                     self.builder.set_cold_block(tr_other);
                 }
-                let matches = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    prepared.shape,
-                    tr.before_shape() as i64,
-                );
+                let expected_before = if all_exact {
+                    tr.exact_before_shape()
+                        .expect("all_exact implies non-mixed transition")
+                } else {
+                    tr.before_shape()
+                };
+                let matches =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, cmp_shape, expected_before as i64);
                 self.builder.ins().brif(matches, tr_hit, &[], tr_other, &[]);
                 self.builder.switch_to_block(tr_hit);
+
+                let object = if let Some(slot_base) = inline_slot_base {
+                    self.builder
+                        .ins()
+                        .iadd_imm(slot_base, -(JsObject::JIT_PAYLOAD_OFFSET as i64))
+                } else {
+                    non_inline_object.expect("non-inline transition masks target bits")
+                };
 
                 if let Some(chain_ptr) = tr.chain_valid_ptr() {
                     let cell_addr = self.word(chain_ptr as usize);
@@ -1422,10 +1586,18 @@ impl Emitter<'_, '_> {
 
                 // Retain destination shape before any mutation so refcount overflow
                 // falls back cleanly without leaving partial state.
-                let after_shape = self.word(tr.after_shape());
-                self.retain_gc_box(after_shape, fallback);
+                let after_gc_box = self.word(tr.after_shape());
+                self.retain_gc_box(after_gc_box, fallback);
 
-                let slot = prepared.indexed_slot(self.builder, tr.index);
+                let slot = if let Some(slot_base) = inline_slot_base {
+                    self.builder
+                        .ins()
+                        .iadd_imm(slot_base, (tr.index as usize * size_of::<JsValue>()) as i64)
+                } else {
+                    prepared_opt
+                        .expect("non-inline transition prepares receiver")
+                        .indexed_slot(self.builder, tr.index)
+                };
                 let tr_commit = self.create_block();
                 self.emit_write_new_slot(slot, src, src_kind, cold_rc, tr_commit);
                 self.builder.switch_to_block(tr_commit);
@@ -1439,6 +1611,18 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), next_len, object, LENGTH_OFFSET);
+                let after_shape = if all_exact {
+                    self.word(
+                        tr.exact_after_shape()
+                            .expect("all_exact implies non-mixed transition"),
+                    )
+                } else {
+                    let inline_bit = self
+                        .builder
+                        .ins()
+                        .band_imm(shape, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                    self.builder.ins().bor(after_gc_box, inline_bit)
+                };
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), after_shape, object, SHAPE_OFFSET);
@@ -1458,7 +1642,12 @@ impl Emitter<'_, '_> {
                 if let Some(f) = facts {
                     self.nonzero.push(after_shape);
                     self.builder.def_var(f.shape, after_shape);
-                    self.builder.def_var(f.data, prepared.data);
+                    if let Some(slot_base) = inline_slot_base {
+                        self.nonzero.push(slot_base);
+                        self.builder.def_var(f.data, slot_base);
+                    } else if let Some(prepared) = prepared_opt {
+                        self.builder.def_var(f.data, prepared.data);
+                    }
                     if let Some(ws) = f.write_shape {
                         self.builder.def_var(ws, after_shape);
                     }
@@ -1471,6 +1660,10 @@ impl Emitter<'_, '_> {
         if speculate_ic {
             self.builder.ins().jump(fallback, &[]);
         } else {
+            let prepared = prepared_opt.unwrap_or_else(|| {
+                let data = self.verified_data(target.bits, facts);
+                WriteReceiver::known(shape, data)
+            });
             let slot = prepared.slot(self.builder, fallback, &cache);
             self.clobber_shared_global_values();
             self.bump_const_gen();

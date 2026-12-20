@@ -3483,6 +3483,89 @@ fn loop_kernel_fixed_holder_shape_guard_does_not_bail_on_pointer_low_byte() {
 }
 
 #[test]
+fn inline_storage_bit_handles_inline_growth_and_mixed_inline_non_inline_receivers() {
+    // Exercises:
+    // 1. Hot 4-field and 6-field constructor objects staying inline (`INLINE_STORAGE_BIT == 1`).
+    // 2. An object growing past MAX_INLINE_VALUES (8) onto heap storage (`INLINE_STORAGE_BIT == 0`)
+    //    after hot sites were already compiled for inline-only access.
+    // 3. A polymorphic method/property site mixing inline (3-field) and non-inline (10-field)
+    //    receivers with repeated reads and writes.
+    const SOURCE: &str = r#"
+        function Small(a, b, c) {
+            this.a = a;
+            this.b = b;
+            this.c = c;
+        }
+        Small.prototype.sum = function () {
+            return this.a + this.b + this.c;
+        };
+
+        function Wide(a, b, c) {
+            this.a = a;
+            this.b = b;
+            this.c = c;
+            this.d = 1;
+            this.e = 2;
+            this.f = 3;
+            this.g = 4;
+            this.h = 5;
+            this.i = 6;
+            this.j = 7;
+        }
+        Wide.prototype.sum = function () {
+            return this.a + this.b + this.c + this.j;
+        };
+
+        function Node(k, v) {
+            this.key = k;
+            this.value = v;
+        }
+        Node.prototype.left = null;
+        Node.prototype.right = null;
+
+        function readNode(n) {
+            return n.key + n.value + (n.left ? n.left.key : 0) + (n.right ? n.right.key : 0);
+        }
+
+        function touchPoly(x, delta) {
+            x.a = x.a + delta;
+            return x.sum() + x.b;
+        }
+
+        const small = new Small(1, 2, 3);
+        const wide = new Wide(10, 20, 30);
+        let acc = 0;
+
+        // Warm inline-only sites first.
+        for (let i = 0; i < 60; i++) {
+            const n = new Node(i, i + 1);
+            if ((i & 1) === 0) n.left = new Node(1, 2);
+            if ((i & 2) === 0) n.right = new Node(3, 4);
+            acc += readNode(n);
+            acc += touchPoly(small, 1);
+        }
+
+        // Spill `small` past MAX_INLINE_VALUES (8 -> 10 fields) so bit 1 clears,
+        // then feed both spilled `small` and non-inline `wide` through the compiled site.
+        small.p4 = 4;
+        small.p5 = 5;
+        small.p6 = 6;
+        small.p7 = 7;
+        small.p8 = 8;
+        small.p9 = 9;
+        small.p10 = 10;
+
+        for (let i = 0; i < 40; i++) {
+            acc += touchPoly(small, 1);
+            acc += touchPoly(wide, 2);
+        }
+        String(acc);
+    "#;
+    let stats = differential(SOURCE, "14690");
+    assert!(stats.compiled >= 1, "{stats:?}");
+}
+
+#[test]
 fn optimized_callers_enter_loop_kernels_directly_with_aliasing_and_hoisted_inputs() {
     const SOURCE: &str = r#"
         let globalScale = 3;

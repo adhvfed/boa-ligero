@@ -69,7 +69,7 @@ impl DefinitionCache {
         };
         let properties = object.properties_mut();
         properties.storage.push(value.clone());
-        properties.shape = shape;
+        properties.set_shape(shape);
         #[cfg(test)]
         CACHED_FIELD_DEFINITIONS.with(|count| count.set(count.get() + 1));
         true
@@ -271,9 +271,48 @@ pub(crate) struct CacheEntry {
     ))]
     #[unsafe_ignore_trace]
     pub(super) hits: Cell<u32>,
+
+    /// Inline-storage bitmask observed for this entry:
+    /// - `INLINE_SEEN_NON_INLINE` (`0b01`): only non-inline (`INLINE_STORAGE_BIT == 0`) observed
+    /// - `INLINE_SEEN_INLINE` (`0b10`): only inline (`INLINE_STORAGE_BIT == 1`) observed
+    /// - `INLINE_SEEN_BOTH` (`0b11`): both observed (mixed; must mask bit 1)
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(super) inline_storage: Cell<u8>,
 }
 
 impl CacheEntry {
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(super) const INLINE_SEEN_NON_INLINE: u8 = 0b01;
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(super) const INLINE_SEEN_INLINE: u8 = 0b10;
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(super) fn inline_bit_for(shape: &Shape) -> u8 {
+        if shape.has_inline_storage() {
+            Self::INLINE_SEEN_INLINE
+        } else {
+            Self::INLINE_SEEN_NON_INLINE
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::inline_always, clippy::unused_self)]
     fn record_hit(&self) {
@@ -283,6 +322,30 @@ impl CacheEntry {
             not(feature = "jsvalue-enum")
         ))]
         self.hits.set(self.hits.get().saturating_add(1));
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::unused_self, unused_variables)]
+    pub(super) fn observe_inline(&self, shape: &Shape) {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        {
+            self.inline_storage
+                .set(self.inline_storage.get() | Self::inline_bit_for(shape));
+        }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(super) fn inline_mode(&self) -> native::InlineStorageMode {
+        native::InlineStorageMode::from_bits(self.inline_storage.get())
     }
 }
 
@@ -328,6 +391,14 @@ struct ChainEntry {
     ))]
     #[unsafe_ignore_trace]
     hits: Cell<u32>,
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    inline_storage: Cell<u8>,
 }
 
 impl ChainEntry {
@@ -340,6 +411,30 @@ impl ChainEntry {
             not(feature = "jsvalue-enum")
         ))]
         self.hits.set(self.hits.get().saturating_add(1));
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::unused_self, unused_variables)]
+    pub(super) fn observe_inline(&self, shape: &Shape) {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        {
+            self.inline_storage
+                .set(self.inline_storage.get() | CacheEntry::inline_bit_for(shape));
+        }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(super) fn inline_mode(&self) -> native::InlineStorageMode {
+        native::InlineStorageMode::from_bits(self.inline_storage.get())
     }
 }
 
@@ -572,6 +667,12 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             hits: Cell::new(1),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            inline_storage: Cell::new(CacheEntry::inline_bit_for(shape)),
         };
 
         if let Err(error) = entries.try_push(new_entry) {
@@ -644,6 +745,12 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             hits: Cell::new(1),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            inline_storage: Cell::new(CacheEntry::inline_bit_for(shape)),
         };
         self.insert_megamorphic(shape, entry);
         #[cfg(all(
@@ -778,6 +885,12 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             hits: Cell::new(1),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            inline_storage: Cell::new(CacheEntry::inline_bit_for(shape)),
         };
         let mut entries = self.chain.borrow_mut();
         let entries = entries.get_or_insert_with(Box::default);
@@ -864,6 +977,12 @@ impl InlineCache {
                 not(feature = "jsvalue-enum")
             ))]
             hits: Cell::new(1),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            inline_storage: Cell::new(CacheEntry::inline_bit_for(shape)),
         });
     }
 
@@ -924,7 +1043,7 @@ impl InlineCache {
         self.observe_write_value(&value);
         let properties = object.properties_mut();
         properties.storage.push(value);
-        properties.shape = shape;
+        properties.set_shape(shape);
         Ok(())
     }
 
@@ -966,7 +1085,7 @@ impl InlineCache {
 
         let properties = object.properties_mut();
         properties.storage.push(value.clone());
-        properties.shape = shape;
+        properties.set_shape(shape);
         true
     }
 
@@ -1093,6 +1212,7 @@ impl InlineCache {
         if let Some(first) = entries.first()
             && first.shape.points_to(shape)
         {
+            first.observe_inline(shape);
             if entries.len() > 1 {
                 first.record_hit();
             }
@@ -1134,6 +1254,7 @@ impl InlineCache {
         let entries = unsafe { self.entries.try_borrow_unguarded() }.ok()?;
         let value = if let Some((_, rest)) = entries.split_first() {
             Self::find_secondary_entry(rest, shape).and_then(|entry| {
+                entry.observe_inline(shape);
                 entry.record_hit();
                 let index = entry.slot.index as usize;
                 if let Some(prototype_shape) = &entry.prototype_shape {
@@ -1177,14 +1298,16 @@ impl InlineCache {
         // `InlineCache::set` never caches an inherited `CacheEntry` for a
         // unique shape, so matching only `SharedShape` avoids touching the
         // unique shape's `GcRefCell<JsPrototype>`.
-        let prototype = shape.as_shared()?.prototype_ref()?;
-        // SAFETY: `shape` keeps `prototype` alive, and only shape comparison
-        // and `JsValue::clone` run while the reference is live.
-        let prototype = unsafe { prototype.try_borrow_unguarded() }?;
-        if !prototype_shape.points_to(prototype.shape()) {
-            return None;
-        }
-        Some(prototype.properties().storage[index].clone())
+        shape.with_shared(|shared| {
+            let prototype = shared.prototype_ref()?;
+            // SAFETY: `shape` keeps `prototype` alive, and only shape comparison
+            // and `JsValue::clone` run while the reference is live.
+            let prototype = unsafe { prototype.try_borrow_unguarded() }?;
+            if !prototype_shape.points_to(prototype.shape()) {
+                return None;
+            }
+            Some(prototype.properties().storage[index].clone())
+        })?
     }
 
     /// Probe the megamorphic table without recording `GcRefCell` borrows.
@@ -1209,6 +1332,7 @@ impl InlineCache {
             .find(|entry| entry.shape.points_to(shape))?;
         #[cfg(test)]
         MEGAMORPHIC_HITS.with(|hits| hits.set(hits.get() + 1));
+        entry.observe_inline(shape);
         entry.record_hit();
         let index = entry.slot.index as usize;
         if let Some(prototype_shape) = &entry.prototype_shape {
@@ -1243,6 +1367,7 @@ impl InlineCache {
             let ChainRead::Data { index, .. } = entry.read else {
                 return None;
             };
+            entry.observe_inline(shape);
             entry.record_hit();
             (entry.holder.as_ref()?.upgrade()?, index)
         };
@@ -1314,6 +1439,7 @@ impl InlineCache {
         if !entry.cell.is_valid() {
             return None;
         }
+        entry.observe_inline(shape);
         entry.record_hit();
         let (index, getter) = match entry.read {
             ChainRead::Data { index, .. } => (index, false),
@@ -1361,12 +1487,14 @@ impl InlineCache {
         let entries = self.entries.borrow();
         let (first, rest) = entries.split_first()?;
         let entry = if first.shape.points_to(shape) {
+            first.observe_inline(shape);
             if !rest.is_empty() {
                 first.record_hit();
             }
             first
         } else {
             let entry = Self::find_secondary_entry(rest, shape)?;
+            entry.observe_inline(shape);
             entry.record_hit();
             entry
         };
@@ -1393,12 +1521,14 @@ impl InlineCache {
             return self.with_megamorphic_entry(shape, f);
         };
         let entry = if first.shape.points_to(shape) {
+            first.observe_inline(shape);
             if !rest.is_empty() {
                 first.record_hit();
             }
             first
         } else {
             let entry = Self::find_secondary_entry(rest, shape)?;
+            entry.observe_inline(shape);
             entry.record_hit();
             entry
         };

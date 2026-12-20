@@ -19,6 +19,47 @@ use super::{CacheEntry, ChainRead, InlineCache};
 /// Maximum number of receiver shapes exposed to generated code per property site.
 pub(crate) const NATIVE_PIC_CAPACITY: usize = 8;
 
+/// Observed `INLINE_STORAGE_BIT` status for one cached receiver layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineStorageMode {
+    /// Every observed receiver had `INLINE_STORAGE_BIT == 1`.
+    InlineOnly,
+    /// Every observed receiver had `INLINE_STORAGE_BIT == 0`.
+    NonInlineOnly,
+    /// Both inline and non-inline receivers were observed; guards must mask bit 1.
+    Mixed,
+}
+
+impl InlineStorageMode {
+    #[inline]
+    pub(super) const fn from_bits(bits: u8) -> Self {
+        match bits {
+            CacheEntry::INLINE_SEEN_INLINE => Self::InlineOnly,
+            CacheEntry::INLINE_SEEN_NON_INLINE => Self::NonInlineOnly,
+            _ => Self::Mixed,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_inline_only(self) -> bool {
+        matches!(self, Self::InlineOnly)
+    }
+
+    #[inline]
+    pub(crate) const fn is_exact(self) -> bool {
+        !matches!(self, Self::Mixed)
+    }
+
+    #[inline]
+    pub(crate) const fn exact_shape(self, clean_shape: usize) -> Option<usize> {
+        match self {
+            Self::InlineOnly => Some(clean_shape | Shape::JIT_INLINE_STORAGE_BIT),
+            Self::NonInlineOnly => Some(clean_shape),
+            Self::Mixed => None,
+        }
+    }
+}
+
 /// A snapshot of an inherited data read (immediate prototype or multi-hop chain).
 /// The two shape owners protect the numeric identities from reuse; the immutable
 /// receiver shape owns the first prototype, and for multi-hop reads `chain_cell`
@@ -33,11 +74,17 @@ pub(crate) struct NativeInheritedSlot {
     #[unsafe_ignore_trace]
     pub(crate) chain_cell: Option<Rc<ChainCell>>,
     pub(crate) value: Box<JsValue>,
+    #[unsafe_ignore_trace]
+    pub(crate) inline_mode: InlineStorageMode,
 }
 
 impl NativeInheritedSlot {
     pub(crate) fn receiver_shape(&self) -> usize {
         self.receiver.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    pub(crate) fn exact_receiver_shape(&self) -> Option<usize> {
+        self.inline_mode.exact_shape(self.receiver_shape())
     }
 
     pub(crate) fn value_bits(&self) -> u64 {
@@ -46,6 +93,14 @@ impl NativeInheritedSlot {
 
     pub(crate) fn is_ordinary_vtable(&self) -> bool {
         self.receiver.is_ordinary_vtable()
+    }
+
+    pub(crate) fn is_inline_storage(&self) -> bool {
+        self.inline_mode.is_inline_only()
+    }
+
+    pub(crate) fn is_exact_shape(&self) -> bool {
+        self.inline_mode.is_exact()
     }
 }
 
@@ -58,6 +113,8 @@ pub(crate) struct NativeOwnSnapshot {
     pub(crate) index: u32,
     #[unsafe_ignore_trace]
     pub(crate) writable: bool,
+    #[unsafe_ignore_trace]
+    pub(crate) inline_mode: InlineStorageMode,
 }
 
 impl NativeOwnSnapshot {
@@ -65,8 +122,24 @@ impl NativeOwnSnapshot {
         self.owner.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
     }
 
+    pub(crate) fn shape_inline(&self) -> usize {
+        self.shape() | Shape::JIT_INLINE_STORAGE_BIT
+    }
+
+    pub(crate) fn exact_shape(&self) -> Option<usize> {
+        self.inline_mode.exact_shape(self.shape())
+    }
+
     pub(crate) fn is_ordinary_vtable(&self) -> bool {
         self.owner.is_ordinary_vtable()
+    }
+
+    pub(crate) fn is_inline_storage(&self) -> bool {
+        self.inline_mode.is_inline_only()
+    }
+
+    pub(crate) fn is_exact_shape(&self) -> bool {
+        self.inline_mode.is_exact()
     }
 }
 
@@ -82,6 +155,8 @@ pub(crate) struct NativeWriteTransition {
     pub(crate) index: u32,
     #[unsafe_ignore_trace]
     chain: Option<Rc<ChainCell>>,
+    #[unsafe_ignore_trace]
+    pub(crate) inline_mode: InlineStorageMode,
 }
 
 impl NativeWriteTransition {
@@ -90,9 +165,19 @@ impl NativeWriteTransition {
         self.before.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
     }
 
+    /// Exact raw `PropertyMap::shape` word of the source layout if non-mixed.
+    pub(crate) fn exact_before_shape(&self) -> Option<usize> {
+        self.inline_mode.exact_shape(self.before_shape())
+    }
+
     /// Raw `Shape` bits (and `GcBox<SharedShape>` header address) of the destination layout.
     pub(crate) fn after_shape(&self) -> usize {
         self.after.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    /// Exact raw `PropertyMap::shape` word of the destination layout if non-mixed.
+    pub(crate) fn exact_after_shape(&self) -> Option<usize> {
+        self.inline_mode.exact_shape(self.after_shape())
     }
 
     /// `SharedShape` identity used by `ConstWatch` / `const_shared_shapes`.
@@ -107,6 +192,14 @@ impl NativeWriteTransition {
 
     pub(crate) fn is_ordinary_vtable(&self) -> bool {
         self.before.is_ordinary_vtable() && self.after.is_ordinary_vtable()
+    }
+
+    pub(crate) fn is_inline_storage(&self) -> bool {
+        self.inline_mode.is_inline_only()
+    }
+
+    pub(crate) fn is_exact_shape(&self) -> bool {
+        self.inline_mode.is_exact()
     }
 
     pub(crate) fn chain_valid_ptr(&self) -> Option<*const bool> {
@@ -171,7 +264,7 @@ impl NativeOwnCache {
         {
             return false;
         }
-        let Some(shape) = shape.as_shared() else {
+        let Some(shape) = shape.to_shared() else {
             return false;
         };
         *self.owner.borrow_mut() = Some(shape.clone());
@@ -302,7 +395,7 @@ impl NativeInheritedCache {
 
 fn snapshot_direct_inherited(entry: &CacheEntry) -> Option<NativeInheritedSlot> {
     let expected = entry.prototype_shape.as_ref()?;
-    let receiver = entry.shape.upgrade()?.as_shared()?.clone();
+    let receiver = entry.shape.upgrade()?.to_shared()?;
     let prototype = receiver.prototype()?;
     if !prototype.uses_ordinary_named_reads() {
         return None;
@@ -325,6 +418,7 @@ fn snapshot_direct_inherited(entry: &CacheEntry) -> Option<NativeInheritedSlot> 
         prototype: (JsValue::from(prototype).jit_bits() & JsValue::JIT_POINTER_MASK) as usize,
         chain_cell: None,
         value,
+        inline_mode: entry.inline_mode(),
     })
 }
 
@@ -336,9 +430,10 @@ fn snapshot_own(entry: &CacheEntry) -> Option<NativeOwnSnapshot> {
         return None;
     }
     Some(NativeOwnSnapshot {
-        owner: entry.shape.upgrade()?.as_shared()?.clone(),
+        owner: entry.shape.upgrade()?.to_shared()?,
         index: entry.slot.index,
         writable: entry.slot.attributes.contains(SlotAttributes::WRITABLE),
+        inline_mode: entry.inline_mode(),
     })
 }
 
@@ -410,8 +505,7 @@ impl InlineCache {
                     if !entry.cell.is_valid() {
                         continue;
                     }
-                    let Some(receiver) = entry.shape.upgrade().and_then(|s| s.as_shared().cloned())
-                    else {
+                    let Some(receiver) = entry.shape.upgrade().and_then(|s| s.to_shared()) else {
                         continue;
                     };
                     let Some(holder) = entry
@@ -445,6 +539,7 @@ impl InlineCache {
                                 as usize,
                             chain_cell: Some(Rc::clone(&entry.cell)),
                             value,
+                            inline_mode: entry.inline_mode(),
                         },
                     );
                 }
@@ -518,7 +613,7 @@ impl InlineCache {
             if !after_shape.appends_to(&before_shape) {
                 continue;
             }
-            let (Some(before), Some(after)) = (before_shape.as_shared(), after_shape.as_shared())
+            let (Some(before), Some(after)) = (before_shape.to_shared(), after_shape.to_shared())
             else {
                 continue;
             };
@@ -533,10 +628,11 @@ impl InlineCache {
                 continue;
             }
             out.push(NativeWriteTransition {
-                before: before.clone(),
-                after: after.clone(),
+                before,
+                after,
                 index: entry.index,
                 chain: entry.chain.clone(),
+                inline_mode: InlineStorageMode::from_bits(entry.inline_storage.get()),
             });
         }
         out
@@ -613,13 +709,13 @@ impl InlineCache {
             self.has_native_inherited.set(false);
             return;
         };
-        let Some(receiver) = shape.as_shared() else {
+        let Some(receiver) = shape.to_shared() else {
             return;
         };
         let Some(prototype) = receiver.prototype() else {
             return;
         };
-        native.observe(receiver, &prototype, None, slot.index);
+        native.observe(&receiver, &prototype, None, slot.index);
     }
 
     #[cold]
@@ -644,10 +740,10 @@ impl InlineCache {
             self.has_native_inherited.set(false);
             return;
         };
-        let Some(receiver) = shape.as_shared() else {
+        let Some(receiver) = shape.to_shared() else {
             return;
         };
-        native.observe(receiver, holder, Some(cell), index);
+        native.observe(&receiver, holder, Some(cell), index);
     }
 
     /// Returns `true` if this inline cache has observed inherited lookups or
@@ -662,9 +758,21 @@ impl InlineCache {
     #[inline(never)]
     pub(crate) fn refresh_native_caches(&self, object: &crate::object::ErasedObject) {
         let shape = object.shape();
-        let Some(receiver) = shape.as_shared() else {
+        let Some(receiver) = shape.to_shared() else {
             return;
         };
+        if self.megamorphic.get() {
+            self.with_megamorphic_entry(shape, |entry| {
+                entry.observe_inline(shape);
+                Some(())
+            });
+        } else {
+            for entry in self.entries.borrow().iter() {
+                if entry.shape.points_to(shape) {
+                    entry.observe_inline(shape);
+                }
+            }
+        }
         if self.has_native_own.get() && !self.megamorphic.get() {
             let own_slot = self.entries.borrow().iter().find_map(|entry| {
                 (entry.shape.points_to(shape)
@@ -719,7 +827,7 @@ impl InlineCache {
             };
             drop(proto_borrowed);
             if let Some(index) = direct_index {
-                native.observe(receiver, &prototype, None, index);
+                native.observe(&receiver, &prototype, None, index);
                 return;
             }
         }
@@ -740,7 +848,8 @@ impl InlineCache {
                         .as_ref()
                         .and_then(crate::object::WeakJsObject::upgrade)
                     {
-                        native.observe(receiver, &holder, Some(&entry.cell), index);
+                        entry.observe_inline(shape);
+                        native.observe(&receiver, &holder, Some(&entry.cell), index);
                     }
                     return;
                 }

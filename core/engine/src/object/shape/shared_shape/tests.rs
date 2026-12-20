@@ -187,12 +187,16 @@ fn a_replacement_prototype_releases_the_former_realm() {
         assert_eq!(live_realms(), 1);
 
         {
-            let original = object.borrow().shape().as_shared().unwrap().clone();
+            let original = object.borrow().shape().to_shared().unwrap();
             let transitioned = original.change_prototype_transition(replacement.clone());
             assert!(object.set_prototype(replacement.clone()));
             let object = object.borrow();
-            let actual = object.shape().as_shared().unwrap();
-            assert!(Gc::ptr_eq(&transitioned.inner, &actual.inner));
+            assert!(
+                object
+                    .shape()
+                    .with_shared(|actual| Gc::ptr_eq(&transitioned.inner, &actual.inner))
+                    .unwrap()
+            );
         }
         boa_gc::force_collect();
         assert!(!former_prototype.is_upgradable());
@@ -304,7 +308,7 @@ fn detached_layout_keeps_slots_attributes_and_enumeration_order() {
         .unwrap()
         .as_object()
         .unwrap();
-    assert!(object.borrow().shape().as_shared().is_some());
+    assert!(object.borrow().shape().is_shared());
 
     let preserved = context
         .eval(Source::from_bytes(
@@ -336,7 +340,7 @@ fn detached_layout_keeps_slots_attributes_and_enumeration_order() {
         ))
         .unwrap();
     assert_eq!(preserved, JsValue::new(true));
-    assert!(object.borrow().shape().as_shared().is_some());
+    assert!(object.borrow().shape().is_shared());
 }
 
 fn string_key(name: &str) -> PropertyKey {

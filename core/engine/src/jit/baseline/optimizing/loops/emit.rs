@@ -6084,12 +6084,16 @@ impl<'a> Emitter<'a, '_> {
         self.guard_fast(borrowed, miss);
         let (_tag, identity) = shape_id;
         let shape_offset = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
-        let actual_shape = self.builder.ins().load(
+        let raw_shape = self.builder.ins().load(
             types::I64,
             MemFlags::trusted(),
             holder,
             (shape_offset + Shape::JIT_SHARED_POINTER_OFFSET) as i32,
         );
+        let actual_shape = self
+            .builder
+            .ins()
+            .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let wrong_shape =
             self.builder
                 .ins()
@@ -6485,12 +6489,16 @@ impl<'a> Emitter<'a, '_> {
                         let (tag, identity) = field.shape.jit_identity();
                         let shape_offset =
                             JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
-                        let actual_shape = self.builder.ins().load(
+                        let raw_shape = self.builder.ins().load(
                             types::I64,
                             MemFlags::trusted(),
                             object,
                             (shape_offset + Shape::JIT_SHARED_POINTER_OFFSET) as i32,
                         );
+                        let actual_shape = self
+                            .builder
+                            .ins()
+                            .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
                         let wrong_shape = self.builder.ins().icmp_imm(
                             IntCC::NotEqual,
                             actual_shape,
@@ -6568,12 +6576,16 @@ impl<'a> Emitter<'a, '_> {
                                 self.guard_fast(forbidden, miss);
                                 let shape_offset = JsObject::JIT_PROPERTIES_OFFSET
                                     + offset_of!(PropertyMap, shape);
-                                let shape = self.builder.ins().load(
+                                let raw_shape = self.builder.ins().load(
                                     types::I64,
                                     MemFlags::trusted(),
                                     object,
                                     (shape_offset + Shape::JIT_SHARED_POINTER_OFFSET) as i32,
                                 );
+                                let shape = self
+                                    .builder
+                                    .ins()
+                                    .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
                                 let shape_tag =
                                     self.builder.ins().band_imm(shape, Shape::JIT_TAG_MASK);
                                 let not_shared = self.builder.ins().icmp_imm(

@@ -148,8 +148,8 @@ impl ObjectStorage {
         (self.capacity & Self::CAPACITY_MASK) as usize
     }
 
-    #[cfg(test)]
-    pub(super) fn is_inline(&self) -> bool {
+    #[inline]
+    pub(super) const fn is_inline(&self) -> bool {
         Self::is_inline_capacity(self.capacity)
     }
 

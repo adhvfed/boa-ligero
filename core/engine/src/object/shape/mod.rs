@@ -83,9 +83,10 @@ pub(crate) struct ChangeTransition<T> {
 ///
 /// Both [`SharedShape`] and [`UniqueShape`] are `#[repr(transparent)]` wrappers around
 /// `Gc<...>` (an 8-byte-aligned `NonNull<GcBox<_>>`):
-/// - Bit 0 == `0`: [`SharedShape`] (stored untagged so `&SharedShape` can be borrowed directly
-///   and JIT guards compare the word directly against pinned `SharedShape` box pointers).
-/// - Bit 0 == `1`: [`UniqueShape`] (pointer tagged with `UNIQUE_TAG_BIT`).
+/// - Bit 0 (`UNIQUE_TAG_BIT`): `0` for [`SharedShape`], `1` for [`UniqueShape`].
+/// - Bit 1 (`INLINE_STORAGE_BIT`): `1` only while stored inside a [`PropertyMap`] whose
+///   `storage` is inline at exact offset `JsObject::JIT_PAYLOAD_OFFSET` from the enclosing
+///   `GcBox` header; always `0` on standalone [`Shape`] values (and stripped on [`Clone`]).
 #[repr(transparent)]
 struct Inner(NonNull<u8>);
 
@@ -99,23 +100,25 @@ const _: () = {
 };
 
 impl Inner {
-    const UNIQUE_TAG_BIT: usize = 1;
+    const UNIQUE_TAG_BIT: usize = 0b01;
+    const INLINE_STORAGE_BIT: usize = 0b10;
+    const TAG_MASK: usize = Self::UNIQUE_TAG_BIT | Self::INLINE_STORAGE_BIT;
 
     #[inline]
     fn from_shared(shape: SharedShape) -> Self {
         // SAFETY: `SharedShape` is a `#[repr(transparent)]` `Gc<...>` backed by a `NonNull`
-        // aligned to at least 8 bytes, so bit 0 is always 0.
+        // aligned to at least 8 bytes, so bits 0..=1 are always 0.
         let ptr: NonNull<u8> = unsafe { std::mem::transmute(shape) };
-        debug_assert_eq!(ptr.addr().get() & Self::UNIQUE_TAG_BIT, 0);
+        debug_assert_eq!(ptr.addr().get() & Self::TAG_MASK, 0);
         Self(ptr)
     }
 
     #[inline]
     fn from_unique(shape: UniqueShape) -> Self {
         // SAFETY: `UniqueShape` is a `#[repr(transparent)]` `Gc<...>` backed by a `NonNull`
-        // aligned to at least 8 bytes, so bit 0 is always 0 before tagging.
+        // aligned to at least 8 bytes, so bits 0..=1 are always 0 before tagging.
         let ptr: NonNull<u8> = unsafe { std::mem::transmute(shape) };
-        debug_assert_eq!(ptr.addr().get() & Self::UNIQUE_TAG_BIT, 0);
+        debug_assert_eq!(ptr.addr().get() & Self::TAG_MASK, 0);
         // SAFETY: Setting bit 0 on a non-null pointer keeps it non-null and preserves provenance.
         let tagged =
             unsafe { NonNull::new_unchecked(ptr.as_ptr().map_addr(|a| a | Self::UNIQUE_TAG_BIT)) };
@@ -132,6 +135,25 @@ impl Inner {
         (self.0.addr().get() & Self::UNIQUE_TAG_BIT) != 0
     }
 
+    #[inline]
+    fn has_inline_storage(&self) -> bool {
+        (self.0.addr().get() & Self::INLINE_STORAGE_BIT) != 0
+    }
+
+    #[inline]
+    fn set_inline_storage(&mut self, inline: bool) {
+        let ptr = self.0.as_ptr().map_addr(|a| {
+            if inline {
+                a | Self::INLINE_STORAGE_BIT
+            } else {
+                a & !Self::INLINE_STORAGE_BIT
+            }
+        });
+        // SAFETY: Setting or clearing bit 1 on an 8-byte-aligned non-null pointer preserves
+        // non-nullness and provenance.
+        self.0 = unsafe { NonNull::new_unchecked(ptr) };
+    }
+
     #[cfg(all(
         feature = "jit",
         target_pointer_width = "64",
@@ -145,15 +167,18 @@ impl Inner {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn untagged_ptr(&self) -> NonNull<u8> {
-        // SAFETY: Clearing bit 0 restores the original non-null `GcBox` pointer with provenance.
-        unsafe { NonNull::new_unchecked(self.0.as_ptr().map_addr(|a| a & !Self::UNIQUE_TAG_BIT)) }
+        // SAFETY: Clearing bits 0..=1 restores the original non-null `GcBox` pointer with provenance.
+        unsafe { NonNull::new_unchecked(self.0.as_ptr().map_addr(|a| a & !Self::TAG_MASK)) }
     }
 
     #[inline]
-    fn as_shared(&self) -> Option<&SharedShape> {
+    fn with_shared<R>(&self, f: impl FnOnce(&SharedShape) -> R) -> Option<R> {
         if self.is_shared() {
-            // SAFETY: Bit 0 == 0 guarantees `self.0` holds a valid untagged `SharedShape`.
-            Some(unsafe { &*std::ptr::from_ref(self).cast::<SharedShape>() })
+            // SAFETY: Bit 0 == 0 guarantees `untagged_ptr()` is a live `SharedShape`.
+            // `ManuallyDrop` borrows it without altering its reference count.
+            let shared: ManuallyDrop<SharedShape> =
+                unsafe { std::mem::transmute(self.untagged_ptr()) };
+            Some(f(&shared))
         } else {
             None
         }
@@ -172,12 +197,12 @@ impl Inner {
         }
     }
 
-    /// Borrows the active variant's `Gc` handle as `&GcErased` without branching on the tag bit.
+    /// Borrows the active variant's `Gc` handle as `&GcErased` without branching on the tag bits.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn with_gc_erased<R>(&self, f: impl FnOnce(&boa_gc::GcErased) -> R) -> R {
         // SAFETY: Both `SharedShape` and `UniqueShape` wrap a `#[repr(transparent)]` `Gc<...>`,
-        // matching `GcErased`'s transparent `NonNull<GcBox<_>>` once bit 0 is cleared.
+        // matching `GcErased`'s transparent `NonNull<GcBox<_>>` once tag bits are cleared.
         let erased: ManuallyDrop<boa_gc::GcErased> =
             unsafe { std::mem::transmute(self.untagged_ptr()) };
         f(&erased)
@@ -187,8 +212,8 @@ impl Inner {
 impl Clone for Inner {
     #[inline]
     fn clone(&self) -> Self {
-        if let Some(shared) = self.as_shared() {
-            Self::from_shared(shared.clone())
+        if let Some(cloned) = self.with_shared(|shared| Self::from_shared(shared.clone())) {
+            cloned
         } else {
             self.with_unique(|unique| Self::from_unique(unique.clone()))
                 .unwrap_or_else(|| unreachable!())
@@ -201,7 +226,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if self.is_shared() {
             // SAFETY: `self` is being dropped; take ownership of the untagged `SharedShape`.
-            drop(unsafe { std::mem::transmute::<NonNull<u8>, SharedShape>(self.0) });
+            drop(unsafe { std::mem::transmute::<NonNull<u8>, SharedShape>(self.untagged_ptr()) });
         } else {
             // SAFETY: `self` is being dropped; take ownership of the untagged `UniqueShape`.
             drop(unsafe { std::mem::transmute::<NonNull<u8>, UniqueShape>(self.untagged_ptr()) });
@@ -211,8 +236,9 @@ impl Drop for Inner {
 
 impl Debug for Inner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(shared) = self.as_shared() {
-            f.debug_tuple("Shared").field(shared).finish()
+        if let Some(res) = self.with_shared(|shared| f.debug_tuple("Shared").field(shared).finish())
+        {
+            res
         } else {
             self.with_unique(|unique| f.debug_tuple("Unique").field(unique).finish())
                 .unwrap_or_else(|| unreachable!())
@@ -316,14 +342,16 @@ impl Shape {
     pub(crate) const JIT_SHARED_TAG: i64 = 0;
     pub(crate) const JIT_UNIQUE_TAG: i64 = 1;
     pub(crate) const JIT_TAG_MASK: i64 = 1;
+    pub(crate) const JIT_INLINE_STORAGE_BIT: usize = Inner::INLINE_STORAGE_BIT;
     pub(crate) const JIT_SHARED_POINTER_OFFSET: usize = 0;
 
     pub(crate) fn jit_identity(&self) -> (i64, usize) {
-        let bits = self.inner.raw_bits();
+        let bits = self.inner.raw_bits() & !Inner::INLINE_STORAGE_BIT;
         if self.is_shared() {
             debug_assert_eq!(
                 bits,
-                self.as_shared().expect("shared shape").to_addr_usize()
+                self.with_shared(SharedShape::to_addr_usize)
+                    .expect("shared shape")
                     - SharedShape::JIT_VALUE_OFFSET
             );
             (Self::JIT_SHARED_TAG, bits)
@@ -377,9 +405,28 @@ impl Shape {
         self.inner.is_unique()
     }
 
+    /// Returns `true` if this shape carries the `INLINE_STORAGE_BIT` marker indicating
+    /// its owning [`PropertyMap`](super::PropertyMap) stores named slots inline at
+    /// `JsObject::JIT_PAYLOAD_OFFSET`.
     #[inline]
-    pub(crate) fn as_shared(&self) -> Option<&SharedShape> {
-        self.inner.as_shared()
+    pub(crate) fn has_inline_storage(&self) -> bool {
+        self.inner.has_inline_storage()
+    }
+
+    /// Sets or clears the `INLINE_STORAGE_BIT` marker on this shape word.
+    #[inline]
+    pub(crate) fn set_inline_storage(&mut self, inline: bool) {
+        self.inner.set_inline_storage(inline);
+    }
+
+    #[inline]
+    pub(crate) fn with_shared<R>(&self, f: impl FnOnce(&SharedShape) -> R) -> Option<R> {
+        self.inner.with_shared(f)
+    }
+
+    #[inline]
+    pub(crate) fn to_shared(&self) -> Option<SharedShape> {
+        self.inner.with_shared(Clone::clone)
     }
 
     #[inline]
@@ -389,18 +436,25 @@ impl Shape {
 
     /// Add a property to this shape. The key must be absent from the layout.
     pub(crate) fn insert_property_transition(&mut self, key: TransitionKey) {
-        if let Some(shape) = self.as_shared() {
-            self.inner = match shape.try_insert_property_transition(key) {
-                Ok(next) if next.transition_count() < Self::TRANSITION_COUNT_MAX => {
-                    Inner::from_shared(next)
-                }
-                Ok(next) => Inner::from_unique(next.to_unique()),
-                Err(key) => {
-                    let unique = shape.to_unique();
-                    unique.insert_property_transition(key);
-                    Inner::from_unique(unique)
-                }
-            };
+        let inline = self.inner.has_inline_storage();
+        if self.is_shared() {
+            let mut next_inner = self
+                .with_shared(|shape| match shape.try_insert_property_transition(key) {
+                    Ok(next) if next.transition_count() < Self::TRANSITION_COUNT_MAX => {
+                        Inner::from_shared(next)
+                    }
+                    Ok(next) => Inner::from_unique(next.to_unique()),
+                    Err(key) => {
+                        let unique = shape.to_unique();
+                        unique.insert_property_transition(key);
+                        Inner::from_unique(unique)
+                    }
+                })
+                .unwrap_or_else(|| unreachable!());
+            if inline {
+                next_inner.set_inline_storage(true);
+            }
+            self.inner = next_inner;
         } else {
             self.with_unique(|shape| shape.insert_property_transition(key));
         }
@@ -414,18 +468,21 @@ impl Shape {
         &self,
         key: TransitionKey,
     ) -> ChangeTransition<Self> {
-        if let Some(shape) = self.as_shared() {
-            let change_transition = shape.change_attributes_transition(key);
-            let shape = if change_transition.shape.transition_count() >= Self::TRANSITION_COUNT_MAX
-            {
-                change_transition.shape.to_unique().into()
-            } else {
-                change_transition.shape.into()
-            };
-            ChangeTransition {
-                shape,
-                action: change_transition.action,
-            }
+        if self.is_shared() {
+            self.with_shared(|shape| {
+                let change_transition = shape.change_attributes_transition(key);
+                let shape =
+                    if change_transition.shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                        change_transition.shape.to_unique().into()
+                    } else {
+                        change_transition.shape.into()
+                    };
+                ChangeTransition {
+                    shape,
+                    action: change_transition.action,
+                }
+            })
+            .unwrap_or_else(|| unreachable!())
         } else {
             self.with_unique(|shape| shape.change_attributes_transition(&key))
                 .unwrap_or_else(|| unreachable!())
@@ -436,12 +493,14 @@ impl Shape {
     ///
     /// NOTE: This assumes that there already is a property with the given key!
     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
-        if let Some(shape) = self.as_shared() {
+        if let Some(res) = self.with_shared(|shape| {
             let shape = shape.remove_property_transition(key);
             if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
                 return shape.to_unique().into();
             }
             shape.into()
+        }) {
+            res
         } else {
             self.with_unique(|shape| shape.remove_property_transition(key).into())
                 .unwrap_or_else(|| unreachable!())
@@ -450,12 +509,14 @@ impl Shape {
 
     /// The shape after `Object.seal` or `Object.freeze`, with the same slots.
     pub(crate) fn integrity_transition(&self, level: IntegrityLevel) -> Self {
-        if let Some(shape) = self.as_shared() {
+        if let Some(res) = self.with_shared(|shape| {
             let shape = shape.integrity_transition(level);
             if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
                 return shape.to_unique().into();
             }
             shape.into()
+        }) {
+            res
         } else {
             self.with_unique(|shape| shape.integrity_transition(level).into())
                 .unwrap_or_else(|| unreachable!())
@@ -464,12 +525,15 @@ impl Shape {
 
     /// Create a prototype transitions returning the new transitioned [`Shape`].
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
-        if let Some(shape) = self.as_shared() {
-            let shape = shape.change_prototype_transition(prototype);
-            if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
-                return shape.to_unique().into();
-            }
-            shape.into()
+        if self.is_shared() {
+            self.with_shared(|shape| {
+                let shape = shape.change_prototype_transition(prototype);
+                if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
+                    return shape.to_unique().into();
+                }
+                shape.into()
+            })
+            .unwrap_or_else(|| unreachable!())
         } else {
             self.with_unique(|shape| shape.change_prototype_transition(prototype).into())
                 .unwrap_or_else(|| unreachable!())
@@ -479,8 +543,8 @@ impl Shape {
     /// Get the [`JsPrototype`] of the [`Shape`].
     #[must_use]
     pub fn prototype(&self) -> JsPrototype {
-        if let Some(shape) = self.as_shared() {
-            shape.prototype()
+        if let Some(proto) = self.with_shared(SharedShape::prototype) {
+            proto
         } else {
             self.with_unique(UniqueShape::prototype)
                 .unwrap_or_else(|| unreachable!())
@@ -490,8 +554,9 @@ impl Shape {
     /// Access the prototype without cloning its GC handle.
     #[inline]
     pub(crate) fn with_prototype<R>(&self, f: impl FnOnce(Option<&crate::JsObject>) -> R) -> R {
-        if let Some(shape) = self.as_shared() {
-            f(shape.prototype_ref())
+        if self.is_shared() {
+            self.with_shared(|shape| f(shape.prototype_ref()))
+                .unwrap_or_else(|| unreachable!())
         } else {
             self.with_unique(|shape| shape.with_prototype(|prototype| f(prototype.as_ref())))
                 .unwrap_or_else(|| unreachable!())
@@ -511,17 +576,15 @@ impl Shape {
 
     /// Tests whether this is a shared shape reached by appending to `parent`.
     pub(crate) fn appends_to(&self, parent: &Self) -> bool {
-        match (self.as_shared(), parent.as_shared()) {
-            (Some(shape), Some(parent)) => shape.appends_to(parent),
-            _ => false,
-        }
+        self.with_shared(|shape| parent.with_shared(|p| shape.appends_to(p)).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Lookup a property in the shape
     #[inline]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
-        if let Some(shape) = self.as_shared() {
-            shape.lookup(key)
+        if let Some(res) = self.with_shared(|shape| shape.lookup(key)) {
+            res
         } else {
             self.with_unique(|shape| shape.lookup(key))
                 .unwrap_or_else(|| unreachable!())
@@ -532,8 +595,8 @@ impl Shape {
     #[inline]
     #[must_use]
     pub fn keys(&self) -> Vec<PropertyKey> {
-        if let Some(shape) = self.as_shared() {
-            shape.keys()
+        if let Some(keys) = self.with_shared(SharedShape::keys) {
+            keys
         } else {
             self.with_unique(UniqueShape::keys)
                 .unwrap_or_else(|| unreachable!())
@@ -543,8 +606,9 @@ impl Shape {
     /// Borrow the effective named slots in creation order.
     /// The callback must run without invoking JavaScript or changing the shape.
     pub(crate) fn with_named_slots<R>(&self, read: impl FnOnce(NamedSlots<'_>) -> R) -> R {
-        if let Some(shape) = self.as_shared() {
-            shape.with_named_slots(read)
+        if self.is_shared() {
+            self.with_shared(|shape| shape.with_named_slots(read))
+                .unwrap_or_else(|| unreachable!())
         } else {
             self.with_unique(|shape| shape.with_named_slots(read))
                 .unwrap_or_else(|| unreachable!())
@@ -555,8 +619,8 @@ impl Shape {
     #[inline]
     #[must_use]
     pub fn to_addr_usize(&self) -> usize {
-        if let Some(shape) = self.as_shared() {
-            shape.to_addr_usize()
+        if let Some(addr) = self.with_shared(SharedShape::to_addr_usize) {
+            addr
         } else {
             self.with_unique(UniqueShape::to_addr_usize)
                 .unwrap_or_else(|| unreachable!())
@@ -627,7 +691,7 @@ impl WeakShape {
     #[inline]
     pub(crate) fn points_to(&self, shape: &Shape) -> bool {
         match self {
-            Self::Shared(weak) => shape.as_shared().is_some_and(|s| weak.points_to(s)),
+            Self::Shared(weak) => shape.with_shared(|s| weak.points_to(s)).unwrap_or(false),
             Self::Unique(weak) => shape.with_unique(|u| weak.points_to(u)).unwrap_or(false),
         }
     }
@@ -635,8 +699,8 @@ impl WeakShape {
 
 impl From<&Shape> for WeakShape {
     fn from(value: &Shape) -> Self {
-        if let Some(shape) = value.as_shared() {
-            WeakShape::Shared(shape.into())
+        if let Some(weak) = value.with_shared(|shape| WeakShape::Shared(shape.into())) {
+            weak
         } else {
             value
                 .with_unique(|shape| WeakShape::Unique(shape.into()))

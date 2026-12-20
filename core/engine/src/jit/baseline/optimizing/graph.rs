@@ -5290,6 +5290,8 @@ struct DirectConstructFastCache {
     _expected_proto: JsObject,
     instance_shape: Shape,
     #[unsafe_ignore_trace]
+    inline_slots: usize,
+    #[unsafe_ignore_trace]
     inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
 }
 
@@ -5367,6 +5369,8 @@ struct ApplyForwardFastCache {
     #[unsafe_ignore_trace]
     proto_chain: Rc<ChainCell>,
     instance_shape: Shape,
+    #[unsafe_ignore_trace]
+    inline_slots: usize,
     #[unsafe_ignore_trace]
     target_slot_index: usize,
     #[unsafe_ignore_trace]
@@ -8254,8 +8258,8 @@ extern "C" fn write(
                         && entry.chain_cell.as_ref().is_none_or(|c| c.is_valid())
                     {
                         let properties = borrowed.properties_mut();
-                        properties.shape = entry.after_shape.clone();
                         properties.storage.push(value);
+                        properties.set_shape(entry.after_shape.clone());
                         let epoch = watch.epoch();
                         let invalidates = if entry.checked_epoch.get() == epoch {
                             entry.invalidates_const.get()
@@ -8354,8 +8358,8 @@ extern "C" fn write(
             return 0;
         };
         obj_mut.properties_mut().storage[slot_index].overwrite(value);
+        ic.set(obj_mut.shape(), slot);
         drop(obj_mut);
-        ic.set(&shape, slot);
         if shape.is_shared() {
             let (_, shape_identity) = shape.jit_identity();
             let epoch = watch.epoch();
@@ -8437,8 +8441,8 @@ extern "C" fn write(
             return 0;
         };
         let properties = obj_mut.properties_mut();
-        properties.shape = after.clone();
         properties.storage.push(value);
+        properties.set_shape(after.clone());
         drop(obj_mut);
         let (_, shape_identity) = before.jit_identity();
         let epoch = watch.epoch();
@@ -8639,7 +8643,8 @@ unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
             return activation.push_object_bits_unrooted_raw(bits);
         }
     }
-    alloc_owned_ordinary_bits(activation, shape, fields)
+    let inline_capacity = template.map_or(N, JitInlineTemplate::inline_capacity);
+    alloc_owned_ordinary_bits(activation, shape, inline_capacity, fields)
 }
 
 #[cold]
@@ -8647,11 +8652,13 @@ unsafe fn alloc_fixed_ordinary_bits<const N: usize>(
 fn alloc_owned_ordinary_bits<const N: usize>(
     activation: &Activation,
     shape: &Shape,
+    inline_capacity: usize,
     fields: [JsValue; N],
 ) -> u64 {
-    activation.push_object_bits(JsObject::from_shape_and_values(
+    activation.push_object_bits(JsObject::from_shape_and_values_with_capacity(
         shape.clone(),
         fields.into_iter(),
+        inline_capacity,
         OrdinaryObject,
     ))
 }
@@ -8680,18 +8687,21 @@ unsafe fn alloc_fixed_ordinary<const N: usize>(
             return activation.push_object_bits_unrooted(bits);
         }
     }
-    alloc_owned_ordinary(activation, shape, fields)
+    let inline_capacity = template.map_or(N, JitInlineTemplate::inline_capacity);
+    alloc_owned_ordinary(activation, shape, inline_capacity, fields)
 }
 
 #[inline(never)]
 fn alloc_owned_ordinary<const N: usize>(
     activation: &Activation,
     shape: &Shape,
+    inline_capacity: usize,
     fields: [JsValue; N],
 ) -> *const JsValue {
-    activation.push_object(JsObject::from_shape_and_values(
+    activation.push_object(JsObject::from_shape_and_values_with_capacity(
         shape.clone(),
         fields.into_iter(),
+        inline_capacity,
         OrdinaryObject,
     ))
 }
@@ -8759,10 +8769,20 @@ extern "C" fn new_object_literal_2_slow(
     let activation_ref = unsafe { &*activation };
     let meta_ref = unsafe { &*meta };
     let func = unsafe { &*function };
-    let Some((shape, _)) = meta_ref.get_or_init(func) else {
+    let Some((shape, inline_alloc)) = meta_ref.get_or_init(func) else {
         return 0;
     };
-    unsafe { alloc_owned_ordinary_bits(activation_ref, shape, [clone_field(a), clone_field(b)]) }
+    let inline_capacity = inline_alloc
+        .as_ref()
+        .map_or(2, JitInlineTemplate::inline_capacity);
+    unsafe {
+        alloc_owned_ordinary_bits(
+            activation_ref,
+            shape,
+            inline_capacity,
+            [clone_field(a), clone_field(b)],
+        )
+    }
 }
 
 /// Creates a 2-property object literal initialized directly with `a` and `b`,
@@ -9028,8 +9048,8 @@ extern "C" fn define_own_property(
             return 0;
         };
         let properties = obj_mut.properties_mut();
-        properties.shape = after;
         properties.storage.push(value);
+        properties.set_shape(after);
         drop(obj_mut);
         if let Ok(obj_ref) = object_ref.try_borrow() {
             ic.cache_definition(&key, &before, &obj_ref);
@@ -9738,7 +9758,7 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
         && current_slot.lhs_hit_shape == 0
         && lhs_ordinary_proto
         && let Ok(lhs_borrow) = lhs_obj.try_borrow()
-        && let Some(lhs_shared) = lhs_borrow.shape().as_shared()
+        && let Some(lhs_shared) = lhs_borrow.shape().to_shared()
         && lhs_shared.prototype().as_ref() == Some(&expected)
     {
         let lhs_shape_id = lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
@@ -9758,7 +9778,7 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
                 let miss_shared = lhs_obj
                     .try_borrow()
                     .ok()
-                    .and_then(|borrow| borrow.shape().as_shared().cloned());
+                    .and_then(|borrow| borrow.shape().to_shared());
                 if let Some(lhs_shared) = miss_shared {
                     let chain = match lhs_shared.prototype() {
                         Some(first) => {
@@ -11119,8 +11139,8 @@ extern "C" fn construct_ordinary_receiver(
         let hit = unsafe { callee_obj.try_borrow_unguarded() }.is_some_and(|ctor_ref| {
             ctor_ref
                 .shape()
-                .as_shared()
-                .is_some_and(|shape| shape.to_addr_usize() == cache.ctor_shape_addr)
+                .with_shared(|shape| shape.to_addr_usize() == cache.ctor_shape_addr)
+                .unwrap_or(false)
                 && ctor_ref
                     .properties()
                     .storage
@@ -11131,8 +11151,8 @@ extern "C" fn construct_ordinary_receiver(
         let hit = callee_obj.try_borrow().is_ok_and(|ctor_ref| {
             ctor_ref
                 .shape()
-                .as_shared()
-                .is_some_and(|shape| shape.to_addr_usize() == cache.ctor_shape_addr)
+                .with_shared(|shape| shape.to_addr_usize() == cache.ctor_shape_addr)
+                .unwrap_or(false)
                 && ctor_ref
                     .properties()
                     .storage
@@ -11147,9 +11167,12 @@ extern "C" fn construct_ordinary_receiver(
                 let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
                 return unsafe { activation_ref.push_object_bits_unrooted(obj_bits) };
             }
-            let this_obj =
-                JsObject::from_shape_and_data(cache.instance_shape.clone(), OrdinaryObject)
-                    .upcast();
+            let this_obj = JsObject::from_shape_and_data_with_inline_slots(
+                cache.instance_shape.clone(),
+                cache.inline_slots,
+                OrdinaryObject,
+            )
+            .upcast();
             return activation_ref.push_object(this_obj);
         }
     }
@@ -11161,7 +11184,7 @@ extern "C" fn construct_ordinary_receiver(
     if meta.fast_cache.get().is_none() && callee_obj.uses_ordinary_named_reads() {
         let cached = (|| -> Option<DirectConstructFastCache> {
             let ctor_ref = callee_obj.try_borrow().ok()?;
-            let ctor_shape = ctor_ref.shape().as_shared()?.clone();
+            let ctor_shape = ctor_ref.shape().to_shared()?;
             let slot = ctor_shape.lookup(&PROTOTYPE.into())?;
             if slot.attributes.is_accessor_descriptor() {
                 return None;
@@ -11174,11 +11197,12 @@ extern "C" fn construct_ordinary_receiver(
             let instance_shape = {
                 let this_ref = this_obj.try_borrow().ok()?;
                 let shape = this_ref.shape();
-                if shape.as_shared().is_none() || shape.prototype().as_ref() != Some(&proto_obj) {
+                if !shape.is_shared() || shape.prototype().as_ref() != Some(&proto_obj) {
                     return None;
                 }
                 shape.clone()
             };
+            let inline_slots = JsObject::observed_constructor_inline_slots(&instance_shape);
             let inline_alloc =
                 JsObject::jit_inline_ordinary_template_for_constructor(&instance_shape, 0);
             Some(DirectConstructFastCache {
@@ -11188,6 +11212,7 @@ extern "C" fn construct_ordinary_receiver(
                 expected_proto_bits,
                 _expected_proto: proto_obj,
                 instance_shape,
+                inline_slots,
                 inline_alloc,
             })
         })();
@@ -11274,9 +11299,12 @@ extern "C" fn construct_apply_forward_receiver(
         })()
         .is_some();
         if hit {
-            let this_obj =
-                JsObject::from_shape_and_data(cache.instance_shape.clone(), OrdinaryObject)
-                    .upcast();
+            let this_obj = JsObject::from_shape_and_data_with_inline_slots(
+                cache.instance_shape.clone(),
+                cache.inline_slots,
+                OrdinaryObject,
+            )
+            .upcast();
             let this_owner = unsafe { (&*activation).push_object(this_obj) };
             // SAFETY: `cache` is stored in a write-once `OnceCell` inside
             // `Dependencies`, so `&cache.expected_target` stays pinned and
@@ -11320,7 +11348,7 @@ extern "C" fn construct_apply_forward_receiver(
                 let apply_key: PropertyKey = apply_ic.name.clone().into();
                 let (wrapper_shape, proto_slot_index, expected_proto_bits, expected_proto) = {
                     let wrapper_ref = meta.wrapper.try_borrow().ok()?;
-                    let wrapper_shape = wrapper_ref.shape().as_shared()?.clone();
+                    let wrapper_shape = wrapper_ref.shape().to_shared()?;
                     let proto_slot = wrapper_shape.lookup(&PROTOTYPE.into())?;
                     if proto_slot.attributes.is_accessor_descriptor() {
                         return None;
@@ -11337,7 +11365,7 @@ extern "C" fn construct_apply_forward_receiver(
                 };
                 let instance_shape = {
                     let this_ref = this_obj.try_borrow().ok()?;
-                    let this_shape = this_ref.shape().as_shared()?;
+                    let this_shape = this_ref.shape().to_shared()?;
                     if this_shape.lookup(&target_key).is_some()
                         || this_shape.prototype().as_ref() != Some(&expected_proto)
                     {
@@ -11369,7 +11397,7 @@ extern "C" fn construct_apply_forward_receiver(
                 }
                 let (target_shape, expected_fn_proto) = {
                     let target_ref = target_obj.try_borrow().ok()?;
-                    let target_shape = target_ref.shape().as_shared()?.clone();
+                    let target_shape = target_ref.shape().to_shared()?;
                     if target_shape.lookup(&apply_key).is_some() {
                         return None;
                     }
@@ -11398,6 +11426,7 @@ extern "C" fn construct_apply_forward_receiver(
                 if !proto_chain.is_valid() || !fn_proto_chain.is_valid() {
                     return None;
                 }
+                let inline_slots = JsObject::observed_constructor_inline_slots(&instance_shape);
                 Some(ApplyForwardFastCache {
                     wrapper_shape_addr: wrapper_shape.to_addr_usize(),
                     _wrapper_shape: wrapper_shape,
@@ -11406,6 +11435,7 @@ extern "C" fn construct_apply_forward_receiver(
                     expected_proto,
                     proto_chain,
                     instance_shape,
+                    inline_slots,
                     target_slot_index,
                     expected_target_bits: target_val.jit_bits(),
                     expected_target: target_val.clone(),
@@ -11464,7 +11494,7 @@ fn chain_without_setters(first: &JsObject, keys: &[PropertyKey]) -> Option<Rc<Ch
 /// Computes the final [`SharedShape`] obtained by appending `keys` in order
 /// with default ordinary data-property attributes onto `base_shape`.
 fn build_final_shape(base_shape: &Shape, keys: &[PropertyKey]) -> Option<Shape> {
-    let mut shape = base_shape.as_shared()?.clone();
+    let mut shape = base_shape.to_shared()?;
     let default_attributes =
         SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
     for key in keys {
@@ -11574,7 +11604,7 @@ extern "C" fn construct_initialized_direct(
         {
             let cached = (|| -> Option<DirectInitConstructFastCache> {
                 let ctor_ref = callee_obj.try_borrow().ok()?;
-                let ctor_shape = ctor_ref.shape().as_shared()?.clone();
+                let ctor_shape = ctor_ref.shape().to_shared()?;
                 let slot = ctor_shape.lookup(&PROTOTYPE.into())?;
                 if slot.attributes.is_accessor_descriptor() {
                     return None;
@@ -11749,7 +11779,7 @@ extern "C" fn construct_initialized_apply_forward(
                 let apply_key: PropertyKey = apply_ic.name.clone().into();
                 let (wrapper_shape, proto_slot_index, expected_proto_bits, expected_proto) = {
                     let wrapper_ref = meta.wrapper.try_borrow().ok()?;
-                    let wrapper_shape = wrapper_ref.shape().as_shared()?.clone();
+                    let wrapper_shape = wrapper_ref.shape().to_shared()?;
                     let proto_slot = wrapper_shape.lookup(&PROTOTYPE.into())?;
                     if proto_slot.attributes.is_accessor_descriptor() {
                         return None;
@@ -11764,7 +11794,7 @@ extern "C" fn construct_initialized_apply_forward(
                         proto_obj,
                     )
                 };
-                if base_shape.as_shared()?.lookup(&target_key).is_some()
+                if base_shape.with_shared(|s| s.lookup(&target_key).is_some())?
                     || base_shape.prototype().as_ref() != Some(&expected_proto)
                 {
                     return None;
@@ -11795,7 +11825,7 @@ extern "C" fn construct_initialized_apply_forward(
                 }
                 let (target_shape, expected_fn_proto) = {
                     let target_ref = target_obj.try_borrow().ok()?;
-                    let target_shape = target_ref.shape().as_shared()?.clone();
+                    let target_shape = target_ref.shape().to_shared()?;
                     if target_shape.lookup(&apply_key).is_some() {
                         return None;
                     }
@@ -12008,7 +12038,7 @@ impl VirtualConstructMeta {
             Shape::from(root_shape.change_prototype_transition(Some(expected_proto.clone())));
         let final_shape = build_final_shape(&base_shape, keys)?;
         let final_shape_addr =
-            final_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+            final_shape.with_shared(SharedShape::to_addr_usize)? - SharedShape::JIT_VALUE_OFFSET;
         // Capture `ctor_proto_field` after `chain_without_setters` in case any
         // shared shape transitioned to unique.
         let ctor_proto_field = {
@@ -12032,7 +12062,7 @@ impl VirtualConstructMeta {
             return None;
         }
         let base_shape_addr =
-            base_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+            base_shape.with_shared(SharedShape::to_addr_usize)? - SharedShape::JIT_VALUE_OFFSET;
         let ctor_obj_ptr = (ctor_bits & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
@@ -12094,7 +12124,7 @@ impl VirtualConstructMeta {
             .previous()?;
         let base_shape =
             Shape::from(root_shape.change_prototype_transition(Some(expected_proto.clone())));
-        if base_shape.as_shared()?.lookup(&target_key).is_some()
+        if base_shape.with_shared(|s| s.lookup(&target_key).is_some())?
             || base_shape.prototype().as_ref() != Some(&expected_proto)
         {
             return None;
@@ -12102,7 +12132,7 @@ impl VirtualConstructMeta {
         let chain_cell = chain_without_setters(&expected_proto, keys)?;
         let final_shape = build_final_shape(&base_shape, keys)?;
         let final_shape_addr =
-            final_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+            final_shape.with_shared(SharedShape::to_addr_usize)? - SharedShape::JIT_VALUE_OFFSET;
 
         let (proto_target_field, expected_target, expected_target_bits) = {
             let proto_ref = expected_proto.try_borrow().ok()?;
@@ -12130,7 +12160,7 @@ impl VirtualConstructMeta {
         }
         let (target_shape, expected_fn_proto) = {
             let target_ref = target_obj.try_borrow().ok()?;
-            let target_shape = target_ref.shape().as_shared()?.clone();
+            let target_shape = target_ref.shape().to_shared()?;
             if target_shape.lookup(&apply_key).is_some() {
                 return None;
             }
@@ -12179,7 +12209,7 @@ impl VirtualConstructMeta {
             return None;
         }
         let base_shape_addr =
-            base_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+            base_shape.with_shared(SharedShape::to_addr_usize)? - SharedShape::JIT_VALUE_OFFSET;
         let wrapper_obj_ptr =
             (JsValue::from(wrapper.clone()).jit_bits() & JsValue::JIT_POINTER_MASK) as usize;
         let proto_obj_ptr = (expected_proto_bits & JsValue::JIT_POINTER_MASK) as usize;
@@ -12249,8 +12279,8 @@ impl VirtualConstructMeta {
         let mut entries = Vec::with_capacity(state_key_lists.len());
         for keys in state_key_lists {
             let final_shape = build_final_shape(&self.base_shape, keys)?;
-            let final_shape_addr =
-                final_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+            let final_shape_addr = final_shape.with_shared(SharedShape::to_addr_usize)?
+                - SharedShape::JIT_VALUE_OFFSET;
             let mut slot_order = Vec::with_capacity(keys.len());
             for key in keys {
                 let idx = union_keys.iter().position(|k| k == key)?;
@@ -12314,11 +12344,16 @@ pub(super) extern "C" fn materialize_virtual_object(
     // SAFETY: called only on cold deopt exit; activation, template, and
     // spilled field values stay live for the duration of the call.
     let template = unsafe { &*template };
-    let obj = JsObject::from_shape_and_values(
+    let inline_capacity = template
+        .inline_alloc
+        .as_ref()
+        .map_or(count, JitInlineTemplate::inline_capacity);
+    let obj = JsObject::from_shape_and_values_with_capacity(
         template.final_shape.clone(),
         unsafe { std::slice::from_raw_parts(values, count) }
             .iter()
             .cloned(),
+        inline_capacity,
         OrdinaryObject,
     );
     let boxed = Box::new(JsValue::from(obj));
@@ -12496,10 +12531,15 @@ extern "C" fn materialize_live_virtual_object_2_slow(
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
     let template = unsafe { &*template };
+    let inline_capacity = template
+        .inline_alloc
+        .as_ref()
+        .map_or(2, JitInlineTemplate::inline_capacity);
     unsafe {
         alloc_owned_ordinary_bits(
             activation_ref,
             &template.final_shape,
+            inline_capacity,
             [clone_field(a), clone_field(b)],
         )
     }
@@ -12549,10 +12589,15 @@ extern "C" fn materialize_live_virtual_object_2_prim_slow(
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
     let template = unsafe { &*template };
+    let inline_capacity = template
+        .inline_alloc
+        .as_ref()
+        .map_or(2, JitInlineTemplate::inline_capacity);
     unsafe {
         alloc_owned_ordinary_bits(
             activation_ref,
             &template.final_shape,
+            inline_capacity,
             [
                 JsValue::from_jit_primitive(a),
                 JsValue::from_jit_primitive(b),
@@ -12598,10 +12643,15 @@ extern "C" fn materialize_live_virtual_object_3_slow(
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
     let template = unsafe { &*template };
+    let inline_capacity = template
+        .inline_alloc
+        .as_ref()
+        .map_or(3, JitInlineTemplate::inline_capacity);
     unsafe {
         alloc_owned_ordinary_bits(
             activation_ref,
             &template.final_shape,
+            inline_capacity,
             [clone_field(a), clone_field(b), clone_field(c)],
         )
     }
@@ -12655,10 +12705,15 @@ extern "C" fn materialize_live_virtual_object_3_prim_slow(
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
     let template = unsafe { &*template };
+    let inline_capacity = template
+        .inline_alloc
+        .as_ref()
+        .map_or(3, JitInlineTemplate::inline_capacity);
     unsafe {
         alloc_owned_ordinary_bits(
             activation_ref,
             &template.final_shape,
+            inline_capacity,
             [
                 JsValue::from_jit_primitive(a),
                 JsValue::from_jit_primitive(b),
@@ -12748,12 +12803,17 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
 impl VirtualStateEntry {
     /// The caller must keep every referenced union slot initialized and live.
     unsafe fn materialize(&self, values: *const JsValue) -> JsObject {
-        JsObject::from_shape_and_values(
+        let inline_capacity = self
+            .inline_alloc
+            .as_ref()
+            .map_or(self.slot_order.len(), JitInlineTemplate::inline_capacity);
+        JsObject::from_shape_and_values_with_capacity(
             self.final_shape.clone(),
             self.slot_order.iter().map(|&i| {
                 // SAFETY: The state layout maps each key to a valid union slot.
                 unsafe { (&*values.add(i)).clone() }
             }),
+            inline_capacity,
             OrdinaryObject,
         )
     }

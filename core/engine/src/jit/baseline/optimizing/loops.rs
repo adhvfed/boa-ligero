@@ -1414,7 +1414,7 @@ fn read_mutable_own_data_optimized(
     }
     let borrowed = object.try_borrow().ok()?;
     let props = borrowed.properties();
-    let shape = props.shape.as_shared()?;
+    let shape = props.shape.to_shared()?;
     let cache = &code.ic[ic as usize];
     let key = PropertyKey::from(cache.name.clone());
     let slot = shape.lookup(&key)?;

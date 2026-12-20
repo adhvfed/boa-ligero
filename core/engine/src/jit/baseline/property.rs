@@ -101,7 +101,7 @@ impl Access {
         let (object, _) = emitter.object_with_tag_mask(boxed, false, true, mask);
         let cache = code.ic[usize::from(self.cache)].native_own_slot();
         let (cached, expected) = emitter.cached_shape(&cache);
-        let actual = emitter.shape_identity(object);
+        let actual = emitter.clean_shape_identity(object);
         emitter.require_shape(actual, expected);
 
         if self.write {
@@ -276,15 +276,15 @@ impl ReadReceiver {
         }
     }
 
-    /// Verify receiver and load only its shared shape and vtable tag, skipping storage
-    /// header loads when an inherited fast path does not need own-slot storage.
-    pub(super) fn emit_shape_only(
+    /// Verify receiver and load only its shared shape and vtable tag, returning
+    /// `(object, shape, vtable)`.
+    pub(super) fn emit_shape_only_with_object(
         builder: &mut FunctionBuilder<'_>,
         miss: Block,
         boxed: Value,
         known_object: bool,
         check_tag: bool,
-    ) -> (Value, Value) {
+    ) -> (Value, Value, Value) {
         let mut emitter = Emitter {
             builder,
             miss,
@@ -297,6 +297,20 @@ impl ReadReceiver {
             VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
         );
         let shape = emitter.shape_identity(object);
+        (object, shape, tag_borrow)
+    }
+
+    /// Verify receiver and load only its shared shape and vtable tag, skipping storage
+    /// header loads when an inherited fast path does not need own-slot storage.
+    pub(super) fn emit_shape_only(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> (Value, Value) {
+        let (_, shape, tag_borrow) =
+            Self::emit_shape_only_with_object(builder, miss, boxed, known_object, check_tag);
         (shape, tag_borrow)
     }
 
@@ -321,6 +335,24 @@ impl ReadReceiver {
         Self::known(shape, data, shape)
     }
 
+    /// Verify receiver uses ordinary internal methods and return `(object, shape)`.
+    pub(super) fn emit_shape_only_ordinary_writes_with_object(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> (Value, Value) {
+        let mut emitter = Emitter {
+            builder,
+            miss,
+            cold: false,
+        };
+        let (object, _) = emitter.object_ordinary_writes(boxed, known_object, check_tag);
+        let shape = emitter.shape_identity(object);
+        (object, shape)
+    }
+
     /// Verify receiver uses ordinary internal methods and load only its shared shape.
     pub(super) fn emit_shape_only_ordinary_writes(
         builder: &mut FunctionBuilder<'_>,
@@ -329,13 +361,34 @@ impl ReadReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Value {
+        Self::emit_shape_only_ordinary_writes_with_object(
+            builder,
+            miss,
+            boxed,
+            known_object,
+            check_tag,
+        )
+        .1
+    }
+
+    /// Verify receiver is an unborrowed object and return `(object, shape)`,
+    /// omitting the vtable load and comparison when the caller immediately guards
+    /// `shape` against ordinary-vtable-only `SharedShape`s.
+    pub(super) fn emit_shape_only_no_vtable_with_object(
+        builder: &mut FunctionBuilder<'_>,
+        miss: Block,
+        boxed: Value,
+        known_object: bool,
+        check_tag: bool,
+    ) -> (Value, Value) {
         let mut emitter = Emitter {
             builder,
             miss,
             cold: false,
         };
-        let (object, _) = emitter.object_ordinary_writes(boxed, known_object, check_tag);
-        emitter.shape_identity(object)
+        let object = emitter.object_checked(boxed, known_object, check_tag);
+        let shape = emitter.shape_identity(object);
+        (object, shape)
     }
 
     /// Verify receiver is an unborrowed object and load only its shared shape,
@@ -348,13 +401,7 @@ impl ReadReceiver {
         known_object: bool,
         check_tag: bool,
     ) -> Value {
-        let mut emitter = Emitter {
-            builder,
-            miss,
-            cold: false,
-        };
-        let object = emitter.object_checked(boxed, known_object, check_tag);
-        emitter.shape_identity(object)
+        Self::emit_shape_only_no_vtable_with_object(builder, miss, boxed, known_object, check_tag).1
     }
 
     /// A receiver that an earlier guard verified to have `shape`.
@@ -402,7 +449,11 @@ impl ReadReceiver {
             cold: false,
         };
         let (cached, expected) = emitter.cached_shape(cache);
-        emitter.require_shape(self.shape, expected);
+        let clean_shape = emitter
+            .builder
+            .ins()
+            .band_imm(self.shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
+        emitter.require_shape(clean_shape, expected);
         let index = emitter.cached_index(cached);
         emitter.data_slot(self.data, index)
     }
@@ -417,6 +468,9 @@ impl ReadReceiver {
         miss: Block,
         cache: &NativeInheritedCache,
     ) -> Value {
+        let clean_shape = builder
+            .ins()
+            .band_imm(self.shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let base = builder.ins().iconst(types::I64, cache.slot_ptr(0) as i64);
         let validate = builder.create_block();
         builder.append_block_param(validate, types::I64);
@@ -433,7 +487,7 @@ impl ReadReceiver {
                 slot_ptr,
                 offset_of!(NativeInheritedCachedSlot, receiver_shape) as i32,
             );
-            let matches = builder.ins().icmp(IntCC::Equal, self.shape, expected);
+            let matches = builder.ins().icmp(IntCC::Equal, clean_shape, expected);
             let next = if way + 1 == NATIVE_INHERITED_CACHE_WAYS {
                 miss
             } else {
@@ -491,7 +545,7 @@ impl ReadReceiver {
             slot_ptr,
             offset_of!(NativeInheritedCachedSlot, holder_shape),
         );
-        let actual_shape = emitter.shape_identity(holder);
+        let actual_shape = emitter.clean_shape_identity(holder);
         let shape_ok = emitter
             .builder
             .ins()
@@ -596,7 +650,11 @@ impl WriteReceiver {
             cold: false,
         };
         let (cached, expected) = emitter.cached_shape(cache);
-        emitter.require_shape(self.shape, expected);
+        let clean_shape = emitter
+            .builder
+            .ins()
+            .band_imm(self.shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
+        emitter.require_shape(clean_shape, expected);
         let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
         emitter.require(writable, 1);
         let index = emitter.cached_index(cached);
@@ -646,7 +704,11 @@ pub(super) fn unique_own_slot(
     };
     let cached = emitter.builder.ins().iconst(types::I64, slot_ptr as i64);
     let expected_shape = emitter.load(types::I64, cached, shape_offset);
-    emitter.require_shape(actual_shape, expected_shape);
+    let clean_shape = emitter
+        .builder
+        .ins()
+        .band_imm(actual_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
+    emitter.require_shape(clean_shape, expected_shape);
     let version_ptr = emitter.load(types::I64, cached, version_ptr_offset);
     let expected_version = emitter.load(types::I64, cached, version_offset);
     let actual_version = emitter.load(types::I64, version_ptr, 0);
@@ -841,7 +903,7 @@ fn verified_holder_storage(
     // `Shape::JIT_SHARED_POINTER_OFFSET` and live allocations of the two types
     // are disjoint, matching the pointer proves the tag as well.
     let (_tag, identity) = field.shape.jit_identity();
-    let shape = emitter.shape_identity(holder);
+    let shape = emitter.clean_shape_identity(holder);
     emitter.require(shape, identity as i64);
     if let Some(version) = field.shape.jit_layout_version_ptr() {
         let version = emitter.builder.ins().iconst(types::I64, version as i64);
@@ -1029,6 +1091,13 @@ impl Emitter<'_, '_> {
             object,
             Self::SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET,
         )
+    }
+
+    fn clean_shape_identity(&mut self, object: Value) -> Value {
+        let raw = self.shape_identity(object);
+        self.builder
+            .ins()
+            .band_imm(raw, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
     }
 
     fn cached_shape(&mut self, cache: &NativeOwnCache) -> (Value, Value) {

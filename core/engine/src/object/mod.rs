@@ -821,6 +821,7 @@ impl<T: ?Sized> Object<T> {
         }
         cursor.finish();
         if start.cast::<u8>() != own_payload.as_ptr() {
+            debug_assert!(!self.properties.shape.has_inline_storage());
             // SAFETY: Storage grew or was swapped away from `own_payload`; release it normally
             // and inspect the trailing owner word in the cold tail-call helper.
             return unsafe { finalize_and_drop_non_own(self, own_payload, cascade) };
@@ -908,7 +909,8 @@ impl<T: ?Sized> Object<T> {
     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
         let prototype = prototype.into();
         if self.extensible() {
-            self.properties.shape = self.properties.shape.change_prototype_transition(prototype);
+            let next_shape = self.properties.shape.change_prototype_transition(prototype);
+            self.properties.set_shape(next_shape);
             true
         } else {
             // If target is non-extensible, [[SetPrototypeOf]] must return false

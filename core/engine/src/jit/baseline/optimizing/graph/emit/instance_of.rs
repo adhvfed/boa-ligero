@@ -132,12 +132,16 @@ impl Emitter<'_, '_> {
         // or `UniqueShape`, both stored at `Shape::JIT_SHARED_POINTER_OFFSET`),
         // so pointer equality against `cached_rhs_shape` proves both variant
         // tag and shape identity.
-        let rhs_shape = self.builder.ins().load(
+        let raw_rhs_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             rhs_obj,
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
+        let rhs_shape = self
+            .builder
+            .ins()
+            .band_imm(raw_rhs_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let cached_rhs_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -375,7 +379,11 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(have_lhs_shape, &[lhs_shape.into()]);
 
         self.builder.switch_to_block(have_lhs_shape);
-        let lhs_shape = self.builder.block_params(have_lhs_shape)[0];
+        let lhs_raw_shape = self.builder.block_params(have_lhs_shape)[0];
+        let lhs_shape = self
+            .builder
+            .ins()
+            .band_imm(lhs_raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let cached_hit_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
@@ -539,12 +547,16 @@ impl Emitter<'_, '_> {
             .ins()
             .band_imm(cursor_tb, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO);
         self.check(cursor_bad, fallback);
-        let cursor_shape = self.builder.ins().load(
+        let raw_cursor_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             cursor,
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
+        let cursor_shape = self
+            .builder
+            .ins()
+            .band_imm(raw_cursor_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let cursor_shape_tag = self
             .builder
             .ins()

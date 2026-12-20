@@ -230,12 +230,16 @@ impl Emitter<'_, '_> {
             None,
             fallback,
         );
-        let shape_ptr = self.builder.ins().load(
+        let raw_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             obj_ptr,
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
+        let shape_ptr = self
+            .builder
+            .ins()
+            .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let wrong_shape =
             self.builder
                 .ins()
@@ -551,12 +555,16 @@ impl Emitter<'_, '_> {
             None,
             fallback,
         );
-        let shape_ptr = self.builder.ins().load(
+        let raw_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             obj_ptr,
             SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
         );
+        let shape_ptr = self
+            .builder
+            .ins()
+            .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
         let wrong_shape = self.builder.ins().icmp_imm(
             IntCC::NotEqual,
             shape_ptr,

@@ -1,3 +1,12 @@
+#[cfg(any(
+    test,
+    all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    )
+))]
+use std::cell::Cell;
 use std::rc::Rc;
 
 use arrayvec::ArrayVec;
@@ -17,7 +26,7 @@ use super::PIC_CAPACITY;
 #[cfg(test)]
 thread_local! {
     /// How many additions a transition that depends on the prototype chain served on this thread.
-    pub(crate) static CHAIN_ADDITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CHAIN_ADDITIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A shared layout transition for an ordinary own property addition.
@@ -32,6 +41,13 @@ pub(super) struct WriteTransition {
     ))]
     #[unsafe_ignore_trace]
     pub(super) index: u32,
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    pub(super) inline_storage: Cell<u8>,
     /// Whether the prototype chain of `before` still has the layouts that it had when the
     /// transition was made. Then no object on it has gained a setter or a read-only property
     /// of the name. `None` when the addition does not depend on the chain: for a definition,
@@ -93,6 +109,12 @@ impl WriteTransition {
                 not(feature = "jsvalue-enum")
             ))]
             index: slot.index,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            inline_storage: Cell::new(super::CacheEntry::inline_bit_for(after)),
             chain,
         })
     }
@@ -136,6 +158,13 @@ impl WriteTransition {
         {
             return None;
         }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        self.inline_storage
+            .set(self.inline_storage.get() | super::CacheEntry::inline_bit_for(shape));
         #[cfg(test)]
         if self.chain.is_some() {
             CHAIN_ADDITIONS.with(|count| count.set(count.get() + 1));
@@ -158,6 +187,17 @@ impl WriteTransitions {
     }
 
     pub(super) fn record(&mut self, next: WriteTransition) {
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        for entry in &self.entries {
+            if entry.before == next.before {
+                next.inline_storage
+                    .set(next.inline_storage.get() | entry.inline_storage.get());
+            }
+        }
         self.entries.retain(|entry| {
             entry.before != next.before
                 && entry.chain.as_ref().is_none_or(|c| c.is_valid())
