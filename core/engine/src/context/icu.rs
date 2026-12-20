@@ -1,4 +1,6 @@
 use indexmap::IndexMap;
+#[cfg(feature = "intl_bundled")]
+use std::sync::OnceLock;
 use std::{
     cell::{OnceCell, RefCell},
     fmt::Debug,
@@ -39,9 +41,61 @@ impl From<IcuError> for JsError {
     }
 }
 
+#[cfg(feature = "intl_bundled")]
+struct BundledIntlCache {
+    locale_canonicalizer: OnceLock<LocaleCanonicalizer>,
+    locale_expander: OnceLock<LocaleExpander>,
+    locale_directionality: OnceLock<LocaleDirectionality>,
+    string_normalizers: OnceLock<StringNormalizers>,
+    case_mapper: OnceLock<CaseMapper>,
+}
+
+#[cfg(feature = "intl_bundled")]
+static BUNDLED_INTL_CACHE: BundledIntlCache = BundledIntlCache {
+    locale_canonicalizer: OnceLock::new(),
+    locale_expander: OnceLock::new(),
+    locale_directionality: OnceLock::new(),
+    string_normalizers: OnceLock::new(),
+    case_mapper: OnceLock::new(),
+};
+
+enum ProviderBacking {
+    #[cfg(feature = "intl_bundled")]
+    Bundled,
+    Custom(Box<dyn DynamicDryDataProvider<BufferMarker>>),
+}
+
+impl DynamicDataProvider<BufferMarker> for ProviderBacking {
+    fn load_data(
+        &self,
+        marker: DataMarkerInfo,
+        req: DataRequest<'_>,
+    ) -> Result<DataResponse<BufferMarker>, DataError> {
+        match self {
+            #[cfg(feature = "intl_bundled")]
+            Self::Bundled => boa_icu_provider::buffer().load_data(marker, req),
+            Self::Custom(provider) => provider.load_data(marker, req),
+        }
+    }
+}
+
+impl DynamicDryDataProvider<BufferMarker> for ProviderBacking {
+    fn dry_load_data(
+        &self,
+        marker: DataMarkerInfo,
+        req: DataRequest<'_>,
+    ) -> Result<DataResponseMetadata, DataError> {
+        match self {
+            #[cfg(feature = "intl_bundled")]
+            Self::Bundled => boa_icu_provider::buffer().dry_load_data(marker, req),
+            Self::Custom(provider) => provider.dry_load_data(marker, req),
+        }
+    }
+}
+
 /// Custom [`DataProvider`] for `Intl` that caches some utilities.
 pub(crate) struct IntlProvider {
-    inner_provider: Box<dyn DynamicDryDataProvider<BufferMarker>>,
+    inner_provider: ProviderBacking,
     locale_canonicalizer: OnceCell<LocaleCanonicalizer>,
     locale_expander: OnceCell<LocaleExpander>,
     locale_directionality: OnceCell<LocaleDirectionality>,
@@ -132,6 +186,21 @@ impl Debug for IntlProvider {
 }
 
 impl IntlProvider {
+    /// Creates an [`IntlProvider`] backed by Boa's static bundled ICU4X data,
+    /// sharing immutable deserialized utilities across contexts and threads.
+    #[cfg(feature = "intl_bundled")]
+    pub(crate) fn bundled() -> Self {
+        Self {
+            locale_canonicalizer: OnceCell::new(),
+            locale_expander: OnceCell::new(),
+            locale_directionality: OnceCell::new(),
+            string_normalizers: OnceCell::new(),
+            case_mapper: OnceCell::new(),
+            collations: RefCell::default(),
+            inner_provider: ProviderBacking::Bundled,
+        }
+    }
+
     /// Creates a new [`IntlProvider`] from a [`DynamicDryDataProvider<BufferMarker>`].
     ///
     /// # Errors
@@ -147,7 +216,7 @@ impl IntlProvider {
             string_normalizers: OnceCell::new(),
             case_mapper: OnceCell::new(),
             collations: RefCell::default(),
-            inner_provider: Box::new(provider),
+            inner_provider: ProviderBacking::Custom(Box::new(provider)),
         }
     }
 
@@ -179,6 +248,17 @@ impl IntlProvider {
 
     /// Gets the [`LocaleCanonicalizer`] tool.
     pub(crate) fn locale_canonicalizer(&self) -> Result<&LocaleCanonicalizer, IcuError> {
+        #[cfg(feature = "intl_bundled")]
+        if matches!(self.inner_provider, ProviderBacking::Bundled) {
+            if let Some(lc) = BUNDLED_INTL_CACHE.locale_canonicalizer.get() {
+                return Ok(lc);
+            }
+            let expander = self.locale_expander()?.clone();
+            let buf = boa_icu_provider::buffer();
+            let lc =
+                LocaleCanonicalizer::try_new_with_expander_with_buffer_provider(&buf, expander)?;
+            return Ok(BUNDLED_INTL_CACHE.locale_canonicalizer.get_or_init(|| lc));
+        }
         if let Some(lc) = self.locale_canonicalizer.get() {
             return Ok(lc);
         }
@@ -192,6 +272,15 @@ impl IntlProvider {
 
     /// Gets the [`LocaleExpander`] tool.
     pub(crate) fn locale_expander(&self) -> Result<&LocaleExpander, IcuError> {
+        #[cfg(feature = "intl_bundled")]
+        if matches!(self.inner_provider, ProviderBacking::Bundled) {
+            if let Some(le) = BUNDLED_INTL_CACHE.locale_expander.get() {
+                return Ok(le);
+            }
+            let buf = boa_icu_provider::buffer();
+            let le = LocaleExpander::try_new_extended_with_buffer_provider(&buf)?;
+            return Ok(BUNDLED_INTL_CACHE.locale_expander.get_or_init(|| le));
+        }
         if let Some(le) = self.locale_expander.get() {
             return Ok(le);
         }
@@ -202,6 +291,19 @@ impl IntlProvider {
 
     /// Gets the [`LocaleDirectionality`] tool.
     pub(crate) fn locale_directionality(&self) -> Result<&LocaleDirectionality, IcuError> {
+        #[cfg(feature = "intl_bundled")]
+        if matches!(self.inner_provider, ProviderBacking::Bundled) {
+            if let Some(ld) = BUNDLED_INTL_CACHE.locale_directionality.get() {
+                return Ok(ld);
+            }
+            let expander = self.locale_expander()?.clone();
+            let buf = boa_icu_provider::buffer();
+            let ld = LocaleDirectionality::try_new_with_expander_unstable(
+                &buf.as_deserializing(),
+                expander,
+            )?;
+            return Ok(BUNDLED_INTL_CACHE.locale_directionality.get_or_init(|| ld));
+        }
         if let Some(ld) = self.locale_directionality.get() {
             return Ok(ld);
         }
@@ -215,6 +317,20 @@ impl IntlProvider {
 
     /// Gets the [`StringNormalizers`] tools.
     pub(crate) fn string_normalizers(&self) -> Result<&StringNormalizers, IcuError> {
+        #[cfg(feature = "intl_bundled")]
+        if matches!(self.inner_provider, ProviderBacking::Bundled) {
+            if let Some(sn) = BUNDLED_INTL_CACHE.string_normalizers.get() {
+                return Ok(sn);
+            }
+            let buf = boa_icu_provider::buffer();
+            let sn = StringNormalizers {
+                nfc: ComposingNormalizer::try_new_nfc_with_buffer_provider(&buf)?,
+                nfkc: ComposingNormalizer::try_new_nfkc_with_buffer_provider(&buf)?,
+                nfd: DecomposingNormalizer::try_new_nfd_with_buffer_provider(&buf)?,
+                nfkd: DecomposingNormalizer::try_new_nfkd_with_buffer_provider(&buf)?,
+            };
+            return Ok(BUNDLED_INTL_CACHE.string_normalizers.get_or_init(|| sn));
+        }
         if let Some(sn) = self.string_normalizers.get() {
             return Ok(sn);
         }
@@ -229,6 +345,15 @@ impl IntlProvider {
 
     /// Gets the [`CaseMapper`] tool.
     pub(crate) fn case_mapper(&self) -> Result<&CaseMapper, IcuError> {
+        #[cfg(feature = "intl_bundled")]
+        if matches!(self.inner_provider, ProviderBacking::Bundled) {
+            if let Some(cm) = BUNDLED_INTL_CACHE.case_mapper.get() {
+                return Ok(cm);
+            }
+            let buf = boa_icu_provider::buffer();
+            let cm = CaseMapper::try_new_with_buffer_provider(&buf)?;
+            return Ok(BUNDLED_INTL_CACHE.case_mapper.get_or_init(|| cm));
+        }
         if let Some(cm) = self.case_mapper.get() {
             return Ok(cm);
         }

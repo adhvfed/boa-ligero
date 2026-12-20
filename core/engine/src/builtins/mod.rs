@@ -209,33 +209,35 @@ pub(crate) trait BuiltInConstructor: BuiltInObject {
     ) -> JsResult<JsValue>;
 }
 
-fn global_binding<B: BuiltInObject>(context: &mut Context) -> JsResult<()> {
+fn global_binding<B: BuiltInObject>(fast_insert: bool, context: &mut Context) -> JsResult<()> {
     // Resolve the per-`B` constants here, then defer to a non-generic
     // body. Without this, the generic `define_property_or_throw` /
     // `PropertyDescriptor::builder` chain below was monomorphised once
     // per builtin (~57 copies, ~10k LLVM lines per the llvm-lines report);
     // collapsing it to a single shared body cuts compile time meaningfully.
     let intrinsic = B::get(context.intrinsics());
-    define_global_binding(B::NAME, B::ATTRIBUTE, intrinsic, context)
+    define_global_binding(fast_insert, B::NAME, B::ATTRIBUTE, intrinsic, context)
 }
 
 fn define_global_binding(
+    fast_insert: bool,
     name: JsString,
     attr: Attribute,
     intrinsic: JsObject,
     context: &mut Context,
 ) -> JsResult<()> {
     let global_object = context.global_object();
-    global_object.define_property_or_throw(
-        name,
-        PropertyDescriptor::builder()
-            .value(intrinsic)
-            .writable(attr.writable())
-            .enumerable(attr.enumerable())
-            .configurable(attr.configurable())
-            .build(),
-        context,
-    )?;
+    let desc = PropertyDescriptor::builder()
+        .value(intrinsic)
+        .writable(attr.writable())
+        .enumerable(attr.enumerable())
+        .configurable(attr.configurable())
+        .build();
+    if fast_insert {
+        global_object.insert(name, desc);
+    } else {
+        global_object.define_property_or_throw(name, desc, context)?;
+    }
     Ok(())
 }
 
@@ -383,110 +385,134 @@ impl Realm {
 /// [spec]: https://tc39.es/ecma262/#sec-setdefaultglobalbindings
 pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()> {
     let global_object = context.global_object();
+    let fast_insert = global_object.is_ordinary() && {
+        let obj = global_object.borrow();
+        obj.extensible()
+            && obj.properties().storage.is_empty()
+            && obj.properties().indexed_properties.is_known_empty()
+    };
 
-    global_object.define_property_or_throw(
-        js_string!("globalThis"),
-        PropertyDescriptor::builder()
-            .value(context.realm().global_this().clone())
-            .writable(true)
-            .enumerable(false)
-            .configurable(true),
-        context,
-    )?;
+    let global_this_desc = PropertyDescriptor::builder()
+        .value(context.realm().global_this().clone())
+        .writable(true)
+        .enumerable(false)
+        .configurable(true)
+        .build();
     let restricted = PropertyDescriptor::builder()
         .writable(false)
         .enumerable(false)
         .configurable(false);
-    global_object.define_property_or_throw(
-        js_string!("Infinity"),
-        restricted.clone().value(f64::INFINITY),
-        context,
-    )?;
-    global_object.define_property_or_throw(
-        js_string!("NaN"),
-        restricted.clone().value(f64::NAN),
-        context,
-    )?;
-    global_object.define_property_or_throw(
-        js_string!("undefined"),
-        restricted.value(JsValue::undefined()),
-        context,
-    )?;
+    if fast_insert {
+        global_object.insert(js_string!("globalThis"), global_this_desc);
+        global_object.insert(
+            js_string!("Infinity"),
+            restricted.clone().value(f64::INFINITY).build(),
+        );
+        global_object.insert(
+            js_string!("NaN"),
+            restricted.clone().value(f64::NAN).build(),
+        );
+        global_object.insert(
+            js_string!("undefined"),
+            restricted.value(JsValue::undefined()).build(),
+        );
+    } else {
+        global_object.define_property_or_throw(
+            js_string!("globalThis"),
+            global_this_desc,
+            context,
+        )?;
+        global_object.define_property_or_throw(
+            js_string!("Infinity"),
+            restricted.clone().value(f64::INFINITY),
+            context,
+        )?;
+        global_object.define_property_or_throw(
+            js_string!("NaN"),
+            restricted.clone().value(f64::NAN),
+            context,
+        )?;
+        global_object.define_property_or_throw(
+            js_string!("undefined"),
+            restricted.value(JsValue::undefined()),
+            context,
+        )?;
+    }
 
-    global_binding::<BuiltInFunctionObject>(context)?;
-    global_binding::<OrdinaryObject>(context)?;
-    global_binding::<Math>(context)?;
-    global_binding::<Json>(context)?;
-    global_binding::<Array>(context)?;
-    global_binding::<Proxy>(context)?;
-    global_binding::<ArrayBuffer>(context)?;
-    global_binding::<SharedArrayBuffer>(context)?;
-    global_binding::<BigInt>(context)?;
-    global_binding::<Boolean>(context)?;
-    global_binding::<Date>(context)?;
-    global_binding::<DataView>(context)?;
-    global_binding::<Map>(context)?;
-    global_binding::<IsFinite>(context)?;
-    global_binding::<IsNaN>(context)?;
-    global_binding::<ParseInt>(context)?;
-    global_binding::<ParseFloat>(context)?;
-    global_binding::<Number>(context)?;
-    global_binding::<Eval>(context)?;
-    global_binding::<Set>(context)?;
-    global_binding::<String>(context)?;
-    global_binding::<RegExp>(context)?;
-    global_binding::<BuiltinTypedArray>(context)?;
-    global_binding::<Int8Array>(context)?;
-    global_binding::<Uint8Array>(context)?;
-    global_binding::<Uint8ClampedArray>(context)?;
-    global_binding::<Int16Array>(context)?;
-    global_binding::<Uint16Array>(context)?;
-    global_binding::<Int32Array>(context)?;
-    global_binding::<Uint32Array>(context)?;
-    global_binding::<BigInt64Array>(context)?;
-    global_binding::<BigUint64Array>(context)?;
+    global_binding::<BuiltInFunctionObject>(fast_insert, context)?;
+    global_binding::<OrdinaryObject>(fast_insert, context)?;
+    global_binding::<Math>(fast_insert, context)?;
+    global_binding::<Json>(fast_insert, context)?;
+    global_binding::<Array>(fast_insert, context)?;
+    global_binding::<Proxy>(fast_insert, context)?;
+    global_binding::<ArrayBuffer>(fast_insert, context)?;
+    global_binding::<SharedArrayBuffer>(fast_insert, context)?;
+    global_binding::<BigInt>(fast_insert, context)?;
+    global_binding::<Boolean>(fast_insert, context)?;
+    global_binding::<Date>(fast_insert, context)?;
+    global_binding::<DataView>(fast_insert, context)?;
+    global_binding::<Map>(fast_insert, context)?;
+    global_binding::<IsFinite>(fast_insert, context)?;
+    global_binding::<IsNaN>(fast_insert, context)?;
+    global_binding::<ParseInt>(fast_insert, context)?;
+    global_binding::<ParseFloat>(fast_insert, context)?;
+    global_binding::<Number>(fast_insert, context)?;
+    global_binding::<Eval>(fast_insert, context)?;
+    global_binding::<Set>(fast_insert, context)?;
+    global_binding::<String>(fast_insert, context)?;
+    global_binding::<RegExp>(fast_insert, context)?;
+    global_binding::<BuiltinTypedArray>(fast_insert, context)?;
+    global_binding::<Int8Array>(fast_insert, context)?;
+    global_binding::<Uint8Array>(fast_insert, context)?;
+    global_binding::<Uint8ClampedArray>(fast_insert, context)?;
+    global_binding::<Int16Array>(fast_insert, context)?;
+    global_binding::<Uint16Array>(fast_insert, context)?;
+    global_binding::<Int32Array>(fast_insert, context)?;
+    global_binding::<Uint32Array>(fast_insert, context)?;
+    global_binding::<BigInt64Array>(fast_insert, context)?;
+    global_binding::<BigUint64Array>(fast_insert, context)?;
     #[cfg(feature = "float16")]
-    global_binding::<typed_array::Float16Array>(context)?;
-    global_binding::<Float32Array>(context)?;
-    global_binding::<Float64Array>(context)?;
-    global_binding::<Symbol>(context)?;
-    global_binding::<Error>(context)?;
-    global_binding::<RangeError>(context)?;
-    global_binding::<ReferenceError>(context)?;
-    global_binding::<TypeError>(context)?;
-    global_binding::<SyntaxError>(context)?;
-    global_binding::<EvalError>(context)?;
-    global_binding::<UriError>(context)?;
-    global_binding::<AggregateError>(context)?;
-    global_binding::<SuppressedError>(context)?;
-    global_binding::<DisposableStack>(context)?;
-    global_binding::<AsyncDisposableStack>(context)?;
-    global_binding::<Reflect>(context)?;
-    global_binding::<Promise>(context)?;
-    global_binding::<EncodeUri>(context)?;
-    global_binding::<EncodeUriComponent>(context)?;
-    global_binding::<DecodeUri>(context)?;
-    global_binding::<DecodeUriComponent>(context)?;
-    global_binding::<WeakRef>(context)?;
-    global_binding::<WeakMap>(context)?;
-    global_binding::<WeakSet>(context)?;
-    global_binding::<IteratorConstructor>(context)?;
-    global_binding::<Atomics>(context)?;
-    global_binding::<FinalizationRegistry>(context)?;
-    global_binding::<ShadowRealm>(context)?;
+    global_binding::<typed_array::Float16Array>(fast_insert, context)?;
+    global_binding::<Float32Array>(fast_insert, context)?;
+    global_binding::<Float64Array>(fast_insert, context)?;
+    global_binding::<Symbol>(fast_insert, context)?;
+    global_binding::<Error>(fast_insert, context)?;
+    global_binding::<RangeError>(fast_insert, context)?;
+    global_binding::<ReferenceError>(fast_insert, context)?;
+    global_binding::<TypeError>(fast_insert, context)?;
+    global_binding::<SyntaxError>(fast_insert, context)?;
+    global_binding::<EvalError>(fast_insert, context)?;
+    global_binding::<UriError>(fast_insert, context)?;
+    global_binding::<AggregateError>(fast_insert, context)?;
+    global_binding::<SuppressedError>(fast_insert, context)?;
+    global_binding::<DisposableStack>(fast_insert, context)?;
+    global_binding::<AsyncDisposableStack>(fast_insert, context)?;
+    global_binding::<Reflect>(fast_insert, context)?;
+    global_binding::<Promise>(fast_insert, context)?;
+    global_binding::<EncodeUri>(fast_insert, context)?;
+    global_binding::<EncodeUriComponent>(fast_insert, context)?;
+    global_binding::<DecodeUri>(fast_insert, context)?;
+    global_binding::<DecodeUriComponent>(fast_insert, context)?;
+    global_binding::<WeakRef>(fast_insert, context)?;
+    global_binding::<WeakMap>(fast_insert, context)?;
+    global_binding::<WeakSet>(fast_insert, context)?;
+    global_binding::<IteratorConstructor>(fast_insert, context)?;
+    global_binding::<Atomics>(fast_insert, context)?;
+    global_binding::<FinalizationRegistry>(fast_insert, context)?;
+    global_binding::<ShadowRealm>(fast_insert, context)?;
 
     #[cfg(feature = "annex-b")]
     {
-        global_binding::<escape::Escape>(context)?;
-        global_binding::<escape::Unescape>(context)?;
+        global_binding::<escape::Escape>(fast_insert, context)?;
+        global_binding::<escape::Unescape>(fast_insert, context)?;
     }
 
     #[cfg(feature = "intl")]
-    global_binding::<intl::Intl>(context)?;
+    global_binding::<intl::Intl>(fast_insert, context)?;
 
     #[cfg(feature = "temporal")]
     {
-        global_binding::<temporal::Temporal>(context)?;
+        global_binding::<temporal::Temporal>(fast_insert, context)?;
     }
 
     Ok(())

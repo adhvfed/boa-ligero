@@ -39,6 +39,7 @@ use boa_parser::source::ReadChar;
 use boa_parser::{Parser, Source};
 
 pub(crate) use abstract_module_source::AbstractModuleSource;
+pub(crate) use loader::LazyDefaultModuleLoader;
 pub use loader::*;
 pub use namespace::ModuleNamespace;
 use source::SourceTextModule;

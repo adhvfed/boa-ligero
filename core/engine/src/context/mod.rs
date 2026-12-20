@@ -3,7 +3,6 @@
 use std::any::Any;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -29,7 +28,7 @@ use crate::{
     class::{Class, ClassBuilder},
     job::{JobExecutor, JobExecutorMetrics, JobRunStatus, SimpleJobExecutor},
     js_string,
-    module::{IdleModuleLoader, ModuleLoader, SimpleModuleLoader},
+    module::{LazyDefaultModuleLoader, ModuleLoader},
     native_function::NativeFunction,
     object::{FunctionObjectBuilder, JsObject, shape::RootShape},
     optimizer::{Optimizer, OptimizerOptions, OptimizerStatistics},
@@ -54,6 +53,8 @@ pub use interrupt::InterruptHandle;
 
 thread_local! {
     static CANNOT_BLOCK_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static DEFAULT_HOST_HOOKS: Rc<dyn HostHooks> = Rc::new(DefaultHooks);
+    static DEFAULT_CLOCK: Rc<dyn Clock> = Rc::new(StdClock::new());
 }
 
 /// ECMAScript context. It is the primary way to interact with the runtime.
@@ -1958,18 +1959,16 @@ impl ContextBuilder {
 
         let root_shape = RootShape::default();
 
-        let host_hooks = self.host_hooks.unwrap_or(Rc::new(DefaultHooks));
-        let clock = self.clock.unwrap_or_else(|| Rc::new(StdClock::new()));
+        let host_hooks = self
+            .host_hooks
+            .unwrap_or_else(|| DEFAULT_HOST_HOOKS.with(Rc::clone));
+        let clock = self.clock.unwrap_or_else(|| DEFAULT_CLOCK.with(Rc::clone));
         let realm = Realm::create(host_hooks.as_ref(), &root_shape)?;
         let vm = Vm::new(realm);
 
-        let module_loader: Rc<dyn DynModuleLoader> = if let Some(loader) = self.module_loader {
-            loader
-        } else if let Ok(loader) = SimpleModuleLoader::new(Path::new(".")) {
-            Rc::new(loader)
-        } else {
-            Rc::new(IdleModuleLoader)
-        };
+        let module_loader: Rc<dyn DynModuleLoader> = self
+            .module_loader
+            .unwrap_or_else(|| Rc::new(LazyDefaultModuleLoader::new()));
 
         let job_executor = self
             .job_executor
@@ -2001,7 +2000,7 @@ impl ContextBuilder {
             } else {
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "intl_bundled")] {
-                        icu::IntlProvider::try_new_buffer(boa_icu_provider::buffer())
+                        icu::IntlProvider::bundled()
                     } else {
                         return Err(JsNativeError::typ()
                             .with_message("missing Intl provider for context")

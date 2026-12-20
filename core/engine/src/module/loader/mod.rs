@@ -283,6 +283,50 @@ pub trait ModuleLoader: Any {
 #[derive(Debug, Clone, Copy)]
 pub struct IdleModuleLoader;
 
+/// Default module loader used by [`ContextBuilder`](crate::ContextBuilder) when
+/// no custom loader is configured.
+///
+/// Defers `SimpleModuleLoader::new(".")` (and its `canonicalize` filesystem
+/// syscall) until the first module load, avoiding startup I/O for contexts
+/// that never load disk modules.
+#[derive(Debug, Default)]
+pub(crate) struct LazyDefaultModuleLoader {
+    inner: std::cell::OnceCell<Option<Rc<SimpleModuleLoader>>>,
+}
+
+impl LazyDefaultModuleLoader {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn resolve(&self) -> Option<Rc<SimpleModuleLoader>> {
+        self.inner
+            .get_or_init(|| SimpleModuleLoader::new(Path::new(".")).ok().map(Rc::new))
+            .clone()
+    }
+}
+
+impl ModuleLoader for LazyDefaultModuleLoader {
+    async fn load_imported_module(
+        self: Rc<Self>,
+        referrer: Referrer,
+        request: ModuleRequest,
+        context: &RefCell<&mut Context>,
+    ) -> JsResult<Module> {
+        if let Some(loader) = self.resolve() {
+            ModuleLoader::load_imported_module(loader, referrer, request, context).await
+        } else {
+            ModuleLoader::load_imported_module(
+                Rc::new(IdleModuleLoader),
+                referrer,
+                request,
+                context,
+            )
+            .await
+        }
+    }
+}
+
 impl ModuleLoader for IdleModuleLoader {
     fn load_imported_module(
         self: Rc<Self>,
