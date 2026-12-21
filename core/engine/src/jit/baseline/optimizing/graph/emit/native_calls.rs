@@ -300,7 +300,8 @@ impl Emitter<'_, '_> {
                 self.clobber_written_globals(&written);
                 let written_props = self.self_written_properties.clone();
                 if !written_props.is_empty() {
-                    self.clobber_shared_global_values();
+                    self.clobber_mutable_shared_global_values();
+                    self.clobber_local_const_global_for(&written_props);
                     if written_props.contains(&PROTOTYPE) {
                         self.clobber_local_instanceof_valid();
                     }
@@ -320,7 +321,8 @@ impl Emitter<'_, '_> {
             CallClobber::TargetShapePreserving(shape_target) => {
                 self.clobber_written_globals(&shape_target.written_globals);
                 if !shape_target.written_properties.is_empty() {
-                    self.clobber_shared_global_values();
+                    self.clobber_mutable_shared_global_values();
+                    self.clobber_local_const_global_for(&shape_target.written_properties);
                     if shape_target.written_properties.contains(&PROTOTYPE) {
                         self.clobber_local_instanceof_valid();
                     }

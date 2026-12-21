@@ -9971,3 +9971,88 @@ fn private_hot_cache_gc_churn_and_polymorphic_slot_hints() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn shape_preserving_call_and_indexed_write_precise_clobber() {
+    let source = r#"
+        function Boxed(v) {
+            this.v = v;
+            this.arr = [1, 2];
+        }
+        Boxed.prototype.work = function() {
+            return this.v + 1;
+        };
+        Boxed.prototype.bump = function(x) {
+            this.v = x;
+            this.arr.push(x);
+            this.arr[0] = x;
+            this.arr.pop();
+            return this.v;
+        };
+        function overwriteWork(target, fn) {
+            target.work = fn;
+        }
+        function addShadowingWork(target, fn) {
+            target.work = fn;
+        }
+        function run(b, n, mutateAt, shadowAt) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                sum += b.work();
+                b.bump(i);
+                sum += b.work();
+                if (i === mutateAt) {
+                    overwriteWork(Boxed.prototype, function() {
+                        return this.v + 100;
+                    });
+                }
+                if (i === shadowAt) {
+                    addShadowingWork(b, function() {
+                        return this.v + 1000;
+                    });
+                }
+            }
+            return sum;
+        }
+
+        const b1 = new Boxed(1);
+        let total = run(b1, 80, -1, -1);
+        const b2 = new Boxed(2);
+        total += run(b2, 80, 40, -1);
+        const b3 = new Boxed(3);
+        total += run(b3, 80, -1, 50);
+
+        // Ensure indexed/push mutation of an array prototype invalidates cached `length`.
+        const protoArr = [10, 20];
+        const child = Object.create(protoArr);
+        function readInheritedLength(o, p, growAt) {
+            let acc = 0;
+            for (let i = 0; i < 60; i++) {
+                acc += o.length;
+                if (i === growAt) {
+                    p.push(i);
+                }
+                acc += o.length;
+            }
+            return acc;
+        }
+        total += readInheritedLength(child, protoArr, 30);
+        total;
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

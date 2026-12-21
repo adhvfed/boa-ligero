@@ -227,12 +227,8 @@ impl Emitter<'_, '_> {
             .brif(any_high, check_compact, &[], done, &[]);
 
         self.builder.switch_to_block(check_compact);
+        let both_checked = object_base.is_some() && owned_base.is_some();
         let obj_need = if let (Some(obj_count), Some(obj_base)) = (obj_count, object_base) {
-            let obj_high = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThanOrEqual,
-                obj_count,
-                HIGH_WATER,
-            );
             let obj_grew = self
                 .builder
                 .ins()
@@ -249,17 +245,21 @@ impl Emitter<'_, '_> {
                 URGENT_WATER,
             );
             let obj_trigger = self.builder.ins().bor(obj_batch, obj_urgent);
-            let need = self.builder.ins().band(obj_high, obj_grew);
+            let need = if both_checked {
+                let obj_high = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    obj_count,
+                    HIGH_WATER,
+                );
+                self.builder.ins().band(obj_high, obj_grew)
+            } else {
+                obj_grew
+            };
             Some(self.builder.ins().band(need, obj_trigger))
         } else {
             None
         };
         let owned_need = if let (Some(owned_count), Some(own_base)) = (owned_count, owned_base) {
-            let owned_high = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThanOrEqual,
-                owned_count,
-                HIGH_WATER,
-            );
             let owned_grew =
                 self.builder
                     .ins()
@@ -276,7 +276,16 @@ impl Emitter<'_, '_> {
                 URGENT_WATER,
             );
             let owned_trigger = self.builder.ins().bor(owned_batch, owned_urgent);
-            let need = self.builder.ins().band(owned_high, owned_grew);
+            let need = if both_checked {
+                let owned_high = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    owned_count,
+                    HIGH_WATER,
+                );
+                self.builder.ins().band(owned_high, owned_grew)
+            } else {
+                owned_grew
+            };
             Some(self.builder.ins().band(need, owned_trigger))
         } else {
             None

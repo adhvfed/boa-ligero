@@ -27,24 +27,19 @@ impl Emitter<'_, '_> {
                 mask
             }
         };
-        if !written_properties.is_empty() {
-            const_global |= self.const_global_shared_mask;
-        }
+        const_global |= match written_properties {
+            WrittenProperties::All => self.const_global_shared_mask,
+            WrittenProperties::Names(names) => {
+                Self::mask_for_written_names(&self.const_global_by_name, names)
+                    & self.const_global_shared_mask
+            }
+        };
         let mut inherited = match written_properties {
             WrittenProperties::All => u64::MAX,
             WrittenProperties::Names(names) => {
-                let mut mask = 0u64;
-                for name in names {
-                    if let Some(&bits) = self.inherited_by_name.get(name) {
-                        mask |= bits;
-                    }
-                }
-                mask
+                Self::mask_for_written_names(&self.inherited_by_name, names)
             }
         };
-        if !written_properties.is_empty() {
-            inherited |= self.inherited_shared_mask;
-        }
         match written_globals {
             WrittenGlobals::All => inherited = u64::MAX,
             WrittenGlobals::Slots(slots) => {
@@ -63,18 +58,9 @@ impl Emitter<'_, '_> {
         let mut vconstruct = match written_properties {
             WrittenProperties::All => u64::MAX,
             WrittenProperties::Names(names) => {
-                let mut mask = 0u64;
-                for name in names {
-                    if let Some(&bits) = self.vconstruct_by_name.get(name) {
-                        mask |= bits;
-                    }
-                }
-                mask
+                Self::mask_for_written_names(&self.vconstruct_by_name, names)
             }
         };
-        if !written_properties.is_empty() {
-            vconstruct |= self.vconstruct_shared_mask;
-        }
         match written_globals {
             WrittenGlobals::All => vconstruct = u64::MAX,
             WrittenGlobals::Slots(slots) => {
@@ -214,10 +200,14 @@ impl Emitter<'_, '_> {
             Step::Store(_, _, index) => {
                 if self.allow_speculate_ic
                     && is_speculative_store_ic(&self.ic_fallback_sites, function, op.pc, index)
+                    && function.code().ic[index]
+                        .native_write_transitions()
+                        .is_empty()
                 {
                     let name = &function.code().ic[index].name;
                     KnownValidMasks {
-                        const_global: self.const_global_shared_mask,
+                        const_global: self.const_global_by_name.get(name).copied().unwrap_or(0)
+                            & self.const_global_shared_mask,
                         inherited: self.inherited_by_name.get(name).copied().unwrap_or(0),
                         instanceof: if *name == PROTOTYPE { u64::MAX } else { 0 },
                         vconstruct: self.vconstruct_by_name.get(name).copied().unwrap_or(0),
@@ -228,18 +218,11 @@ impl Emitter<'_, '_> {
                 }
             }
             Step::StoreIndexed(..) => KnownValidMasks {
-                const_global: self.const_global_shared_mask,
-                inherited: self
-                    .inherited_by_name
-                    .get(&StaticJsStrings::LENGTH)
-                    .copied()
-                    .unwrap_or(0),
+                const_global: Self::mask_for_indexed_write(&self.const_global_by_name)
+                    & self.const_global_shared_mask,
+                inherited: Self::mask_for_indexed_write(&self.inherited_by_name),
                 instanceof: 0,
-                vconstruct: self
-                    .vconstruct_by_name
-                    .get(&StaticJsStrings::LENGTH)
-                    .copied()
-                    .unwrap_or(0),
+                vconstruct: Self::mask_for_indexed_write(&self.vconstruct_by_name),
                 realm_poison_clear: false,
             },
             Step::Call(_) => {
@@ -288,18 +271,11 @@ impl Emitter<'_, '_> {
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
                     if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
                         KnownValidMasks {
-                            const_global: self.const_global_shared_mask,
-                            inherited: self
-                                .inherited_by_name
-                                .get(&StaticJsStrings::LENGTH)
-                                .copied()
-                                .unwrap_or(0),
+                            const_global: Self::mask_for_indexed_write(&self.const_global_by_name)
+                                & self.const_global_shared_mask,
+                            inherited: Self::mask_for_indexed_write(&self.inherited_by_name),
                             instanceof: 0,
-                            vconstruct: self
-                                .vconstruct_by_name
-                                .get(&StaticJsStrings::LENGTH)
-                                .copied()
-                                .unwrap_or(0),
+                            vconstruct: Self::mask_for_indexed_write(&self.vconstruct_by_name),
                             realm_poison_clear: false,
                         }
                     } else {

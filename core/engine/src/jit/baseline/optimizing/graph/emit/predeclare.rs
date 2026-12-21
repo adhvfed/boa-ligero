@@ -164,7 +164,7 @@ impl Emitter<'_, '_> {
             self_written_globals: &WrittenGlobals,
             stored_names: &FxHashSet<JsString>,
             input_const_objects: &[Option<JsObject>],
-            counts: &mut FxHashMap<GlobalValueKey, (u32, bool, bool)>,
+            counts: &mut FxHashMap<GlobalValueKey, (u32, bool, bool, JsString)>,
         ) {
             let loops: Vec<_> = function
                 .plan
@@ -208,7 +208,10 @@ impl Emitter<'_, '_> {
                             let is_const = not_written
                                 && (function.global_primitive_const(cache).is_some()
                                     || snapshot.is_some());
-                            let entry = counts.entry(key).or_insert((0, false, true));
+                            let prop_name = function.code().ic[cache].name.clone();
+                            let entry = counts
+                                .entry(key)
+                                .or_insert_with(|| (0, false, true, prop_name));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 |= op_in_loop;
                             entry.2 &= is_const;
@@ -229,7 +232,10 @@ impl Emitter<'_, '_> {
                                 holder_key(access.object, &access.field, 0),
                                 access.field.index,
                             );
-                            let entry = counts.entry(key).or_insert((0, false, true));
+                            let prop_name = function.code().ic[cache].name.clone();
+                            let entry = counts
+                                .entry(key)
+                                .or_insert_with(|| (0, false, true, prop_name));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 |= op_in_loop;
                             entry.2 = false;
@@ -251,7 +257,9 @@ impl Emitter<'_, '_> {
                                     holder_key(access.object, &access.field, 0),
                                     access.field.index,
                                 );
-                                let entry = counts.entry(key).or_insert((0, false, true));
+                                let entry = counts
+                                    .entry(key)
+                                    .or_insert_with(|| (0, false, true, name.clone()));
                                 entry.0 = entry.0.saturating_add(1);
                                 entry.1 |= op_in_loop;
                                 if let ConstSlotValue::Snapshot(val) = const_val
@@ -359,18 +367,18 @@ impl Emitter<'_, '_> {
         );
         let mut const_chosen: Vec<_> = Vec::new();
         let mut mut_chosen: Vec<_> = Vec::new();
-        for (key, (count, in_loop, always_const)) in counts {
+        for (key, (count, in_loop, always_const, name)) in counts {
             if !(in_loop || count >= 2 || always_const) {
                 continue;
             }
             if always_const {
-                const_chosen.push((key, count, in_loop));
+                const_chosen.push((key, count, in_loop, name));
             } else {
                 mut_chosen.push((key, count, in_loop));
             }
         }
-        const_chosen.sort_unstable_by_key(|&(key, count, in_loop)| {
-            (std::cmp::Reverse(in_loop), std::cmp::Reverse(count), key)
+        const_chosen.sort_unstable_by_key(|(key, count, in_loop, _)| {
+            (std::cmp::Reverse(*in_loop), std::cmp::Reverse(*count), *key)
         });
         const_chosen.truncate(MAX_CACHED_CONST_GLOBALS);
         mut_chosen.sort_unstable_by_key(|&(key, count, in_loop)| {
@@ -385,7 +393,7 @@ impl Emitter<'_, '_> {
             let (mask_var, base_bit, all_bits) = self.alloc_valid_mask_range(const_chosen.len());
             self.const_global_valid_mask = Some(mask_var);
             self.const_global_all_bits = all_bits;
-            for (bit_idx, (key, _, _)) in const_chosen.into_iter().enumerate() {
+            for (bit_idx, (key, _, _, name)) in const_chosen.into_iter().enumerate() {
                 let (hkey, slot_index) = key;
                 let bit_mask = 1u64 << (base_bit + bit_idx as u32);
                 self.const_global_bits.insert(key, bit_mask);
@@ -400,6 +408,7 @@ impl Emitter<'_, '_> {
                     .const_global_by_object_slot
                     .entry((hkey.0, slot_index))
                     .or_default() |= bit_mask;
+                *self.const_global_by_name.entry(name).or_default() |= bit_mask;
             }
         }
         for (key, _, _) in mut_chosen {

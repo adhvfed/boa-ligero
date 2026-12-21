@@ -43,6 +43,46 @@ impl Emitter<'_, '_> {
         self.clear_valid_mask_bits(self.inherited_valid_mask, clear_mask);
     }
 
+    /// Computes the bitmask of `by_name` entries potentially modified by `names`.
+    /// Because `StaticJsStrings::LENGTH` also serves as the sentinel for integer-indexed
+    /// writes (`StoreIndexed`, `ArrayPush`, `ArrayPop`), its presence invalidates `"length"`
+    /// and any array-index property keys while leaving non-index named properties intact.
+    pub(super) fn mask_for_written_names(
+        by_name: &FxHashMap<JsString, u64>,
+        names: &[JsString],
+    ) -> u64 {
+        let mut clear_mask = 0u64;
+        let mut has_length = false;
+        for name in names {
+            if let Some(&bits) = by_name.get(name) {
+                clear_mask |= bits;
+            }
+            if *name == StaticJsStrings::LENGTH {
+                has_length = true;
+            }
+        }
+        if has_length {
+            for (name, &bits) in by_name {
+                if matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_)) {
+                    clear_mask |= bits;
+                }
+            }
+        }
+        clear_mask
+    }
+
+    /// Computes the bitmask of `by_name` entries potentially modified by an integer-indexed
+    /// write (`StoreIndexed`, `ArrayPush`, `ArrayPop`): `"length"` and any array-index keys.
+    pub(super) fn mask_for_indexed_write(by_name: &FxHashMap<JsString, u64>) -> u64 {
+        let mut clear_mask = by_name.get(&StaticJsStrings::LENGTH).copied().unwrap_or(0);
+        for (name, &bits) in by_name {
+            if matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_)) {
+                clear_mask |= bits;
+            }
+        }
+        clear_mask
+    }
+
     pub(super) fn clobber_local_inherited_values_for(&mut self, written: &WrittenProperties) {
         if self.inherited_valid_mask.is_none() || written.is_empty() {
             return;
@@ -50,17 +90,24 @@ impl Emitter<'_, '_> {
         match written {
             WrittenProperties::All => self.clobber_local_inherited_values(),
             WrittenProperties::Names(names) => {
-                if names.contains(&StaticJsStrings::LENGTH) {
-                    self.clobber_local_inherited_values();
-                    return;
-                }
-                let mut clear_mask = 0u64;
-                for name in names {
-                    if let Some(&bits) = self.inherited_by_name.get(name) {
-                        clear_mask |= bits;
-                    }
-                }
+                let clear_mask = Self::mask_for_written_names(&self.inherited_by_name, names);
                 self.clear_inherited_bits(clear_mask);
+            }
+        }
+    }
+
+    pub(super) fn clobber_local_const_global_for(&mut self, written: &WrittenProperties) {
+        if self.const_global_valid_mask.is_none() || written.is_empty() {
+            return;
+        }
+        match written {
+            WrittenProperties::All => {
+                self.clear_const_global_bits(self.const_global_shared_mask);
+            }
+            WrittenProperties::Names(names) => {
+                let clear_mask = Self::mask_for_written_names(&self.const_global_by_name, names)
+                    & self.const_global_shared_mask;
+                self.clear_const_global_bits(clear_mask);
             }
         }
     }
@@ -85,12 +132,7 @@ impl Emitter<'_, '_> {
         match written {
             WrittenProperties::All => self.clobber_local_vconstruct_values(),
             WrittenProperties::Names(names) => {
-                let mut clear_mask = 0u64;
-                for name in names {
-                    if let Some(&bits) = self.vconstruct_by_name.get(name) {
-                        clear_mask |= bits;
-                    }
-                }
+                let clear_mask = Self::mask_for_written_names(&self.vconstruct_by_name, names);
                 self.clear_vconstruct_bits(clear_mask);
             }
         }
@@ -668,7 +710,9 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn clobber_shared_global_values(&mut self) {
+    /// Invalidates cached mutable shared-shape global slot values without wiping
+    /// name-precise inherited, constant-global, or virtual-constructor validity masks.
+    pub(super) fn clobber_mutable_shared_global_values(&mut self) {
         let mut zero = None;
         for cache in self.global_values.values() {
             if cache.shape_tag == Shape::JIT_SHARED_TAG {
@@ -676,6 +720,10 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(cache.valid, z);
             }
         }
+    }
+
+    pub(super) fn clobber_shared_global_values(&mut self) {
+        self.clobber_mutable_shared_global_values();
         self.clear_const_global_bits(self.const_global_shared_mask);
         self.clear_inherited_bits(self.inherited_shared_mask);
         self.clear_vconstruct_bits(self.vconstruct_shared_mask);

@@ -640,6 +640,7 @@ pub(in super::super) fn compile(
         const_global_shared_mask: 0,
         const_global_shared_by_slot: FxHashMap::default(),
         const_global_by_object_slot: FxHashMap::default(),
+        const_global_by_name: FxHashMap::default(),
         inherited_valid_mask: None,
         inherited_all_bits: 0,
         inherited_values: FxHashMap::default(),
@@ -1406,6 +1407,8 @@ struct Emitter<'a, 'b> {
     const_global_shared_by_slot: FxHashMap<(usize, u32), u64>,
     /// Bitmask of `const_global_bits` entries keyed by `(holder_object_addr, slot_index)`.
     const_global_by_object_slot: FxHashMap<(usize, u32), u64>,
+    /// Bitmask of `const_global_bits` entries keyed by property name.
+    const_global_by_name: FxHashMap<JsString, u64>,
     /// Single 64-bit SSA bitmask tracking verified inherited prototype slots
     /// (chain + holder shape + slot value match), invalidated on clobber/writes.
     inherited_valid_mask: Option<Variable>,

@@ -8280,6 +8280,9 @@ fn choose(
                 }
                 if !tier.no_speculate_ic_hosts.contains(&root)
                     && is_speculative_store_ic(&tier.ic_fallback_sites, function, op.pc, index)
+                    && function.code().ic[index]
+                        .native_write_transitions()
+                        .is_empty()
                 {
                     let name = &function.code().ic[index].name;
                     written_properties.insert(name);
