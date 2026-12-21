@@ -342,6 +342,7 @@ const MAX_MONO_INLINE_BYTECODES: usize = 50;
 const MAX_MONO_LOOP_INLINE_BYTECODES: usize = 36;
 const MAX_MONO_CTOR_INLINE_BYTECODES: usize = 96;
 const MAX_POLY_INLINE_BYTECODES: usize = 64;
+const MAX_SELF_INLINE_BYTECODES: usize = 72;
 const MAX_LOOP_ROOT_POLY_INLINE_BYTECODES: usize = 128;
 const MAX_INLINE_DEPTH: usize = 3;
 const MAX_EXPANDED_BYTECODES: usize = 320;
@@ -8152,6 +8153,64 @@ fn choose(
                         .iter()
                         .any(|ancestor| ancestor.code == key.code && ancestor.realm == key.realm);
                     if key == root {
+                        let can_self_inline = ancestors.len() == 1
+                            && !loop_root
+                            && targets.len() == 1
+                            && fn_call.is_none()
+                            && !op.is_tail_call
+                            && !is_tail_return_after_call(&function.plan.operations, op_index)
+                            && !callee.plan.needs_vm_frame
+                            && !callee.plan.has_loop_count
+                            && callee.plan.bytecodes <= MAX_SELF_INLINE_BYTECODES;
+                        if can_self_inline {
+                            ancestors.push(key);
+                            let mut inline_budget = *budget;
+                            let inline = choose(
+                                tier,
+                                root,
+                                callee,
+                                compiling,
+                                loop_root,
+                                false,
+                                &[],
+                                next_vc_id,
+                                used_tail_targets,
+                                ancestors,
+                                &mut inline_budget,
+                            )
+                            .filter(|inline| {
+                                !inline.materializes
+                                    && inline.constructs.is_empty()
+                                    && inline.calls.values().all(|site| {
+                                        site.targets
+                                            .iter()
+                                            .all(|t| matches!(t, Call::SelfRecursive(_)))
+                                    })
+                            });
+                            ancestors.pop();
+                            if let Some(inline) = inline {
+                                *budget = inline_budget;
+                                selected.depth = selected.depth.max(1 + inline.depth);
+                                selected.stack =
+                                    selected.stack.max(registers + op.depth + inline.stack);
+                                selected.frame_stack = selected.frame_stack.max(inline.frame_stack);
+                                selected.recursive = true;
+                                selected.has_self_recursion |= inline.has_self_recursion;
+                                preserves_shapes &= inline.preserves_shapes;
+                                preserves_shapes_as_staged_ctor &= inline.preserves_shapes;
+                                stable_shape_preservation &= inline.stable_shape_preservation;
+                                stable_shape_preservation_as_staged_ctor &=
+                                    inline.stable_shape_preservation;
+                                may_allocate_gc |= inline.may_allocate_gc;
+                                written_globals.union_with(&inline.written_globals);
+                                written_properties.union_with(&inline.written_properties);
+                                written_properties_as_staged_ctor
+                                    .union_with(&inline.written_properties);
+                                written_captured.union_with(&inline.written_captured);
+                                calls.push(Call::Inline(Gc::clone(callee), Box::new(inline)));
+                                continue;
+                            }
+                        }
                         selected.recursive = true;
                         selected.has_self_recursion = true;
                         selected.frame_stack = selected.frame_stack.max(callee.frame_stack());

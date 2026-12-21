@@ -353,6 +353,7 @@ impl Emitter<'_, '_> {
         }
         let patched_saved;
         let saved = if let Some(def) = self.deferred_literal_exit
+            && def.frame_ptr == std::ptr::from_ref(frame) as usize
             && def.function_ptr == saved.function as usize
             && saved
                 .state

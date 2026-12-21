@@ -277,7 +277,11 @@ impl Emitter<'_, '_> {
         opaque: &FxHashSet<u32>,
         loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
     ) -> Option<DeferredObjectLiteralFusion> {
-        if frame.construct_miss.is_some() || self.deferred_literal_exit.is_some() {
+        if frame.construct_miss.is_some()
+            || self
+                .deferred_literal_exit
+                .is_some_and(|def| def.frame_ptr == std::ptr::from_ref(frame) as usize)
+        {
             return None;
         }
         let ops = &frame.function.plan.operations;
@@ -359,6 +363,7 @@ impl Emitter<'_, '_> {
                     let all_safe = site.targets.iter().all(|target| match target {
                         Call::SelfRecursive(_) => !self.self_materializes,
                         Call::Native(_, _, false, ..) => true,
+                        Call::Inline(_, sub) => !sub.materializes,
                         _ => false,
                     });
                     if !all_safe {
@@ -420,6 +425,7 @@ impl Emitter<'_, '_> {
         self.forget(frame.result_resets.get(&op.pc));
 
         let prev_deferred = self.deferred_literal_exit.replace(DeferredLiteralExit {
+            frame_ptr: std::ptr::from_ref(frame) as usize,
             obj_reg: u32::from(fusion.obj_reg),
             meta_ptr,
             function_ptr,

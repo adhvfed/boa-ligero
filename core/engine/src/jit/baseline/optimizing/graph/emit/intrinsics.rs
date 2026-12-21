@@ -406,14 +406,12 @@ impl Emitter<'_, '_> {
         } = entry;
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
         if !matches!(target, Call::Inline(..)) {
-            let lean_self_inline_depth = if matches!(target, Call::SelfRecursive(_))
-                && self.lean_self_entry
-                && self.self_inline_depth > 1
-            {
-                self.self_inline_depth
-            } else {
-                1
-            };
+            let lean_self_inline_depth =
+                if matches!(target, Call::SelfRecursive(_)) && self.self_inline_depth > 1 {
+                    self.self_inline_depth
+                } else {
+                    1
+                };
             if is_tail_call {
                 self.emit_tail_call_depth_check(depth, miss);
                 if lean_self_inline_depth > 1 {

@@ -4283,7 +4283,8 @@ fn object_and_array_literals_and_string_concat_run_natively_including_recursion(
     );
     assert!(stats.compiled >= 4, "{stats:?}");
     assert!(stats.entries >= 80, "{stats:?}");
-    assert!(stats.direct >= 700, "{stats:?}");
+    assert!(stats.direct + stats.inlined >= 700, "{stats:?}");
+    assert!(stats.inlined >= 300, "{stats:?}");
     // Only the final object-coercion `concatMixed('obj:', { toString() ... })` should exit.
     assert!(stats.exits <= 2, "{stats:?}");
 }
@@ -10611,6 +10612,109 @@ fn indexed_arith_fusion_dead_const_unboxing_and_exact_index_soundness() {
         .expect("interp eval");
 
     let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn self_inlining_and_nested_deferred_literal_deopt_soundness() {
+    let source = r#"
+        const out = [];
+
+        // 1. Binary tree builder with nested deferred 2-field object literals across depth-0 and depth-1
+        function buildTree(depth, tag) {
+            if (depth == 0) {
+                return {
+                    array: [0, 1, 2, 3],
+                    string: "leaf:" + tag + ":end",
+                };
+            }
+            return {
+                left: buildTree(depth - 1, tag),
+                right: buildTree(depth - 1, tag),
+            };
+        }
+        function countLeaves(node) {
+            if (node.array) {
+                return node.array.length + node.string.length;
+            }
+            return countLeaves(node.left) + countLeaves(node.right);
+        }
+        let warmTotal = 0;
+        for (let i = 0; i < 40; i++) {
+            warmTotal += countLeaves(buildTree(3, i));
+        }
+        out.push(warmTotal);
+
+        // 2. Deopt inside depth-1's left and right deferred literal evaluations via object toString()
+        let sideEffects = 0;
+        const weirdTag = {
+            toString() {
+                sideEffects += 1;
+                return "W" + sideEffects;
+            },
+        };
+        const coercedTree = buildTree(3, weirdTag);
+        out.push(
+            sideEffects,
+            coercedTree.left.left.left.string,
+            coercedTree.right.right.right.string,
+            countLeaves(coercedTree),
+        );
+
+        // 3. Throwing mid-way through depth-1's right subtree while depth-0 holds v0 (left)
+        let throwCount = 0;
+        const boomTag = {
+            toString() {
+                throwCount += 1;
+                if (throwCount === 5) {
+                    throw new Error("mid-tree-boom");
+                }
+                return "B" + throwCount;
+            },
+        };
+        try {
+            buildTree(3, boomTag);
+            out.push("no-throw");
+        } catch (e) {
+            out.push(e.message + ":" + throwCount);
+        }
+
+        // 4. Non-lean 3-argument self-recursive function hitting recursion limit cleanly
+        function sum3(n, a, b) {
+            if (n <= 0) return a + b;
+            return 1 + sum3(n - 1, a, b);
+        }
+        let s3 = 0;
+        for (let i = 0; i < 40; i++) {
+            s3 += sum3(6, 1, 2);
+        }
+        out.push(s3);
+        try {
+            sum3(100000, 1, 2);
+            out.push("no-overflow");
+        } catch (e) {
+            out.push(e.name);
+        }
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    interp.runtime_limits_mut().set_recursion_limit(64);
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    jit.runtime_limits_mut().set_recursion_limit(64);
     let tier = Tier::new(4, true).expect("optimizer");
     jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
         .expect("baseline");

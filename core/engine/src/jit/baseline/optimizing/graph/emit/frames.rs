@@ -410,6 +410,7 @@ pub(super) struct DeferredObjectLiteralFusion {
 
 #[derive(Clone, Copy)]
 pub(super) struct DeferredLiteralExit {
+    pub(super) frame_ptr: usize,
     pub(super) obj_reg: u32,
     pub(super) meta_ptr: usize,
     pub(super) function_ptr: usize,
