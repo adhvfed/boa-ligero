@@ -10932,3 +10932,103 @@ fn lean_materialization_1_2any_and_i32_array_concat3_refill_soundness() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn slot_rep_object_or_null_stable_slot_shape_and_invalidation() {
+    let source = r#"
+        const out = [];
+
+        function Item(v, next) {
+            this.v = v;
+            this.next = next;
+        }
+        Item.prototype.value = function () { return this.v; };
+        Item.prototype.add = function (k) { return this.v + k; };
+
+        function Holder() {
+            this.head = null;
+        }
+
+        function sumHolder(h, k) {
+            let total = 0;
+            let cur = h.head;
+            while (cur != null) {
+                total += cur.value() + cur.add(k);
+                cur = cur.next;
+            }
+            return total;
+        }
+
+        function setHead(h, node) {
+            h.head = node;
+            return h.head === null ? -1 : h.head.value();
+        }
+
+        function makeLink(v, next) {
+            return new Item(v, next);
+        }
+
+        const n3 = new Item(3, null);
+        const n2 = new Item(2, n3);
+        const n1 = new Item(1, n2);
+        const holder = new Holder();
+        holder.head = n1;
+
+        let warm = 0;
+        for (let i = 0; i < 60; i++) {
+            warm += sumHolder(holder, 10);
+            setHead(holder, null);
+            setHead(holder, n1);
+            makeLink(i, i % 2 === 0 ? null : n3);
+        }
+        out.push(warm, sumHolder(holder, 5));
+
+        // 1. Write a different object shape into an ObjectOrNull slot via JIT store -> must invalidate cleanly
+        const alt = {
+            v: 100,
+            next: null,
+            extra: 1,
+            value() { return this.v * 2; },
+            add(k) { return this.v + k + 1; },
+        };
+        out.push(setHead(holder, alt), sumHolder(holder, 5));
+
+        // 2. Write a different object shape via virtual materialization (`makeLink`)
+        const altLink = makeLink(7, alt);
+        holder.head = altLink;
+        out.push(sumHolder(holder, 5));
+
+        // 3. Mutate Item.prototype method -> stability dependency must invalidate
+        Object.defineProperty(Item.prototype, "add", {
+            value(k) { return this.v * 3 + k; },
+            configurable: true,
+            writable: true,
+        });
+        holder.head = n1;
+        out.push(sumHolder(holder, 5));
+
+        // 4. Widen ObjectOrNull -> Any via non-object/non-null store
+        holder.head = undefined;
+        out.push(holder.head === undefined);
+        holder.head = n2;
+        out.push(sumHolder(holder, 1));
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

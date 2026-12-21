@@ -327,7 +327,7 @@ impl NativeOwnCache {
             let (min_signed, max_signed) = rep.jit_signed_bounds();
             let min_bits = min_signed.cast_unsigned();
             let span_bits = max_signed.cast_unsigned().wrapping_sub(min_bits);
-            let expected_slot_shape = if rep == SlotRep::Object {
+            let expected_slot_shape = if matches!(rep, SlotRep::Object | SlotRep::ObjectOrNull) {
                 match shape.raw_slot_shape(slot.index) {
                     usize::MAX => 0,
                     0 => 1,

@@ -255,10 +255,11 @@ impl Emitter<'_, '_> {
         let own_slots_separate = transient_shared && !transient;
         let own = ic.native_own_snapshots();
         if let Some((known_raw, needs_null_check)) = known_shape_info
-            && method.is_none()
             && let known_clean = known_raw & !Shape::JIT_INLINE_STORAGE_BIT
         {
-            let resolved_own = if let Some(entry) = own
+            let resolved_own = if method.is_some() {
+                None
+            } else if let Some(entry) = own
                 .iter()
                 .find(|e| e.shape() == known_clean && e.is_ordinary_named_reads())
             {
@@ -462,34 +463,57 @@ impl Emitter<'_, '_> {
                         .copied(),
                 )
             {
-                if needs_null_check {
-                    let is_null = self.builder.ins().icmp_imm(
-                        IntCC::Equal,
-                        receiver.bits,
-                        JsValue::JIT_NULL_BITS.cast_signed(),
-                    );
-                    self.check(is_null, miss);
-                }
-                if (self.known_valid_masks.inherited & bit_mask) == 0 {
-                    let verified = self.create_block();
-                    let verify = self.builder.create_block();
-                    self.builder.set_cold_block(verify);
-                    let mask = self.builder.use_var(mask_var);
-                    let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
-                    self.builder.ins().brif(valid, verified, &[], verify, &[]);
+                let method_index = method.and_then(|method| {
+                    method.targets.iter().position(|target| {
+                        runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                            == Some(target.function().key)
+                    })
+                });
+                if method.is_none() || method_index.is_some() {
+                    if needs_null_check {
+                        let is_null = self.builder.ins().icmp_imm(
+                            IntCC::Equal,
+                            receiver.bits,
+                            JsValue::JIT_NULL_BITS.cast_signed(),
+                        );
+                        self.check(is_null, miss);
+                    }
+                    if (self.known_valid_masks.inherited & bit_mask) == 0 {
+                        let verified = self.create_block();
+                        let verify = self.builder.create_block();
+                        self.builder.set_cold_block(verify);
+                        let mask = self.builder.use_var(mask_var);
+                        let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+                        self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
-                    self.builder.switch_to_block(verify);
-                    self.verify_inherited_value(&entry, miss, miss);
-                    self.mark_mask_valid(mask_var, bit_mask);
-                    self.builder.ins().jump(verified, &[]);
+                        self.builder.switch_to_block(verify);
+                        self.verify_inherited_value(&entry, miss, miss);
+                        self.mark_mask_valid(mask_var, bit_mask);
+                        self.builder.ins().jump(verified, &[]);
 
-                    self.builder.switch_to_block(verified);
-                    self.known_valid_masks.inherited |= bit_mask;
+                        self.builder.switch_to_block(verified);
+                        self.known_valid_masks.inherited |= bit_mask;
+                    }
+                    let mut elide_callee = false;
+                    if let (Some(method), Some(idx)) = (method, method_index) {
+                        let selector = self.word(idx + 1);
+                        self.builder.def_var(method.selector, selector);
+                        self.event(7);
+                        method.all_paths_selected.set(true);
+                        method
+                            .verified_ordinary_writes
+                            .set(entry.is_ordinary_vtable());
+                        elide_callee = method.elided_target(idx, entry_bits);
+                    }
+                    self.dependencies.inherited_slots.push(entry);
+                    self.event(6);
+                    let expected = if elide_callee {
+                        self.word(0)
+                    } else {
+                        self.word(entry_bits as usize)
+                    };
+                    return (Pair { bits: expected }, false);
                 }
-                self.dependencies.inherited_slots.push(entry);
-                self.event(6);
-                let expected = self.word(entry_bits as usize);
-                return (Pair { bits: expected }, false);
             }
         }
         let fallback = self.builder.create_block();
@@ -2074,8 +2098,12 @@ impl Emitter<'_, '_> {
         use crate::object::shape::shared_shape::SlotRep;
         const SHAPE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
-        if rep != SlotRep::Object || raw_slot_shape == usize::MAX {
+        if !matches!(rep, SlotRep::Object | SlotRep::ObjectOrNull) || raw_slot_shape == usize::MAX {
             self.emit_slot_rep_guard(src_bits, src_ty, rep, fail);
+            return;
+        }
+        let allow_null = rep == SlotRep::ObjectOrNull;
+        if allow_null && src_ty.is_null_const() {
             return;
         }
         let exact_inline = (raw_slot_shape & Shape::JIT_INLINE_STORAGE_BIT) != 0;
@@ -2083,16 +2111,43 @@ impl Emitter<'_, '_> {
             t == raw_slot_shape
                 || (!exact_inline && (t & !Shape::JIT_INLINE_STORAGE_BIT) == raw_slot_shape)
         };
-        if raw_slot_shape != 0 && src_ty.as_object_shape().is_some_and(shape_matches_static) {
+        if raw_slot_shape != 0
+            && (src_ty.as_object_shape().is_some_and(shape_matches_static)
+                || (allow_null
+                    && src_ty
+                        .as_object_shape_or_null()
+                        .is_some_and(shape_matches_static)))
+        {
             return;
         }
         if raw_slot_shape == 0 {
-            let dead = self.create_block();
-            self.builder.ins().jump(fail, &[]);
-            self.builder.switch_to_block(dead);
+            if allow_null {
+                let not_null = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    src_bits,
+                    JsValue::JIT_NULL_BITS.cast_signed(),
+                );
+                self.check(not_null, fail);
+            } else {
+                let dead = self.create_block();
+                self.builder.ins().jump(fail, &[]);
+                self.builder.switch_to_block(dead);
+            }
             return;
         }
-        let obj = if src_ty.is_object() {
+        let ok_blk = (allow_null && !src_ty.is_object()).then(|| {
+            let is_null = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                src_bits,
+                JsValue::JIT_NULL_BITS.cast_signed(),
+            );
+            let ok = self.create_block();
+            let check_obj = self.create_block();
+            self.builder.ins().brif(is_null, ok, &[], check_obj, &[]);
+            self.builder.switch_to_block(check_obj);
+            ok
+        });
+        let obj = if src_ty.is_object() || (allow_null && src_ty.is_object_or_null()) {
             self.verified_object_ptr(src_bits, true)
         } else {
             let obj = self
@@ -2123,6 +2178,10 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm(IntCC::NotEqual, cmp_actual, raw_slot_shape as i64);
         self.check(bad, fail);
+        if let Some(ok) = ok_blk {
+            self.builder.ins().jump(ok, &[]);
+            self.builder.switch_to_block(ok);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

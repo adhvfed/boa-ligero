@@ -1706,7 +1706,19 @@ impl Emitter<'_, '_> {
                             }),
                         }
                 }
-                SlotRep::ObjectOrNull => ty.is_object_or_null(),
+                SlotRep::ObjectOrNull => {
+                    ty.is_object_or_null()
+                        && (ty.is_null_const()
+                            || match shape.raw_slot_shape(i as u32) {
+                                usize::MAX => true,
+                                0 => false,
+                                raw => ty.as_object_shape_or_null().is_some_and(|t| {
+                                    t == raw
+                                        || ((raw & Shape::JIT_INLINE_STORAGE_BIT) == 0
+                                            && (t & !Shape::JIT_INLINE_STORAGE_BIT) == raw)
+                                }),
+                            })
+                }
             };
             if !ok {
                 return true;

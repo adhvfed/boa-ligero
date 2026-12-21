@@ -3902,23 +3902,26 @@ impl Plan {
                                 .iter()
                                 .fold(own[0].slot_rep(), |acc, e| acc.join(e.slot_rep()));
                             if rep != crate::object::shape::shared_shape::SlotRep::Any {
-                                let agreed_slot_shape =
-                                    if rep == crate::object::shape::shared_shape::SlotRep::Object {
-                                        own[0].stable_slot_shape().and_then(|(target0, raw0)| {
-                                            let target0_addr = target0.to_addr_usize();
-                                            let mut merged_raw = raw0;
-                                            for e in &own[1..] {
-                                                let (t, r) = e.stable_slot_shape()?;
-                                                if t.to_addr_usize() != target0_addr {
-                                                    return None;
-                                                }
-                                                merged_raw &= r;
+                                let agreed_slot_shape = if matches!(
+                                    rep,
+                                    crate::object::shape::shared_shape::SlotRep::Object
+                                        | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                                ) {
+                                    own[0].stable_slot_shape().and_then(|(target0, raw0)| {
+                                        let target0_addr = target0.to_addr_usize();
+                                        let mut merged_raw = raw0;
+                                        for e in &own[1..] {
+                                            let (t, r) = e.stable_slot_shape()?;
+                                            if t.to_addr_usize() != target0_addr {
+                                                return None;
                                             }
-                                            Some((target0, merged_raw))
-                                        })
-                                    } else {
-                                        None
-                                    };
+                                            merged_raw &= r;
+                                        }
+                                        Some((target0, merged_raw))
+                                    })
+                                } else {
+                                    None
+                                };
                                 if let Some((ref target_shape, merged_raw)) = agreed_slot_shape {
                                     for entry in &own {
                                         let entry_raw = entry.raw_slot_shape();
@@ -3931,7 +3934,13 @@ impl Plan {
                                             entry_raw,
                                         );
                                     }
-                                    loaded = KnownType::ObjectShape(merged_raw);
+                                    loaded = if rep
+                                        == crate::object::shape::shared_shape::SlotRep::Object
+                                    {
+                                        KnownType::ObjectShape(merged_raw)
+                                    } else {
+                                        KnownType::ObjectShapeOrNull(merged_raw)
+                                    };
                                 } else {
                                     for entry in &own {
                                         emit::record_field_rep_dep(
@@ -3978,9 +3987,12 @@ impl Plan {
                             if rep != crate::object::shape::shared_shape::SlotRep::Any {
                                 emit::record_shape_stability_dep(fr.deps, &recv_shape);
                                 *fr.has_stability_deps = true;
-                                if rep == crate::object::shape::shared_shape::SlotRep::Object
-                                    && let Some((target_shape, raw_shape)) =
-                                        recv_shape.stable_slot_shape(slot.index)
+                                if matches!(
+                                    rep,
+                                    crate::object::shape::shared_shape::SlotRep::Object
+                                        | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                                ) && let Some((target_shape, raw_shape)) =
+                                    recv_shape.stable_slot_shape(slot.index)
                                 {
                                     emit::record_field_rep_slot_shape_dep(
                                         fr.deps,
@@ -3990,7 +4002,13 @@ impl Plan {
                                         &target_shape,
                                         raw_shape,
                                     );
-                                    loaded = KnownType::ObjectShape(raw_shape);
+                                    loaded = if rep
+                                        == crate::object::shape::shared_shape::SlotRep::Object
+                                    {
+                                        KnownType::ObjectShape(raw_shape)
+                                    } else {
+                                        KnownType::ObjectShapeOrNull(raw_shape)
+                                    };
                                 } else {
                                     emit::record_field_rep_dep(
                                         fr.deps,
@@ -9339,7 +9357,11 @@ fn shape_slot_shapes<const N: usize>(shape: &Shape, count: usize) -> [usize; N] 
     let limit = count.min(N);
     if let Some(shared) = shape.to_shared() {
         for (i, entry) in out.iter_mut().enumerate().take(limit) {
-            if shared.slot_rep(i as u32) == crate::object::shape::shared_shape::SlotRep::Object {
+            if matches!(
+                shared.slot_rep(i as u32),
+                crate::object::shape::shared_shape::SlotRep::Object
+                    | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+            ) {
                 *entry = match shared.raw_slot_shape(i as u32) {
                     usize::MAX => 0,
                     0 => 1,

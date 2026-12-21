@@ -405,8 +405,9 @@ impl SharedShape {
         self.inner.slot_shape_raws[idx].get()
     }
 
-    /// If slot `index` holds only objects (`SlotRep::Object`) with a single live,
-    /// stable, ordinary-named-reads [`SharedShape`], returns `(target_shape, raw_shape)`.
+    /// If slot `index` holds only objects (`SlotRep::Object`) or objects and `null`
+    /// (`SlotRep::ObjectOrNull`) with a single live, stable, ordinary-named-reads
+    /// [`SharedShape`], returns `(target_shape, raw_shape)`.
     #[cfg(all(
         feature = "jit",
         target_pointer_width = "64",
@@ -418,7 +419,10 @@ impl SharedShape {
         if idx >= SLOT_SHAPE_LIMIT {
             return None;
         }
-        if self.slot_rep(index) != SlotRep::Object {
+        if !matches!(
+            self.slot_rep(index),
+            SlotRep::Object | SlotRep::ObjectOrNull
+        ) {
             return None;
         }
         let raw = self.inner.slot_shape_raws[idx].get();
