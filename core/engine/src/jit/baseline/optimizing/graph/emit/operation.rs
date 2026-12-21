@@ -1391,6 +1391,94 @@ impl Emitter<'_, '_> {
                 );
                 reg(dst).set_bool(self.builder, result);
             }
+            S::GetPrivate(dst, object, index) => {
+                let obj_known = reg_ty(object).is_object();
+                let obj = reg(object).get_pair(self.builder);
+                if !obj_known {
+                    let tag = self.tag(obj.bits);
+                    let invalid = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(invalid, miss);
+                }
+                let out = self.call_result.values(self.builder, 1);
+                let code_ptr =
+                    self.word(std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize);
+                let idx_val = self.word(index);
+                let ok = self.helper(
+                    self.signatures.get_private_field,
+                    get_private_field as *const () as usize,
+                    &[code_ptr, idx_val, frame.captured_callee.bits, obj.bits, out],
+                );
+                self.require_nonzero(ok, miss);
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), out, 0);
+                let joined = self.builder.create_block();
+                self.builder.append_block_param(joined, WORD);
+                self.retain_loaded_bits_no_gc(bits, false, joined, miss);
+                self.builder.switch_to_block(joined);
+                let value = Pair {
+                    bits: self.builder.block_params(joined)[0],
+                };
+                reg(dst).set_pair(self.builder, value);
+            }
+            S::SetPrivate(object, value, index) => {
+                let obj_known = reg_ty(object).is_object();
+                let obj = reg(object).get_pair(self.builder);
+                if !obj_known {
+                    let tag = self.tag(obj.bits);
+                    let invalid = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(invalid, miss);
+                }
+                let val = reg(value).get_pair(self.builder);
+                let code_ptr =
+                    self.word(std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize);
+                let idx_val = self.word(index);
+                let ok = self.helper(
+                    self.signatures.set_private_field,
+                    set_private_field as *const () as usize,
+                    &[
+                        code_ptr,
+                        idx_val,
+                        frame.captured_callee.bits,
+                        obj.bits,
+                        val.bits,
+                    ],
+                );
+                self.require_nonzero(ok, miss);
+            }
+            S::InPrivate(dst, index, rhs) => {
+                let rhs_known = reg_ty(rhs).is_object();
+                let rhs_pair = reg(rhs).get_pair(self.builder);
+                if !rhs_known {
+                    let tag = self.tag(rhs_pair.bits);
+                    let invalid = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(invalid, miss);
+                }
+                let code_ptr =
+                    self.word(std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize);
+                let idx_val = self.word(index);
+                let res = self.helper(
+                    self.signatures.in_private,
+                    in_private as *const () as usize,
+                    &[code_ptr, idx_val, frame.captured_callee.bits, rhs_pair.bits],
+                );
+                let deopt = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedGreaterThan, res, 1);
+                self.check(deopt, miss);
+                reg(dst).set_bool(self.builder, res);
+            }
             S::Remainder(dst, left, right) => {
                 let value =
                     self.remainder_typed(reg(left), reg_ty(left), reg(right), reg_ty(right), miss);

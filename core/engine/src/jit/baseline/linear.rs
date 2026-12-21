@@ -13,8 +13,8 @@ use crate::jit::{CompiledEntry, JitExit, JitExitKind, JitExitReason, enter_direc
 use crate::vm::opcode::{
     Call, CallTail, CreateMappedArgumentsObject, GetArgument, GetName, GetNameGlobal, Instruction,
     LogicalNot, Move, New, Opcode, Pop, PopIntoRegister, PushFromRegister, RegisterTransfer,
-    SetAccumulator, SetRegisterFromAccumulator, StoreLiteral, This, try_read_by_name_or_chain,
-    try_write_by_name,
+    SetAccumulator, SetRegisterFromAccumulator, StoreLiteral, This, try_get_private_field_fast,
+    try_in_private_fast, try_read_by_name_or_chain, try_set_private_field_fast, try_write_by_name,
 };
 use crate::{Context, JsValue};
 
@@ -563,6 +563,29 @@ impl LinearHelpers {
                 object.into(),
                 ic_index.into(),
             ),
+            Instruction::GetPrivateField {
+                dst,
+                object,
+                name_index,
+            } => (
+                read_private_field,
+                dst.into(),
+                object.into(),
+                name_index.into(),
+            ),
+            Instruction::SetPrivateField {
+                value,
+                object,
+                name_index,
+            } => (
+                write_private_field,
+                value.into(),
+                object.into(),
+                name_index.into(),
+            ),
+            Instruction::InPrivate { dst, index, rhs } => {
+                (in_private_field, dst.into(), rhs.into(), index.into())
+            }
             _ => return,
         };
         let hit = self.predicate(builder, context, helper, [register, object, index]);
@@ -1037,6 +1060,41 @@ extern "C" fn write_named_data(context: *mut Context, value: u32, object: u32, i
     let object = context.vm.get_register(object as usize);
     let value = context.vm.get_register(value as usize).clone();
     u8::from(try_write_by_name(object, value, context, index.into()).is_ok())
+}
+
+extern "C" fn read_private_field(context: *mut Context, dst: u32, object: u32, index: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let object = context.vm.get_register(object as usize);
+    let Some(value) = try_get_private_field_fast(object, index.into(), context) else {
+        return 0;
+    };
+    context.vm.set_register(dst as usize, value);
+    1
+}
+
+extern "C" fn write_private_field(
+    context: *mut Context,
+    value: u32,
+    object: u32,
+    index: u32,
+) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let val = context.vm.get_register(value as usize).clone();
+    let object = context.vm.get_register(object as usize);
+    u8::from(try_set_private_field_fast(object, val, index.into(), context).is_ok())
+}
+
+extern "C" fn in_private_field(context: *mut Context, dst: u32, rhs: u32, index: u32) -> u8 {
+    // SAFETY: generated code supplies its exclusively borrowed context.
+    let context = unsafe { &mut *context };
+    let rhs = context.vm.get_register(rhs as usize);
+    let Some(found) = try_in_private_fast(rhs, index.into(), context) else {
+        return 0;
+    };
+    context.vm.set_register(dst as usize, found.into());
+    1
 }
 
 extern "C" fn read_binding(context: *mut Context, dst: u32, index: u32, _: u32) -> u8 {

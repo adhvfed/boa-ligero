@@ -1,6 +1,6 @@
 use crate::{
-    Context, JsExpect, JsResult,
-    environments::PrivateEnvironment,
+    Context, JsExpect, JsResult, JsValue,
+    environments::{PRIVATE_KIND_FIELD, PrivateEnvironment},
     js_str, js_string,
     object::JsObject,
     property::PropertyDescriptor,
@@ -26,6 +26,30 @@ pub(crate) fn with_class_private_name<R>(
     Ok(f(environment, slot))
 }
 
+/// Fast path for writing a private field on an already-object receiver without cloning the
+/// receiver or hashing `PRIVATE_ELEMENTS`. Returns `Err(value)` if the slow path is needed.
+#[inline]
+pub(crate) fn try_set_private_field_fast(
+    receiver: &JsValue,
+    value: JsValue,
+    index: IndexOperand,
+    context: &Context,
+) -> Result<(), JsValue> {
+    let Some(obj) = receiver.as_object_borrowed() else {
+        return Err(value);
+    };
+    let frame = context.vm.frame();
+    let code = frame.code_block();
+    let cache = &code.private_name_caches[usize::from(index)];
+    let Some((PRIVATE_KIND_FIELD, key, _, _)) = frame
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)
+    else {
+        return Err(value);
+    };
+    obj.try_set_private_field_cached(key, value, cache.slot_hint())
+}
+
 /// `SetPrivateField` implements the Opcode Operation for `Opcode::SetPrivateField`
 ///
 /// Operation:
@@ -39,7 +63,26 @@ impl SetPrivateField {
         (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let value = context.vm.get_register(value.into()).clone();
+        let val = context.vm.get_register(value.into()).clone();
+        match try_set_private_field_fast(
+            context.vm.get_register(object.into()),
+            val,
+            index,
+            context,
+        ) {
+            Ok(()) => Ok(()),
+            Err(val) => Self::operation_slow(val, object, index, context),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn operation_slow(
+        value: JsValue,
+        object: RegisterOperand,
+        index: IndexOperand,
+        context: &mut Context,
+    ) -> JsResult<()> {
         let object = context.vm.get_register(object.into()).clone();
         let base_obj = object.to_object(context)?;
         let name = resolve_private_name_reference(index, context)?;

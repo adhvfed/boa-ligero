@@ -23,9 +23,35 @@ use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell, UnsafeCell},
     fmt::Debug,
 };
+
+const PRIVATE_HOT_CACHE_SIZE: usize = 64;
+const PRIVATE_HOT_CACHE_MASK: usize = PRIVATE_HOT_CACHE_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct PrivateHotCacheEntry {
+    /// Pinned `Object<T>` address (`0` = empty).
+    obj_addr: usize,
+    /// Pointer to the live `Vec<PrivateSlot>` buffer owned by `PRIVATE_ELEMENTS[obj_addr]`.
+    slots_ptr: *mut PrivateSlot,
+    /// Number of initialized `PrivateSlot` entries at `slots_ptr`.
+    slots_len: usize,
+}
+
+impl PrivateHotCacheEntry {
+    const EMPTY: Self = Self {
+        obj_addr: 0,
+        slots_ptr: std::ptr::null_mut(),
+        slots_len: 0,
+    };
+}
+
+#[inline]
+const fn private_hot_cache_index(obj_addr: usize) -> usize {
+    ((obj_addr >> 6) ^ (obj_addr >> 12)) & PRIVATE_HOT_CACHE_MASK
+}
 
 thread_local! {
     /// Side table for `[[PrivateElements]]` (ES2022 private fields and class brands),
@@ -33,8 +59,112 @@ thread_local! {
     ///
     /// Keeping this out of `Object<T>` shrinks every `JsObject` by 8 bytes so the entire
     /// `GcBox<VTableObject<OrdinaryObject>>` header fits in a single 64-byte cache line.
-    static PRIVATE_ELEMENTS: RefCell<FxHashMap<usize, Vec<PrivateSlot>>> =
+    static PRIVATE_ELEMENTS: RefCell<FxHashMap<usize, UnsafeCell<Vec<PrivateSlot>>>> =
         RefCell::new(FxHashMap::default());
+
+    /// Direct-mapped L1 hot cache over `PRIVATE_ELEMENTS` for O(1) private-field lookups
+    /// without `FxHashMap` hashing/probing, `RefCell` borrows, or lazy TLS init checks.
+    ///
+    /// Invariant: any entry with `obj_addr != 0` points to the live `Vec<PrivateSlot>` buffer
+    /// currently stored in `PRIVATE_ELEMENTS[obj_addr]`. Refreshed on every insert/grow and
+    /// cleared before removal in `take_private_elements`.
+    static PRIVATE_HOT_CACHE: UnsafeCell<[PrivateHotCacheEntry; PRIVATE_HOT_CACHE_SIZE]> =
+        const { UnsafeCell::new([PrivateHotCacheEntry::EMPTY; PRIVATE_HOT_CACHE_SIZE]) };
+}
+
+#[inline]
+fn update_private_hot_cache(obj_addr: usize, slots_ptr: *mut PrivateSlot, slots_len: usize) {
+    PRIVATE_HOT_CACHE.with(|cache| {
+        // SAFETY: Single-threaded TLS access; no re-entrancy while touching this slot.
+        let entries = unsafe { &mut *cache.get() };
+        entries[private_hot_cache_index(obj_addr)] = PrivateHotCacheEntry {
+            obj_addr,
+            slots_ptr,
+            slots_len,
+        };
+    });
+}
+
+#[inline]
+fn invalidate_private_hot_cache(obj_addr: usize) {
+    PRIVATE_HOT_CACHE.with(|cache| {
+        // SAFETY: Single-threaded TLS access; no re-entrancy while touching this slot.
+        let entries = unsafe { &mut *cache.get() };
+        let entry = &mut entries[private_hot_cache_index(obj_addr)];
+        if entry.obj_addr == obj_addr {
+            *entry = PrivateHotCacheEntry::EMPTY;
+        }
+    });
+}
+
+/// Finds a live `*mut PrivateSlot` for `(obj_addr, key)` using `PRIVATE_HOT_CACHE` and
+/// `slot_hint`, falling back to `PRIVATE_ELEMENTS` on cache miss.
+#[inline]
+pub(super) fn find_private_slot_ptr(
+    obj_addr: usize,
+    key: usize,
+    slot_hint: &Cell<u32>,
+) -> Option<*mut PrivateSlot> {
+    let (slots_ptr, slots_len) = PRIVATE_HOT_CACHE.with(|cache| {
+        // SAFETY: Single-threaded TLS access; no mutation to `PRIVATE_HOT_CACHE` occurs here.
+        let entry = unsafe { &(*cache.get())[private_hot_cache_index(obj_addr)] };
+        if entry.obj_addr == obj_addr {
+            (entry.slots_ptr, entry.slots_len)
+        } else {
+            (std::ptr::null_mut(), 0)
+        }
+    });
+    if !slots_ptr.is_null() {
+        return find_in_private_slots_raw(slots_ptr, slots_len, key, slot_hint);
+    }
+    find_private_slot_ptr_slow(obj_addr, key, slot_hint)
+}
+
+#[inline]
+fn find_in_private_slots_raw(
+    slots_ptr: *mut PrivateSlot,
+    slots_len: usize,
+    key: usize,
+    slot_hint: &Cell<u32>,
+) -> Option<*mut PrivateSlot> {
+    let hint = slot_hint.get() as usize;
+    if hint < slots_len {
+        // SAFETY: `hint < slots_len`, and `slots_ptr..slots_ptr + slots_len` is initialized.
+        let candidate = unsafe { slots_ptr.add(hint) };
+        if unsafe { (*candidate).key } == key {
+            return Some(candidate);
+        }
+    }
+    for i in 0..slots_len {
+        // SAFETY: `i < slots_len`, and `slots_ptr..slots_ptr + slots_len` is initialized.
+        let candidate = unsafe { slots_ptr.add(i) };
+        if unsafe { (*candidate).key } == key {
+            slot_hint.set(i as u32);
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn find_private_slot_ptr_slow(
+    obj_addr: usize,
+    key: usize,
+    slot_hint: &Cell<u32>,
+) -> Option<*mut PrivateSlot> {
+    let (slots_ptr, slots_len) = PRIVATE_ELEMENTS
+        .try_with(|table| {
+            let map = table.borrow();
+            let cell = map.get(&obj_addr)?;
+            // SAFETY: Single-threaded TLS access; no concurrent mutation to this `Vec`.
+            let slots = unsafe { &mut *cell.get() };
+            Some((slots.as_mut_ptr(), slots.len()))
+        })
+        .ok()
+        .flatten()?;
+    update_private_hot_cache(obj_addr, slots_ptr, slots_len);
+    find_in_private_slots_raw(slots_ptr, slots_len, key, slot_hint)
 }
 
 #[cfg(test)]
@@ -235,8 +365,9 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             }
             if let Some(key) = private_key {
                 let _ = PRIVATE_ELEMENTS.try_with(|table| {
-                    if let Some(slots) = table.borrow().get(&key) {
-                        for slot in slots {
+                    if let Some(cell) = table.borrow().get(&key) {
+                        // SAFETY: Single-threaded GC trace; no concurrent mutation.
+                        for slot in unsafe { &*cell.get() } {
                             // SAFETY: Forwarding trace to private slot.
                             unsafe { Trace::trace(slot, tracer) };
                         }
@@ -284,8 +415,9 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             }
             if let Some(key) = private_key {
                 let _ = PRIVATE_ELEMENTS.try_with(|table| {
-                    if let Some(slots) = table.borrow().get(&key) {
-                        for slot in slots {
+                    if let Some(cell) = table.borrow().get(&key) {
+                        // SAFETY: Single-threaded GC trace; no concurrent mutation.
+                        for slot in unsafe { &*cell.get() } {
                             // SAFETY: Forwarding trace_non_roots to private slot.
                             unsafe { Trace::trace_non_roots(slot) };
                         }
@@ -325,8 +457,9 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             }
             if let Some(key) = private_key {
                 let _ = PRIVATE_ELEMENTS.try_with(|table| {
-                    if let Some(slots) = table.borrow().get(&key) {
-                        for slot in slots {
+                    if let Some(cell) = table.borrow().get(&key) {
+                        // SAFETY: Single-threaded GC finalizer; no concurrent mutation.
+                        for slot in unsafe { &*cell.get() } {
                             Trace::run_finalizer(slot);
                         }
                     }
@@ -390,8 +523,9 @@ pub(crate) struct PrivateSlot {
 }
 
 fn take_private_elements(key: usize) -> Option<Vec<PrivateSlot>> {
+    invalidate_private_hot_cache(key);
     PRIVATE_ELEMENTS
-        .try_with(|table| table.borrow_mut().remove(&key))
+        .try_with(|table| table.borrow_mut().remove(&key).map(UnsafeCell::into_inner))
         .ok()
         .flatten()
 }
@@ -442,7 +576,12 @@ impl<T: ?Sized> Object<T> {
         }
         let key = self.private_elements_key();
         PRIVATE_ELEMENTS
-            .try_with(|table| table.borrow().get(&key).map(|slots| f(slots)))
+            .try_with(|table| {
+                table.borrow().get(&key).map(|cell| {
+                    // SAFETY: Single-threaded TLS access; no concurrent mutation to this `Vec`.
+                    f(unsafe { &*cell.get() })
+                })
+            })
             .ok()
             .flatten()
     }
@@ -456,7 +595,14 @@ impl<T: ?Sized> Object<T> {
             return None;
         }
         let key = self.private_elements_key();
-        PRIVATE_ELEMENTS.with(|table| table.borrow_mut().get_mut(&key).map(f))
+        PRIVATE_ELEMENTS.with(|table| {
+            table.borrow_mut().get_mut(&key).map(|cell| {
+                let slots = cell.get_mut();
+                let result = f(slots);
+                update_private_hot_cache(key, slots.as_mut_ptr(), slots.len());
+                result
+            })
+        })
     }
 
     #[inline]
@@ -468,8 +614,13 @@ impl<T: ?Sized> Object<T> {
         self.properties.storage.set_has_private_elements(true);
         PRIVATE_ELEMENTS.with(|table| {
             let mut map = table.borrow_mut();
-            let slots = map.entry(key).or_default();
-            f(slots)
+            let slots = map
+                .entry(key)
+                .or_insert_with(|| UnsafeCell::new(Vec::with_capacity(4)))
+                .get_mut();
+            let result = f(slots);
+            update_private_hot_cache(key, slots.as_mut_ptr(), slots.len());
+            result
         })
     }
 

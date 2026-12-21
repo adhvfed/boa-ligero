@@ -27,9 +27,10 @@
 mod runtime;
 
 pub(crate) use runtime::{
-    DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PrivateEnvironment,
-    PrivateNameCache, PrivateNameKind, ResolvedPrivateName, SavedEnvironments, ThisBindingStatus,
-    missing_binding_error, uninitialized_binding_message,
+    DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PRIVATE_KIND_FIELD,
+    PRIVATE_KIND_METHOD, PrivateEnvironment, PrivateNameCache, PrivateNameKind,
+    ResolvedPrivateName, SavedEnvironments, ThisBindingStatus, missing_binding_error,
+    uninitialized_binding_message,
 };
 #[cfg(all(
     feature = "jit",

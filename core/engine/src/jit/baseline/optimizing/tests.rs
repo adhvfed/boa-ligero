@@ -9753,3 +9753,221 @@ fn host_callback_installing_interrupt_exits_non_preempting_boundary_caller() {
         .expect_err("mid-execution interrupt from host callback must preempt");
     assert!(err.to_string().contains("Interrupt"), "{err}");
 }
+
+#[test]
+fn optimizing_jit_compiles_private_fields_methods_and_in_private() {
+    let source = r#"
+        class Base {
+            #baseVal = 10;
+            #tag = "base";
+            #child = null;
+            static #staticCount = 0;
+
+            constructor(n) {
+                this.#baseVal = n;
+                this.#child = { v: n * 2 };
+                Base.#staticCount = Base.#staticCount + 1;
+            }
+
+            #double(x) {
+                return x + x;
+            }
+
+            get #computed() {
+                return this.#baseVal + 100;
+            }
+
+            set #computed(v) {
+                this.#baseVal = v - 100;
+            }
+
+            step(delta) {
+                const prev = this.#baseVal;
+                this.#baseVal = prev + delta;
+                this.#tag = "v" + this.#baseVal;
+                const oldChild = this.#child;
+                this.#child = { v: oldChild.v + delta };
+                return this.#double(this.#baseVal) + oldChild.v + this.#tag.length;
+            }
+
+            check(other) {
+                return (#baseVal in other) && (#double in other) && (#computed in other);
+            }
+
+            hasOnly(other) {
+                return #baseVal in other;
+            }
+
+            readAccessor() {
+                return this.#computed;
+            }
+
+            writeAccessor(v) {
+                this.#computed = v;
+                return this.#baseVal;
+            }
+
+            static readStatic() {
+                return Base.#staticCount;
+            }
+        }
+
+        class Sub extends Base {
+            #subVal = 5;
+            constructor(n) {
+                super(n);
+                this.#subVal = n + 3;
+            }
+            bump(d) {
+                this.#subVal = this.#subVal + d;
+                return this.step(d) + this.#subVal;
+            }
+            inBoth(x) {
+                return (#subVal in x) ? 1 : 0;
+            }
+        }
+
+        function makeFactoryClass(init) {
+            return class {
+                #x = init;
+                getX() { return this.#x; }
+                setX(v) { this.#x = v; }
+                hasX(o) { return #x in o; }
+            };
+        }
+
+        const a = new Base(1);
+        const b = new Sub(2);
+        const frozen = Object.freeze(new Base(7));
+        const plain = {};
+        const proxy = new Proxy(a, {});
+
+        let sum = 0;
+        for (let i = 0; i < 200; i++) {
+            sum += a.step(1);
+            sum += b.bump(1);
+            sum += frozen.step(1);
+            if (!a.check(a) || !a.check(b) || !a.check(frozen)) throw new Error("check true failed");
+            if (a.check(plain) || a.check(proxy)) throw new Error("check false failed");
+            if (a.hasOnly(plain) || a.hasOnly(proxy)) throw new Error("hasOnly false failed");
+            if (b.inBoth(b) !== 1 || b.inBoth(a) !== 0) throw new Error("inBoth failed");
+        }
+
+        // Private getters & setters (deopt gracefully and match interpreter)
+        const beforeAcc = a.readAccessor();
+        const afterAcc = a.writeAccessor(500);
+        const afterAccRead = a.readAccessor();
+
+        // Missing private field and non-object `in` must still throw TypeError
+        let missingGetThrew = false;
+        try { a.step.call(plain, 1); } catch (e) { missingGetThrew = e instanceof TypeError; }
+        let nonObjInThrew = false;
+        try { a.hasOnly(42); } catch (e) { nonObjInThrew = e instanceof TypeError; }
+
+        // Factory classes with separate private environments sharing one CodeBlock
+        const F1 = makeFactoryClass(11);
+        const F2 = makeFactoryClass(22);
+        const f1 = new F1();
+        const f2 = new F2();
+        let factorySum = 0;
+        for (let i = 0; i < 64; i++) {
+            f1.setX(f1.getX() + 1);
+            f2.setX(f2.getX() + 2);
+            factorySum += f1.getX() + f2.getX();
+            if (!f1.hasX(f1) || f1.hasX(f2) || !f2.hasX(f2) || f2.hasX(f1)) {
+                throw new Error("factory private isolation failed");
+            }
+        }
+
+        [
+            sum,
+            beforeAcc,
+            afterAcc,
+            afterAccRead,
+            Base.readStatic(),
+            missingGetThrew,
+            nonObjInThrew,
+            factorySum,
+        ].join(",");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp string")
+        .to_std_string_escaped();
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit
+        .eval(Source::from_bytes(source))
+        .expect("jit eval")
+        .to_string(&mut jit)
+        .expect("jit string")
+        .to_std_string_escaped();
+
+    assert_eq!(
+        actual, expected,
+        "JIT private-field execution must match interpreter"
+    );
+
+    let stats = jit.jit_stats().expect("stats").optimizing;
+    assert!(
+        stats.compiled >= 3 && stats.entries >= 200,
+        "methods using private fields/methods/in must compile in optimizing JIT: {stats:?}"
+    );
+}
+
+#[test]
+fn private_hot_cache_gc_churn_and_polymorphic_slot_hints() {
+    let source = r#"
+        class Node {
+            #id = 0;
+            #payload = null;
+            #label = "";
+            constructor(id, payload) {
+                this.#id = id;
+                this.#payload = payload;
+                this.#label = "n" + id;
+            }
+            touch(k) {
+                const prev = this.#payload;
+                this.#payload = { n: prev.n + k };
+                this.#id = this.#id + k;
+                return this.#id + this.#payload.n + this.#label.length;
+            }
+        }
+
+        let total = 0;
+        for (let i = 0; i < 400; i++) {
+            const node = new Node(i, { n: i });
+            total += node.touch(1);
+            total += node.touch(2);
+        }
+        total;
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

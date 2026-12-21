@@ -99,6 +99,24 @@ impl Operation for In {
     const COST: u8 = 3;
 }
 
+/// Fast path for `#name in rhs` on an object receiver using `PrivateNameCache` and
+/// `PRIVATE_HOT_CACHE` without cloning `ResolvedPrivateName`.
+#[inline]
+pub(crate) fn try_in_private_fast(
+    rhs: &crate::JsValue,
+    index: IndexOperand,
+    context: &Context,
+) -> Option<bool> {
+    let obj = rhs.as_object_borrowed()?;
+    let frame = context.vm.frame();
+    let code = frame.code_block();
+    let cache = &code.private_name_caches[usize::from(index)];
+    let (_, key_or_brand, _, _) = frame
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)?;
+    obj.has_private_key_cached(key_or_brand, cache.slot_hint())
+}
+
 /// `InPrivate` implements the Opcode Operation for `Opcode::InPrivate`
 ///
 /// Operation:
@@ -110,6 +128,23 @@ impl InPrivate {
     #[inline(always)]
     pub(super) fn operation(
         (dst, index, rhs): (RegisterOperand, IndexOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        if let Some(value) =
+            try_in_private_fast(context.vm.get_register(rhs.into()), index, context)
+        {
+            context.vm.set_register(dst.into(), value.into());
+            return Ok(());
+        }
+        Self::operation_slow(dst, index, rhs, context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn operation_slow(
+        dst: RegisterOperand,
+        index: IndexOperand,
+        rhs: RegisterOperand,
         context: &mut Context,
     ) -> JsResult<()> {
         let rhs = context.vm.get_register(rhs.into());

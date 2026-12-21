@@ -55,7 +55,10 @@ pub(crate) use self::{
         DeclarativeEnvironment, DeclarativeEnvironmentKind, FunctionEnvironment, FunctionSlots,
         LexicalEnvironment, ThisBindingStatus,
     },
-    private::{PrivateEnvironment, PrivateNameCache, PrivateNameKind, ResolvedPrivateName},
+    private::{
+        PRIVATE_KIND_ACCESSOR, PRIVATE_KIND_FIELD, PRIVATE_KIND_METHOD, PrivateEnvironment,
+        PrivateNameCache, PrivateNameKind, ResolvedPrivateName,
+    },
 };
 
 /// The message of the `ReferenceError` for a read or a write of the binding `name` before its
@@ -1239,20 +1242,107 @@ impl EnvironmentStack {
             for _ in 0..depth {
                 node = node.parent.as_deref()?;
             }
-            return Some(node.environment.resolve(slot as usize));
+            let resolved = node.environment.resolve(slot as usize);
+            let (kind_tag, key_or_brand) = match resolved.kind {
+                PrivateNameKind::Field => (PRIVATE_KIND_FIELD, resolved.key),
+                PrivateNameKind::Method(_) => (PRIVATE_KIND_METHOD, resolved.brand),
+                PrivateNameKind::Accessor { .. } => (PRIVATE_KIND_ACCESSOR, resolved.brand),
+            };
+            cache.set_resolved(tip_id, depth, slot, kind_tag, key_or_brand);
+            return Some(resolved);
         }
 
         let mut current = Some(tip);
         let mut depth = 0;
         while let Some(node) = current {
             if let Some(slot) = node.environment.slot_of(identifier) {
-                cache.set(tip_id, depth, slot as u32);
-                return Some(node.environment.resolve(slot));
+                let resolved = node.environment.resolve(slot);
+                let (kind_tag, key_or_brand) = match resolved.kind {
+                    PrivateNameKind::Field => (PRIVATE_KIND_FIELD, resolved.key),
+                    PrivateNameKind::Method(_) => (PRIVATE_KIND_METHOD, resolved.brand),
+                    PrivateNameKind::Accessor { .. } => (PRIVATE_KIND_ACCESSOR, resolved.brand),
+                };
+                cache.set_resolved(tip_id, depth, slot as u32, kind_tag, key_or_brand);
+                return Some(resolved);
             }
             current = node.parent.as_deref();
             depth += 1;
         }
         None
+    }
+
+    /// Resolves a private identifier's `(kind_tag, key_or_brand, depth, slot)` via `cache`,
+    /// populating `cache` on a miss without cloning any `JsObject`.
+    #[inline]
+    pub(crate) fn resolve_private_fast(
+        &self,
+        identifier: &JsString,
+        cache: &PrivateNameCache,
+    ) -> Option<(u8, usize, u32, u32)> {
+        let tip = self.tip.private_tip()?;
+        let tip_id = tip.environment.id();
+        if let Some(fast) = cache.get_fast(tip_id) {
+            return Some(fast);
+        }
+        Self::resolve_private_fast_slow(tip, tip_id, identifier, cache)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_private_fast_slow(
+        tip: &PrivateEnvironmentNode,
+        tip_id: usize,
+        identifier: &JsString,
+        cache: &PrivateNameCache,
+    ) -> Option<(u8, usize, u32, u32)> {
+        if let Some((depth, slot)) = cache.get(tip_id) {
+            let mut node = tip;
+            for _ in 0..depth {
+                node = node.parent.as_deref()?;
+            }
+            let (kind_tag, key_or_brand) = node.environment.resolve_kind_and_key(slot as usize);
+            cache.set_resolved(tip_id, depth, slot, kind_tag, key_or_brand);
+            return Some((kind_tag, key_or_brand, depth, slot));
+        }
+
+        let mut current = Some(tip);
+        let mut depth = 0u32;
+        while let Some(node) = current {
+            if let Some(slot) = node.environment.slot_of(identifier) {
+                let (kind_tag, key_or_brand) = node.environment.resolve_kind_and_key(slot);
+                cache.set_resolved(tip_id, depth, slot as u32, kind_tag, key_or_brand);
+                return Some((kind_tag, key_or_brand, depth, slot as u32));
+            }
+            current = node.parent.as_deref();
+            depth += 1;
+        }
+        None
+    }
+
+    /// Returns the private method `JsObject` at `(depth, slot)` from the innermost private env.
+    #[inline]
+    pub(crate) fn resolve_private_method_at(&self, depth: u32, slot: u32) -> Option<JsObject> {
+        let mut node = self.tip.private_tip()?;
+        for _ in 0..depth {
+            node = node.parent.as_deref()?;
+        }
+        node.environment.resolve_method(slot as usize)
+    }
+
+    /// Returns the raw NaN-boxed `JsValue` bits of the private method at `(depth, slot)` without
+    /// bumping its reference count.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn resolve_private_method_jit_bits_at(&self, depth: u32, slot: u32) -> Option<u64> {
+        let mut node = self.tip.private_tip()?;
+        for _ in 0..depth {
+            node = node.parent.as_deref()?;
+        }
+        node.environment.resolve_method_jit_bits(slot as usize)
     }
 
     /// The innermost private environment, which belongs to the class being defined.

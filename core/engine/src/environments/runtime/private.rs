@@ -13,6 +13,35 @@ use crate::{JsObject, JsString};
 /// object got from another, even after the first class was collected.
 static NEXT_PRIVATE_KEY: AtomicUsize = AtomicUsize::new(1);
 
+thread_local! {
+    /// Monotonic per-thread epoch bumped whenever a [`PrivateEnvironment`] installs a private
+    /// method or accessor (`define_method` / `define_accessor`).
+    ///
+    /// Invalidates cached `kind_tag`/`key_or_brand` entries in [`PrivateNameCache`] without
+    /// requiring a `GcRefCell` borrow of `PrivateEnvironment::names` on every field access.
+    static PRIVATE_ENV_EPOCH: Cell<u32> = const { Cell::new(1) };
+}
+
+#[inline]
+pub(crate) fn current_private_env_epoch() -> u32 {
+    PRIVATE_ENV_EPOCH.with(Cell::get)
+}
+
+#[cold]
+#[inline(never)]
+fn bump_private_env_epoch() {
+    PRIVATE_ENV_EPOCH.with(|epoch| {
+        let next = epoch.get().wrapping_add(1);
+        epoch.set(if next == 0 { 1 } else { next });
+    });
+}
+
+/// Cached kind tag stored in [`PrivateNameCache`].
+pub(crate) const PRIVATE_KIND_UNCACHED: u8 = 0;
+pub(crate) const PRIVATE_KIND_FIELD: u8 = 1;
+pub(crate) const PRIVATE_KIND_METHOD: u8 = 2;
+pub(crate) const PRIVATE_KIND_ACCESSOR: u8 = 3;
+
 /// What a private name of a class refers to.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) enum PrivateNameKind {
@@ -130,12 +159,57 @@ impl PrivateEnvironment {
         }
     }
 
+    /// Returns the cached kind tag and key/brand for `slot` without cloning any `JsObject`.
+    #[inline]
+    pub(crate) fn resolve_kind_and_key(&self, slot: usize) -> (u8, usize) {
+        let names = self.names.borrow();
+        let entry = &names[slot];
+        let brand = self.brand(entry.is_static);
+        match entry.kind {
+            PrivateNameKind::Field => (PRIVATE_KIND_FIELD, self.id + 2 + slot),
+            PrivateNameKind::Method(_) => (PRIVATE_KIND_METHOD, brand),
+            PrivateNameKind::Accessor { .. } => (PRIVATE_KIND_ACCESSOR, brand),
+        }
+    }
+
+    /// Returns the method object at `slot` if this entry is a private method.
+    #[inline]
+    pub(crate) fn resolve_method(&self, slot: usize) -> Option<JsObject> {
+        let names = self.names.borrow();
+        match &names[slot].kind {
+            PrivateNameKind::Method(method) => Some(method.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw NaN-boxed `JsValue` bits of the method object at `slot` without bumping
+    /// its reference count.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn resolve_method_jit_bits(&self, slot: usize) -> Option<u64> {
+        let names = self.names.borrow();
+        match &names[slot].kind {
+            PrivateNameKind::Method(method) => Some(
+                crate::JsValue::JIT_FIRST_POINTER_TAG
+                    | (boa_gc::Gc::as_raw(method.inner())
+                        .as_ptr()
+                        .expose_provenance() as u64),
+            ),
+            _ => None,
+        }
+    }
+
     /// Make the name at a position a method. Returns the brand of the objects that have it.
     pub(crate) fn define_method(&self, slot: usize, method: JsObject, is_static: bool) -> usize {
         self.names.borrow_mut()[slot] = PrivateNameEntry {
             kind: PrivateNameKind::Method(method),
             is_static,
         };
+        bump_private_env_epoch();
         self.brand(is_static)
     }
 
@@ -167,6 +241,8 @@ impl PrivateEnvironment {
             true
         };
         entry.is_static = is_static;
+        drop(names);
+        bump_private_env_epoch();
         (is_new, self.brand(is_static))
     }
 
@@ -183,8 +259,8 @@ impl PrivateEnvironment {
 ///
 /// Every use of the name in the code block has the same description. Which environment declares
 /// it depends only on the innermost private environment of the frame, because an environment
-/// always has the same outer environments. The cache keeps the position of the name for the
-/// last innermost environment.
+/// always has the same outer environments. The cache keeps the position, resolved kind/key,
+/// and per-object `Vec<PrivateSlot>` index hint for the last innermost environment.
 #[derive(Clone, Debug)]
 pub(crate) struct PrivateNameCache {
     /// The constant that holds the description of the name.
@@ -198,6 +274,18 @@ pub(crate) struct PrivateNameCache {
 
     /// The position of the name in the declaring environment.
     slot: Cell<u32>,
+
+    /// `PRIVATE_ENV_EPOCH` snapshot when `kind_tag` and `key_or_brand` were cached, or 0.
+    epoch: Cell<u32>,
+
+    /// Cached kind (`PRIVATE_KIND_FIELD`, `PRIVATE_KIND_METHOD`, `PRIVATE_KIND_ACCESSOR`, or 0).
+    kind_tag: Cell<u8>,
+
+    /// Cached field key (when `FIELD`) or class brand (when `METHOD` / `ACCESSOR`).
+    key_or_brand: Cell<usize>,
+
+    /// Cached index hint inside the receiver object's `Vec<PrivateSlot>`.
+    slot_hint: Cell<u32>,
 }
 
 impl PrivateNameCache {
@@ -208,16 +296,52 @@ impl PrivateNameCache {
             environment: Cell::new(0),
             depth: Cell::new(0),
             slot: Cell::new(0),
+            epoch: Cell::new(0),
+            kind_tag: Cell::new(PRIVATE_KIND_UNCACHED),
+            key_or_brand: Cell::new(0),
+            slot_hint: Cell::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn slot_hint(&self) -> &Cell<u32> {
+        &self.slot_hint
+    }
+
+    #[inline]
+    pub(crate) fn get_fast(&self, environment: usize) -> Option<(u8, usize, u32, u32)> {
+        if self.environment.get() == environment && self.epoch.get() == current_private_env_epoch()
+        {
+            let kind = self.kind_tag.get();
+            if kind != PRIVATE_KIND_UNCACHED {
+                return Some((
+                    kind,
+                    self.key_or_brand.get(),
+                    self.depth.get(),
+                    self.slot.get(),
+                ));
+            }
+        }
+        None
     }
 
     pub(super) fn get(&self, environment: usize) -> Option<(u32, u32)> {
         (self.environment.get() == environment).then(|| (self.depth.get(), self.slot.get()))
     }
 
-    pub(super) fn set(&self, environment: usize, depth: u32, slot: u32) {
+    pub(super) fn set_resolved(
+        &self,
+        environment: usize,
+        depth: u32,
+        slot: u32,
+        kind_tag: u8,
+        key_or_brand: usize,
+    ) {
         self.environment.set(environment);
         self.depth.set(depth);
         self.slot.set(slot);
+        self.kind_tag.set(kind_tag);
+        self.key_or_brand.set(key_or_brand);
+        self.epoch.set(current_private_env_epoch());
     }
 }

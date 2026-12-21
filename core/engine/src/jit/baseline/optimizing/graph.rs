@@ -365,6 +365,9 @@ enum Step {
     Load(RegisterOperand, RegisterOperand, usize),
     Length(RegisterOperand, RegisterOperand, usize),
     Store(RegisterOperand, RegisterOperand, usize),
+    GetPrivate(RegisterOperand, RegisterOperand, usize),
+    SetPrivate(RegisterOperand, RegisterOperand, usize),
+    InPrivate(RegisterOperand, usize, RegisterOperand),
     EmptyObject(RegisterOperand),
     DefineOwnProperty(RegisterOperand, RegisterOperand, usize),
     NewArray(RegisterOperand),
@@ -475,6 +478,17 @@ impl Step {
             } if u32::from(object) == u32::from(receiver) => {
                 Self::Store(object, value, ic_index.into())
             }
+            I::GetPrivateField {
+                dst,
+                object,
+                name_index,
+            } => Self::GetPrivate(dst, object, name_index.into()),
+            I::SetPrivateField {
+                value,
+                object,
+                name_index,
+            } => Self::SetPrivate(object, value, name_index.into()),
+            I::InPrivate { dst, index, rhs } => Self::InPrivate(dst, index.into(), rhs),
             I::StoreEmptyObject { dst } => Self::EmptyObject(dst),
             I::DefineOwnPropertyByName {
                 object,
@@ -727,6 +741,8 @@ impl Step {
             Self::Interpret => (u64::MAX, 0),
             Self::Load(dst, src, _)
             | Self::Length(dst, src, _)
+            | Self::GetPrivate(dst, src, _)
+            | Self::InPrivate(dst, _, src)
             | Self::CoerceToString(dst, src)
             | Self::Int32(dst, src)
             | Self::Primitive(Primitive::Move(dst, src) | Primitive::Update(dst, src, _)) => {
@@ -740,6 +756,7 @@ impl Step {
                 (bit(lhs) | bit(rhs), bit(dst))
             }
             Self::Store(object, src, _)
+            | Self::SetPrivate(object, src, _)
             | Self::DefineOwnProperty(object, src, _)
             | Self::PushArray(src, object)
             | Self::CaseBranch(object, src)
@@ -2196,6 +2213,7 @@ impl Plan {
                 | Step::CaptureCapturedLocator(..)
                 | Step::PopBinding
                 | Step::StoreIndexed(..)
+                | Step::SetPrivate(..)
                 | Step::Interpret => return false,
                 Step::Construct(_) if !allow_construct => return false,
                 Step::Construct(_) => {}
@@ -2639,6 +2657,8 @@ impl Plan {
                     }
                     Step::Load(_, _, _)
                     | Step::Length(_, _, _)
+                    | Step::GetPrivate(_, _, _)
+                    | Step::InPrivate(_, _, _)
                     | Step::LoadIndexed(..)
                     | Step::Global(_, _, _)
                     | Step::Captured(_, _)
@@ -3482,7 +3502,9 @@ impl ValueTypes {
                     }
                 }
             },
-            Step::Equal(..) | Step::Not(_) | Step::InstanceOf(..) => KnownType::Bool,
+            Step::Equal(..) | Step::Not(_) | Step::InstanceOf(..) | Step::InPrivate(..) => {
+                KnownType::Bool
+            }
             Step::TypeOf(_) => KnownType::TypeName,
             Step::Negate(src) => {
                 if self.is_float_demanded(op_idx) || reg(src).is_float() {
@@ -3893,6 +3915,23 @@ impl Plan {
                 Step::TypeOf(val) => state[reg(val)] = KnownType::TypeName,
                 Step::InstanceOf(dst, _, _) | Step::Equal(dst, _, _, _, _) => {
                     state[reg(dst)] = KnownType::Bool;
+                }
+                Step::GetPrivate(dst, obj, _) => {
+                    let (d, o) = (reg(dst), reg(obj));
+                    if o != d {
+                        state[o] = state[o].refine_object();
+                    }
+                    state[d] = KnownType::Any;
+                }
+                Step::SetPrivate(obj, _, _) => {
+                    state[reg(obj)] = state[reg(obj)].refine_object();
+                }
+                Step::InPrivate(dst, _, rhs) => {
+                    let (d, r) = (reg(dst), reg(rhs));
+                    if r != d {
+                        state[r] = state[r].refine_object();
+                    }
+                    state[d] = KnownType::Bool;
                 }
                 Step::Not(val) => state[reg(val)] = KnownType::Bool,
                 Step::Negate(val) => {
@@ -10370,6 +10409,157 @@ extern "C" fn write_global_declarative(function: *const Function, binding: usize
     let value = unsafe { Value::from_bits(bits).clone_value() };
     dest.overwrite(value);
     1
+}
+
+/// Zero-GC fast path for `GetPrivateField` on an already-object receiver.
+///
+/// Writes raw uncloned NaN-boxed `JsValue` bits to `*out_bits` and returns `1` on hit
+/// (private field or private method), or `0` when generated code must deopt.
+extern "C" fn get_private_field(
+    code: *const CodeBlock,
+    index: usize,
+    callee_bits: u64,
+    obj_bits: u64,
+    out_bits: *mut u64,
+) -> u8 {
+    // SAFETY: `code` is owned by the compiled `Function` for the artifact's lifetime,
+    // `callee_bits` and `obj_bits` are live values on the active JIT frame, and `out_bits`
+    // is a valid aligned stack slot.
+    let code = unsafe { &*code };
+    let Some(callee_val) = (unsafe { object_value_from_bits(&callee_bits) }) else {
+        return 0;
+    };
+    let Some(callee_obj) = callee_val.as_object_borrowed() else {
+        return 0;
+    };
+    if callee_obj.try_borrow().is_err() {
+        return 0;
+    }
+    let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>() else {
+        return 0;
+    };
+    let Some(obj_val) = (unsafe { object_value_from_bits(&obj_bits) }) else {
+        return 0;
+    };
+    let Some(obj) = obj_val.as_object_borrowed() else {
+        return 0;
+    };
+    let cache = &code.private_name_caches[index];
+    let Some((kind_tag, key_or_brand, depth, slot)) = ordinary
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)
+    else {
+        return 0;
+    };
+    let bits = match kind_tag {
+        crate::environments::PRIVATE_KIND_FIELD => {
+            obj.try_get_private_field_jit_bits_cached(key_or_brand, cache.slot_hint())
+        }
+        crate::environments::PRIVATE_KIND_METHOD => {
+            if obj.has_private_key_cached(key_or_brand, cache.slot_hint()) == Some(true) {
+                ordinary
+                    .environments
+                    .resolve_private_method_jit_bits_at(depth, slot)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(bits) = bits else {
+        return 0;
+    };
+    // SAFETY: Caller supplies an aligned writable `*mut u64`.
+    unsafe { out_bits.write(bits) };
+    1
+}
+
+/// Zero-GC fast path for `SetPrivateField` on an already-object receiver.
+///
+/// Returns `1` on hit (private field updated in place), or `0` when generated code must deopt.
+extern "C" fn set_private_field(
+    code: *const CodeBlock,
+    index: usize,
+    callee_bits: u64,
+    obj_bits: u64,
+    value_bits: u64,
+) -> u8 {
+    // SAFETY: `code` is owned by the compiled `Function` for the artifact's lifetime,
+    // and `callee_bits`, `obj_bits`, `value_bits` are live values on the active JIT frame.
+    let code = unsafe { &*code };
+    let Some(callee_val) = (unsafe { object_value_from_bits(&callee_bits) }) else {
+        return 0;
+    };
+    let Some(callee_obj) = callee_val.as_object_borrowed() else {
+        return 0;
+    };
+    if callee_obj.try_borrow().is_err() {
+        return 0;
+    }
+    let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>() else {
+        return 0;
+    };
+    let Some(obj_val) = (unsafe { object_value_from_bits(&obj_bits) }) else {
+        return 0;
+    };
+    let Some(obj) = obj_val.as_object_borrowed() else {
+        return 0;
+    };
+    let cache = &code.private_name_caches[index];
+    let Some((crate::environments::PRIVATE_KIND_FIELD, key, _, _)) = ordinary
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)
+    else {
+        return 0;
+    };
+    let value = unsafe { Value::from_bits(value_bits).clone_value() };
+    u8::from(
+        obj.try_set_private_field_cached(key, value, cache.slot_hint())
+            .is_ok(),
+    )
+}
+
+/// Zero-GC fast path for `InPrivate` (`#name in rhs`) on an object receiver.
+///
+/// Returns `0` for `false`, `1` for `true`, and `2` when generated code must deopt.
+extern "C" fn in_private(
+    code: *const CodeBlock,
+    index: usize,
+    callee_bits: u64,
+    rhs_bits: u64,
+) -> u8 {
+    // SAFETY: `code` is owned by the compiled `Function` for the artifact's lifetime,
+    // and `callee_bits`, `rhs_bits` are live values on the active JIT frame.
+    let code = unsafe { &*code };
+    let Some(callee_val) = (unsafe { object_value_from_bits(&callee_bits) }) else {
+        return 2;
+    };
+    let Some(callee_obj) = callee_val.as_object_borrowed() else {
+        return 2;
+    };
+    if callee_obj.try_borrow().is_err() {
+        return 2;
+    }
+    let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>() else {
+        return 2;
+    };
+    let Some(rhs_val) = (unsafe { object_value_from_bits(&rhs_bits) }) else {
+        return 2;
+    };
+    let Some(rhs_obj) = rhs_val.as_object_borrowed() else {
+        return 2;
+    };
+    let cache = &code.private_name_caches[index];
+    let Some((_, key_or_brand, _, _)) = ordinary
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)
+    else {
+        return 2;
+    };
+    match rhs_obj.has_private_key_cached(key_or_brand, cache.slot_hint()) {
+        Some(found) => u8::from(found),
+        None => 2,
+    }
 }
 
 /// Zero-GC fallback for `lhs instanceof rhs`.

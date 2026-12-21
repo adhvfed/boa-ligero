@@ -120,6 +120,9 @@ impl Plan {
                     | Opcode::GetPropertyByValue
                     | Opcode::GetPropertyByValuePush
                     | Opcode::SetPropertyByName
+                    | Opcode::GetPrivateField
+                    | Opcode::SetPrivateField
+                    | Opcode::InPrivate
             ));
             operations.push(Operation {
                 pc: pc as u32,
@@ -1614,7 +1617,13 @@ fn register_is_dead_after(
                 }
             }
             Instruction::GetPropertyByName { dst, value, .. }
-            | Instruction::GetLengthProperty { dst, value, .. } => {
+            | Instruction::GetLengthProperty { dst, value, .. }
+            | Instruction::GetPrivateField {
+                dst, object: value, ..
+            }
+            | Instruction::InPrivate {
+                dst, rhs: value, ..
+            } => {
                 if u32::from(value) == reg {
                     Effect::Reads
                 } else if u32::from(dst) == reg {
@@ -1662,7 +1671,8 @@ fn register_is_dead_after(
                     Effect::Unrelated
                 }
             }
-            Instruction::SetPropertyByName { value, object, .. } => {
+            Instruction::SetPropertyByName { value, object, .. }
+            | Instruction::SetPrivateField { value, object, .. } => {
                 if u32::from(value) == reg || u32::from(object) == reg {
                     Effect::Reads
                 } else {

@@ -1267,6 +1267,101 @@ impl JsObject {
             .unwrap_or(false)
     }
 
+    /// Cached O(1) fast path for `PrivateElementFind ( O, P )` using `PRIVATE_HOT_CACHE` and
+    /// a per-site `slot_hint`. Returns `None` only if `self` is currently mutably borrowed.
+    #[inline]
+    pub(crate) fn has_private_key_cached(
+        &self,
+        key: usize,
+        slot_hint: &std::cell::Cell<u32>,
+    ) -> Option<bool> {
+        let obj_addr = {
+            let object = self.try_borrow().ok()?;
+            if !object.properties.storage.has_private_elements() {
+                return Some(false);
+            }
+            object.private_elements_key()
+        };
+        Some(super::find_private_slot_ptr(obj_addr, key, slot_hint).is_some())
+    }
+
+    /// Cached O(1) fast path for reading a private field value using `PRIVATE_HOT_CACHE` and
+    /// a per-site `slot_hint`.
+    #[inline]
+    pub(crate) fn try_get_private_field_cached(
+        &self,
+        key: usize,
+        slot_hint: &std::cell::Cell<u32>,
+    ) -> Option<JsValue> {
+        let obj_addr = {
+            let object = self.try_borrow().ok()?;
+            if !object.properties.storage.has_private_elements() {
+                return None;
+            }
+            object.private_elements_key()
+        };
+        let slot = super::find_private_slot_ptr(obj_addr, key, slot_hint)?;
+        // SAFETY: `slot` points to a live `PrivateSlot` in `PRIVATE_ELEMENTS` for `self`,
+        // and no mutable borrow of `PRIVATE_ELEMENTS` is active.
+        Some(unsafe { (*slot).value.clone() })
+    }
+
+    /// Cached O(1) fast path returning raw NaN-boxed `JsValue` bits of a private field without
+    /// cloning, for optimizing JIT callers that immediately retain the returned bits.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn try_get_private_field_jit_bits_cached(
+        &self,
+        key: usize,
+        slot_hint: &std::cell::Cell<u32>,
+    ) -> Option<u64> {
+        let obj_addr = {
+            let object = self.try_borrow().ok()?;
+            if !object.properties.storage.has_private_elements() {
+                return None;
+            }
+            object.private_elements_key()
+        };
+        let slot = super::find_private_slot_ptr(obj_addr, key, slot_hint)?;
+        // SAFETY: `slot` points to a live `PrivateSlot` in `PRIVATE_ELEMENTS` for `self`,
+        // and no mutable borrow of `PRIVATE_ELEMENTS` is active.
+        Some(unsafe { (*slot).value.jit_bits() })
+    }
+
+    /// Cached O(1) fast path for writing a private field value using `PRIVATE_HOT_CACHE` and
+    /// a per-site `slot_hint`. Returns `Err(value)` without cloning if the fast path misses.
+    #[inline]
+    pub(crate) fn try_set_private_field_cached(
+        &self,
+        key: usize,
+        value: JsValue,
+        slot_hint: &std::cell::Cell<u32>,
+    ) -> Result<(), JsValue> {
+        let obj_addr = {
+            let Ok(object) = self.try_borrow() else {
+                return Err(value);
+            };
+            if !object.properties.storage.has_private_elements() {
+                return Err(value);
+            }
+            object.private_elements_key()
+        };
+        let Some(slot) = super::find_private_slot_ptr(obj_addr, key, slot_hint) else {
+            return Err(value);
+        };
+        // SAFETY: `slot` points to a live `PrivateSlot` inside `UnsafeCell<Vec<PrivateSlot>>`
+        // for `self`. `private_field_add` already cleared `TRIVIAL_DROP_BIT` and
+        // `NO_COUNTED_EDGES_BIT` on `self`, and `PrivateSlot::value` holds a counted `JsValue`.
+        // Dropping `old` after replacing never re-enters `PRIVATE_ELEMENTS`.
+        let old = unsafe { std::ptr::replace(&raw mut (*slot).value, value) };
+        drop(old);
+        Ok(())
+    }
+
     /// `PrivateElementFind ( O, P )` for a private name.
     ///
     /// A method or an accessor is found when the object has the brand of the class.
