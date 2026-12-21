@@ -322,6 +322,19 @@ impl ObjectRoots {
     #[inline(always)]
     unsafe fn push_object_bits_unrooted_raw(&self, obj_bits: u64) -> u64 {
         let index = self.len.get();
+        // SAFETY: Caller guarantees `index < MAX_ROOTS`.
+        unsafe { self.push_object_bits_unrooted_at(index, obj_bits) }
+    }
+
+    /// Stores `obj_bits` directly at pre-checked slot `index < MAX_ROOTS` and advances `len`.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `index == self.len.get() < MAX_ROOTS` and no intervening writes modified
+    /// `self.len`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn push_object_bits_unrooted_at(&self, index: usize, obj_bits: u64) -> u64 {
         debug_assert!(index < MAX_ROOTS);
         // SAFETY: Caller guarantees `index < MAX_ROOTS`.
         let slot = unsafe { self.slots.get_unchecked(index) };

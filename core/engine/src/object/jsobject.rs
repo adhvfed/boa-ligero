@@ -872,7 +872,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
 
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
     #[inline(always)]
-    unsafe fn try_allocate_with_layout(
+    unsafe fn try_allocate_with_layout<const INLINE_ONLY: bool>(
         &self,
         gc: *mut u8,
         layout: &boa_gc::jit::ExtendedBoxLayout<VTableObject<T>>,
@@ -884,7 +884,11 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         // reservation cannot trigger GC, the layout includes the payload, and
         // `PropertyMap` stores `SharedShape` as an uncounted GC-graph edge.
         unsafe {
-            let slot = boa_gc::jit::try_alloc_fast_slot(gc, layout)?;
+            let slot = if INLINE_ONLY {
+                boa_gc::jit::try_alloc_fast_slot_inline(gc, layout)?
+            } else {
+                boa_gc::jit::try_alloc_fast_slot(gc, layout)?
+            };
             let base = slot.as_ptr();
             std::ptr::copy_nonoverlapping(
                 self.words.as_ptr().cast::<u8>(),
@@ -912,7 +916,23 @@ impl<T: NativeObject> JitInlineTemplate<T> {
     #[inline]
     pub(crate) unsafe fn try_allocate(&self, gc: *mut u8) -> Option<(NonNull<u8>, *mut JsValue)> {
         // SAFETY: Forwarded to caller's contract using `self.layout`.
-        unsafe { self.try_allocate_with_layout(gc, &self.layout) }
+        unsafe { self.try_allocate_with_layout::<false>(gc, &self.layout) }
+    }
+
+    /// Pure inline variant of [`Self::try_allocate`] with zero out-of-line calls, returning
+    /// `None` when a nursery refill or collection is required.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`Self::try_allocate`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_allocate_inline(
+        &self,
+        gc: *mut u8,
+    ) -> Option<(NonNull<u8>, *mut JsValue)> {
+        // SAFETY: Forwarded to caller's contract using `self.layout`.
+        unsafe { self.try_allocate_with_layout::<true>(gc, &self.layout) }
     }
 
     /// Reserves an unrooted object specializing for exact `SLOTS` trailing capacity so
@@ -934,7 +954,29 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         } && self.layout.class() == exact.class()
         {
             // SAFETY: `self.layout == exact`, so `exact` matches the template's exact capacity.
-            return unsafe { self.try_allocate_with_layout(gc, &exact) };
+            return unsafe { self.try_allocate_with_layout::<false>(gc, &exact) };
+        }
+        None
+    }
+
+    /// Pure inline variant of [`Self::try_allocate_exact`] with zero out-of-line calls,
+    /// keeping hot JIT materialization helpers as zero-push leaf functions.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`Self::try_allocate`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_allocate_exact_inline<const SLOTS: usize>(
+        &self,
+        gc: *mut u8,
+    ) -> Option<(NonNull<u8>, *mut JsValue)> {
+        if let Some(exact) = const {
+            boa_gc::jit::extended_box_layout::<VTableObject<T>>(SLOTS * size_of::<JsValue>())
+        } && self.layout.class() == exact.class()
+        {
+            // SAFETY: `self.layout == exact`, so `exact` matches the template's exact capacity.
+            return unsafe { self.try_allocate_with_layout::<true>(gc, &exact) };
         }
         None
     }

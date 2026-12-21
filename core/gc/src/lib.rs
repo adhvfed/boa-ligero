@@ -133,11 +133,21 @@ pub mod jit {
         gc: &mut BoaGc,
         class: usize,
         element_size: usize,
-    ) -> NonNull<u8> {
-        if let Some(slot) = gc.arena.refill_nursery_class(class, element_size) {
+    ) -> Option<NonNull<u8>> {
+        let refunded = gc.arena.close_nursery_class(class);
+        gc.runtime.bytes_allocated -= refunded;
+        if gc.runtime.bytes_allocated > gc.config.threshold {
+            return None;
+        }
+        let budget_slots =
+            ((gc.config.threshold - gc.runtime.bytes_allocated) / element_size).saturating_add(1);
+        if let Some((slot, charged_bytes)) =
+            gc.arena
+                .refill_nursery_class(class, element_size, budget_slots)
+        {
             let _ = slot.as_ptr().expose_provenance();
-            gc.runtime.bytes_allocated += element_size;
-            return slot;
+            gc.runtime.bytes_allocated += charged_bytes;
+            return Some(slot);
         }
         // Fallback when no free page exists in existing chunks and `class` has recyclable
         // sparse partial pages: reuse them via `box_alloc` + `uncounted_young` so memory
@@ -146,7 +156,54 @@ pub mod jit {
         let _ = slot.as_ptr().expose_provenance();
         gc.uncounted_young.push(slot.cast());
         gc.runtime.bytes_allocated += element_size;
-        slot
+        Some(slot)
+    }
+
+    /// Pure inline fast-path reservation for a non-resurrecting extended pure-tracing box
+    /// (`IN_UNCOUNTED_LIST_BIT`), with zero out-of-line calls so hot callers stay leaf functions.
+    ///
+    /// Serves directly from the budget-capped nursery cursor (`ptr < end && head_size == expected`,
+    /// single cache line, no `bytes_allocated` read/write) or from delegated recycled partial pages
+    /// in `box_alloc[class]`. Returns `None` when a page refill or collection is required.
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`try_alloc_fast_slot`].
+    #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn try_alloc_fast_slot_inline<T: Trace + 'static>(
+        gc_ptr: *mut u8,
+        layout: &ExtendedBoxLayout<T>,
+    ) -> Option<NonNull<u8>> {
+        // SAFETY: Caller guarantees `gc_ptr` points to this thread's unborrowed `BoaGc`.
+        let gc = unsafe { &mut *gc_ptr.cast::<BoaGc>() };
+        let class = layout.class();
+        let head_size = size_of::<GcBox<T>>();
+        if let Some(slot) = gc.arena.try_reserve_nursery_class(class, head_size) {
+            let _ = slot.as_ptr().expose_provenance();
+            return Some(slot);
+        }
+        if gc.arena.nursery_class_is_delegated(class) {
+            let bytes = gc.runtime.bytes_allocated;
+            if bytes <= gc.config.threshold {
+                let cur = gc.uncounted_young.cur;
+                let end = gc.uncounted_young.end;
+                if cur != end
+                    && let Some(slot) = gc.arena.try_reserve_box_class(class)
+                {
+                    let _ = slot.as_ptr().expose_provenance();
+                    // SAFETY: `cur < end` was verified above.
+                    unsafe {
+                        cur.write(slot.cast());
+                        gc.uncounted_young.cur = cur.add(1);
+                    }
+                    gc.runtime.bytes_allocated = bytes + head_size;
+                    return Some(slot);
+                }
+            }
+        }
+        None
     }
 
     /// Reserve a slot for a non-resurrecting extended pure-tracing box (`IN_UNCOUNTED_LIST_BIT`).
@@ -171,36 +228,13 @@ pub mod jit {
         gc_ptr: *mut u8,
         layout: &ExtendedBoxLayout<T>,
     ) -> Option<NonNull<u8>> {
-        // SAFETY: Caller guarantees `gc_ptr` points to this thread's unborrowed `BoaGc`.
-        let gc = unsafe { &mut *gc_ptr.cast::<BoaGc>() };
-        let bytes = gc.runtime.bytes_allocated;
-        if bytes > gc.config.threshold {
-            return None;
-        }
-        let class = layout.class();
-        let head_size = size_of::<GcBox<T>>();
-        if let Some(slot) = gc.arena.try_reserve_nursery_class(class, head_size) {
-            let _ = slot.as_ptr().expose_provenance();
-            gc.runtime.bytes_allocated = bytes + head_size;
+        // SAFETY: Forwarded from caller.
+        if let Some(slot) = unsafe { try_alloc_fast_slot_inline(gc_ptr, layout) } {
             return Some(slot);
         }
-        if gc.arena.nursery_class_is_delegated(class) {
-            let cur = gc.uncounted_young.cur;
-            let end = gc.uncounted_young.end;
-            if cur != end
-                && let Some(slot) = gc.arena.try_reserve_box_class(class)
-            {
-                let _ = slot.as_ptr().expose_provenance();
-                // SAFETY: `cur < end` was verified above.
-                unsafe {
-                    cur.write(slot.cast());
-                    gc.uncounted_young.cur = cur.add(1);
-                }
-                gc.runtime.bytes_allocated = bytes + head_size;
-                return Some(slot);
-            }
-        }
-        Some(alloc_fast_slot_refill_no_gc(gc, class, head_size))
+        // SAFETY: Caller guarantees `gc_ptr` points to this thread's unborrowed `BoaGc`.
+        let gc = unsafe { &mut *gc_ptr.cast::<BoaGc>() };
+        alloc_fast_slot_refill_no_gc(gc, layout.class(), size_of::<GcBox<T>>())
     }
 
     /// Writes the canonical unrooted extended `GcBox<T>` header, vtable, and trailing `owner_word`
@@ -1336,7 +1370,10 @@ pub fn stats() -> GcStats {
         let arena = gc.arena.usage();
         GcStats {
             collections: gc.runtime.collections,
-            bytes_allocated: gc.runtime.bytes_allocated,
+            bytes_allocated: gc
+                .runtime
+                .bytes_allocated
+                .saturating_sub(gc.arena.nursery_unused_bytes()),
             threshold: gc.config.threshold,
             arena_mapped_bytes: arena.mapped,
             arena_live_bytes: arena.live,
@@ -1860,7 +1897,8 @@ impl Collector {
     fn collect_inner(gc: &mut BoaGc, young_only: bool, tight_trim: bool) {
         gc.runtime.collections += 1;
         GC_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
-        let nursery_count = gc.arena.seal_nursery();
+        let (nursery_count, nursery_unused) = gc.arena.seal_nursery();
+        gc.runtime.bytes_allocated -= nursery_unused;
         let young_count_before = gc.strongs.len() + gc.uncounted_young.len() + nursery_count;
         drain_rc_candidates(&mut gc.rc_candidates);
         drain_extra_counted(&mut gc.extra_counted);

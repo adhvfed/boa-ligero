@@ -9209,6 +9209,43 @@ extern "C" fn new_object_literal_2_slow(
     }
 }
 
+#[cold]
+#[inline(never)]
+extern "C" fn new_object_literal_2_refill(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let meta_ref = unsafe { &*meta };
+    if let Some((shape, Some(tpl))) = meta_ref.cached.get() {
+        let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
+        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+            meta_ref.observe_bits_2_cold(shape, a, b);
+        }
+        if let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
+        {
+            let max_ab = (a as i64).max(b as i64);
+            unsafe {
+                if max_ab >= (JsValue::JIT_STRING_TAG as i64)
+                    && (retain_fast_str(a) | retain_fast_str(b))
+                {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+                let dst = payload.cast::<u64>();
+                dst.write(a);
+                dst.add(1).write(b);
+                let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+            }
+        }
+    }
+    new_object_literal_2_slow(activation, function, meta, a, b)
+}
+
 /// Creates a 2-property object literal initialized directly with `a` and `b`,
 /// returning the tagged `JsObject` bits (`0` if `ObjectRoots` is full or
 /// initialization fails).
@@ -9220,7 +9257,9 @@ extern "C" fn new_object_literal_2(
     b: u64,
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
         return 0;
     }
     let max_ab = (a as i64).max(b as i64);
@@ -9228,28 +9267,34 @@ extern "C" fn new_object_literal_2(
         return new_object_literal_2_slow(activation, function, meta, a, b);
     }
     let meta_ref = unsafe { &*meta };
-    if let Some((shape, Some(tpl))) = meta_ref.cached.get()
+    let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        return new_object_literal_2_refill(activation, function, meta, a, b);
+    }
+    if let Some((_, Some(tpl))) = meta_ref.cached.get()
         && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
+            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
     {
-        let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
-            meta_ref.observe_bits_2_cold(shape, a, b);
-        }
         unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64)
-                && (retain_fast_str(a) | retain_fast_str(b))
-            {
-                mark_object_storage_non_gc_owned(slot.as_ptr());
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
             }
             let dst = payload.cast::<u64>();
             dst.write(a);
             dst.add(1).write(b);
             let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
         }
     }
-    new_object_literal_2_slow(activation, function, meta, a, b)
+    new_object_literal_2_refill(activation, function, meta, a, b)
 }
 
 /// Cold infallible deopt materializer for a deferred 2-property object literal.
@@ -13128,12 +13173,18 @@ fn retain_rc_overflow() -> ! {
     std::process::abort();
 }
 
-/// Retains one live `JsValue` word if it is a `JsString`
-/// (`(bits as i64) < (JsValue::JIT_SYMBOL_TAG as i64)`). Primitives and `JsObject`s (which are
-/// stored as uncounted GC-graph edges inside `ObjectStorage`) are no-ops.
+#[cold]
+#[inline(never)]
+extern "C" fn retain_rc_overflow_u64() -> u64 {
+    retain_rc_overflow();
+}
+
+/// Leaf-friendly variant of [`retain_fast_str`] that returns `Err(())` on `usize::MAX`
+/// refcount overflow so hot allocation helpers can tail-call [`retain_rc_overflow_u64`]
+/// instead of saving callee-saved registers.
 #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
 #[inline(always)]
-unsafe fn retain_fast_str(bits: u64) -> bool {
+unsafe fn retain_fast_str_try(bits: u64) -> Result<bool, ()> {
     if (bits as i64) >= (JsValue::JIT_STRING_TAG as i64) {
         // SAFETY: `bits` is a live String tag; StringHeader sits at offset 0.
         let ptr = bits.wrapping_sub(JsValue::JIT_STRING_TAG) as *mut u8;
@@ -13142,14 +13193,23 @@ unsafe fn retain_fast_str(bits: u64) -> bool {
             if hdr & JsString::JIT_STATIC_FLAG == 0 {
                 let rc = ptr.add(JsString::JIT_REFCOUNT_OFFSET).cast::<usize>();
                 let Some(next) = (*rc).checked_add(1) else {
-                    retain_rc_overflow();
+                    return Err(());
                 };
                 *rc = next;
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+unsafe fn retain_fast_str(bits: u64) -> bool {
+    match unsafe { retain_fast_str_try(bits) } {
+        Ok(owned) => owned,
+        Err(()) => retain_rc_overflow(),
+    }
 }
 
 #[cold]
@@ -13170,23 +13230,15 @@ extern "C" fn materialize_live_virtual_object_slow(
     ))
 }
 
-/// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
-/// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
-/// `JsValue` into its activation's object roots and returning its tagged bits
-/// (`0` if the root table is full so the caller can deopt without side effects).
-pub(super) extern "C" fn materialize_live_virtual_object(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_refill(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     values: *const JsValue,
     count: usize,
 ) -> u64 {
-    // SAFETY: activation, template, and spilled field values stay live for the
-    // duration of the call. Check root capacity before allocating so a zero
-    // return performs no side effects.
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
-    }
     let tpl_ref = unsafe { &*template };
     let words = unsafe { std::slice::from_raw_parts(values.cast::<u64>(), count) };
     let mut max_word = i64::MIN;
@@ -13231,6 +13283,68 @@ pub(super) extern "C" fn materialize_live_virtual_object(
     materialize_live_virtual_object_slow(activation, template, values, count)
 }
 
+/// Materializes a scalar-replaced `FinalShapeInit` object on a live execution
+/// path (such as `Step::Return` or a merge-loss edge), pushing the rooted
+/// `JsValue` into its activation's object roots and returning its tagged bits
+/// (`0` if the root table is full so the caller can deopt without side effects).
+pub(super) extern "C" fn materialize_live_virtual_object(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    values: *const JsValue,
+    count: usize,
+) -> u64 {
+    // SAFETY: activation, template, and spilled field values stay live for the
+    // duration of the call. Check root capacity before allocating so a zero
+    // return performs no side effects.
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let tpl_ref = unsafe { &*template };
+    if count > 8 || count != tpl_ref.keys.len() {
+        return materialize_live_virtual_object_refill(activation, template, values, count);
+    }
+    let words = unsafe { std::slice::from_raw_parts(values.cast::<u64>(), count) };
+    let bounds = tpl_ref.slot_bounds.get();
+    let mut max_word = i64::MIN;
+    let mut widen = false;
+    for (i, &w) in words.iter().enumerate() {
+        max_word = max_word.max(w as i64);
+        let (min, span) = bounds[i];
+        widen |= w.wrapping_sub(min) > span;
+    }
+    if max_word >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_slow(activation, template, values, count);
+    }
+    if widen {
+        return materialize_live_virtual_object_refill(activation, template, values, count);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate_inline(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_word >= (JsValue::JIT_STRING_TAG as i64) {
+                let mut owned = false;
+                for &w in words {
+                    let Ok(r) = retain_fast_str_try(w) else {
+                        return retain_rc_overflow_u64();
+                    };
+                    owned |= r;
+                }
+                if owned {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            ptr::copy_nonoverlapping(words.as_ptr(), payload.cast::<u64>(), count);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_refill(activation, template, values, count)
+}
+
 // All field owners remain live in the caller until this call returns.
 #[inline]
 unsafe fn clone_field(word: u64) -> JsValue {
@@ -13262,29 +13376,25 @@ extern "C" fn materialize_live_virtual_object_2_slow(
     }
 }
 
-pub(super) extern "C" fn materialize_live_virtual_object_2(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_2_refill(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     a: u64,
     b: u64,
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
-    }
-    let max_ab = (a as i64).max(b as i64);
-    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
-        return materialize_live_virtual_object_2_slow(activation, template, a, b);
-    }
     let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        tpl_ref.observe_bits_2_cold(a, b);
+    }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
-            tpl_ref.observe_bits_2_cold(a, b);
-        }
+        let max_ab = (a as i64).max(b as i64);
         unsafe {
             if max_ab >= (JsValue::JIT_STRING_TAG as i64)
                 && (retain_fast_str(a) | retain_fast_str(b))
@@ -13299,6 +13409,53 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
         }
     }
     materialize_live_virtual_object_2_slow(activation, template, a, b)
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_2(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let max_ab = (a as i64).max(b as i64);
+    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_2_slow(activation, template, a, b);
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        return materialize_live_virtual_object_2_refill(activation, template, a, b);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_refill(activation, template, a, b)
 }
 
 #[cold]
@@ -13328,25 +13485,24 @@ extern "C" fn materialize_live_virtual_object_2_prim_slow(
     }
 }
 
-pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_2_prim_refill(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     a: u64,
     b: u64,
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
-    }
     let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        tpl_ref.observe_bits_2_cold(a, b);
+    }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
-            tpl_ref.observe_bits_2_cold(a, b);
-        }
         unsafe {
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -13356,6 +13512,38 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
         }
     }
     materialize_live_virtual_object_2_prim_slow(activation, template, a, b)
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        return materialize_live_virtual_object_2_prim_refill(activation, template, a, b);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_prim_refill(activation, template, a, b)
 }
 
 #[cold]
@@ -13383,7 +13571,9 @@ extern "C" fn materialize_live_virtual_object_3_slow(
     }
 }
 
-pub(super) extern "C" fn materialize_live_virtual_object_3(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_3_refill(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     a: u64,
@@ -13391,25 +13581,19 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
     c: u64,
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
-    }
-    let max_abc = (a as i64).max(b as i64).max(c as i64);
-    if max_abc >= (JsValue::JIT_SYMBOL_TAG as i64) {
-        return materialize_live_virtual_object_3_slow(activation, template, a, b, c);
-    }
     let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0)
+        | (b.wrapping_sub(min1) > span1)
+        | (c.wrapping_sub(min2) > span2)
+    {
+        tpl_ref.observe_bits_3_cold(a, b, c);
+    }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
-        let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0)
-            | (b.wrapping_sub(min1) > span1)
-            | (c.wrapping_sub(min2) > span2)
-        {
-            tpl_ref.observe_bits_3_cold(a, b, c);
-        }
+        let max_abc = (a as i64).max(b as i64).max(c as i64);
         unsafe {
             if max_abc >= (JsValue::JIT_STRING_TAG as i64)
                 && (retain_fast_str(a) | retain_fast_str(b) | retain_fast_str(c))
@@ -13425,6 +13609,61 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         }
     }
     materialize_live_virtual_object_3_slow(activation, template, a, b, c)
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_3(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let max_abc = (a as i64).max(b as i64).max(c as i64);
+    if max_abc >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_3_slow(activation, template, a, b, c);
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0)
+        | (b.wrapping_sub(min1) > span1)
+        | (c.wrapping_sub(min2) > span2)
+    {
+        return materialize_live_virtual_object_3_refill(activation, template, a, b, c);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<3>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_abc >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rc) = retain_fast_str_try(c) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb | rc {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            dst.add(2).write(c);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_3_refill(activation, template, a, b, c)
 }
 
 #[cold]
@@ -13456,7 +13695,9 @@ extern "C" fn materialize_live_virtual_object_3_prim_slow(
     }
 }
 
-pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_3_prim_refill(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     a: u64,
@@ -13464,21 +13705,18 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
     c: u64,
 ) -> u64 {
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
-    }
     let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0)
+        | (b.wrapping_sub(min1) > span1)
+        | (c.wrapping_sub(min2) > span2)
+    {
+        tpl_ref.observe_bits_3_cold(a, b, c);
+    }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
-        let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0)
-            | (b.wrapping_sub(min1) > span1)
-            | (c.wrapping_sub(min2) > span2)
-        {
-            tpl_ref.observe_bits_3_cold(a, b, c);
-        }
         unsafe {
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -13489,6 +13727,43 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
         }
     }
     materialize_live_virtual_object_3_prim_slow(activation, template, a, b, c)
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0)
+        | (b.wrapping_sub(min1) > span1)
+        | (c.wrapping_sub(min2) > span2)
+    {
+        return materialize_live_virtual_object_3_prim_refill(activation, template, a, b, c);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<3>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            dst.add(2).write(c);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_3_prim_refill(activation, template, a, b, c)
 }
 
 #[cold]

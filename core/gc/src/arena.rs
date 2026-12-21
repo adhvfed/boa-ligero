@@ -502,13 +502,6 @@ impl FastAlloc {
         end: std::ptr::null_mut(),
     };
 
-    /// Sentinel state (`ptr > end`) indicating a nursery class temporarily delegated to
-    /// `box_alloc` partial-page reuse while `free_pages == 0`.
-    const DELEGATED: Self = Self {
-        ptr: std::ptr::without_provenance_mut(1),
-        end: std::ptr::null_mut(),
-    };
-
     #[inline]
     const fn bump(start: *mut u8, end: *mut u8) -> Self {
         Self { ptr: start, end }
@@ -526,20 +519,57 @@ impl FastAlloc {
     }
 }
 
+/// Per-class bump cursor and uniform `head_size` for active pure-tracing young nursery pages.
+///
+/// Kept together in a single 24-byte struct at the start of [`Arena`] so the hot JIT bump
+/// fast path checks `ptr < end && head_size == expected` in one cache line with no `bytes_allocated`
+/// load/store (the page's usable slot budget is charged up-front at refill and unused slots are
+/// refunded on seal or rotation).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct NurseryAlloc {
+    pub(crate) ptr: *mut u8,
+    pub(crate) end: *mut u8,
+    pub(crate) head_size: usize,
+}
+
+impl NurseryAlloc {
+    const EMPTY: Self = Self {
+        ptr: std::ptr::null_mut(),
+        end: std::ptr::null_mut(),
+        head_size: 0,
+    };
+
+    /// Sentinel state (`ptr > end`) indicating a nursery class temporarily delegated to
+    /// `box_alloc` partial-page reuse while `free_pages == 0`.
+    const DELEGATED: Self = Self {
+        ptr: std::ptr::without_provenance_mut(1),
+        end: std::ptr::null_mut(),
+        head_size: 0,
+    };
+
+    #[inline]
+    const fn bump(start: *mut u8, end: *mut u8, head_size: usize) -> Self {
+        Self {
+            ptr: start,
+            end,
+            head_size,
+        }
+    }
+}
+
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct Arena {
     /// Bump-only fast allocation cursors for pure-tracing young nursery pages, placed first so
-    /// hot JIT fast-slot allocation indexes directly by `class << 4`.
-    pub(crate) nursery_alloc: [FastAlloc; CLASSES],
+    /// hot JIT fast-slot allocation touches one cache line per size class.
+    pub(crate) nursery_alloc: [NurseryAlloc; CLASSES],
     /// Fast allocation cursors of each box class's current page, separated from page metadata so
     /// hot allocation indexes by `class << 4` with no multiply.
     pub(crate) box_alloc: [FastAlloc; CLASSES],
     box_pages: [PageList; CLASSES],
     /// Active bump nursery page per size class (also linked in `nursery_pages`).
     nursery_current: [Option<NonNull<Page>>; CLASSES],
-    /// `size_of::<GcBox<T>>()` of the active `nursery_current[class]` page (`0` if inactive).
-    nursery_head_size: [u16; CLASSES],
     /// Singly-linked list (via `Page::next`) of all active and filled `PageState::Nursery` pages
     /// awaiting minor/full nursery sweep.
     nursery_pages: Option<NonNull<Page>>,
@@ -582,11 +612,10 @@ pub(crate) struct Arena {
 impl Default for Arena {
     fn default() -> Self {
         Self {
-            nursery_alloc: [FastAlloc::EMPTY; CLASSES],
+            nursery_alloc: [NurseryAlloc::EMPTY; CLASSES],
             box_alloc: [FastAlloc::EMPTY; CLASSES],
             box_pages: [PageList::default(); CLASSES],
             nursery_current: [None; CLASSES],
-            nursery_head_size: [0; CLASSES],
             nursery_pages: None,
             nursery_active_classes: 0,
             nursery_delegated_classes: 0,
@@ -698,9 +727,7 @@ impl Arena {
         // SAFETY: Callers only pass valid box size classes `1..CLASSES`.
         let alloc = unsafe { self.nursery_alloc.get_unchecked_mut(class) };
         let ptr = alloc.ptr;
-        if ptr.addr() < alloc.end.addr()
-            && usize::from(unsafe { *self.nursery_head_size.get_unchecked(class) }) == head_size
-        {
+        if ptr.addr() < alloc.end.addr() && alloc.head_size == head_size {
             // SAFETY: `ptr < end` lies within the current bump nursery page, aligned to
             // `class * BOX_ALIGNMENT`, so `ptr` is non-null and advancing stays in bounds.
             alloc.ptr = unsafe { ptr.add(class * BOX_ALIGNMENT) };
@@ -720,50 +747,75 @@ impl Arena {
         alloc.ptr.addr() > alloc.end.addr()
     }
 
-    /// Refills `nursery_alloc[class]` with a fresh bump nursery page of uniform `head_size` and
-    /// returns its first slot.
+    /// Closes the active nursery page of `class` (if any), recording its exact allocated count
+    /// and returning any pre-charged unused bytes to refund to `bytes_allocated`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn close_nursery_class(&mut self, class: usize) -> usize {
+        debug_assert!(class > 0 && class < CLASSES);
+        let Some(prev) = self.nursery_current[class].take() else {
+            return 0;
+        };
+        let alloc = self.nursery_alloc[class];
+        self.nursery_active_classes &= !(1u128 << class);
+        self.nursery_alloc[class] = NurseryAlloc::EMPTY;
+        // SAFETY: `prev` is a `PageState::Nursery` page owned by this arena.
+        let prev_ref = unsafe { prev.as_ref() };
+        let first_slot = prev.cast::<u8>().as_ptr().addr() + Page::FIRST_SLOT;
+        let stride = class * BOX_ALIGNMENT;
+        let allocated = (alloc.ptr.addr() - first_slot) / stride;
+        let unused = (alloc.end.addr() - alloc.ptr.addr()) / stride;
+        debug_assert!(allocated >= 1 && allocated <= prev_ref.capacity.get() as usize);
+        prev_ref
+            .nursery_allocated
+            .set(u32::try_from(allocated).expect("page slots fit in u32"));
+        self.nursery_full_objects += allocated;
+        unused * alloc.head_size
+    }
+
+    /// Refills `nursery_alloc[class]` with a fresh bump nursery page of uniform `head_size`,
+    /// capping its active bump window to `max_slots` slots, and returns `(first_slot, charged_bytes)`.
     ///
+    /// Caller must call [`Self::close_nursery_class`] first if a nursery page is active for `class`.
     /// Returns `None` if no free page is available in existing chunks AND `class` has recyclable
     /// sparse partial pages (or recycled freelist slots in `box_alloc[class]`), marking `class`
-    /// as [`FastAlloc::DELEGATED`] so subsequent allocations serve inline from `box_alloc[class]`
+    /// as [`NurseryAlloc::DELEGATED`] so subsequent allocations serve inline from `box_alloc[class]`
     /// until the partial page drains or the next GC frees pages.
     #[cold]
     #[inline(never)]
-    pub(crate) fn refill_nursery_class(&mut self, class: usize, head_size: usize) -> Option<Slot> {
+    pub(crate) fn refill_nursery_class(
+        &mut self,
+        class: usize,
+        head_size: usize,
+        max_slots: usize,
+    ) -> Option<(Slot, usize)> {
         debug_assert!(class > 0 && class < CLASSES);
         debug_assert!(head_size > 0 && head_size <= class * BOX_ALIGNMENT);
-        if let Some(prev) = self.nursery_current[class].take() {
-            let alloc = self.nursery_alloc[class];
-            self.nursery_active_classes &= !(1u128 << class);
-            self.nursery_alloc[class] = FastAlloc::EMPTY;
-            self.nursery_head_size[class] = 0;
-            // SAFETY: `prev` is a `PageState::Nursery` page owned by this arena.
-            let prev_ref = unsafe { prev.as_ref() };
-            let first_slot = prev.cast::<u8>().as_ptr().addr() + Page::FIRST_SLOT;
-            let stride = class * BOX_ALIGNMENT;
-            let allocated = (alloc.ptr.addr() - first_slot) / stride;
-            debug_assert!(allocated >= 1 && allocated <= prev_ref.capacity.get() as usize);
-            prev_ref
-                .nursery_allocated
-                .set(u32::try_from(allocated).expect("page slots fit in u32"));
-            self.nursery_full_objects += allocated;
-        }
+        debug_assert!(self.nursery_current[class].is_none());
         if self.free_pages == 0
             && (self.box_pages[class].partial_sparse.is_some()
                 || (!self.box_alloc[class].ptr.is_null() && self.box_alloc[class].end.is_null()))
         {
-            self.nursery_alloc[class] = FastAlloc::DELEGATED;
+            self.nursery_alloc[class] = NurseryAlloc::DELEGATED;
             self.nursery_delegated_classes |= 1u128 << class;
             return None;
         }
         self.nursery_delegated_classes &= !(1u128 << class);
 
-        let (page, first, rest_start, end) = self.fresh_page(class, false);
+        let (page, first, rest_start, page_end) = self.fresh_page(class, false);
         let head_u16 = u16::try_from(head_size).expect("arena box head fits in u16");
         // SAFETY: The arena owns the fresh page.
         let page_ref = unsafe { page.as_ref() };
+        let capacity = page_ref.capacity.get() as usize;
+        let usable = capacity.min(max_slots.max(1));
+        let stride = class * BOX_ALIGNMENT;
+        // SAFETY: `usable <= capacity`, so `first + usable * stride <= page_end`.
+        let capped_end = unsafe { first.as_ptr().add(usable * stride) };
+        debug_assert!(capped_end.addr() <= page_end.addr());
         page_ref.state.set(PageState::Nursery);
-        page_ref.nursery_allocated.set(page_ref.capacity.get());
+        page_ref
+            .nursery_allocated
+            .set(u32::try_from(usable).expect("page slots fit in u32"));
         page_ref.nursery_head_size.set(head_u16);
         page_ref.has_survivors.set(false);
         page_ref.has_non_trivial_drop.set(false);
@@ -771,10 +823,25 @@ impl Arena {
         page_ref.next.set(self.nursery_pages);
         self.nursery_pages = Some(page);
         self.nursery_current[class] = Some(page);
-        self.nursery_head_size[class] = head_u16;
         self.nursery_active_classes |= 1u128 << class;
-        self.nursery_alloc[class] = FastAlloc::bump(rest_start, end);
-        Some(first)
+        self.nursery_alloc[class] = NurseryAlloc::bump(rest_start, capped_end, head_size);
+        Some((first, usable * head_size))
+    }
+
+    /// Returns total pre-charged bytes across active nursery pages that have not yet been allocated.
+    #[inline]
+    pub(crate) fn nursery_unused_bytes(&self) -> usize {
+        let mut unused = 0usize;
+        let mut mask = self.nursery_active_classes;
+        while mask != 0 {
+            let class = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let alloc = self.nursery_alloc[class];
+            let stride = class * BOX_ALIGNMENT;
+            let rem = (alloc.end.addr() - alloc.ptr.addr()) / stride;
+            unused += rem * alloc.head_size;
+        }
+        unused
     }
 
     /// Returns whether any `PageState::Nursery` pages are awaiting sweep.
@@ -784,26 +851,27 @@ impl Arena {
     }
 
     /// Seals all active nursery bump cursors before a collection or heap dump, recording exact
-    /// allocated slot counts on every active page and returning the total number of nursery boxes.
-    pub(crate) fn seal_nursery(&mut self) -> usize {
+    /// allocated slot counts on every active page and returning `(total_objects, unused_bytes)`.
+    pub(crate) fn seal_nursery(&mut self) -> (usize, usize) {
         let mut delegated = std::mem::take(&mut self.nursery_delegated_classes);
         while delegated != 0 {
             let class = delegated.trailing_zeros() as usize;
             delegated &= delegated - 1;
-            self.nursery_alloc[class] = FastAlloc::EMPTY;
+            self.nursery_alloc[class] = NurseryAlloc::EMPTY;
         }
         let mut total = std::mem::take(&mut self.nursery_full_objects);
+        let mut unused_bytes = 0usize;
         let mut mask = std::mem::take(&mut self.nursery_active_classes);
         while mask != 0 {
             let class = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let alloc = self.nursery_alloc[class];
-            self.nursery_alloc[class] = FastAlloc::EMPTY;
-            self.nursery_head_size[class] = 0;
+            self.nursery_alloc[class] = NurseryAlloc::EMPTY;
             if let Some(page) = self.nursery_current[class].take() {
                 let first_slot = page.cast::<u8>().as_ptr().addr() + Page::FIRST_SLOT;
                 let stride = class * BOX_ALIGNMENT;
                 let allocated = (alloc.ptr.addr() - first_slot) / stride;
+                let unused = (alloc.end.addr() - alloc.ptr.addr()) / stride;
                 debug_assert!(allocated >= 1);
                 // SAFETY: The arena owns `page`.
                 let page_ref = unsafe { page.as_ref() };
@@ -812,9 +880,10 @@ impl Arena {
                     .nursery_allocated
                     .set(u32::try_from(allocated).expect("page slots fit in u32"));
                 total += allocated;
+                unused_bytes += unused * alloc.head_size;
             }
         }
-        total
+        (total, unused_bytes)
     }
 
     /// Detaches the singly-linked list of sealed nursery pages for sweep or shutdown drop.

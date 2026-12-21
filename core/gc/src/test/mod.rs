@@ -53,7 +53,9 @@ impl Harness {
     fn assert_exact_bytes_allocated(bytes: usize) {
         let bytes_allocated = BOA_GC.with(|current| {
             let gc = current.borrow();
-            gc.runtime.bytes_allocated
+            gc.runtime
+                .bytes_allocated
+                .saturating_sub(gc.arena.nursery_unused_bytes())
         });
         assert_eq!(bytes_allocated, bytes);
     }
