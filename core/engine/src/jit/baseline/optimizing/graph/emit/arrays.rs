@@ -19,10 +19,9 @@ impl Emitter<'_, '_> {
         }
 
         match known_array {
-            Some(KnownArray::Static | KnownArray::HoistedDense { is_array: None, .. }) => self
-                .builder
-                .ins()
-                .band_imm(bits, JsValue::JIT_POINTER_MASK as i64),
+            Some(KnownArray::Static | KnownArray::HoistedDense { is_array: None, .. }) => {
+                self.verified_object_ptr(bits, true)
+            }
             Some(
                 KnownArray::Guarded(var)
                 | KnownArray::HoistedDense {
@@ -109,6 +108,7 @@ impl Emitter<'_, '_> {
         receiver: Pair,
         known_object: bool,
         known_array: Option<KnownArray>,
+        known_inline_array: bool,
         record_var: Option<Variable>,
         speculate_i32: bool,
         miss: Block,
@@ -132,13 +132,22 @@ impl Emitter<'_, '_> {
         );
         // Every genuine Array (`VTABLE_TAG_ARRAY`) keeps non-configurable `"length"` at slot 0
         // (`Array::length_slot`), so `storage.len >= 1` holds unconditionally.
-        let data = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            object,
-            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
-        );
-        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
+        let bits = if known_inline_array {
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                object,
+                JsObject::JIT_PAYLOAD_OFFSET as i32,
+            )
+        } else {
+            let data = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                object,
+                STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+            );
+            self.builder.ins().load(WORD, MemFlags::trusted(), data, 0)
+        };
         if speculate_i32 {
             let tag = self.tag(bits);
             let not_i32 =
@@ -181,7 +190,11 @@ impl Emitter<'_, '_> {
                 None,
                 index,
                 receiver,
-                known_object,
+                if known_object {
+                    KnownType::Object
+                } else {
+                    KnownType::Any
+                },
                 None,
                 None,
                 false,
@@ -246,49 +259,60 @@ impl Emitter<'_, '_> {
         };
 
         let array_shape_inline = array_shape_addr | Shape::JIT_INLINE_STORAGE_BIT;
+        let known_exact_array = receiver_ty.as_object_shape() == Some(array_shape_inline);
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
 
-        let obj_ptr = self.guard_array_access::<false>(
-            receiver.bits,
-            receiver_ty == KnownType::Object,
-            known_array,
-            record_var,
-            fallback,
-        );
-        let raw_shape = if let Some(facts) = facts {
-            let known = self.builder.use_var(facts.shape);
-            let load_shape = self.create_block();
-            let have_shape = self.create_block();
-            self.builder.append_block_param(have_shape, WORD);
-            self.builder
-                .ins()
-                .brif(known, have_shape, &[known.into()], load_shape, &[]);
-            self.builder.switch_to_block(load_shape);
-            let loaded = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                obj_ptr,
-                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
-            );
-            self.builder.ins().jump(have_shape, &[loaded.into()]);
-            self.builder.switch_to_block(have_shape);
-            self.builder.block_params(have_shape)[0]
+        let obj_ptr = if known_exact_array {
+            if let Some(var) = record_var {
+                let one = self.builder.ins().iconst(types::I8, 1);
+                self.builder.def_var(var, one);
+            }
+            self.verified_object_ptr(receiver.bits, true)
         } else {
-            self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                obj_ptr,
-                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            self.guard_array_access::<false>(
+                receiver.bits,
+                receiver_ty.is_object(),
+                known_array,
+                record_var,
+                fallback,
             )
         };
-        let wrong_shape =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, raw_shape, array_shape_inline as i64);
-        self.check(wrong_shape, fallback);
+        if !known_exact_array {
+            let raw_shape = if let Some(facts) = facts {
+                let known = self.builder.use_var(facts.shape);
+                let load_shape = self.create_block();
+                let have_shape = self.create_block();
+                self.builder.append_block_param(have_shape, WORD);
+                self.builder
+                    .ins()
+                    .brif(known, have_shape, &[known.into()], load_shape, &[]);
+                self.builder.switch_to_block(load_shape);
+                let loaded = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    obj_ptr,
+                    SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+                );
+                self.builder.ins().jump(have_shape, &[loaded.into()]);
+                self.builder.switch_to_block(have_shape);
+                self.builder.block_params(have_shape)[0]
+            } else {
+                self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    obj_ptr,
+                    SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+                )
+            };
+            let wrong_shape =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, raw_shape, array_shape_inline as i64);
+            self.check(wrong_shape, fallback);
+        }
         if let Some(facts) = facts {
             let shape_const = self.word(array_shape_inline);
             self.nonzero.push(shape_const);
@@ -589,49 +613,60 @@ impl Emitter<'_, '_> {
         self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
         let array_shape_inline =
             (array_shape_addr - SharedShape::JIT_VALUE_OFFSET) | Shape::JIT_INLINE_STORAGE_BIT;
+        let known_exact_array = receiver_ty.as_object_shape() == Some(array_shape_inline);
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
 
-        let obj_ptr = self.guard_array_access::<false>(
-            receiver.bits,
-            receiver_ty == KnownType::Object,
-            known_array,
-            record_var,
-            fallback,
-        );
-        let raw_shape = if let Some(facts) = facts {
-            let known = self.builder.use_var(facts.shape);
-            let load_shape = self.create_block();
-            let have_shape = self.create_block();
-            self.builder.append_block_param(have_shape, WORD);
-            self.builder
-                .ins()
-                .brif(known, have_shape, &[known.into()], load_shape, &[]);
-            self.builder.switch_to_block(load_shape);
-            let loaded = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                obj_ptr,
-                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
-            );
-            self.builder.ins().jump(have_shape, &[loaded.into()]);
-            self.builder.switch_to_block(have_shape);
-            self.builder.block_params(have_shape)[0]
+        let obj_ptr = if known_exact_array {
+            if let Some(var) = record_var {
+                let one = self.builder.ins().iconst(types::I8, 1);
+                self.builder.def_var(var, one);
+            }
+            self.verified_object_ptr(receiver.bits, true)
         } else {
-            self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                obj_ptr,
-                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            self.guard_array_access::<false>(
+                receiver.bits,
+                receiver_ty.is_object(),
+                known_array,
+                record_var,
+                fallback,
             )
         };
-        let wrong_shape =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, raw_shape, array_shape_inline as i64);
-        self.check(wrong_shape, fallback);
+        if !known_exact_array {
+            let raw_shape = if let Some(facts) = facts {
+                let known = self.builder.use_var(facts.shape);
+                let load_shape = self.create_block();
+                let have_shape = self.create_block();
+                self.builder.append_block_param(have_shape, WORD);
+                self.builder
+                    .ins()
+                    .brif(known, have_shape, &[known.into()], load_shape, &[]);
+                self.builder.switch_to_block(load_shape);
+                let loaded = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    obj_ptr,
+                    SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+                );
+                self.builder.ins().jump(have_shape, &[loaded.into()]);
+                self.builder.switch_to_block(have_shape);
+                self.builder.block_params(have_shape)[0]
+            } else {
+                self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    obj_ptr,
+                    SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+                )
+            };
+            let wrong_shape =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, raw_shape, array_shape_inline as i64);
+            self.check(wrong_shape, fallback);
+        }
         if let Some(facts) = facts {
             let shape_const = self.word(array_shape_inline);
             self.nonzero.push(shape_const);

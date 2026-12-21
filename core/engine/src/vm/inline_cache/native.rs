@@ -96,6 +96,10 @@ impl NativeInheritedSlot {
         self.receiver.is_ordinary_vtable()
     }
 
+    pub(crate) fn receiver_shared_shape(&self) -> &SharedShape {
+        &self.receiver
+    }
+
     pub(crate) fn is_ordinary_named_reads(&self) -> bool {
         self.receiver.is_ordinary_named_reads()
     }
@@ -129,6 +133,14 @@ impl NativeOwnSnapshot {
 
     pub(crate) fn slot_rep(&self) -> SlotRep {
         self.owner.slot_rep(self.index)
+    }
+
+    pub(crate) fn stable_slot_shape(&self) -> Option<(SharedShape, usize)> {
+        self.owner.stable_slot_shape(self.index)
+    }
+
+    pub(crate) fn raw_slot_shape(&self) -> usize {
+        self.owner.raw_slot_shape(self.index)
     }
 
     pub(crate) fn shape(&self) -> usize {
@@ -230,6 +242,10 @@ impl NativeWriteTransition {
     pub(crate) fn after_slot_rep(&self) -> SlotRep {
         self.after.slot_rep(self.index)
     }
+
+    pub(crate) fn after_raw_slot_shape(&self) -> usize {
+        self.after.raw_slot_shape(self.index)
+    }
 }
 
 /// A fixed data slot guarded by its layout. Unique layouts also carry a
@@ -265,6 +281,11 @@ pub(crate) struct NativeOwnSlot {
     /// [`SlotRep`].
     pub(crate) min_bits: u64,
     pub(crate) span_bits: u64,
+    /// When nonzero, any `JsObject` written to this slot must carry this exact
+    /// raw `[obj + SHAPE_OFFSET]` word (or fall back to `write_slot` to widen
+    /// `slot_shape_raws`). Sentinel `1` forces a single fallback on an unseen
+    /// object slot.
+    pub(crate) expected_slot_shape: usize,
 }
 
 #[derive(Debug, Default, Trace, Finalize)]
@@ -297,15 +318,25 @@ impl NativeOwnCache {
         let Some(shape) = shape.to_shared() else {
             return false;
         };
-        let (min_bits, span_bits) = if slot.index < 64
+        let (min_bits, span_bits, expected_slot_shape) = if slot.index < 64
             && ((shape.owning_slots() | shape.non_object_slots()) & (1u64 << slot.index)) == 0
         {
-            (JsValue::JIT_SYMBOL_TAG, 0)
+            (JsValue::JIT_SYMBOL_TAG, 0, 0)
         } else {
-            let (min_signed, max_signed) = shape.slot_rep(slot.index).jit_signed_bounds();
+            let rep = shape.slot_rep(slot.index);
+            let (min_signed, max_signed) = rep.jit_signed_bounds();
             let min_bits = min_signed.cast_unsigned();
             let span_bits = max_signed.cast_unsigned().wrapping_sub(min_bits);
-            (min_bits, span_bits)
+            let expected_slot_shape = if rep == SlotRep::Object {
+                match shape.raw_slot_shape(slot.index) {
+                    usize::MAX => 0,
+                    0 => 1,
+                    raw => raw,
+                }
+            } else {
+                0
+            };
+            (min_bits, span_bits, expected_slot_shape)
         };
         *self.owner.borrow_mut() = Some(shape.clone());
         self.slot.set(NativeOwnSlot {
@@ -314,6 +345,7 @@ impl NativeOwnCache {
             writable: u8::from(slot.attributes.contains(SlotAttributes::WRITABLE)),
             min_bits,
             span_bits,
+            expected_slot_shape,
         });
         true
     }

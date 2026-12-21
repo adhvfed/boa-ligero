@@ -3077,8 +3077,13 @@ pub(super) enum KnownType {
     NonOwning,
     /// Guaranteed `JsValue::JIT_FIRST_POINTER_TAG`.
     Object,
+    /// Guaranteed `JsValue::JIT_FIRST_POINTER_TAG` whose `[obj + SHAPE_OFFSET]`
+    /// equals the pinned, stable, ordinary-named-reads raw shape word.
+    ObjectShape(usize),
     /// Guaranteed `null` or `JsValue::JIT_FIRST_POINTER_TAG` (`{ null } ∪ Objects`).
     ObjectOrNull,
+    /// Guaranteed `null` or `ObjectShape(raw)`.
+    ObjectShapeOrNull(usize),
     /// Guaranteed `JsValue::JIT_STRING_TAG`.
     String,
     /// Guaranteed canonical `TYPE_NAMES[0..8]` string from `Tier::type_names`.
@@ -3112,21 +3117,41 @@ impl KnownType {
         match (self, other) {
             (Self::Bottom, x) | (x, Self::Bottom) => x,
             (a, b) if a == b => a,
-            (a, b)
-                if (a.is_null_const() && b.is_object_or_null())
-                    || (b.is_null_const() && a.is_object_or_null()) =>
+            (a, b) if a.is_null_const() && b.is_object_or_null() => b
+                .as_object_shape_or_null()
+                .map_or(Self::ObjectOrNull, Self::ObjectShapeOrNull),
+            (a, b) if b.is_null_const() && a.is_object_or_null() => a
+                .as_object_shape_or_null()
+                .map_or(Self::ObjectOrNull, Self::ObjectShapeOrNull),
+            (Self::ObjectShape(a), Self::ObjectShape(b))
+                if (a & !Shape::JIT_INLINE_STORAGE_BIT) == (b & !Shape::JIT_INLINE_STORAGE_BIT) =>
             {
-                Self::ObjectOrNull
+                Self::ObjectShape(a & b)
+            }
+            (
+                Self::ObjectShape(a) | Self::ObjectShapeOrNull(a),
+                Self::ObjectShape(b) | Self::ObjectShapeOrNull(b),
+            ) if (a & !Shape::JIT_INLINE_STORAGE_BIT) == (b & !Shape::JIT_INLINE_STORAGE_BIT) => {
+                Self::ObjectShapeOrNull(a & b)
             }
             (a, b) => match (a.kind(), b.kind()) {
                 (Self::Int32, Self::Int32) => Self::Int32,
                 (Self::Float, Self::Float) => Self::Float,
                 (Self::Bool, Self::Bool) => Self::Bool,
                 (Self::Nullish, Self::Nullish) => Self::Nullish,
-                (Self::Object, Self::Object) => Self::Object,
-                (Self::Object | Self::ObjectOrNull, Self::Object | Self::ObjectOrNull) => {
-                    Self::ObjectOrNull
+                (Self::Object | Self::ObjectShape(_), Self::Object | Self::ObjectShape(_)) => {
+                    Self::Object
                 }
+                (
+                    Self::Object
+                    | Self::ObjectShape(_)
+                    | Self::ObjectOrNull
+                    | Self::ObjectShapeOrNull(_),
+                    Self::Object
+                    | Self::ObjectShape(_)
+                    | Self::ObjectOrNull
+                    | Self::ObjectShapeOrNull(_),
+                ) => Self::ObjectOrNull,
                 (Self::TypeName, Self::TypeName) => Self::TypeName,
                 (Self::String | Self::TypeName, Self::String | Self::TypeName) => Self::String,
                 (
@@ -3177,17 +3202,39 @@ impl KnownType {
     }
 
     pub(super) fn is_object(self) -> bool {
-        matches!(self.kind(), Self::Object)
+        matches!(self.kind(), Self::Object | Self::ObjectShape(_))
     }
 
     pub(super) fn is_object_or_null(self) -> bool {
-        matches!(self.kind(), Self::Object | Self::ObjectOrNull) || self.is_null_const()
+        matches!(
+            self.kind(),
+            Self::Object | Self::ObjectShape(_) | Self::ObjectOrNull | Self::ObjectShapeOrNull(_)
+        ) || self.is_null_const()
+    }
+
+    pub(super) fn as_object_shape(self) -> Option<usize> {
+        match self {
+            Self::ObjectShape(raw) => Some(raw),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_object_shape_or_null(self) -> Option<usize> {
+        match self {
+            Self::ObjectShape(raw) | Self::ObjectShapeOrNull(raw) => Some(raw),
+            _ => None,
+        }
     }
 
     pub(super) fn is_word_eq(self) -> bool {
         matches!(
             self.kind(),
-            Self::Bool | Self::Nullish | Self::Object | Self::ObjectOrNull
+            Self::Bool
+                | Self::Nullish
+                | Self::Object
+                | Self::ObjectShape(_)
+                | Self::ObjectOrNull
+                | Self::ObjectShapeOrNull(_)
         )
     }
 
@@ -3237,9 +3284,10 @@ impl KnownType {
         }
     }
 
-    fn refine_object(self) -> Self {
+    pub(super) fn refine_object(self) -> Self {
         match self {
             Self::Any | Self::Bottom | Self::ObjectOrNull => Self::Object,
+            Self::ObjectShapeOrNull(raw) => Self::ObjectShape(raw),
             other => other,
         }
     }
@@ -3825,34 +3873,62 @@ impl Plan {
                                 .iter()
                                 .fold(own[0].slot_rep(), |acc, e| acc.join(e.slot_rep()));
                             if rep != crate::object::shape::shared_shape::SlotRep::Any {
-                                for entry in &own {
-                                    emit::record_field_rep_dep(
-                                        fr.deps,
-                                        entry.shared_shape(),
-                                        entry.index,
-                                        rep,
-                                    );
-                                }
-                                loaded = match rep {
-                                    crate::object::shape::shared_shape::SlotRep::Int32 => {
-                                        KnownType::Int32
-                                    }
-                                    crate::object::shape::shared_shape::SlotRep::Number => {
-                                        KnownType::Number
-                                    }
-                                    crate::object::shape::shared_shape::SlotRep::NonOwning => {
-                                        KnownType::NonOwning
-                                    }
-                                    crate::object::shape::shared_shape::SlotRep::Object => {
-                                        KnownType::Object
-                                    }
-                                    crate::object::shape::shared_shape::SlotRep::ObjectOrNull => {
-                                        KnownType::ObjectOrNull
-                                    }
-                                    crate::object::shape::shared_shape::SlotRep::Any => {
-                                        KnownType::Any
-                                    }
+                                let agreed_slot_shape = if rep
+                                    == crate::object::shape::shared_shape::SlotRep::Object
+                                {
+                                    own[0].stable_slot_shape().filter(|(_, raw0)| {
+                                        own[1..].iter().all(|e| {
+                                            e.stable_slot_shape().is_some_and(|(_, r)| r == *raw0)
+                                        })
+                                    })
+                                } else {
+                                    None
                                 };
+                                if let Some((ref target_shape, raw_shape)) = agreed_slot_shape {
+                                    for entry in &own {
+                                        emit::record_field_rep_slot_shape_dep(
+                                            fr.deps,
+                                            entry.shared_shape(),
+                                            entry.index,
+                                            rep,
+                                            target_shape,
+                                            raw_shape,
+                                        );
+                                    }
+                                    loaded = KnownType::ObjectShape(raw_shape);
+                                } else {
+                                    for entry in &own {
+                                        emit::record_field_rep_dep(
+                                            fr.deps,
+                                            entry.shared_shape(),
+                                            entry.index,
+                                            rep,
+                                        );
+                                    }
+                                    loaded = match rep {
+                                        crate::object::shape::shared_shape::SlotRep::Int32 => {
+                                            KnownType::Int32
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Number => {
+                                            KnownType::Number
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Bool => {
+                                            KnownType::Bool
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::NonOwning => {
+                                            KnownType::NonOwning
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Object => {
+                                            KnownType::Object
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::ObjectOrNull => {
+                                            KnownType::ObjectOrNull
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Any => {
+                                            KnownType::Any
+                                        }
+                                    };
+                                }
                             }
                         }
                     }
@@ -4756,6 +4832,8 @@ impl Plan {
                                     KnownType::Bottom
                                 } else if matches!(ty, KnownType::Any | KnownType::ObjectOrNull) {
                                     KnownType::Object
+                                } else if let KnownType::ObjectShapeOrNull(raw) = ty {
+                                    KnownType::ObjectShape(raw)
                                 } else if ty.is_object() {
                                     ty
                                 } else {
@@ -4765,6 +4843,8 @@ impl Plan {
                                 KnownType::Bottom
                             } else if ty == KnownType::ObjectOrNull {
                                 KnownType::Object
+                            } else if let KnownType::ObjectShapeOrNull(raw) = ty {
+                                KnownType::ObjectShape(raw)
                             } else {
                                 ty
                             }
@@ -8951,11 +9031,82 @@ fn shape_slot_bounds<const N: usize>(shape: &Shape, count: usize) -> [(u64, u64)
     out
 }
 
+fn shape_slot_shapes<const N: usize>(shape: &Shape, count: usize) -> [usize; N] {
+    let mut out = [0usize; N];
+    let limit = count.min(N);
+    if let Some(shared) = shape.to_shared() {
+        for (i, entry) in out.iter_mut().enumerate().take(limit) {
+            if shared.slot_rep(i as u32) == crate::object::shape::shared_shape::SlotRep::Object {
+                *entry = match shared.raw_slot_shape(i as u32) {
+                    usize::MAX => 0,
+                    0 => 1,
+                    raw => raw,
+                };
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::cast_ptr_alignment)]
+#[inline]
+unsafe fn slot_shape_mismatch(word: u64, expected: usize) -> bool {
+    if expected == 0 || word == JsValue::JIT_NULL_BITS {
+        return false;
+    }
+    let ptr = (word & JsValue::JIT_POINTER_MASK) as *const u8;
+    // SAFETY: Caller verified `slot_bounds` for `Object`/`ObjectOrNull`, so any
+    // non-null `word` points to a live `GcBox<ErasedVTableObject>`.
+    let actual = unsafe {
+        ptr.add(
+            JsObject::JIT_PROPERTIES_OFFSET
+                + std::mem::offset_of!(crate::object::PropertyMap, shape),
+        )
+        .cast::<usize>()
+        .read()
+    };
+    (actual & (expected | !Shape::JIT_INLINE_STORAGE_BIT)) != expected
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn slot_shapes_2_mismatch_cold(shapes: &[usize; 2], a: u64, b: u64) -> bool {
+    unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn slot_shapes_8_pair_mismatch_cold(shapes: &[usize; 8], a: u64, b: u64) -> bool {
+    unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn slot_shapes_8_triple_mismatch_cold(shapes: &[usize; 8], a: u64, b: u64, c: u64) -> bool {
+    unsafe {
+        slot_shape_mismatch(a, shapes[0])
+            || slot_shape_mismatch(b, shapes[1])
+            || slot_shape_mismatch(c, shapes[2])
+    }
+}
+
+#[inline]
+unsafe fn slot_shapes_slice_mismatch(shapes: &[usize; 8], words: &[u64]) -> bool {
+    for (i, &w) in words.iter().enumerate() {
+        if unsafe { slot_shape_mismatch(w, shapes[i]) } {
+            return true;
+        }
+    }
+    false
+}
+
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
     slot_bounds: Cell<[(u64, u64); 2]>,
+    slot_shapes: Cell<[usize; 2]>,
+    has_slot_shapes: Cell<bool>,
     array_index: usize,
     array_slot: u8,
 }
@@ -8978,6 +9129,8 @@ impl ObjectLiteralMeta {
             keys,
             cached: OnceCell::new(),
             slot_bounds: Cell::new([(JsValue::JIT_SYMBOL_TAG, 0); 2]),
+            slot_shapes: Cell::new([0; 2]),
+            has_slot_shapes: Cell::new(false),
             array_index: 0,
             array_slot: 0,
         }
@@ -8992,6 +9145,8 @@ impl ObjectLiteralMeta {
             keys,
             cached: OnceCell::new(),
             slot_bounds: Cell::new([(JsValue::JIT_SYMBOL_TAG, 0); 2]),
+            slot_shapes: Cell::new([0; 2]),
+            has_slot_shapes: Cell::new(false),
             array_index,
             array_slot,
         }
@@ -9002,6 +9157,9 @@ impl ObjectLiteralMeta {
     fn observe_bits_2_cold(&self, shape: &Shape, a: u64, b: u64) {
         shape.with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
         self.slot_bounds.set(shape_slot_bounds::<2>(shape, 2));
+        let shapes = shape_slot_shapes::<2>(shape, 2);
+        self.has_slot_shapes.set((shapes[0] | shapes[1]) != 0);
+        self.slot_shapes.set(shapes);
     }
 
     /// Observes the constant `(Object, String)` field pair of
@@ -9306,7 +9464,10 @@ extern "C" fn new_object_literal_2_refill(
     let meta_ref = unsafe { &*meta };
     if let Some((shape, Some(tpl))) = meta_ref.cached.get() {
         let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1)
+            || (meta_ref.has_slot_shapes.get()
+                && unsafe { slot_shapes_2_mismatch_cold(&meta_ref.slot_shapes.get(), a, b) })
+        {
             meta_ref.observe_bits_2_cold(shape, a, b);
         }
         if let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) } {
@@ -9326,6 +9487,62 @@ extern "C" fn new_object_literal_2_refill(
         }
     }
     new_object_literal_2_slow(activation, function, meta, a, b)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn finish_new_object_literal_2(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    let max_ab = (a as i64).max(b as i64);
+    let meta_ref = unsafe { &*meta };
+    if let Some((_, Some(tpl))) = meta_ref.cached.get()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    new_object_literal_2_refill(activation, function, meta, a, b)
+}
+
+#[inline(never)]
+extern "C" fn new_object_literal_2_shapes(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let meta_ref = unsafe { &*meta };
+    let shapes = meta_ref.slot_shapes.get();
+    if unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) } {
+        return new_object_literal_2_refill(activation, function, meta, a, b);
+    }
+    finish_new_object_literal_2(activation, function, meta, a, b)
 }
 
 /// Creates a 2-property object literal initialized directly with `a` and `b`,
@@ -9353,30 +9570,10 @@ extern "C" fn new_object_literal_2(
     if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
         return new_object_literal_2_refill(activation, function, meta, a, b);
     }
-    if let Some((_, Some(tpl))) = meta_ref.cached.get()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
-    {
-        unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
-                let Ok(ra) = retain_fast_str_try(a) else {
-                    return retain_rc_overflow_u64();
-                };
-                let Ok(rb) = retain_fast_str_try(b) else {
-                    return retain_rc_overflow_u64();
-                };
-                if ra | rb {
-                    mark_object_storage_non_gc_owned(slot.as_ptr());
-                }
-            }
-            let dst = payload.cast::<u64>();
-            dst.write(a);
-            dst.add(1).write(b);
-            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
-        }
+    if meta_ref.has_slot_shapes.get() {
+        return new_object_literal_2_shapes(activation, function, meta, a, b);
     }
-    new_object_literal_2_refill(activation, function, meta, a, b)
+    finish_new_object_literal_2(activation, function, meta, a, b)
 }
 
 /// Cold infallible deopt materializer for a deferred 2-property object literal.
@@ -12903,9 +13100,19 @@ pub(super) struct MaterializeTemplate {
     pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
     #[unsafe_ignore_trace]
     slot_bounds: Cell<[(u64, u64); 8]>,
+    #[unsafe_ignore_trace]
+    slot_shapes: Cell<[usize; 8]>,
+    #[unsafe_ignore_trace]
+    has_slot_shapes: Cell<bool>,
 }
 
 impl MaterializeTemplate {
+    fn refresh_slot_shapes(&self, count: usize) {
+        let shapes = shape_slot_shapes::<8>(&self.final_shape, count);
+        self.has_slot_shapes.set(shapes.iter().any(|&s| s != 0));
+        self.slot_shapes.set(shapes);
+    }
+
     #[cold]
     #[inline(never)]
     fn observe_bits_2_cold(&self, a: u64, b: u64) {
@@ -12913,6 +13120,7 @@ impl MaterializeTemplate {
             .with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
         self.slot_bounds
             .set(shape_slot_bounds::<8>(&self.final_shape, 2));
+        self.refresh_slot_shapes(2);
     }
 
     #[cold]
@@ -12922,6 +13130,7 @@ impl MaterializeTemplate {
             .with_shared(|s| s.observe_slot_bits_slice(&[a, b, c]));
         self.slot_bounds
             .set(shape_slot_bounds::<8>(&self.final_shape, 3));
+        self.refresh_slot_shapes(3);
     }
 
     #[cold]
@@ -12931,6 +13140,7 @@ impl MaterializeTemplate {
             .with_shared(|s| s.observe_slot_bits_slice(words));
         self.slot_bounds
             .set(shape_slot_bounds::<8>(&self.final_shape, words.len()));
+        self.refresh_slot_shapes(words.len());
     }
 }
 
@@ -13002,6 +13212,10 @@ pub(super) struct VirtualStateEntry {
     pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
     #[unsafe_ignore_trace]
     pub(super) slot_bounds: Cell<[(u64, u64); 8]>,
+    #[unsafe_ignore_trace]
+    pub(super) slot_shapes: Cell<[usize; 8]>,
+    #[unsafe_ignore_trace]
+    pub(super) has_slot_shapes: Cell<bool>,
 }
 
 #[derive(Finalize, Trace)]
@@ -13098,6 +13312,8 @@ impl VirtualConstructMeta {
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
         let slot_bounds = shape_slot_bounds::<8>(&final_shape, keys.len());
+        let slot_shapes = shape_slot_shapes::<8>(&final_shape, keys.len());
+        let has_slot_shapes = slot_shapes.iter().any(|&s| s != 0);
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
@@ -13105,6 +13321,8 @@ impl VirtualConstructMeta {
                 keys: Rc::from(keys),
                 inline_alloc,
                 slot_bounds: Cell::new(slot_bounds),
+                slot_shapes: Cell::new(slot_shapes),
+                has_slot_shapes: Cell::new(has_slot_shapes),
             },
             base_shape,
             base_shape_addr,
@@ -13252,6 +13470,8 @@ impl VirtualConstructMeta {
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
         let slot_bounds = shape_slot_bounds::<8>(&final_shape, keys.len());
+        let slot_shapes = shape_slot_shapes::<8>(&final_shape, keys.len());
+        let has_slot_shapes = slot_shapes.iter().any(|&s| s != 0);
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
@@ -13259,6 +13479,8 @@ impl VirtualConstructMeta {
                 keys: Rc::from(keys),
                 inline_alloc,
                 slot_bounds: Cell::new(slot_bounds),
+                slot_shapes: Cell::new(slot_shapes),
+                has_slot_shapes: Cell::new(has_slot_shapes),
             },
             base_shape,
             base_shape_addr,
@@ -13323,6 +13545,8 @@ impl VirtualConstructMeta {
             }
             let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
             let slot_bounds = Cell::new(shape_slot_bounds::<8>(&final_shape, keys.len()));
+            let shapes = shape_slot_shapes::<8>(&final_shape, keys.len());
+            let has_slot_shapes = Cell::new(shapes.iter().any(|&s| s != 0));
             entries.push(VirtualStateEntry {
                 final_shape,
                 final_shape_addr,
@@ -13330,6 +13554,8 @@ impl VirtualConstructMeta {
                 keys: Rc::from(keys.as_slice()),
                 inline_alloc,
                 slot_bounds,
+                slot_shapes: Cell::new(shapes),
+                has_slot_shapes,
             });
         }
         match &mut self.guard {
@@ -13552,6 +13778,15 @@ extern "C" fn materialize_live_virtual_object_refill(
                 let (min, span) = bounds[i];
                 widen |= w.wrapping_sub(min) > span;
             }
+            if !widen && tpl_ref.has_slot_shapes.get() {
+                let shapes = tpl_ref.slot_shapes.get();
+                for (i, &w) in words.iter().enumerate() {
+                    if unsafe { slot_shape_mismatch(w, shapes[i]) } {
+                        widen = true;
+                        break;
+                    }
+                }
+            }
             if widen {
                 tpl_ref.observe_bits_slice_cold(words);
             }
@@ -13612,6 +13847,12 @@ pub(super) extern "C" fn materialize_live_virtual_object(
     }
     if max_word >= (JsValue::JIT_SYMBOL_TAG as i64) {
         return materialize_live_virtual_object_slow(activation, template, values, count);
+    }
+    if !widen
+        && tpl_ref.has_slot_shapes.get()
+        && unsafe { slot_shapes_slice_mismatch(&tpl_ref.slot_shapes.get(), words) }
+    {
+        widen = true;
     }
     if widen {
         return materialize_live_virtual_object_refill(activation, template, values, count);
@@ -13682,7 +13923,10 @@ extern "C" fn materialize_live_virtual_object_2_refill(
     let activation_ref = unsafe { &*activation };
     let tpl_ref = unsafe { &*template };
     let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
-    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1)
+        || (tpl_ref.has_slot_shapes.get()
+            && unsafe { slot_shapes_8_pair_mismatch_cold(&tpl_ref.slot_shapes.get(), a, b) })
+    {
         tpl_ref.observe_bits_2_cold(a, b);
     }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
@@ -13703,6 +13947,60 @@ extern "C" fn materialize_live_virtual_object_2_refill(
         }
     }
     materialize_live_virtual_object_2_slow(activation, template, a, b)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn finish_materialize_live_virtual_object_2<const INLINE_CAP: usize>(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    let max_ab = (a as i64).max(b as i64);
+    let tpl_ref = unsafe { &*template };
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<INLINE_CAP>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_refill(activation, template, a, b)
+}
+
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_2_shapes<const INLINE_CAP: usize>(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let tpl_ref = unsafe { &*template };
+    let shapes = tpl_ref.slot_shapes.get();
+    if unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) } {
+        return materialize_live_virtual_object_2_refill(activation, template, a, b);
+    }
+    finish_materialize_live_virtual_object_2::<INLINE_CAP>(activation, template, a, b)
 }
 
 pub(super) extern "C" fn materialize_live_virtual_object_2(
@@ -13726,30 +14024,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
         return materialize_live_virtual_object_2_refill(activation, template, a, b);
     }
-    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
-    {
-        unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
-                let Ok(ra) = retain_fast_str_try(a) else {
-                    return retain_rc_overflow_u64();
-                };
-                let Ok(rb) = retain_fast_str_try(b) else {
-                    return retain_rc_overflow_u64();
-                };
-                if ra | rb {
-                    mark_object_storage_non_gc_owned(slot.as_ptr());
-                }
-            }
-            let dst = payload.cast::<u64>();
-            dst.write(a);
-            dst.add(1).write(b);
-            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
-        }
+    if tpl_ref.has_slot_shapes.get() {
+        return materialize_live_virtual_object_2_shapes::<2>(activation, template, a, b);
     }
-    materialize_live_virtual_object_2_refill(activation, template, a, b)
+    finish_materialize_live_virtual_object_2::<2>(activation, template, a, b)
 }
 
 /// Fast inline nursery materializer for 2-field constructors carrying slack inline capacity
@@ -13775,30 +14053,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_slack(
     if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
         return materialize_live_virtual_object_2_refill(activation, template, a, b);
     }
-    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact_inline::<4>(activation_ref.fast_gc) }
-    {
-        unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
-                let Ok(ra) = retain_fast_str_try(a) else {
-                    return retain_rc_overflow_u64();
-                };
-                let Ok(rb) = retain_fast_str_try(b) else {
-                    return retain_rc_overflow_u64();
-                };
-                if ra | rb {
-                    mark_object_storage_non_gc_owned(slot.as_ptr());
-                }
-            }
-            let dst = payload.cast::<u64>();
-            dst.write(a);
-            dst.add(1).write(b);
-            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
-        }
+    if tpl_ref.has_slot_shapes.get() {
+        return materialize_live_virtual_object_2_shapes::<4>(activation, template, a, b);
     }
-    materialize_live_virtual_object_2_refill(activation, template, a, b)
+    finish_materialize_live_virtual_object_2::<4>(activation, template, a, b)
 }
 
 #[cold]
@@ -13839,7 +14097,10 @@ extern "C" fn materialize_live_virtual_object_2_prim_refill(
     let activation_ref = unsafe { &*activation };
     let tpl_ref = unsafe { &*template };
     let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
-    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1)
+        || (tpl_ref.has_slot_shapes.get()
+            && unsafe { slot_shapes_8_pair_mismatch_cold(&tpl_ref.slot_shapes.get(), a, b) })
+    {
         tpl_ref.observe_bits_2_cold(a, b);
     }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
@@ -13962,6 +14223,8 @@ extern "C" fn materialize_live_virtual_object_3_refill(
     if (a.wrapping_sub(min0) > span0)
         | (b.wrapping_sub(min1) > span1)
         | (c.wrapping_sub(min2) > span2)
+        || (tpl_ref.has_slot_shapes.get()
+            && unsafe { slot_shapes_8_triple_mismatch_cold(&tpl_ref.slot_shapes.get(), a, b, c) })
     {
         tpl_ref.observe_bits_3_cold(a, b, c);
     }
@@ -13986,7 +14249,9 @@ extern "C" fn materialize_live_virtual_object_3_refill(
     materialize_live_virtual_object_3_slow(activation, template, a, b, c)
 }
 
-pub(super) extern "C" fn materialize_live_virtual_object_3(
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn finish_materialize_live_virtual_object_3(
     activation: *mut Activation,
     template: *const MaterializeTemplate,
     a: u64,
@@ -13996,21 +14261,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
     let activation_ref = unsafe { &*activation };
     let objects = unsafe { &*activation_ref.objects };
     let obj_idx = objects.len.get();
-    if obj_idx >= MAX_ROOTS {
-        return 0;
-    }
     let max_abc = (a as i64).max(b as i64).max(c as i64);
-    if max_abc >= (JsValue::JIT_SYMBOL_TAG as i64) {
-        return materialize_live_virtual_object_3_slow(activation, template, a, b, c);
-    }
     let tpl_ref = unsafe { &*template };
-    let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
-    if (a.wrapping_sub(min0) > span0)
-        | (b.wrapping_sub(min1) > span1)
-        | (c.wrapping_sub(min2) > span2)
-    {
-        return materialize_live_virtual_object_3_refill(activation, template, a, b, c);
-    }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact_inline::<3>(activation_ref.fast_gc) }
@@ -14039,6 +14291,57 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         }
     }
     materialize_live_virtual_object_3_refill(activation, template, a, b, c)
+}
+
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_3_shapes(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let tpl_ref = unsafe { &*template };
+    let shapes = tpl_ref.slot_shapes.get();
+    if unsafe {
+        slot_shape_mismatch(a, shapes[0])
+            || slot_shape_mismatch(b, shapes[1])
+            || slot_shape_mismatch(c, shapes[2])
+    } {
+        return materialize_live_virtual_object_3_refill(activation, template, a, b, c);
+    }
+    finish_materialize_live_virtual_object_3(activation, template, a, b, c)
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_3(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let max_abc = (a as i64).max(b as i64).max(c as i64);
+    if max_abc >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_3_slow(activation, template, a, b, c);
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0)
+        | (b.wrapping_sub(min1) > span1)
+        | (c.wrapping_sub(min2) > span2)
+    {
+        return materialize_live_virtual_object_3_refill(activation, template, a, b, c);
+    }
+    if tpl_ref.has_slot_shapes.get() {
+        return materialize_live_virtual_object_3_shapes(activation, template, a, b, c);
+    }
+    finish_materialize_live_virtual_object_3(activation, template, a, b, c)
 }
 
 #[cold]
@@ -14186,6 +14489,9 @@ extern "C" fn materialize_live_virtual_object_state_refill(
                 entry
                     .slot_bounds
                     .set(shape_slot_bounds::<8>(&entry.final_shape, entry.keys.len()));
+                let shapes = shape_slot_shapes::<8>(&entry.final_shape, entry.keys.len());
+                entry.has_slot_shapes.set(shapes.iter().any(|&s| s != 0));
+                entry.slot_shapes.set(shapes);
             }
             if has_non_gc_owned {
                 mark_object_storage_non_gc_owned(slot.as_ptr());
@@ -14234,6 +14540,12 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
     }
     if max_word >= (JsValue::JIT_SYMBOL_TAG as i64) {
         return materialize_live_virtual_object_state_slow(activation, table, state_id, values);
+    }
+    if !widen
+        && entry.has_slot_shapes.get()
+        && unsafe { slot_shapes_slice_mismatch(&entry.slot_shapes.get(), &ordered[..count]) }
+    {
+        widen = true;
     }
     if widen {
         return materialize_live_virtual_object_state_refill(activation, table, state_id, values);

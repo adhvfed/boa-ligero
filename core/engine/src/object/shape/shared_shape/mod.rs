@@ -12,6 +12,12 @@ use std::{
 };
 
 use bitflags::bitflags;
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+use boa_gc::GcRefCell;
 use boa_gc::{Finalize, Gc, Trace, WeakGc, empty_trace};
 
 use crate::{
@@ -20,11 +26,22 @@ use crate::{
     property::PropertyKey,
 };
 
+/// Number of leading slots per [`SharedShape`] that track monomorphic target
+/// object shapes (`SlotShape`).
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) const SLOT_SHAPE_LIMIT: usize = 16;
+
 /// Global monotonic generation bumped whenever any [`SharedShape`] widens one
 /// of its per-slot representation masks (`owning_slots`, `non_int32_slots`,
-/// `non_number_slots`, or `non_object_slots`). Compiled code checks this single
-/// pinned counter at entry and after JS-reentrant calls to validate its
-/// slot-representation assumptions in two instructions on the steady state.
+/// `non_number_slots`, `non_bool_slots`, `non_object_slots`,
+/// `non_obj_or_null_slots`), widens a monomorphic slot target shape, or marks
+/// itself unstable. Compiled code checks this single pinned counter at entry
+/// and after JS-reentrant calls to validate its slot-representation and
+/// shape-stability assumptions in two instructions on the steady state.
 pub(crate) static FIELD_REP_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Monotone per-slot representation lattice tracked on [`SharedShape`].
@@ -39,6 +56,8 @@ pub(crate) enum SlotRep {
     Int32,
     /// Every live object with this shape holds an `Int32` or `Double` in the slot.
     Number,
+    /// Every live object with this shape holds a `Boolean` (`true` or `false`) in the slot.
+    Bool,
     /// Every live object with this shape holds a non-owning primitive in the slot.
     NonOwning,
     /// Every live object with this shape holds a [`JsObject`] in the slot.
@@ -58,11 +77,14 @@ impl SlotRep {
     /// Returns `true` if every value admitted by this representation is non-owning.
     #[inline]
     pub(crate) const fn is_non_owning(self) -> bool {
-        matches!(self, Self::Int32 | Self::Number | Self::NonOwning)
+        matches!(
+            self,
+            Self::Int32 | Self::Number | Self::Bool | Self::NonOwning
+        )
     }
 
-    /// Least upper bound in the monotone lattice where `Int32 < Number < NonOwning < Any`
-    /// and `Object < ObjectOrNull < Any`.
+    /// Least upper bound in the monotone lattice where `Int32 < Number < NonOwning < Any`,
+    /// `Bool < NonOwning < Any`, and `Object < ObjectOrNull < Any`.
     #[inline]
     pub(crate) const fn join(self, other: Self) -> Self {
         match (self, other) {
@@ -72,7 +94,10 @@ impl SlotRep {
             }
             (Self::Any | Self::Object | Self::ObjectOrNull, _)
             | (_, Self::Any | Self::Object | Self::ObjectOrNull) => Self::Any,
-            (Self::NonOwning, _) | (_, Self::NonOwning) => Self::NonOwning,
+            (Self::Bool, Self::Bool) => Self::Bool,
+            (Self::Bool | Self::NonOwning, _) | (_, Self::Bool | Self::NonOwning) => {
+                Self::NonOwning
+            }
             (Self::Number, _) | (_, Self::Number) => Self::Number,
             (Self::Int32, Self::Int32) => Self::Int32,
         }
@@ -88,6 +113,10 @@ impl SlotRep {
                 JsValue::JIT_BOOLEAN_TAG.cast_signed() - 1,
             ),
             Self::Number => (i64::MIN, JsValue::JIT_BOOLEAN_TAG.cast_signed() - 1),
+            Self::Bool => (
+                JsValue::JIT_BOOLEAN_TAG.cast_signed(),
+                JsValue::JIT_NULLISH_TAG.cast_signed() - 1,
+            ),
             Self::NonOwning => (i64::MIN, JsValue::JIT_FIRST_POINTER_TAG.cast_signed() - 1),
             Self::Object => (
                 JsValue::JIT_FIRST_POINTER_TAG.cast_signed(),
@@ -221,6 +250,13 @@ struct Inner {
     /// Flags about the shape.
     flags: ShapeFlags,
 
+    /// Set once any live object carrying this shape transitions to another shape
+    /// or loses its inline storage bit. While `false`, any object verified to
+    /// carry this shape is guaranteed to retain the exact same raw shape word.
+    // SAFETY: Plain boolean cell, needs no tracing.
+    #[unsafe_ignore_trace]
+    unstable: Cell<bool>,
+
     /// Monotone bitmask for slots `0..64` that have ever observed an owning
     /// value (`Object`/`String`/`Symbol`/`BigInt`) or an accessor descriptor.
     // SAFETY: Plain integer bitmask, needs no tracing.
@@ -239,6 +275,12 @@ struct Inner {
     #[unsafe_ignore_trace]
     non_number_slots: Cell<u64>,
 
+    /// Monotone bitmask for slots `0..64` that have ever observed a non-`Boolean`
+    /// value or an accessor descriptor.
+    // SAFETY: Plain integer bitmask, needs no tracing.
+    #[unsafe_ignore_trace]
+    non_bool_slots: Cell<u64>,
+
     /// Monotone bitmask for slots `0..64` that have ever observed a non-`Object`
     /// value or an accessor descriptor.
     // SAFETY: Plain integer bitmask, needs no tracing.
@@ -250,6 +292,27 @@ struct Inner {
     // SAFETY: Plain integer bitmask, needs no tracing.
     #[unsafe_ignore_trace]
     non_obj_or_null_slots: Cell<u64>,
+
+    /// Monomorphic target raw shape words (`[obj + SHAPE_OFFSET]`, including
+    /// `JIT_INLINE_STORAGE_BIT`) observed for slots `0..SLOT_SHAPE_LIMIT`.
+    /// `0` = unseen, `usize::MAX` = polymorphic / non-ordinary.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    // SAFETY: Plain integer words; liveness is verified through `slot_shape_weaks`.
+    #[unsafe_ignore_trace]
+    slot_shape_raws: [Cell<usize>; SLOT_SHAPE_LIMIT],
+
+    /// Weak references corresponding to monomorphic entries in `slot_shape_raws`,
+    /// allocated lazily on first object observation.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    slot_shape_weaks: GcRefCell<Vec<Option<WeakGc<Inner>>>>,
 }
 
 impl Inner {
@@ -281,6 +344,100 @@ impl SharedShape {
     ))]
     pub(crate) const JIT_VALUE_OFFSET: usize = boa_gc::GcBox::<Inner>::VALUE_OFFSET;
 
+    /// Returns `true` if no live object carrying this shape has ever
+    /// transitioned away from it or lost its inline storage bit.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn is_stable(&self) -> bool {
+        !self.inner.unstable.get()
+    }
+
+    /// Marks this shape as unstable (some live object transitioned away from it
+    /// or lost inline storage), bumping [`FIELD_REP_GEN`] on the first transition.
+    #[inline]
+    pub(crate) fn mark_unstable(&self) {
+        if !self.inner.unstable.get() {
+            self.mark_unstable_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_unstable_cold(&self) {
+        self.inner.unstable.set(true);
+        FIELD_REP_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the raw `PropertyMap::shape` word (`GcBox` address + optional
+    /// `JIT_INLINE_STORAGE_BIT`) for an object carrying this [`SharedShape`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn jit_raw_shape(&self, inline: bool) -> usize {
+        let base = self.to_addr_usize() - Self::JIT_VALUE_OFFSET;
+        if inline {
+            base | super::Shape::JIT_INLINE_STORAGE_BIT
+        } else {
+            base
+        }
+    }
+
+    /// Returns the raw tracked slot target shape word (`0` = unseen,
+    /// `usize::MAX` = polymorphic, otherwise monomorphic raw shape word) for `index`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn raw_slot_shape(&self, index: u32) -> usize {
+        let idx = index as usize;
+        if idx >= SLOT_SHAPE_LIMIT {
+            return usize::MAX;
+        }
+        self.inner.slot_shape_raws[idx].get()
+    }
+
+    /// If slot `index` holds only objects (`SlotRep::Object`) with a single live,
+    /// stable, ordinary-named-reads [`SharedShape`], returns `(target_shape, raw_shape)`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn stable_slot_shape(&self, index: u32) -> Option<(Self, usize)> {
+        let idx = index as usize;
+        if idx >= SLOT_SHAPE_LIMIT {
+            return None;
+        }
+        if self.slot_rep(index) != SlotRep::Object {
+            return None;
+        }
+        let raw = self.inner.slot_shape_raws[idx].get();
+        if raw == 0 || raw == usize::MAX {
+            return None;
+        }
+        let weaks = self.inner.slot_shape_weaks.borrow();
+        let inner = weaks.get(idx)?.as_ref()?.upgrade()?;
+        let target = Self { inner };
+        let expected_base = target.to_addr_usize() - Self::JIT_VALUE_OFFSET;
+        if (raw & !super::Shape::JIT_INLINE_STORAGE_BIT) != expected_base {
+            return None;
+        }
+        if !target.is_stable() || !target.is_ordinary_named_reads() {
+            return None;
+        }
+        Some((target, raw))
+    }
+
     /// Returns the monotone [`SlotRep`] observed for slot `index` on this shape.
     #[cfg(all(
         feature = "jit",
@@ -302,7 +459,11 @@ impl SharedShape {
                 SlotRep::Any
             }
         } else if self.inner.non_number_slots.get() & bit != 0 {
-            SlotRep::NonOwning
+            if self.inner.non_bool_slots.get() & bit == 0 {
+                SlotRep::Bool
+            } else {
+                SlotRep::NonOwning
+            }
         } else if self.inner.non_int32_slots.get() & bit != 0 {
             SlotRep::Number
         } else {
@@ -346,6 +507,16 @@ impl SharedShape {
         not(feature = "jsvalue-enum")
     ))]
     #[inline]
+    pub(crate) fn non_bool_slots(&self) -> u64 {
+        self.inner.non_bool_slots.get()
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
     pub(crate) fn non_object_slots(&self) -> u64 {
         self.inner.non_object_slots.get()
     }
@@ -360,13 +531,109 @@ impl SharedShape {
         self.inner.non_obj_or_null_slots.get()
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     #[cold]
     #[inline(never)]
+    fn observe_slot_shape_cold(&self, index: usize, incoming: Option<&(usize, Self)>) {
+        const INLINE_BIT: usize = super::Shape::JIT_INLINE_STORAGE_BIT;
+        let mut widened = false;
+        let mut stack = vec![self.inner.clone()];
+        let incoming_weak = incoming.map(|(_, s)| Inner::weak_self(&s.inner));
+        let incoming_raw = incoming.map(|(raw, _)| *raw);
+        while let Some(node) = stack.pop() {
+            let cur = node.slot_shape_raws[index].get();
+            if cur == usize::MAX {
+                continue;
+            }
+            match (cur, incoming_raw) {
+                (0, Some(raw)) => {
+                    node.slot_shape_raws[index].set(raw);
+                    let mut weaks = node.slot_shape_weaks.borrow_mut();
+                    if weaks.len() <= index {
+                        weaks.resize(index + 1, None);
+                    }
+                    weaks[index].clone_from(&incoming_weak);
+                    node.forward_transitions.live_all_targets(&mut stack);
+                }
+                (cur_raw, Some(raw)) if cur_raw == raw => {}
+                (cur_raw, Some(raw)) if (cur_raw & !INLINE_BIT) == (raw & !INLINE_BIT) => {
+                    let merged = cur_raw & raw;
+                    if merged != cur_raw {
+                        node.slot_shape_raws[index].set(merged);
+                        widened = true;
+                        node.forward_transitions.live_all_targets(&mut stack);
+                    }
+                }
+                _ => {
+                    node.slot_shape_raws[index].set(usize::MAX);
+                    let mut weaks = node.slot_shape_weaks.borrow_mut();
+                    if index < weaks.len() {
+                        weaks[index] = None;
+                    }
+                    if cur != 0 {
+                        widened = true;
+                    }
+                    node.forward_transitions.live_all_targets(&mut stack);
+                }
+            }
+        }
+        if widened {
+            FIELD_REP_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    fn observe_object_value_shape(&self, index: usize, value: &JsValue) {
+        const INLINE_BIT: usize = super::Shape::JIT_INLINE_STORAGE_BIT;
+        if index >= SLOT_SHAPE_LIMIT {
+            return;
+        }
+        let cur = self.inner.slot_shape_raws[index].get();
+        if cur == usize::MAX {
+            return;
+        }
+        let Some(obj) = value.as_object_borrowed() else {
+            self.observe_slot_shape_cold(index, None);
+            return;
+        };
+        let Ok(borrowed) = obj.try_borrow() else {
+            self.observe_slot_shape_cold(index, None);
+            return;
+        };
+        let shape = borrowed.properties().shape.as_shape();
+        let raw = shape.raw_bits();
+        if raw != 0
+            && raw != usize::MAX
+            && (cur == raw || ((cur & INLINE_BIT) == 0 && cur == (raw & !INLINE_BIT)))
+        {
+            return;
+        }
+        let incoming = shape
+            .to_shared()
+            .filter(Self::is_ordinary_named_reads)
+            .map(|s| (raw, s));
+        drop(borrowed);
+        self.observe_slot_shape_cold(index, incoming.as_ref());
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn widen_slots_cold(
         &self,
         add_owning: u64,
         add_non_int32: u64,
         add_non_num: u64,
+        add_non_bool: u64,
         add_non_obj: u64,
         add_non_obj_or_null: u64,
     ) {
@@ -376,16 +643,19 @@ impl SharedShape {
             let old_owning = node.owning_slots.get();
             let old_non_int32 = node.non_int32_slots.get();
             let old_non_num = node.non_number_slots.get();
+            let old_non_bool = node.non_bool_slots.get();
             let old_non_obj = node.non_object_slots.get();
             let old_non_obj_or_null = node.non_obj_or_null_slots.get();
             let new_owning = old_owning | add_owning;
             let new_non_int32 = old_non_int32 | add_non_int32;
             let new_non_num = old_non_num | add_non_num;
+            let new_non_bool = old_non_bool | add_non_bool;
             let new_non_obj = old_non_obj | add_non_obj;
             let new_non_obj_or_null = old_non_obj_or_null | add_non_obj_or_null;
             if new_owning == old_owning
                 && new_non_int32 == old_non_int32
                 && new_non_num == old_non_num
+                && new_non_bool == old_non_bool
                 && new_non_obj == old_non_obj
                 && new_non_obj_or_null == old_non_obj_or_null
             {
@@ -394,8 +664,28 @@ impl SharedShape {
             node.owning_slots.set(new_owning);
             node.non_int32_slots.set(new_non_int32);
             node.non_number_slots.set(new_non_num);
+            node.non_bool_slots.set(new_non_bool);
             node.non_object_slots.set(new_non_obj);
             node.non_obj_or_null_slots.set(new_non_obj_or_null);
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            {
+                let mut invalid_shapes = add_non_obj_or_null & ((1u64 << SLOT_SHAPE_LIMIT) - 1);
+                if invalid_shapes != 0 {
+                    let mut weaks = node.slot_shape_weaks.borrow_mut();
+                    while invalid_shapes != 0 {
+                        let idx = invalid_shapes.trailing_zeros() as usize;
+                        invalid_shapes &= invalid_shapes - 1;
+                        node.slot_shape_raws[idx].set(usize::MAX);
+                        if idx < weaks.len() {
+                            weaks[idx] = None;
+                        }
+                    }
+                }
+            }
             changed = true;
             node.forward_transitions.live_all_targets(&mut stack);
         }
@@ -415,16 +705,18 @@ impl SharedShape {
         if (self.inner.owning_slots.get() & self.inner.non_obj_or_null_slots.get() & bit) != 0 {
             return;
         }
-        let (owning, non_int32, non_number, non_object, non_obj_or_null) =
+        let (owning, non_int32, non_number, non_bool, non_object, non_obj_or_null) =
             value.slot_rep_violations();
         let add_owning = if owning { bit } else { 0 };
         let add_non_int32 = if non_int32 { bit } else { 0 };
         let add_non_num = if non_number { bit } else { 0 };
+        let add_non_bool = if non_bool { bit } else { 0 };
         let add_non_obj = if non_object { bit } else { 0 };
         let add_non_obj_or_null = if non_obj_or_null { bit } else { 0 };
         if ((add_owning & !self.inner.owning_slots.get())
             | (add_non_int32 & !self.inner.non_int32_slots.get())
             | (add_non_num & !self.inner.non_number_slots.get())
+            | (add_non_bool & !self.inner.non_bool_slots.get())
             | (add_non_obj & !self.inner.non_object_slots.get())
             | (add_non_obj_or_null & !self.inner.non_obj_or_null_slots.get()))
             != 0
@@ -433,9 +725,18 @@ impl SharedShape {
                 add_owning,
                 add_non_int32,
                 add_non_num,
+                add_non_bool,
                 add_non_obj,
                 add_non_obj_or_null,
             );
+        }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        if owning && !non_object {
+            self.observe_object_value_shape(index as usize, value);
         }
     }
 
@@ -455,11 +756,18 @@ impl SharedShape {
         let mut add_owning = 0u64;
         let mut add_non_int32 = 0u64;
         let mut add_non_num = 0u64;
+        let mut add_non_bool = 0u64;
         let mut add_non_obj = 0u64;
         let mut add_non_obj_or_null = 0u64;
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        let mut obj_mask = 0u32;
         for (i, value) in values.iter().take(n).enumerate() {
             let bit = 1u64 << i;
-            let (owning, non_int32, non_number, non_object, non_obj_or_null) =
+            let (owning, non_int32, non_number, non_bool, non_object, non_obj_or_null) =
                 value.slot_rep_violations();
             if owning {
                 add_owning |= bit;
@@ -470,16 +778,28 @@ impl SharedShape {
             if non_number {
                 add_non_num |= bit;
             }
+            if non_bool {
+                add_non_bool |= bit;
+            }
             if non_object {
                 add_non_obj |= bit;
             }
             if non_obj_or_null {
                 add_non_obj_or_null |= bit;
             }
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            if owning && !non_object && i < SLOT_SHAPE_LIMIT {
+                obj_mask |= 1u32 << i;
+            }
         }
         if ((add_owning & !self.inner.owning_slots.get())
             | (add_non_int32 & !self.inner.non_int32_slots.get())
             | (add_non_num & !self.inner.non_number_slots.get())
+            | (add_non_bool & !self.inner.non_bool_slots.get())
             | (add_non_obj & !self.inner.non_object_slots.get())
             | (add_non_obj_or_null & !self.inner.non_obj_or_null_slots.get()))
             != 0
@@ -488,9 +808,20 @@ impl SharedShape {
                 add_owning,
                 add_non_int32,
                 add_non_num,
+                add_non_bool,
                 add_non_obj,
                 add_non_obj_or_null,
             );
+        }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        while obj_mask != 0 {
+            let idx = obj_mask.trailing_zeros() as usize;
+            obj_mask &= obj_mask - 1;
+            self.observe_object_value_shape(idx, &values[idx]);
         }
     }
 
@@ -515,11 +846,13 @@ impl SharedShape {
         let mut add_owning = 0u64;
         let mut add_non_int32 = 0u64;
         let mut add_non_num = 0u64;
+        let mut add_non_bool = 0u64;
         let mut add_non_obj = 0u64;
         let mut add_non_obj_or_null = 0u64;
+        let mut obj_mask = 0u32;
         for (i, &bits) in values.iter().take(n).enumerate() {
             let bit = 1u64 << i;
-            let (owning, non_int32, non_number, non_object, non_obj_or_null) =
+            let (owning, non_int32, non_number, non_bool, non_object, non_obj_or_null) =
                 JsValue::slot_rep_violations_bits(bits);
             if owning {
                 add_owning |= bit;
@@ -530,16 +863,23 @@ impl SharedShape {
             if non_number {
                 add_non_num |= bit;
             }
+            if non_bool {
+                add_non_bool |= bit;
+            }
             if non_object {
                 add_non_obj |= bit;
             }
             if non_obj_or_null {
                 add_non_obj_or_null |= bit;
             }
+            if owning && !non_object && i < SLOT_SHAPE_LIMIT {
+                obj_mask |= 1u32 << i;
+            }
         }
         if ((add_owning & !self.inner.owning_slots.get())
             | (add_non_int32 & !self.inner.non_int32_slots.get())
             | (add_non_num & !self.inner.non_number_slots.get())
+            | (add_non_bool & !self.inner.non_bool_slots.get())
             | (add_non_obj & !self.inner.non_object_slots.get())
             | (add_non_obj_or_null & !self.inner.non_obj_or_null_slots.get()))
             != 0
@@ -548,9 +888,19 @@ impl SharedShape {
                 add_owning,
                 add_non_int32,
                 add_non_num,
+                add_non_bool,
                 add_non_obj,
                 add_non_obj_or_null,
             );
+        }
+        while obj_mask != 0 {
+            let idx = obj_mask.trailing_zeros() as usize;
+            obj_mask &= obj_mask - 1;
+            // SAFETY: On 64-bit NaN-boxed builds (`not(feature = "jsvalue-enum")`),
+            // `JsValue` has identical layout to `u64` and `values` contains live
+            // NaN-boxed values kept alive by the caller.
+            let val = unsafe { &*std::ptr::from_ref(&values[idx]).cast::<JsValue>() };
+            self.observe_object_value_shape(idx, val);
         }
     }
 
@@ -562,7 +912,30 @@ impl SharedShape {
         }
         let bit = 1u64 << index;
         if (self.inner.owning_slots.get() & self.inner.non_obj_or_null_slots.get() & bit) == 0 {
-            self.widen_slots_cold(bit, bit, bit, bit, bit);
+            self.widen_slots_cold(bit, bit, bit, bit, bit, bit);
+        }
+    }
+
+    /// Marks slot `index` as having observed an `Int32` (widening `Bool`/`Object`
+    /// if previously narrower).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn observe_slot_int32(&self, index: u32) {
+        if index >= 64 {
+            return;
+        }
+        let bit = 1u64 << index;
+        if (self.inner.non_bool_slots.get()
+            & self.inner.non_object_slots.get()
+            & self.inner.non_obj_or_null_slots.get()
+            & bit)
+            == 0
+        {
+            self.widen_slots_cold(0, 0, 0, bit, bit, bit);
         }
     }
 
@@ -579,12 +952,13 @@ impl SharedShape {
         }
         let bit = 1u64 << index;
         if (self.inner.non_int32_slots.get()
+            & self.inner.non_bool_slots.get()
             & self.inner.non_object_slots.get()
             & self.inner.non_obj_or_null_slots.get()
             & bit)
             == 0
         {
-            self.widen_slots_cold(0, bit, 0, bit, bit);
+            self.widen_slots_cold(0, bit, 0, bit, bit, bit);
         }
     }
 
@@ -740,6 +1114,45 @@ impl SharedShape {
         Self::root_with_flags(ShapeFlags::empty())
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[allow(clippy::type_complexity)]
+    fn clone_slot_shapes(
+        &self,
+        limit: usize,
+        invalidate_mask: u64,
+    ) -> (
+        [Cell<usize>; SLOT_SHAPE_LIMIT],
+        GcRefCell<Vec<Option<WeakGc<Inner>>>>,
+    ) {
+        let mut raws = [const { Cell::new(0) }; SLOT_SHAPE_LIMIT];
+        let src_weaks = self.inner.slot_shape_weaks.borrow();
+        let mut weaks = if src_weaks.is_empty() {
+            Vec::new()
+        } else {
+            let take = src_weaks.len().min(limit);
+            src_weaks[..take].to_vec()
+        };
+        for (i, dst) in raws
+            .iter_mut()
+            .enumerate()
+            .take(limit.min(SLOT_SHAPE_LIMIT))
+        {
+            if (invalidate_mask & (1u64 << i)) != 0 {
+                *dst = Cell::new(usize::MAX);
+                if i < weaks.len() {
+                    weaks[i] = None;
+                }
+            } else {
+                *dst = Cell::new(self.inner.slot_shape_raws[i].get());
+            }
+        }
+        (raws, GcRefCell::new(weaks))
+    }
+
     fn root_with_flags(flags: ShapeFlags) -> Self {
         Self::new(Inner {
             forward_transitions: ForwardTransition::default(),
@@ -751,12 +1164,26 @@ impl SharedShape {
             previous: None,
             weak_self: OnceCell::new(),
             flags,
+            unstable: Cell::new(false),
             transition_count: 0,
             owning_slots: Cell::new(0),
             non_int32_slots: Cell::new(0),
             non_number_slots: Cell::new(0),
+            non_bool_slots: Cell::new(0),
             non_object_slots: Cell::new(0),
             non_obj_or_null_slots: Cell::new(0),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_raws: [const { Cell::new(0) }; SLOT_SHAPE_LIMIT],
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_weaks: GcRefCell::new(Vec::new()),
         })
     }
 
@@ -785,6 +1212,12 @@ impl SharedShape {
                 previous = parent;
             }
         }
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        let (slot_shape_raws, slot_shape_weaks) = self.clone_slot_shapes(SLOT_SHAPE_LIMIT, 0);
         let new_inner_shape = Inner {
             forward_transitions: ForwardTransition::default(),
             prototype,
@@ -795,11 +1228,25 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
+            unstable: Cell::new(false),
             owning_slots: Cell::new(self.inner.owning_slots.get()),
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
             non_number_slots: Cell::new(self.inner.non_number_slots.get()),
+            non_bool_slots: Cell::new(self.inner.non_bool_slots.get()),
             non_object_slots: Cell::new(self.inner.non_object_slots.get()),
             non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_raws,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_weaks,
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -862,6 +1309,13 @@ impl SharedShape {
         } else {
             0
         };
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        let (slot_shape_raws, slot_shape_weaks) =
+            self.clone_slot_shapes(SLOT_SHAPE_LIMIT, accessor_bits);
         let new_inner_shape = Inner {
             prototype: self.prototype(),
             forward_transitions: ForwardTransition::default(),
@@ -872,13 +1326,27 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::insert_property_transition_from(self.flags()),
+            unstable: Cell::new(false),
             owning_slots: Cell::new(self.inner.owning_slots.get() | accessor_bits),
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get() | accessor_bits),
             non_number_slots: Cell::new(self.inner.non_number_slots.get() | accessor_bits),
+            non_bool_slots: Cell::new(self.inner.non_bool_slots.get() | accessor_bits),
             non_object_slots: Cell::new(self.inner.non_object_slots.get() | accessor_bits),
             non_obj_or_null_slots: Cell::new(
                 self.inner.non_obj_or_null_slots.get() | accessor_bits,
             ),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_raws,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_weaks,
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -923,6 +1391,12 @@ impl SharedShape {
         if slot.attributes.width_match(key.attributes) {
             let mut attributes = self.attributes();
             attributes[index] = key.attributes;
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            let (slot_shape_raws, slot_shape_weaks) = self.clone_slot_shapes(SLOT_SHAPE_LIMIT, 0);
             let inner_shape = Inner {
                 forward_transitions: ForwardTransition::default(),
                 prototype: self.prototype(),
@@ -933,11 +1407,25 @@ impl SharedShape {
                 weak_self: OnceCell::new(),
                 transition_count: self.transition_count() + 1,
                 flags: ShapeFlags::configure_property_transition_from(self.flags()),
+                unstable: Cell::new(false),
                 owning_slots: Cell::new(self.inner.owning_slots.get()),
                 non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
                 non_number_slots: Cell::new(self.inner.non_number_slots.get()),
+                non_bool_slots: Cell::new(self.inner.non_bool_slots.get()),
                 non_object_slots: Cell::new(self.inner.non_object_slots.get()),
                 non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
+                #[cfg(all(
+                    feature = "jit",
+                    target_pointer_width = "64",
+                    not(feature = "jsvalue-enum")
+                ))]
+                slot_shape_raws,
+                #[cfg(all(
+                    feature = "jit",
+                    target_pointer_width = "64",
+                    not(feature = "jsvalue-enum")
+                ))]
+                slot_shape_weaks,
             };
             let shape = Self::new(inner_shape);
 
@@ -995,6 +1483,12 @@ impl SharedShape {
             return self.clone();
         }
 
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        let (slot_shape_raws, slot_shape_weaks) = self.clone_slot_shapes(SLOT_SHAPE_LIMIT, 0);
         let shape = Self::new(Inner {
             forward_transitions: ForwardTransition::default(),
             prototype: self.prototype(),
@@ -1005,11 +1499,25 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count: self.transition_count() + 1,
             flags: ShapeFlags::configure_property_transition_from(self.flags()),
+            unstable: Cell::new(false),
             owning_slots: Cell::new(self.inner.owning_slots.get()),
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
             non_number_slots: Cell::new(self.inner.non_number_slots.get()),
+            non_bool_slots: Cell::new(self.inner.non_bool_slots.get()),
             non_object_slots: Cell::new(self.inner.non_object_slots.get()),
             non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_raws,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_weaks,
         });
         self.forward_transitions()
             .insert_integrity(level, &shape.inner);
@@ -1055,6 +1563,13 @@ impl SharedShape {
         let transition_count = u16::try_from(count + usize::from(self.inner.prototype.is_some()))
             .expect("a shared shape's prefix fits in its transition count");
 
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        ))]
+        let (slot_shape_raws, slot_shape_weaks) =
+            self.clone_slot_shapes(count.min(SLOT_SHAPE_LIMIT), 0);
         Self::new(Inner {
             forward_transitions: ForwardTransition::default(),
             prototype: self.prototype(),
@@ -1065,11 +1580,25 @@ impl SharedShape {
             weak_self: OnceCell::new(),
             transition_count,
             flags: ShapeFlags::prototype_transition_from(self.flags()),
+            unstable: Cell::new(false),
             owning_slots: Cell::new(self.inner.owning_slots.get()),
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
             non_number_slots: Cell::new(self.inner.non_number_slots.get()),
+            non_bool_slots: Cell::new(self.inner.non_bool_slots.get()),
             non_object_slots: Cell::new(self.inner.non_object_slots.get()),
             non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_raws,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            slot_shape_weaks,
         })
     }
 

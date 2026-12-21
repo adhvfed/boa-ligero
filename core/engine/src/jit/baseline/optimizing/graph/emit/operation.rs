@@ -366,7 +366,7 @@ impl Emitter<'_, '_> {
                             Some(op.pc),
                             index,
                             receiver,
-                            reg_ty(src).is_object(),
+                            reg_ty(src),
                             method,
                             facts,
                             transient || is_unboxed_primitive,
@@ -457,9 +457,21 @@ impl Emitter<'_, '_> {
                         reg(dst).set_pair(self.builder, cached.value);
                     } else {
                         let receiver = reg(src).get_pair(self.builder);
+                        let src_ty = reg_ty(src);
+                        let array_shape_inline = frame
+                            .function
+                            .realm
+                            .intrinsics()
+                            .templates()
+                            .array()
+                            .shape()
+                            .jit_raw_shape(true);
+                        let known_inline_array =
+                            src_ty.as_object_shape() == Some(array_shape_inline);
                         let known_array = (src_alias != 0)
                             .then(|| self.known_arrays.get(&src_alias).copied())
-                            .flatten();
+                            .flatten()
+                            .or(known_inline_array.then_some(KnownArray::Static));
                         let record_var = (src_alias != 0 && known_array.is_none())
                             .then(|| self.builder.declare_var(types::I8));
                         let value = self.load_length(
@@ -467,8 +479,9 @@ impl Emitter<'_, '_> {
                             op.pc,
                             index,
                             receiver,
-                            reg_ty(src).is_object(),
+                            src_ty.is_object(),
                             known_array,
+                            known_inline_array,
                             record_var,
                             speculate_i32,
                             miss,
@@ -612,7 +625,7 @@ impl Emitter<'_, '_> {
                 } else {
                     let target_class = frame.classes.register(op_index, target);
                     let target_alias = self.alias_for_class(frame, target_class);
-                    let target_known_object = reg_ty(target).is_object();
+                    let target_ty = reg_ty(target);
                     let target = reg(target).get_pair(self.builder);
                     let src_ty = reg_ty(src);
                     let src_non_owning = src_ty.is_non_owning();
@@ -639,7 +652,7 @@ impl Emitter<'_, '_> {
                         op.pc,
                         index,
                         target,
-                        target_known_object,
+                        target_ty,
                         src_pair,
                         src_ty,
                         src_kind,
@@ -894,12 +907,22 @@ impl Emitter<'_, '_> {
                     reg(dst).set_pair(self.builder, value);
                 } else {
                     let obj_alias = self.alias_for_class(frame, obj_class);
+                    let obj_ty = reg_ty(object);
+                    let array_shape_inline = frame
+                        .function
+                        .realm
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape()
+                        .jit_raw_shape(true);
                     let known_array = (obj_alias != 0)
                         .then(|| self.known_arrays.get(&obj_alias).copied())
-                        .flatten();
+                        .flatten()
+                        .or((obj_ty.as_object_shape() == Some(array_shape_inline))
+                            .then_some(KnownArray::Static));
                     let record_var = (obj_alias != 0 && known_array.is_none())
                         .then(|| self.builder.declare_var(types::I8));
-                    let obj_ty = reg_ty(object);
                     let idx_ty = reg_ty(index);
                     let object = reg(object).get_pair(self.builder);
                     let index = self.read_exact_index(reg(index), idx_ty, miss);
@@ -938,12 +961,22 @@ impl Emitter<'_, '_> {
             S::StoreIndexed(object, index, src, ic_index) => {
                 let obj_class = frame.classes.register(op_index, object);
                 let obj_alias = self.alias_for_class(frame, obj_class);
+                let obj_ty = reg_ty(object);
+                let array_shape_inline = frame
+                    .function
+                    .realm
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .shape()
+                    .jit_raw_shape(true);
                 let known_array = (obj_alias != 0)
                     .then(|| self.known_arrays.get(&obj_alias).copied())
-                    .flatten();
+                    .flatten()
+                    .or((obj_ty.as_object_shape() == Some(array_shape_inline))
+                        .then_some(KnownArray::Static));
                 let record_var = (obj_alias != 0 && known_array.is_none())
                     .then(|| self.builder.declare_var(types::I8));
-                let obj_ty = reg_ty(object);
                 let idx_ty = reg_ty(index);
                 let src_ty = reg_ty(src);
                 let object = reg(object).get_pair(self.builder);

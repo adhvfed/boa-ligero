@@ -6,6 +6,7 @@ pub(super) struct DispatchArm {
     block: Block,
     target_idx: usize,
     arm_shape: Option<usize>,
+    arm_known_shape: Option<(usize, SharedShape)>,
     elided_bits: Option<u64>,
 }
 
@@ -273,6 +274,7 @@ impl Emitter<'_, '_> {
                     block: self.builder.create_block(),
                     target_idx: index,
                     arm_shape: method_dispatch.and_then(|m| m.arm_shapes[index]),
+                    arm_known_shape: None,
                     elided_bits: method_dispatch.and_then(|m| m.elided[index].map(|(b, _)| b)),
                 })
                 .collect::<Vec<_>>();
@@ -532,10 +534,22 @@ impl Emitter<'_, '_> {
                 && let Some(method) = method_dispatch
                 && method.load_epoch.get() == Some(call_epoch)
             {
-                if !input_types.is_empty() && input_types[0] != KnownType::Object {
-                    let mut types = input_types.clone();
-                    types[0] = KnownType::Object;
-                    arm_input_types_override = Some(types);
+                if !input_types.is_empty() {
+                    let desired_this = if let Some((known_raw, shared)) = &arm.arm_known_shape
+                        && self.allow_speculate_ic
+                        && shared.is_stable()
+                        && shared.is_ordinary_named_reads()
+                    {
+                        self.record_shape_stability(shared);
+                        KnownType::ObjectShape(*known_raw)
+                    } else {
+                        input_types[0].refine_object()
+                    };
+                    if input_types[0] != desired_this {
+                        let mut types = input_types.clone();
+                        types[0] = desired_this;
+                        arm_input_types_override = Some(types);
+                    }
                 }
                 if let Some(arm_shape) = arm.arm_shape {
                     let shape_const = self.word(arm_shape);
@@ -775,13 +789,101 @@ impl Emitter<'_, '_> {
     ) -> Vec<DispatchArm> {
         const MAX_SHAPE_SPECIALIZE_OPS: usize = 64;
 
-        let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
         let ic = &frame.function.code().ic[direct.ic_index];
         let inherited = ic.native_inherited_slots();
         let mask_var = self
             .inherited_valid_mask
             .expect("direct method dispatch requires inherited_valid_mask");
+        let known_shape_info = match direct.receiver_ty {
+            KnownType::ObjectShape(raw) => Some((raw, false)),
+            KnownType::ObjectShapeOrNull(raw) => Some((raw, true)),
+            _ => None,
+        };
+        if let Some((known_raw, needs_null_check)) = known_shape_info
+            && let known_clean = known_raw & !Shape::JIT_INLINE_STORAGE_BIT
+            && let Some(entry) = inherited
+                .iter()
+                .find(|e| e.is_ordinary_named_reads() && e.receiver_shape() == known_clean)
+        {
+            if needs_null_check {
+                let is_null = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    direct.receiver.bits,
+                    JsValue::JIT_NULL_BITS.cast_signed(),
+                );
+                self.check(is_null, direct.load_miss);
+            }
+            let target_idx = method
+                .targets
+                .iter()
+                .position(|target| {
+                    runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                        == Some(target.function().key)
+                })
+                .expect("direct method dispatch verified target match");
+            let entry_bits = entry.value_bits();
+            let elide_callee = method.elided_target(target_idx, entry_bits);
+            let bit_mask = self.inherited_values[&inherited_value_key(entry)];
+            let mut used_fallback = None;
+            if (self.known_valid_masks.inherited & bit_mask) == 0 {
+                let fb = self.builder.create_block();
+                self.builder.set_cold_block(fb);
+                used_fallback = Some(fb);
+                let verified = self.create_block();
+                let verify = self.builder.create_block();
+                self.builder.set_cold_block(verify);
+                let mask = self.builder.use_var(mask_var);
+                let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+                self.builder.ins().brif(valid, verified, &[], verify, &[]);
+
+                self.builder.switch_to_block(verify);
+                self.verify_inherited_value(entry, fb, fb);
+                self.mark_mask_valid(mask_var, bit_mask);
+                self.builder.ins().jump(verified, &[]);
+
+                self.builder.switch_to_block(verified);
+                self.known_valid_masks.inherited |= bit_mask;
+            }
+            let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
+            if known_inline && let Some(f) = direct.facts {
+                let shape_const = self.word(known_raw);
+                self.nonzero.push(shape_const);
+                self.builder.def_var(f.shape, shape_const);
+                if entry.is_ordinary_vtable()
+                    && let Some(ws) = f.write_shape
+                {
+                    self.builder.def_var(ws, shape_const);
+                }
+            }
+            self.event(7);
+            if !elide_callee {
+                let expected = self.word(entry_bits as usize);
+                frame.operands[callee_slot].set(self.builder, Pair { bits: expected });
+            }
+            let block = self.builder.create_block();
+            self.builder.ins().jump(block, &[]);
+            if let Some(fb) = used_fallback {
+                self.builder.switch_to_block(fb);
+                self.emit_ic_deopt(frame.function, direct.load_pc, true, direct.load_miss);
+            }
+            let arm_known_shape = (entry.receiver_shared_shape().is_stable()
+                && entry.receiver_shared_shape().is_ordinary_named_reads())
+            .then(|| (known_raw, entry.receiver_shared_shape().clone()));
+            let ordinary_writes_matched = entry.is_ordinary_vtable();
+            self.dependencies.inherited_slots.extend(inherited);
+            method.all_paths_selected.set(true);
+            method.verified_ordinary_writes.set(ordinary_writes_matched);
+            method.load_epoch.set(Some(self.clobber_epoch));
+            return vec![DispatchArm {
+                block,
+                target_idx,
+                arm_shape: known_inline.then_some(known_raw),
+                arm_known_shape,
+                elided_bits: elide_callee.then_some(entry_bits),
+            }];
+        }
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
         let proven_ordinary_by_shape = !inherited.is_empty()
             && inherited
                 .iter()
@@ -820,13 +922,14 @@ impl Emitter<'_, '_> {
                 || method.targets.iter().any(|target| {
                     matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                 }));
+        let known_object = direct.receiver_ty.is_object();
         let shape = if needs_data && !all_inline {
             self.read_receiver(
                 fallback,
                 direct.receiver.bits,
                 direct.facts,
                 receiver_vtable,
-                direct.known_object,
+                known_object,
                 false,
             )
             .shape
@@ -836,7 +939,7 @@ impl Emitter<'_, '_> {
                 direct.receiver.bits,
                 direct.facts,
                 receiver_vtable,
-                direct.known_object,
+                known_object,
                 false,
             )
         };
@@ -928,10 +1031,14 @@ impl Emitter<'_, '_> {
             }
             let arm_block = if specialize_target[target_idx] {
                 let block = self.builder.create_block();
+                let arm_known_shape = (entry.receiver_shared_shape().is_stable()
+                    && entry.receiver_shared_shape().is_ordinary_named_reads())
+                .then(|| (expected_shape, entry.receiver_shared_shape().clone()));
                 dispatch_arms.push(DispatchArm {
                     block,
                     target_idx,
                     arm_shape: all_exact.then_some(expected_shape),
+                    arm_known_shape,
                     elided_bits: elide_callee.then_some(entry_bits),
                 });
                 block
@@ -940,10 +1047,20 @@ impl Emitter<'_, '_> {
             } else {
                 let block = self.builder.create_block();
                 let pos = dispatch_arms.len();
+                let arm_known_shape = (target_shape_counts[target_idx] == 1
+                    && entry.receiver_shared_shape().is_stable()
+                    && entry.receiver_shared_shape().is_ordinary_named_reads())
+                .then(|| {
+                    (
+                        method.arm_shapes[target_idx].unwrap_or(expected_shape),
+                        entry.receiver_shared_shape().clone(),
+                    )
+                });
                 dispatch_arms.push(DispatchArm {
                     block,
                     target_idx,
                     arm_shape: method.arm_shapes[target_idx],
+                    arm_known_shape,
                     elided_bits: method.elided[target_idx].map(|(b, _)| b),
                 });
                 shared_arm_idx[target_idx] = Some(pos);

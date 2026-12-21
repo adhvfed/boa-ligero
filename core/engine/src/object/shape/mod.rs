@@ -336,6 +336,16 @@ impl Shape {
     pub(crate) const JIT_INLINE_STORAGE_BIT: usize = Inner::INLINE_STORAGE_BIT;
     pub(crate) const JIT_SHARED_POINTER_OFFSET: usize = 0;
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn raw_bits(&self) -> usize {
+        self.inner.raw_bits()
+    }
+
     pub(crate) fn jit_identity(&self) -> (i64, usize) {
         let bits = self.inner.raw_bits() & !Inner::INLINE_STORAGE_BIT;
         if self.is_shared() {

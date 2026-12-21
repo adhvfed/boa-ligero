@@ -835,7 +835,7 @@ impl Emitter<'_, '_> {
             self.emit_loop_site(frame, site, callers);
         }
         let receiver = frame.registers[usize::from(src)].get_pair(self.builder);
-        let known_object = frame.reg_type(load_index, src).is_object();
+        let receiver_ty = frame.reg_type(load_index, src);
         let facts = frame.receivers.get(&load_op.pc).copied();
         let zero_pair = Pair { bits: self.word(0) };
         for op in &ops[(load_index + 1)..call_index] {
@@ -862,7 +862,7 @@ impl Emitter<'_, '_> {
             load_pc: load_op.pc,
             ic_index: index,
             receiver,
-            known_object,
+            receiver_ty,
             facts,
             load_miss,
         };
@@ -1455,7 +1455,7 @@ impl Emitter<'_, '_> {
         load_idx: usize,
         ic_index: usize,
         receiver: Pair,
-        receiver_known_object: bool,
+        receiver_ty: KnownType,
         src_alias: u32,
         transient: bool,
         transient_shared: bool,
@@ -1504,7 +1504,7 @@ impl Emitter<'_, '_> {
             Some(op.pc),
             ic_index,
             receiver,
-            receiver_known_object,
+            receiver_ty,
             None,
             facts,
             transient,
@@ -1600,7 +1600,7 @@ impl Emitter<'_, '_> {
             }
         };
 
-        let (receiver, receiver_known_object) = if fusion.uses_this {
+        let (receiver, receiver_ty) = if fusion.uses_this {
             let this = frame.input(self.builder, 0).expect("this input");
             let known_object = frame.input_types.first().is_some_and(|ty| ty.is_object())
                 || frame.input_virtuals.first().is_some_and(Option::is_some);
@@ -1636,11 +1636,17 @@ impl Emitter<'_, '_> {
                     self.check(invalid, miss);
                 }
             }
-            (this, true)
+            let this_ty = frame
+                .input_types
+                .first()
+                .copied()
+                .unwrap_or(KnownType::Any)
+                .refine_object();
+            (this, this_ty)
         } else {
             let pair = frame.registers[usize::from(fusion.receiver_reg)].get_pair(self.builder);
-            let known = frame.reg_type(op_index, fusion.receiver_reg).is_object();
-            (pair, known)
+            let ty = frame.reg_type(op_index, fusion.receiver_reg);
+            (pair, ty)
         };
 
         let a_pc = ops[fusion.a_load_idx].pc;
@@ -1670,7 +1676,7 @@ impl Emitter<'_, '_> {
             fusion.a_load_idx,
             fusion.a_ic,
             receiver,
-            receiver_known_object,
+            receiver_ty,
             src_alias,
             transient,
             transient_shared,
@@ -1682,7 +1688,7 @@ impl Emitter<'_, '_> {
             fusion.b_load_idx,
             fusion.b_ic,
             receiver,
-            receiver_known_object,
+            receiver_ty,
             src_alias,
             transient,
             transient_shared,

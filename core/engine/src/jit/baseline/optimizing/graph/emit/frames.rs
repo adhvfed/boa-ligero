@@ -347,7 +347,7 @@ pub(super) struct DirectMethodLoad {
     pub(super) load_pc: u32,
     pub(super) ic_index: usize,
     pub(super) receiver: Pair,
-    pub(super) known_object: bool,
+    pub(super) receiver_ty: KnownType,
     pub(super) facts: Option<ReceiverFacts>,
     pub(super) load_miss: Block,
 }

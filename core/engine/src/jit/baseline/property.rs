@@ -147,6 +147,7 @@ impl Access {
                     .ins()
                     .icmp(IntCC::UnsignedGreaterThan, delta, span_bits);
             emitter.require(out_of_range, 0);
+            emitter.require_slot_shape(cached, incoming);
         }
 
         let index = emitter.cached_index(cached);
@@ -707,6 +708,7 @@ impl WriteReceiver {
             .ins()
             .icmp(IntCC::UnsignedGreaterThan, delta, span_bits);
         emitter.require(out_of_range, 0);
+        emitter.require_slot_shape(cached, incoming);
         let index = emitter.cached_index(cached);
         emitter.data_slot(self.data, index)
     }
@@ -1159,6 +1161,58 @@ impl Emitter<'_, '_> {
     fn require_shape(&mut self, actual: Value, expected: Value) {
         let matched = self.builder.ins().icmp(IntCC::Equal, actual, expected);
         self.guard(matched);
+    }
+
+    fn require_slot_shape(&mut self, cached: Value, incoming: Value) {
+        let expected_slot_shape = self.load(
+            types::I64,
+            cached,
+            offset_of!(NativeOwnSlot, expected_slot_shape),
+        );
+        let has_constraint = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, expected_slot_shape, 0);
+        let check_blk = self.builder.create_block();
+        let ok_blk = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(has_constraint, check_blk, &[], ok_blk, &[]);
+        self.builder.switch_to_block(check_blk);
+        let is_null = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            incoming,
+            JsValue::JIT_NULL_BITS.cast_signed(),
+        );
+        let check_obj = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_null, ok_blk, &[], check_obj, &[]);
+        self.builder.switch_to_block(check_obj);
+        let val_obj = self
+            .builder
+            .ins()
+            .band_imm(incoming, JsValue::JIT_POINTER_MASK as i64);
+        let val_shape = self.shape_identity(val_obj);
+        // When `expected_slot_shape` has `JIT_INLINE_STORAGE_BIT == 0`, it
+        // accepts both inline and out-of-line objects carrying that shape.
+        let inline_bit = self
+            .builder
+            .ins()
+            .band_imm(expected_slot_shape, Shape::JIT_INLINE_STORAGE_BIT as i64);
+        let mask = self
+            .builder
+            .ins()
+            .bor_imm(inline_bit, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
+        let masked_val = self.builder.ins().band(val_shape, mask);
+        let shape_ok = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, masked_val, expected_slot_shape);
+        self.builder
+            .ins()
+            .brif(shape_ok, ok_blk, &[], self.miss, &[]);
+        self.builder.switch_to_block(ok_blk);
     }
 
     fn storage(&mut self, object: Value, field: usize) -> Value {

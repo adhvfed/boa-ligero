@@ -2444,6 +2444,12 @@ impl PropertyMap {
     /// holds its own inline trailing storage at `JsObject::JIT_PAYLOAD_OFFSET`.
     #[inline]
     pub(crate) fn set_shape(&mut self, mut shape: Shape) {
+        if self.shape.to_addr_usize() != shape.to_addr_usize()
+            || (self.shape.has_inline_storage() && !self.storage.is_inline())
+        {
+            self.shape
+                .with_shared(super::shape::SharedShape::mark_unstable);
+        }
         if !self.storage.is_empty() {
             shape.observe_slot_values(&self.storage);
         }
@@ -2466,6 +2472,8 @@ impl PropertyMap {
     #[inline]
     pub(crate) fn sync_inline_storage_bit(&mut self) {
         if self.shape.has_inline_storage() && !self.storage.is_inline() {
+            self.shape
+                .with_shared(super::shape::SharedShape::mark_unstable);
             self.shape.set_inline_storage(false);
         }
     }
@@ -2594,6 +2602,8 @@ impl PropertyMap {
     }
 
     fn append_named_slot(&mut self, key: &PropertyKey, attributes: SlotAttributes) {
+        self.shape
+            .with_shared(super::shape::SharedShape::mark_unstable);
         self.shape.insert_property_transition(TransitionKey {
             property_key: key.clone(),
             attributes,

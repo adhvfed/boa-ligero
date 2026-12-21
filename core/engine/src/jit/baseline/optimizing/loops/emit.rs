@@ -7230,6 +7230,10 @@ impl<'a> Emitter<'a, '_> {
                     for entry in &own {
                         entry.shared_shape().observe_slot_non_int32(entry.index);
                     }
+                } else {
+                    for entry in &own {
+                        entry.shared_shape().observe_slot_int32(entry.index);
+                    }
                 }
                 let straight_mp = if let Some(&s) = known_shapes.get(&mp.object) {
                     own.iter()

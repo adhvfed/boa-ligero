@@ -379,6 +379,8 @@ fn exit_inside_an_inlined_method_keeps_a_committed_store() {
         function drive(object) {
             try { return outer(object); } catch (error) { return error.message; }
         }
+        const unstable = { value: 0 };
+        unstable.extra = 1;
         const object = { __proto__: proto, count: 0, payload: { value: 5 } };
         for (let index = 0; index < 80; ++index) drive(object);
         let getterCalls = 0;
@@ -482,6 +484,8 @@ fn exit_unwinds_inlined_and_native_callers_with_live_values() {
         }}
         function prepare(o) {{ try {{ return o.middle(); }} finally {{}} }}
         function drive(o) {{ try {{ return head(o); }} finally {{}} }}
+        const unstable = {{ value: 0 }};
+        unstable.extra = 1;
         const object = {{ __proto__: {{ middle, step }}, count: 0, bias: 4, payload: {{ value: 2 }} }};
         for (let i = 0; i < 40; ++i) prepare(object);
         for (let i = 0; i < 80; ++i) drive(object);
@@ -8715,8 +8719,8 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
         ("0", JsValue::from(0_i32), SlotRep::Int32),
         ("1", JsValue::from(1_i32), SlotRep::Int32),
         ("i32::MAX", JsValue::from(i32::MAX), SlotRep::Int32),
-        ("false", JsValue::from(false), SlotRep::NonOwning),
-        ("true", JsValue::from(true), SlotRep::NonOwning),
+        ("false", JsValue::from(false), SlotRep::Bool),
+        ("true", JsValue::from(true), SlotRep::Bool),
         ("null", JsValue::null(), SlotRep::NonOwning),
         ("undefined", JsValue::undefined(), SlotRep::NonOwning),
         ("object", JsValue::from(obj), SlotRep::Object),
@@ -8731,7 +8735,7 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
 
     for (label, value, exact_rep) in cases.iter().chain(std::iter::once(&bigint_case)) {
         let bits = value.jit_bits();
-        let (own, ni, nn, no, non_obj_null) = JsValue::slot_rep_violations_bits(bits);
+        let (own, ni, nn, nb, no, non_obj_null) = JsValue::slot_rep_violations_bits(bits);
         let derived = if own {
             if !no {
                 SlotRep::Object
@@ -8741,7 +8745,11 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
                 SlotRep::Any
             }
         } else if nn {
-            SlotRep::NonOwning
+            if !nb {
+                SlotRep::Bool
+            } else {
+                SlotRep::NonOwning
+            }
         } else if ni {
             SlotRep::Number
         } else {
@@ -8750,7 +8758,7 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
         assert_eq!(derived, *exact_rep, "slot_rep_violations_bits for {label}");
         assert_eq!(
             value.slot_rep_violations(),
-            (own, ni, nn, no, non_obj_null),
+            (own, ni, nn, nb, no, non_obj_null),
             "{label}"
         );
         assert_eq!(
@@ -8762,6 +8770,7 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
         for rep in [
             SlotRep::Int32,
             SlotRep::Number,
+            SlotRep::Bool,
             SlotRep::NonOwning,
             SlotRep::Object,
             SlotRep::ObjectOrNull,
@@ -10257,6 +10266,183 @@ fn instanceof_branch_fusion_refinement_and_speculative_dense_index() {
         total += sumElem(holeyArr, holeyArr.length);
 
         total + ":" + trapCount;
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn slot_rep_bool_and_stable_slot_shape_soundness() {
+    let source = r#"
+        // 1. SlotRep::Bool and widening Bool -> NonOwning -> Any
+        function FlagBox(flag, n) {
+            this.flag = flag;
+            this.n = n;
+        }
+        function readFlag(b) {
+            return b.flag ? b.n + 1 : b.n - 1;
+        }
+        function writeFlag(b, v) {
+            b.flag = v;
+            return b.flag;
+        }
+        const fb1 = new FlagBox(true, 10);
+        const fb2 = new FlagBox(false, 20);
+        let out = [];
+        for (let i = 0; i < 60; i++) {
+            writeFlag(fb1, (i & 1) === 0);
+            out.push(readFlag(fb1) + readFlag(fb2));
+        }
+        // Widen Bool -> NonOwning (int32, null, undefined)
+        writeFlag(fb1, 0);
+        out.push(readFlag(fb1));
+        writeFlag(fb1, 1);
+        out.push(readFlag(fb1));
+        writeFlag(fb1, null);
+        out.push(readFlag(fb1));
+        // Widen NonOwning -> Any (string)
+        writeFlag(fb1, "truthy");
+        out.push(readFlag(fb1));
+
+        // 2. Monomorphic stable SlotShape + mixed inline/out-of-line 6-field objects
+        function SixField(a, b, c, d, e, f) {
+            this.a = a;
+            this.b = b;
+            this.c = c;
+            this.d = d;
+            this.e = e;
+            this.f = f;
+        }
+        SixField.prototype.sum = function() {
+            return this.a + this.b + this.c + this.d + this.e + this.f;
+        };
+        function Holder(child, items) {
+            this.child = child;
+            this.items = items;
+        }
+        Holder.prototype.total = function() {
+            let s = this.child.sum() + this.child.f;
+            const arr = this.items;
+            for (let i = 0; i < arr.length; i++) s += arr[i];
+            return s;
+        };
+        const sfFirst = new SixField(1, 2, 3, 4, 5, 6);   // out-of-line (overflows initial 4)
+        const sfSecond = new SixField(2, 3, 4, 5, 6, 7);  // inline (6-slot template)
+        const h1 = new Holder(sfFirst, [1, 2, 3]);
+        const h2 = new Holder(sfSecond, [4, 5, 6]);
+        let acc = 0;
+        for (let i = 0; i < 60; i++) {
+            acc += (i & 1) === 0 ? h1.total() : h2.total();
+        }
+        out.push(acc);
+
+        // 3. Stability invalidations on separate dedicated shapes:
+        // 3a. Property addition
+        function AddTarget(v) { this.v = v; }
+        function AddWrap(t) { this.t = t; }
+        function readAddWrap(w) { return w.t.v; }
+        const aw = new AddWrap(new AddTarget(10));
+        for (let i = 0; i < 40; i++) readAddWrap(aw);
+        aw.t.extra = 99;
+        out.push(readAddWrap(aw), aw.t.extra);
+
+        // 3b. Property deletion
+        function DelTarget(v) { this.v = v; }
+        function DelWrap(t) { this.t = t; }
+        function readDelWrap(w) { return w.t.v; }
+        const dw = new DelWrap(new DelTarget(20));
+        for (let i = 0; i < 40; i++) readDelWrap(dw);
+        delete dw.t.v;
+        out.push(String(readDelWrap(dw)));
+
+        // 3c. Object.defineProperty accessor
+        function AccTarget(v) { this.v = v; }
+        function AccWrap(t) { this.t = t; }
+        function readAccWrap(w) { return w.t.v; }
+        const accW = new AccWrap(new AccTarget(30));
+        for (let i = 0; i < 40; i++) readAccWrap(accW);
+        let getterHits = 0;
+        Object.defineProperty(accW.t, "v", { get() { getterHits++; return 333; } });
+        out.push(readAccWrap(accW), getterHits);
+
+        // 3d. Object.setPrototypeOf
+        function ProtoTarget(v) { this.v = v; }
+        ProtoTarget.prototype.m = function() { return this.v + 1; };
+        function ProtoWrap(t) { this.t = t; }
+        function callProtoWrap(w) { return w.t.m(); }
+        const pw = new ProtoWrap(new ProtoTarget(40));
+        for (let i = 0; i < 40; i++) callProtoWrap(pw);
+        Object.setPrototypeOf(pw.t, { m() { return this.v + 100; } });
+        out.push(callProtoWrap(pw));
+
+        // 3e. Object.freeze (read-only slot)
+        function FreezeTarget(v) { this.v = v; }
+        function FreezeWrap(t) { this.t = t; }
+        function writeFreezeWrap(w, x) { w.t.v = x; return w.t.v; }
+        const fw = new FreezeWrap(new FreezeTarget(50));
+        for (let i = 0; i < 40; i++) writeFreezeWrap(fw, 50 + i);
+        Object.freeze(fw.t);
+        out.push(writeFreezeWrap(fw, 999));
+
+        // 4. SlotShape widening via JIT store, object literal, constructor, and Proxy
+        function WideTarget(v) { this.v = v; }
+        function WideHolder(t) { this.t = t; }
+        function readWide(h) { return h.t.v; }
+        function setWide(h, t) { h.t = t; }
+        const wh = new WideHolder(new WideTarget(7));
+        for (let i = 0; i < 40; i++) readWide(wh);
+        setWide(wh, new Proxy({ v: 70 }, { get(t, k) { return k === "v" ? 77 : t[k]; } }));
+        out.push(readWide(wh));
+        const wh2 = new WideHolder({ v: 88, extra: 1 });
+        out.push(readWide(wh2));
+
+        // Object literal with 2 monomorphic object slots that then widens
+        function makeLit(a, b) { return { a, b }; }
+        function readLit(o) { return o.a.v + o.b.v; }
+        const wt1 = new WideTarget(3);
+        const wt2 = new WideTarget(4);
+        let litSum = 0;
+        for (let i = 0; i < 40; i++) {
+            const o = makeLit(wt1, wt2);
+            litSum += readLit(o);
+        }
+        const oWide = makeLit(wt1, { v: 100, other: 1 });
+        out.push(litSum, readLit(oWide));
+
+        // 5. Self-referential object store (must not trigger BorrowError)
+        function SelfNode(v) {
+            this.v = v;
+            this.self = this;
+        }
+        function readSelf(n) { return n.self.v; }
+        const sn = new SelfNode(123);
+        for (let i = 0; i < 40; i++) readSelf(sn);
+        sn.self = sn;
+        out.push(readSelf(sn));
+
+        // 6. Array stability invalidation after monomorphic Array SlotShape
+        function ArrWrap(arr) { this.arr = arr; }
+        function pushLen(w, x) { w.arr.push(x); return w.arr.length; }
+        const arw = new ArrWrap([1, 2]);
+        for (let i = 0; i < 40; i++) pushLen(arw, i);
+        arw.arr.custom = "mutated";
+        out.push(pushLen(arw, 999), arw.arr.custom);
+
+        out.join(",");
     "#;
 
     let mut interp = Context::builder().jit(false).build().expect("interp");

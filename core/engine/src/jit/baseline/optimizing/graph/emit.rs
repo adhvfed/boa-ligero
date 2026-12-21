@@ -169,8 +169,20 @@ struct ValidMaskSlot {
     cacheable_mask: u64,
 }
 
-/// A compiled artifact's assumption about the per-slot representations of one
-/// [`SharedShape`].
+/// A compiled artifact's assumption that slot `index` of a [`SharedShape`]
+/// holds only objects (or `null` when `req_obj_or_null`) carrying the exact
+/// stable [`SharedShape`] `target` (raw word `expected_raw`).
+#[derive(Clone, Trace, Finalize)]
+pub(in super::super) struct SlotShapeDep {
+    #[unsafe_ignore_trace]
+    pub(in super::super) index: u8,
+    pub(in super::super) target: SharedShape,
+    #[unsafe_ignore_trace]
+    pub(in super::super) expected_raw: usize,
+}
+
+/// A compiled artifact's assumption about the per-slot representations and/or
+/// stability of one [`SharedShape`].
 #[derive(Clone, Trace, Finalize)]
 pub(in super::super) struct FieldRepDep {
     pub(in super::super) shape: SharedShape,
@@ -181,9 +193,14 @@ pub(in super::super) struct FieldRepDep {
     #[unsafe_ignore_trace]
     pub(in super::super) req_number: u64,
     #[unsafe_ignore_trace]
+    pub(in super::super) req_bool: u64,
+    #[unsafe_ignore_trace]
     pub(in super::super) req_object: u64,
     #[unsafe_ignore_trace]
     pub(in super::super) req_obj_or_null: u64,
+    #[unsafe_ignore_trace]
+    pub(in super::super) require_stable: bool,
+    pub(in super::super) req_slot_shapes: Vec<SlotShapeDep>,
 }
 
 impl FieldRepDep {
@@ -192,9 +209,37 @@ impl FieldRepDep {
         (self.shape.owning_slots() & self.req_non_owning) == 0
             && (self.shape.non_int32_slots() & self.req_int32) == 0
             && (self.shape.non_number_slots() & self.req_number) == 0
+            && (self.shape.non_bool_slots() & self.req_bool) == 0
             && (self.shape.non_object_slots() & self.req_object) == 0
             && (self.shape.non_obj_or_null_slots() & self.req_obj_or_null) == 0
+            && (!self.require_stable || self.shape.is_stable())
+            && self.req_slot_shapes.iter().all(|slot| {
+                slot.target.is_stable()
+                    && self.shape.raw_slot_shape(u32::from(slot.index)) == slot.expected_raw
+            })
     }
+}
+
+fn find_or_insert_field_rep_dep<'a>(
+    deps: &'a mut Vec<FieldRepDep>,
+    shape: &SharedShape,
+) -> &'a mut FieldRepDep {
+    let addr = shape.to_addr_usize();
+    if let Some(pos) = deps.iter().position(|d| d.shape.to_addr_usize() == addr) {
+        return &mut deps[pos];
+    }
+    deps.push(FieldRepDep {
+        shape: shape.clone(),
+        req_non_owning: 0,
+        req_int32: 0,
+        req_number: 0,
+        req_bool: 0,
+        req_object: 0,
+        req_obj_or_null: 0,
+        require_stable: false,
+        req_slot_shapes: Vec::new(),
+    });
+    deps.last_mut().expect("just pushed")
 }
 
 pub(super) fn record_field_rep_dep(
@@ -208,31 +253,53 @@ pub(super) fn record_field_rep_dep(
         return;
     }
     let bit = 1u64 << index;
-    let (req_own, req_i32, req_num, req_obj, req_obj_null) = match rep {
-        SlotRep::Int32 => (bit, bit, bit, 0, 0),
-        SlotRep::Number => (bit, 0, bit, 0, 0),
-        SlotRep::NonOwning => (bit, 0, 0, 0, 0),
-        SlotRep::Object => (0, 0, 0, bit, bit),
-        SlotRep::ObjectOrNull => (0, 0, 0, 0, bit),
+    let (req_own, req_i32, req_num, req_bool, req_obj, req_obj_null) = match rep {
+        SlotRep::Int32 => (bit, bit, bit, 0, 0, 0),
+        SlotRep::Number => (bit, 0, bit, 0, 0, 0),
+        SlotRep::Bool => (bit, 0, 0, bit, 0, 0),
+        SlotRep::NonOwning => (bit, 0, 0, 0, 0, 0),
+        SlotRep::Object => (0, 0, 0, 0, bit, bit),
+        SlotRep::ObjectOrNull => (0, 0, 0, 0, 0, bit),
         SlotRep::Any => return,
     };
-    let addr = shape.to_addr_usize();
-    if let Some(existing) = deps.iter_mut().find(|d| d.shape.to_addr_usize() == addr) {
-        existing.req_non_owning |= req_own;
-        existing.req_int32 |= req_i32;
-        existing.req_number |= req_num;
-        existing.req_object |= req_obj;
-        existing.req_obj_or_null |= req_obj_null;
-    } else {
-        deps.push(FieldRepDep {
-            shape: shape.clone(),
-            req_non_owning: req_own,
-            req_int32: req_i32,
-            req_number: req_num,
-            req_object: req_obj,
-            req_obj_or_null: req_obj_null,
+    let dep = find_or_insert_field_rep_dep(deps, shape);
+    dep.req_non_owning |= req_own;
+    dep.req_int32 |= req_i32;
+    dep.req_number |= req_num;
+    dep.req_bool |= req_bool;
+    dep.req_object |= req_obj;
+    dep.req_obj_or_null |= req_obj_null;
+}
+
+pub(super) fn record_field_rep_slot_shape_dep(
+    deps: &mut Vec<FieldRepDep>,
+    shape: &SharedShape,
+    index: u32,
+    rep: crate::object::shape::shared_shape::SlotRep,
+    target: &SharedShape,
+    expected_raw: usize,
+) {
+    record_field_rep_dep(deps, shape, index, rep);
+    let Ok(idx) = u8::try_from(index) else {
+        return;
+    };
+    let dep = find_or_insert_field_rep_dep(deps, shape);
+    if !dep
+        .req_slot_shapes
+        .iter()
+        .any(|s| s.index == idx && s.expected_raw == expected_raw)
+    {
+        dep.req_slot_shapes.push(SlotShapeDep {
+            index: idx,
+            target: target.clone(),
+            expected_raw,
         });
     }
+}
+
+pub(super) fn record_shape_stability_dep(deps: &mut Vec<FieldRepDep>, shape: &SharedShape) {
+    let dep = find_or_insert_field_rep_dep(deps, shape);
+    dep.require_stable = true;
 }
 
 #[derive(Default, Trace, Finalize)]
@@ -606,6 +673,7 @@ pub(in super::super) fn compile(
         staged_init_types: Vec::new(),
         dependencies,
         potential_field_rep_shapes: Vec::new(),
+        has_stability_deps: false,
         field_rep_dirty: FieldRepDirty::None,
         profiling: tier.profile.is_some(),
         preemption_checks: tier.preemption_checks,
@@ -1535,9 +1603,12 @@ struct Emitter<'a, 'b> {
     vclosure_targets: FxHashMap<u32, VClosureTailTarget>,
     /// Active deferred 2-field object literal state, materialized on cold caller exits.
     deferred_literal_exit: Option<DeferredLiteralExit>,
-    /// `SharedShape` addresses (`to_addr_usize()`) whose `SlotRep` may be relied
-    /// upon by this artifact, pre-scanned before emission.
+    /// `SharedShape` addresses (`to_addr_usize()`) whose `SlotRep` or `SlotShape`
+    /// may be relied upon by this artifact, pre-scanned before emission.
     potential_field_rep_shapes: Vec<usize>,
+    /// Whether this artifact may rely on any `SharedShape` stability assumption
+    /// (invalidated only by `FieldRepDirty::Any`, never by `FieldRepDirty::Shapes`).
+    has_stability_deps: bool,
     /// Tracks whether the current op executed a JS-reentrant or shape-widening
     /// operation so the enclosing op emits a `FIELD_REP_GEN` check before
     /// continuing to `op.next`.
@@ -1568,6 +1639,11 @@ impl Emitter<'_, '_> {
         record_field_rep_dep(&mut self.dependencies.field_reps, shape, index, rep);
     }
 
+    pub(super) fn record_shape_stability(&mut self, shape: &SharedShape) {
+        self.has_stability_deps = true;
+        record_shape_stability_dep(&mut self.dependencies.field_reps, shape);
+    }
+
     pub(super) fn mark_field_rep_dirty_any(&mut self) {
         self.field_rep_dirty = FieldRepDirty::Any;
     }
@@ -1595,12 +1671,25 @@ impl Emitter<'_, '_> {
             if (observed & (1u64 << i)) == 0 {
                 return true;
             }
-            let ok = match shape.slot_rep(i as u32) {
+            let rep = shape.slot_rep(i as u32);
+            let ok = match rep {
                 SlotRep::Any => true,
                 SlotRep::Int32 => ty.is_int32(),
                 SlotRep::Number => ty.is_number(),
+                SlotRep::Bool => ty.is_bool(),
                 SlotRep::NonOwning => ty.is_non_owning(),
-                SlotRep::Object => ty.is_object(),
+                SlotRep::Object => {
+                    ty.is_object()
+                        && match shape.raw_slot_shape(i as u32) {
+                            usize::MAX => true,
+                            0 => false,
+                            raw => ty.as_object_shape().is_some_and(|t| {
+                                t == raw
+                                    || ((raw & Shape::JIT_INLINE_STORAGE_BIT) == 0
+                                        && (t & !Shape::JIT_INLINE_STORAGE_BIT) == raw)
+                            }),
+                        }
+                }
                 SlotRep::ObjectOrNull => ty.is_object_or_null(),
             };
             if !ok {
@@ -1634,16 +1723,25 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn emit_field_rep_check_point(&mut self, miss: Block, dirty: &FieldRepDirty) {
-        if !self.allow_speculate_ic || self.potential_field_rep_shapes.is_empty() || dirty.is_none()
-        {
+        if !self.allow_speculate_ic || dirty.is_none() {
             return;
         }
-        if let FieldRepDirty::Shapes(shapes) = dirty
-            && !shapes
-                .iter()
-                .any(|s| s.reaches_any_shape(&self.potential_field_rep_shapes))
-        {
-            return;
+        match dirty {
+            FieldRepDirty::None => return,
+            FieldRepDirty::Any => {
+                if self.potential_field_rep_shapes.is_empty() && !self.has_stability_deps {
+                    return;
+                }
+            }
+            FieldRepDirty::Shapes(shapes) => {
+                if self.potential_field_rep_shapes.is_empty()
+                    || !shapes
+                        .iter()
+                        .any(|s| s.reaches_any_shape(&self.potential_field_rep_shapes))
+                {
+                    return;
+                }
+            }
         }
         let gen_ptr =
             std::ptr::from_ref(&crate::object::shape::shared_shape::FIELD_REP_GEN) as usize;

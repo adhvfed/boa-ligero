@@ -19,6 +19,7 @@ impl Emitter<'_, '_> {
             selected: &Selected,
             ic_fallback_sites: &FxHashSet<(u64, u32)>,
             out: &mut Vec<usize>,
+            has_stability: &mut bool,
         ) {
             let debug_id = function.code().debug_id;
             for op in &function.plan.operations {
@@ -41,6 +42,9 @@ impl Emitter<'_, '_> {
                         if own.iter().all(|e| e.slot_rep() != SlotRep::Any) {
                             for entry in &own {
                                 push_addr(out, entry.shared_shape().to_addr_usize());
+                                if entry.stable_slot_shape().is_some() {
+                                    *has_stability = true;
+                                }
                             }
                         }
                     }
@@ -66,18 +70,36 @@ impl Emitter<'_, '_> {
                         if let Some(site) = selected.calls.get(&op.pc) {
                             for call in &site.targets {
                                 if let Call::Inline(callee, callee_selected) = call {
-                                    scan(callee, callee_selected, ic_fallback_sites, out);
+                                    scan(
+                                        callee,
+                                        callee_selected,
+                                        ic_fallback_sites,
+                                        out,
+                                        has_stability,
+                                    );
                                 }
                             }
                         } else if let Some(site) = selected.virtual_closures.get(&op.pc) {
-                            scan(&site.callee, &site.selected, ic_fallback_sites, out);
+                            scan(
+                                &site.callee,
+                                &site.selected,
+                                ic_fallback_sites,
+                                out,
+                                has_stability,
+                            );
                         }
                     }
                     Step::Construct(_) => {
                         if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
                             && let Call::Inline(callee, callee_selected) = &site.target
                         {
-                            scan(callee, callee_selected, ic_fallback_sites, out);
+                            scan(
+                                callee,
+                                callee_selected,
+                                ic_fallback_sites,
+                                out,
+                                has_stability,
+                            );
                         }
                     }
                     _ => {}
@@ -92,6 +114,7 @@ impl Emitter<'_, '_> {
             selected,
             &self.ic_fallback_sites,
             &mut self.potential_field_rep_shapes,
+            &mut self.has_stability_deps,
         );
     }
 

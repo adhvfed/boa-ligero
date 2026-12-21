@@ -143,7 +143,17 @@ impl Emitter<'_, '_> {
         } else {
             let prev_cold = std::mem::replace(&mut self.cold, true);
             let (slow_val, _) = self.load(
-                function, None, index, receiver, false, None, None, false, false, false, miss,
+                function,
+                None,
+                index,
+                receiver,
+                KnownType::Any,
+                None,
+                None,
+                false,
+                false,
+                false,
+                miss,
             );
             self.cold = prev_cold;
             let slow_changed =
@@ -223,7 +233,7 @@ impl Emitter<'_, '_> {
         pc: Option<u32>,
         index: usize,
         receiver: Pair,
-        known_object: bool,
+        receiver_ty: KnownType,
         method: Option<&MethodDispatch<'_>>,
         facts: Option<ReceiverFacts>,
         transient: bool,
@@ -231,21 +241,168 @@ impl Emitter<'_, '_> {
         no_gc_object: bool,
         miss: Block,
     ) -> (Pair, bool) {
+        let known_object = receiver_ty.is_object();
+        let known_shape_info = match receiver_ty {
+            KnownType::ObjectShape(raw) => Some((raw, false)),
+            KnownType::ObjectShapeOrNull(raw) => Some((raw, true)),
+            _ => None,
+        };
         if let Some(method) = method {
             let no_target = self.word(0);
             self.builder.def_var(method.selector, no_target);
+        }
+        let ic = &function.code().ic[index];
+        let own_slots_separate = transient_shared && !transient;
+        let own = ic.native_own_snapshots();
+        if let Some((known_raw, needs_null_check)) = known_shape_info
+            && method.is_none()
+            && let known_clean = known_raw & !Shape::JIT_INLINE_STORAGE_BIT
+            && let Some(entry) = own
+                .iter()
+                .find(|e| e.shape() == known_clean && e.is_ordinary_named_reads())
+        {
+            if needs_null_check {
+                let is_null = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    receiver.bits,
+                    JsValue::JIT_NULL_BITS.cast_signed(),
+                );
+                self.check(is_null, miss);
+            }
+            let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
+            let object = self.verified_object_ptr(receiver.bits, true);
+            if known_inline && let Some(f) = facts {
+                let shape_const = self.word(known_raw);
+                self.nonzero.push(shape_const);
+                self.builder.def_var(f.shape, shape_const);
+                if entry.is_ordinary_vtable()
+                    && let Some(write_shape) = f.write_shape
+                {
+                    self.builder.def_var(write_shape, shape_const);
+                }
+            }
+            let bits = if known_inline {
+                let offset = (JsObject::JIT_PAYLOAD_OFFSET
+                    + entry.index as usize * size_of::<JsValue>())
+                    as i32;
+                self.builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), object, offset)
+            } else if entry.is_inline_storage() {
+                const SHAPE_OFFSET: i32 =
+                    (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+                if let Some(f) = facts {
+                    let known = self.builder.use_var(f.shape);
+                    let check_blk = self.create_block();
+                    let ready_blk = self.create_block();
+                    self.builder
+                        .ins()
+                        .brif(known, ready_blk, &[], check_blk, &[]);
+                    self.builder.switch_to_block(check_blk);
+                    let shape_byte = self.builder.ins().load(
+                        types::I8,
+                        MemFlags::trusted(),
+                        object,
+                        SHAPE_OFFSET,
+                    );
+                    let is_inline = self
+                        .builder
+                        .ins()
+                        .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                    let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
+                    self.check(not_inline, miss);
+                    let shape_const = self.word(known_clean | Shape::JIT_INLINE_STORAGE_BIT);
+                    self.nonzero.push(shape_const);
+                    self.builder.def_var(f.shape, shape_const);
+                    if entry.is_ordinary_vtable()
+                        && let Some(write_shape) = f.write_shape
+                    {
+                        self.builder.def_var(write_shape, shape_const);
+                    }
+                    self.builder.ins().jump(ready_blk, &[]);
+                    self.builder.switch_to_block(ready_blk);
+                } else {
+                    let shape_byte = self.builder.ins().load(
+                        types::I8,
+                        MemFlags::trusted(),
+                        object,
+                        SHAPE_OFFSET,
+                    );
+                    let is_inline = self
+                        .builder
+                        .ins()
+                        .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                    let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
+                    self.check(not_inline, miss);
+                }
+                let offset = (JsObject::JIT_PAYLOAD_OFFSET
+                    + entry.index as usize * size_of::<JsValue>())
+                    as i32;
+                self.builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), object, offset)
+            } else {
+                const STORAGE_DATA_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, storage)
+                    + ObjectStorage::DATA_OFFSET)
+                    as i32;
+                let data =
+                    self.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), object, STORAGE_DATA_OFFSET);
+                let offset = (entry.index as usize * size_of::<JsValue>()) as i32;
+                self.builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), data, offset)
+            };
+            self.event(10);
+            let rep = entry.slot_rep();
+            let is_non_owning = rep.is_non_owning();
+            let is_object = rep == crate::object::shape::shared_shape::SlotRep::Object;
+            let is_obj_or_null = matches!(
+                rep,
+                crate::object::shape::shared_shape::SlotRep::Object
+                    | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+            );
+            if is_non_owning {
+                self.record_field_rep(
+                    entry.shared_shape(),
+                    entry.index,
+                    crate::object::shape::shared_shape::SlotRep::NonOwning,
+                );
+            } else if is_object && !transient {
+                self.record_field_rep(
+                    entry.shared_shape(),
+                    entry.index,
+                    crate::object::shape::shared_shape::SlotRep::Object,
+                );
+            } else if is_obj_or_null && !transient && (self.no_gc || no_gc_object) {
+                self.record_field_rep(entry.shared_shape(), entry.index, rep);
+            }
+            let skip_retain = is_non_owning || (is_obj_or_null && (self.no_gc || no_gc_object));
+            if !transient && !own_slots_separate && !skip_retain {
+                if is_object {
+                    self.borrow_object(bits, miss);
+                    self.event(5);
+                    return (Pair { bits }, false);
+                }
+                let retain_done = self.create_block();
+                self.builder.append_block_param(retain_done, WORD);
+                self.retain_loaded_bits_no_gc(bits, no_gc_object, retain_done, miss);
+                self.builder.switch_to_block(retain_done);
+                let retained = self.builder.block_params(retain_done)[0];
+                return (Pair { bits: retained }, false);
+            }
+            return (Pair { bits }, is_non_owning);
         }
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let joined = self.create_block();
         self.builder.append_block_param(joined, WORD);
-        let ic = &function.code().ic[index];
         let cache = ic.native_own_slot();
         let inherited = ic.native_inherited_slots();
-        let own_slots_separate = transient_shared && !transient;
         let mut slots: Option<Block> = None;
         let mut own_slots: Option<Block> = None;
-        let own = ic.native_own_snapshots();
         let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
         let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
         let allow_ic_retry =
@@ -1744,6 +1901,18 @@ impl Emitter<'_, '_> {
                 );
                 self.check(not_num, fail);
             }
+            SlotRep::Bool => {
+                if src_ty.is_bool() {
+                    return;
+                }
+                let tag = self.tag(src_bits);
+                let not_bool = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    jit_tag(JsValue::JIT_BOOLEAN_TAG),
+                );
+                self.check(not_bool, fail);
+            }
             SlotRep::NonOwning => {
                 if src_ty.is_non_owning() {
                     return;
@@ -1787,6 +1956,68 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn emit_slot_rep_and_shape_guard(
+        &mut self,
+        src_bits: Value,
+        src_ty: KnownType,
+        rep: crate::object::shape::shared_shape::SlotRep,
+        raw_slot_shape: usize,
+        fail: Block,
+    ) {
+        use crate::object::shape::shared_shape::SlotRep;
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        if rep != SlotRep::Object || raw_slot_shape == usize::MAX {
+            self.emit_slot_rep_guard(src_bits, src_ty, rep, fail);
+            return;
+        }
+        let exact_inline = (raw_slot_shape & Shape::JIT_INLINE_STORAGE_BIT) != 0;
+        let shape_matches_static = |t: usize| {
+            t == raw_slot_shape
+                || (!exact_inline && (t & !Shape::JIT_INLINE_STORAGE_BIT) == raw_slot_shape)
+        };
+        if raw_slot_shape != 0 && src_ty.as_object_shape().is_some_and(shape_matches_static) {
+            return;
+        }
+        if raw_slot_shape == 0 {
+            let dead = self.create_block();
+            self.builder.ins().jump(fail, &[]);
+            self.builder.switch_to_block(dead);
+            return;
+        }
+        let obj = if src_ty.is_object() {
+            self.verified_object_ptr(src_bits, true)
+        } else {
+            let obj = self
+                .builder
+                .ins()
+                .iadd_imm(src_bits, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
+            let not_obj = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                obj,
+                JsValue::JIT_POINTER_MASK as i64,
+            );
+            self.check(not_obj, fail);
+            obj
+        };
+        let actual = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj, SHAPE_OFFSET);
+        let cmp_actual = if exact_inline {
+            actual
+        } else {
+            self.builder
+                .ins()
+                .band_imm(actual, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
+        };
+        let bad = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, cmp_actual, raw_slot_shape as i64);
+        self.check(bad, fail);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn store(
         &mut self,
@@ -1794,7 +2025,7 @@ impl Emitter<'_, '_> {
         pc: u32,
         index: usize,
         target: Pair,
-        known_object: bool,
+        target_ty: KnownType,
         src: Pair,
         src_ty: KnownType,
         src_kind: WriteSrcKind,
@@ -1802,16 +2033,164 @@ impl Emitter<'_, '_> {
         facts: Option<ReceiverFacts>,
         miss: Block,
     ) -> bool {
-        let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
-        let done = self.builder.create_block();
+        let known_object = target_ty.is_object();
+        let known_shape_info = match target_ty {
+            KnownType::ObjectShape(raw) => Some((raw, false)),
+            KnownType::ObjectShapeOrNull(raw) => Some((raw, true)),
+            _ => None,
+        };
         let ic = &function.code().ic[index];
-        let cache = ic.native_own_slot();
         let own: Vec<_> = ic
             .native_own_snapshots()
             .into_iter()
             .filter(|entry| entry.writable)
             .collect();
+        if let Some((known_raw, needs_null_check)) = known_shape_info
+            && let known_clean = known_raw & !Shape::JIT_INLINE_STORAGE_BIT
+            && let Some(entry) = own
+                .iter()
+                .find(|e| e.shape() == known_clean && e.is_ordinary_vtable())
+        {
+            if needs_null_check {
+                let is_null = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    target.bits,
+                    JsValue::JIT_NULL_BITS.cast_signed(),
+                );
+                self.check(is_null, miss);
+            }
+            let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
+            let object = self.verified_object_ptr(target.bits, true);
+            let entry_rep = entry.slot_rep();
+            if entry_rep != crate::object::shape::shared_shape::SlotRep::Any {
+                self.record_field_rep(entry.shared_shape(), entry.index, entry_rep);
+                self.emit_slot_rep_and_shape_guard(
+                    src.bits,
+                    src_ty,
+                    entry_rep,
+                    entry.raw_slot_shape(),
+                    miss,
+                );
+            }
+            self.clobber_shared_global_values_for(entry.shape(), entry.index);
+            if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&entry.shape()) {
+                self.bump_const_gen();
+            } else {
+                self.spec_written_shapes.push(entry.shape());
+            }
+            let prev_kind = if prev_non_owning || entry_rep.is_non_owning() {
+                PrevSlotKind::NonOwning
+            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::Object {
+                PrevSlotKind::Object
+            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull {
+                PrevSlotKind::ObjectOrNull
+            } else {
+                PrevSlotKind::Any
+            };
+            let eff_src_kind = if entry_rep.is_non_owning() {
+                WriteSrcKind::NonOwning
+            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::Object {
+                WriteSrcKind::Object
+            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                && src_kind == WriteSrcKind::Any
+            {
+                WriteSrcKind::ObjectOrNull
+            } else {
+                src_kind
+            };
+            let (slot_base, offset) = if known_inline {
+                (
+                    object,
+                    (JsObject::JIT_PAYLOAD_OFFSET + entry.index as usize * size_of::<JsValue>())
+                        as i32,
+                )
+            } else if entry.is_inline_storage() {
+                const SHAPE_OFFSET: i32 =
+                    (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+                if let Some(f) = facts {
+                    let known = self.builder.use_var(f.shape);
+                    let check_blk = self.create_block();
+                    let ready_blk = self.create_block();
+                    self.builder
+                        .ins()
+                        .brif(known, ready_blk, &[], check_blk, &[]);
+                    self.builder.switch_to_block(check_blk);
+                    let shape_byte = self.builder.ins().load(
+                        types::I8,
+                        MemFlags::trusted(),
+                        object,
+                        SHAPE_OFFSET,
+                    );
+                    let is_inline = self
+                        .builder
+                        .ins()
+                        .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                    let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
+                    self.check(not_inline, miss);
+                    let shape_const = self.word(known_clean | Shape::JIT_INLINE_STORAGE_BIT);
+                    self.nonzero.push(shape_const);
+                    self.builder.def_var(f.shape, shape_const);
+                    if let Some(ws) = f.write_shape {
+                        self.builder.def_var(ws, shape_const);
+                    }
+                    self.builder.ins().jump(ready_blk, &[]);
+                    self.builder.switch_to_block(ready_blk);
+                } else {
+                    let shape_byte = self.builder.ins().load(
+                        types::I8,
+                        MemFlags::trusted(),
+                        object,
+                        SHAPE_OFFSET,
+                    );
+                    let is_inline = self
+                        .builder
+                        .ins()
+                        .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                    let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
+                    self.check(not_inline, miss);
+                }
+                (
+                    object,
+                    (JsObject::JIT_PAYLOAD_OFFSET + entry.index as usize * size_of::<JsValue>())
+                        as i32,
+                )
+            } else {
+                const STORAGE_DATA_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, storage)
+                    + ObjectStorage::DATA_OFFSET)
+                    as i32;
+                let data =
+                    self.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), object, STORAGE_DATA_OFFSET);
+                (data, (entry.index as usize * size_of::<JsValue>()) as i32)
+            };
+            let done = self.builder.create_block();
+            self.event(9);
+            self.emit_write_object_slot_at(
+                object,
+                slot_base,
+                offset,
+                src,
+                eff_src_kind,
+                prev_kind,
+                done,
+            );
+            self.builder.switch_to_block(done);
+            if known_inline && let Some(facts) = facts {
+                let shape_const = self.word(known_raw);
+                self.nonzero.push(shape_const);
+                self.builder.def_var(facts.shape, shape_const);
+                if let Some(ws) = facts.write_shape {
+                    self.builder.def_var(ws, shape_const);
+                }
+            }
+            return true;
+        }
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let done = self.builder.create_block();
+        let cache = ic.native_own_slot();
         let transitions: Vec<_> = if ic.megamorphic.get() {
             Vec::new()
         } else {
@@ -1948,11 +2327,13 @@ impl Emitter<'_, '_> {
                 if speculate_ic {
                     self.record_field_rep(entry.shared_shape(), entry.index, entry_rep);
                 }
-                self.emit_slot_rep_guard(
+                let guard_fail = if speculate_ic { miss } else { fallback };
+                self.emit_slot_rep_and_shape_guard(
                     src.bits,
                     src_ty,
                     entry_rep,
-                    if speculate_ic { miss } else { fallback },
+                    entry.raw_slot_shape(),
+                    guard_fail,
                 );
             }
             self.clobber_shared_global_values_for(entry.shape(), entry.index);
@@ -2057,11 +2438,13 @@ impl Emitter<'_, '_> {
                     if speculate_ic {
                         self.record_field_rep(tr.after_shared_shape(), tr.index, after_rep);
                     }
-                    self.emit_slot_rep_guard(
+                    let guard_fail = if speculate_ic { miss } else { fallback };
+                    self.emit_slot_rep_and_shape_guard(
                         src.bits,
                         src_ty,
                         after_rep,
-                        if speculate_ic { miss } else { fallback },
+                        tr.after_raw_slot_shape(),
+                        guard_fail,
                     );
                 }
 
