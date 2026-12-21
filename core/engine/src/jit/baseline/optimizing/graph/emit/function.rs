@@ -3,6 +3,118 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    /// Emits prologue type/shape guards for top-level observed receiver and
+    /// argument specializations, routing any mismatch through a single cold
+    /// block that flags `Activation::deopted_input_code` before exiting at PC 0.
+    fn emit_root_input_guards(&mut self, frame: &Frame<'_>) {
+        const SHAPE_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+        let has_any = frame
+            .input_types
+            .iter()
+            .enumerate()
+            .any(|(idx, &ty)| idx < frame.inputs.len() && ty != KnownType::Any);
+        if !has_any {
+            return;
+        }
+        let guard_miss = self.builder.create_block();
+        self.builder.set_cold_block(guard_miss);
+        for (idx, &ty) in frame.input_types.iter().enumerate() {
+            if idx >= frame.inputs.len() || ty == KnownType::Any {
+                continue;
+            }
+            let bits = frame.inputs[idx].bits;
+            match ty {
+                KnownType::Int32 => {
+                    let tag = self.tag(bits);
+                    let bad = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_INT32_TAG),
+                    );
+                    self.check(bad, guard_miss);
+                }
+                KnownType::Float => {
+                    let bad = self.builder.ins().icmp_imm(
+                        IntCC::SignedGreaterThanOrEqual,
+                        bits,
+                        JsValue::JIT_INT32_TAG.cast_signed(),
+                    );
+                    self.check(bad, guard_miss);
+                }
+                KnownType::Number => {
+                    let bad = self.builder.ins().icmp_imm(
+                        IntCC::SignedGreaterThanOrEqual,
+                        bits,
+                        JsValue::JIT_BOOLEAN_TAG.cast_signed(),
+                    );
+                    self.check(bad, guard_miss);
+                }
+                KnownType::Bool => {
+                    let tag = self.tag(bits);
+                    let bad = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag,
+                        jit_tag(JsValue::JIT_BOOLEAN_TAG),
+                    );
+                    self.check(bad, guard_miss);
+                }
+                KnownType::ObjectShape(raw) => {
+                    let obj = self
+                        .builder
+                        .ins()
+                        .iadd_imm(bits, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
+                    let not_obj = self.builder.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThan,
+                        obj,
+                        JsValue::JIT_POINTER_MASK as i64,
+                    );
+                    self.check(not_obj, guard_miss);
+                    let actual =
+                        self.builder
+                            .ins()
+                            .load(WORD, MemFlags::trusted(), obj, SHAPE_OFFSET);
+                    let exact_inline = (raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
+                    let cmp_actual = if exact_inline {
+                        actual
+                    } else {
+                        self.builder
+                            .ins()
+                            .band_imm(actual, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
+                    };
+                    let bad = self
+                        .builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, cmp_actual, raw as i64);
+                    self.check(bad, guard_miss);
+                }
+                _ => {}
+            }
+        }
+        let cont = self.create_block();
+        self.builder.ins().jump(cont, &[]);
+        self.builder.switch_to_block(guard_miss);
+        let code_id = self
+            .builder
+            .ins()
+            .iconst(types::I64, frame.function.code().debug_id.cast_signed());
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            code_id,
+            self.activation,
+            offset_of!(Activation, deopted_input_code) as i32,
+        );
+        let argc = self.word(frame.function.key.arguments);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            argc,
+            self.activation,
+            offset_of!(Activation, deopted_input_argc) as i32,
+        );
+        self.builder.ins().jump(frame.misses[&0], &[]);
+        self.builder.switch_to_block(cont);
+    }
+
     pub(super) fn function(
         &mut self,
         function: &Gc<Function>,
@@ -1306,6 +1418,14 @@ impl Emitter<'_, '_> {
         let mut saved_masks: FxHashMap<u32, KnownValidMasks> = FxHashMap::default();
         if !opaque.contains(&0) {
             saved_masks.insert(0, self.known_valid_masks);
+        }
+        if callers.is_empty()
+            && construct_miss.is_none()
+            && !is_construct
+            && vclosure.is_none()
+            && !input_types.is_empty()
+        {
+            self.emit_root_input_guards(&frame);
         }
         self.known_valid_masks = KnownValidMasks::default();
         self.builder.ins().jump(frame.blocks[&0], &[]);

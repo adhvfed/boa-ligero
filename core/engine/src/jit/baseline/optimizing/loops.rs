@@ -3272,6 +3272,8 @@ impl Site {
             (&raw mut (*ptr).deopted_ic_code).write(0);
             (&raw mut (*ptr).deopted_ic_pc).write(0);
             (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
+            (&raw mut (*ptr).deopted_input_code).write(0);
+            (&raw mut (*ptr).deopted_input_argc).write(0);
             let next_gen = (*const_gen).wrapping_add(1);
             *const_gen = if next_gen == 0 { 1 } else { next_gen };
             (&raw mut (*ptr).const_gen).write(const_gen);

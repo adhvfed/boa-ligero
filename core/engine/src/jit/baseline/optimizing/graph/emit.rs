@@ -576,6 +576,36 @@ fn max_inline_stack(function: &Function, selected: &Selected) -> usize {
     stack
 }
 
+fn has_root_self_tail_call(function: &Function, selected: &Selected) -> bool {
+    let code = function.code();
+    if !selected.virtual_closures.is_empty()
+        || code.has_function_scope()
+        || function.plan.lazy_vm_env
+        || function.plan.has_virtual_arguments
+        || function.plan.operations.first().is_none_or(|op| op.pc != 0)
+    {
+        return false;
+    }
+    let ops = &function.plan.operations;
+    ops.iter().enumerate().any(|(idx, op)| {
+        let Step::Call(argc) = op.step else {
+            return false;
+        };
+        if argc != function.key.arguments {
+            return false;
+        }
+        let Some(site) = selected.calls.get(&op.pc) else {
+            return false;
+        };
+        !site.boundary
+            && site
+                .targets
+                .iter()
+                .any(|t| matches!(t, Call::SelfRecursive(_)))
+            && is_tail_return_after_call(ops, idx)
+    })
+}
+
 pub(in super::super) fn compile(
     tier: &mut Tier,
     function: &Gc<Function>,
@@ -586,6 +616,10 @@ pub(in super::super) fn compile(
 ) -> Option<Gc<Artifact>> {
     let type_names = tier.type_names.as_ptr() as usize;
     let const_gen_addr = tier.const_gen_ptr() as usize;
+    let observed_inputs: Vec<runtime::ObservedInput> = tier
+        .observed_inputs(function.key)
+        .map(<[runtime::ObservedInput]>::to_vec)
+        .unwrap_or_default();
     let module = &mut *tier.module;
     let mut context = module.make_context();
     context.func.signature = module.make_signature();
@@ -781,6 +815,66 @@ pub(in super::super) fn compile(
     };
     emitter.predeclare_global_values(function, selected);
     emitter.predeclare_field_reps(function, selected);
+    let root_input_types: Vec<KnownType> = if !observed_inputs.is_empty()
+        && function
+            .plan
+            .operations
+            .first()
+            .is_some_and(|op| op.pc == 0)
+        && !has_root_self_tail_call(function, selected)
+    {
+        let mut uses_this = false;
+        let mut used_args_mask = 0u32;
+        for op in &function.plan.operations {
+            match op.step {
+                Step::This(_) => uses_this = true,
+                Step::Argument(_, arg) if arg < 32 => used_args_mask |= 1u32 << arg,
+                _ => {}
+            }
+        }
+        let expected_len = function.key.arguments + 2;
+        let mut types = vec![KnownType::Any; expected_len];
+        let mut any_specialized = false;
+        let allow_shape_guard =
+            !lean_self_entry && emitter.allow_speculate_ic && function.plan.has_loop_count;
+        for (idx, obs) in observed_inputs.iter().enumerate().take(expected_len) {
+            let used = match idx {
+                0 => uses_this,
+                1 => false,
+                arg => (arg - 2) < 32 && (used_args_mask & (1u32 << (arg - 2))) != 0,
+            };
+            if !used {
+                continue;
+            }
+            let ty = match obs {
+                runtime::ObservedInput::Int32 => KnownType::Int32,
+                runtime::ObservedInput::Float => KnownType::Float,
+                runtime::ObservedInput::Number => KnownType::Number,
+                runtime::ObservedInput::Bool => KnownType::Bool,
+                runtime::ObservedInput::ObjectShape(shape, raw)
+                    if allow_shape_guard
+                        && shape.is_stable()
+                        && shape.is_ordinary_named_reads() =>
+                {
+                    record_shape_stability_dep(&mut emitter.dependencies.field_reps, shape);
+                    emitter.has_stability_deps = true;
+                    let addr = shape.to_addr_usize();
+                    if !emitter.potential_field_rep_shapes.contains(&addr) {
+                        emitter.potential_field_rep_shapes.push(addr);
+                    }
+                    KnownType::ObjectShape(*raw)
+                }
+                _ => KnownType::Any,
+            };
+            if ty != KnownType::Any {
+                types[idx] = ty;
+                any_specialized = true;
+            }
+        }
+        if any_specialized { types } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
     let self_return_type = {
         let root_opaque = plan_opaque_pcs(function, selected);
         let mut fr = FieldRepContext {
@@ -798,7 +892,7 @@ pub(in super::super) fn compile(
                     .value_types(
                         function,
                         selected,
-                        &[],
+                        &root_input_types,
                         &root_opaque,
                         function.key.arguments,
                         &emitter.skip_const_globals,
@@ -831,7 +925,7 @@ pub(in super::super) fn compile(
                 .value_types(
                     function,
                     selected,
-                    &[],
+                    &root_input_types,
                     &root_opaque,
                     function.key.arguments,
                     &emitter.skip_const_globals,
@@ -957,7 +1051,7 @@ pub(in super::super) fn compile(
             staged_init: None,
             staged_deferred: None,
             input_facts: &[],
-            input_types: &[],
+            input_types: &root_input_types,
             input_virtuals: &[],
             input_const_objects: &[],
             input_aliases: &[],

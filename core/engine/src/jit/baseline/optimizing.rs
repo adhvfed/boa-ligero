@@ -167,6 +167,8 @@ struct Activation {
     deopted_ic_code: u64,
     deopted_ic_pc: usize,
     deopted_ic_allow_retry: u8,
+    deopted_input_code: u64,
+    deopted_input_argc: usize,
     const_gen: *mut u64,
     pub(super) const_watch: *const ConstWatch,
     fast_gc: *mut u8,
@@ -1830,6 +1832,7 @@ struct RunResult {
     loop_exits: u64,
     mutated_global: Option<(usize, u32)>,
     deopted_ic: Option<(u64, u32, bool)>,
+    deopted_input: Option<(Key, Vec<JsValue>)>,
     tail_call_bounced: bool,
 }
 
@@ -2822,6 +2825,28 @@ fn try_fast_call(
             }
         };
         let exit_frames = std::mem::take(unsafe { &mut (*activation).exit_frames });
+        let deopted_input = unsafe {
+            let code = (*activation).deopted_input_code;
+            if code != 0 {
+                let argc = (*activation).deopted_input_argc;
+                (*activation).deopted_input_code = 0;
+                (*activation).deopted_input_argc = 0;
+                let vals = exit_frames
+                    .first()
+                    .map(|f| f.inputs.clone())
+                    .unwrap_or_default();
+                Some((
+                    Key {
+                        code,
+                        realm: key.realm,
+                        arguments: argc,
+                    },
+                    vals,
+                ))
+            } else {
+                None
+            }
+        };
         let construct_indices =
             std::mem::take(unsafe { &mut (*activation).construct_exit_indices });
         let mut exit_environments = std::mem::take(unsafe { &mut (*activation).exit_environments });
@@ -2836,6 +2861,7 @@ fn try_fast_call(
                         call_exit.as_ref(),
                         mutated_global,
                         deopted_ic,
+                        deopted_input.as_ref(),
                     );
                 }
             });
@@ -3312,6 +3338,142 @@ extern "C" fn collect_at_call(activation: *mut Activation, _: u8) {
     clippy::struct_excessive_bools,
     reason = "candidate state tracks independent compilation flags"
 )]
+#[derive(Clone, Debug, Default, Trace, Finalize)]
+pub(super) enum ObservedInput {
+    #[default]
+    Unseen,
+    Int32,
+    Float,
+    Number,
+    Bool,
+    ObjectShape(
+        crate::object::shape::SharedShape,
+        #[unsafe_ignore_trace] usize,
+    ),
+    Object,
+    Any,
+}
+
+impl ObservedInput {
+    fn classify(value: &JsValue) -> Self {
+        let bits = value.jit_bits();
+        let signed = bits.cast_signed();
+        if signed < JsValue::JIT_INT32_TAG.cast_signed() {
+            return Self::Float;
+        }
+        let kind = bits & JsValue::JIT_KIND_MASK;
+        if kind == JsValue::JIT_INT32_TAG {
+            return Self::Int32;
+        }
+        if kind == JsValue::JIT_BOOLEAN_TAG {
+            return Self::Bool;
+        }
+        if let Some(obj) = value.as_object_borrowed() {
+            if let Ok(borrowed) = obj.try_borrow() {
+                let shape = borrowed.properties().shape.as_shape();
+                let raw = shape.raw_bits();
+                if raw != 0
+                    && raw != usize::MAX
+                    && let Some(shared) = shape.to_shared()
+                    && shared.is_stable()
+                    && shared.is_ordinary_named_reads()
+                {
+                    return Self::ObjectShape(shared, raw);
+                }
+            }
+            return Self::Object;
+        }
+        Self::Any
+    }
+
+    fn observe(&mut self, value: &JsValue) -> bool {
+        if matches!(self, Self::Any) {
+            return false;
+        }
+        let incoming = Self::classify(value);
+        match (&mut *self, incoming) {
+            (Self::Unseen, x) => {
+                *self = x;
+                true
+            }
+            (Self::Int32, Self::Int32)
+            | (Self::Float, Self::Float)
+            | (Self::Bool, Self::Bool)
+            | (Self::Number, Self::Int32 | Self::Float | Self::Number)
+            | (Self::Object, Self::Object | Self::ObjectShape(..)) => false,
+            (Self::Int32, Self::Float) | (Self::Float, Self::Int32) => {
+                *self = Self::Number;
+                true
+            }
+            (Self::ObjectShape(s0, r0), Self::ObjectShape(ref s1, r1)) => {
+                if s0.to_addr_usize() == s1.to_addr_usize() {
+                    let merged = *r0 & r1;
+                    if merged == *r0 {
+                        false
+                    } else {
+                        *r0 = merged;
+                        true
+                    }
+                } else {
+                    *self = Self::Object;
+                    true
+                }
+            }
+            (Self::ObjectShape(..), Self::Object) => {
+                *self = Self::Object;
+                true
+            }
+            _ => {
+                *self = Self::Any;
+                true
+            }
+        }
+    }
+
+    fn observe_call_stack(slots: &mut Vec<Self>, ctx: &Context, argc: usize, prepared: bool) {
+        let len = (argc + 2).min(MAX_ARGUMENTS + 2);
+        if slots.len() < len {
+            slots.resize_with(len, Self::default);
+        }
+        let stack = &ctx.vm.stack;
+        if prepared {
+            let frame = ctx.vm.frame();
+            slots[0].observe(stack.frame_this(frame));
+            slots[1] = Self::Any;
+            for (i, slot) in slots.iter_mut().enumerate().skip(2) {
+                if let Some(val) = stack.get_argument(frame, i - 2) {
+                    slot.observe(val);
+                }
+            }
+        } else {
+            slots[0].observe(stack.calling_convention_get_this(argc));
+            slots[1] = Self::Any;
+            for (i, slot) in slots.iter_mut().enumerate().skip(2) {
+                if let Some(val) = stack.calling_convention_get_argument(argc, i - 2) {
+                    slot.observe(val);
+                }
+            }
+        }
+    }
+
+    fn observe_slice(slots: &mut Vec<Self>, values: &[JsValue]) -> bool {
+        let len = values.len().min(MAX_ARGUMENTS + 2);
+        if slots.len() < len {
+            slots.resize_with(len, Self::default);
+        }
+        let mut changed = false;
+        for (i, val) in values.iter().take(len).enumerate() {
+            if i == 1 {
+                slots[1] = Self::Any;
+            } else {
+                changed |= slots[i].observe(val);
+            }
+        }
+        changed
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Trace, Finalize)]
 struct Candidate {
     prefers_inline_entry: bool,
@@ -3320,6 +3482,9 @@ struct Candidate {
     target: Rc<NativeTarget>,
     #[unsafe_ignore_trace]
     shape_target: Option<Rc<ShapeTarget>>,
+    observed_inputs: Vec<ObservedInput>,
+    #[unsafe_ignore_trace]
+    input_guard_deopts: u8,
     calls: u32,
     next_compile: u32,
     versions: u8,
@@ -3756,6 +3921,8 @@ impl Tier {
                 function: Gc::new(function),
                 target: Rc::new(NativeTarget::new()),
                 shape_target: None,
+                observed_inputs: Vec::new(),
+                input_guard_deopts: 0,
                 calls: 0,
                 next_compile: threshold,
                 versions: 0,
@@ -4701,6 +4868,14 @@ impl Tier {
             self.refresh_unvirtualized_local_closures(Some(key));
         }
         if function.plan.has_loop_count && self.has_hot_loop(function.code().debug_id) {
+            if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                && candidate
+                    .artifact
+                    .as_ref()
+                    .is_none_or(|a| a.enabled.get() == 0)
+            {
+                ObservedInput::observe_call_stack(&mut candidate.observed_inputs, ctx, argc, false);
+            }
             if self.has_unresolved_construct(&function) {
                 graph::seed_feedback(self, &function);
             }
@@ -4712,6 +4887,13 @@ impl Tier {
             }
         }
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        if candidate
+            .artifact
+            .as_ref()
+            .is_none_or(|a| a.enabled.get() == 0)
+        {
+            ObservedInput::observe_call_stack(&mut candidate.observed_inputs, ctx, argc, false);
+        }
         if candidate.prefers_inline_entry {
             return None;
         }
@@ -4870,6 +5052,19 @@ impl Tier {
         };
         let loop_artifact =
             if function.plan.has_loop_count && self.has_hot_loop(function.code().debug_id) {
+                if let Some(Some(candidate)) = self.functions.get_mut(&key)
+                    && candidate
+                        .artifact
+                        .as_ref()
+                        .is_none_or(|a| a.enabled.get() == 0)
+                {
+                    ObservedInput::observe_call_stack(
+                        &mut candidate.observed_inputs,
+                        ctx,
+                        raw_argc,
+                        false,
+                    );
+                }
                 if self.has_unresolved_construct(&function) {
                     graph::seed_feedback(self, &function);
                 }
@@ -4886,6 +5081,18 @@ impl Tier {
             artifact
         } else {
             let candidate = self.functions.get_mut(&key)?.as_mut()?;
+            if candidate
+                .artifact
+                .as_ref()
+                .is_none_or(|a| a.enabled.get() == 0)
+            {
+                ObservedInput::observe_call_stack(
+                    &mut candidate.observed_inputs,
+                    ctx,
+                    raw_argc,
+                    false,
+                );
+            }
             if candidate.prefers_inline_entry {
                 return None;
             }
@@ -5375,6 +5582,13 @@ impl Tier {
                 key,
                 value,
             )?;
+            if candidate
+                .artifact
+                .as_ref()
+                .is_none_or(|a| a.enabled.get() == 0)
+            {
+                ObservedInput::observe_call_stack(&mut candidate.observed_inputs, ctx, argc, true);
+            }
             Gc::clone(&candidate.function)
         };
         if !function.plan.has_loop_count
@@ -5435,6 +5649,17 @@ impl Tier {
         }
         if artifact.dependencies.has_invalid_field_reps() {
             self.handle_invalid_field_reps(entry.key, artifact, from_loop);
+            return;
+        }
+        if let Some((deopt_key, ref actual_inputs)) = run.deopted_input
+            && self.handle_input_guard_deopt(
+                deopt_key,
+                actual_inputs,
+                entry.key,
+                artifact,
+                from_loop,
+            )
+        {
             return;
         }
         if let Some((code_id, pc, is_store)) = run.deopted_ic
@@ -5644,6 +5869,53 @@ impl Tier {
         false
     }
 
+    fn observed_inputs(&self, key: Key) -> Option<&[ObservedInput]> {
+        self.functions
+            .get(&key)
+            .and_then(Option::as_ref)
+            .map(|c| c.observed_inputs.as_slice())
+    }
+
+    fn handle_input_guard_deopt(
+        &mut self,
+        deopt_key: Key,
+        actual_inputs: &[JsValue],
+        entry: Key,
+        artifact: &Artifact,
+        from_loop: bool,
+    ) -> bool {
+        let Some(Some(candidate)) = self.functions.get_mut(&deopt_key) else {
+            return false;
+        };
+        candidate.input_guard_deopts = candidate.input_guard_deopts.saturating_add(1);
+        let changed = ObservedInput::observe_slice(&mut candidate.observed_inputs, actual_inputs);
+        if !changed
+            || candidate.input_guard_deopts >= 4
+            || candidate.versions.saturating_add(1) >= candidate.version_limit()
+        {
+            for slot in &mut candidate.observed_inputs {
+                *slot = ObservedInput::Any;
+            }
+        }
+        let max_versions = MAX_VERSIONS + MAX_FEEDBACK_REFRESHES + u8::from(from_loop);
+        if candidate.versions < max_versions {
+            if let Some(art) = &candidate.artifact {
+                art.refresh_call_targets();
+            }
+            if deopt_key == entry {
+                artifact.refresh_call_targets();
+            }
+            candidate.allow_feedback_refresh();
+            candidate.next_compile = candidate.calls.saturating_add(1);
+            if from_loop || candidate.function.plan.has_loop_count {
+                candidate.loop_refresh = true;
+            }
+            self.stats.exits += 1;
+            return true;
+        }
+        false
+    }
+
     fn record_fast_exit(
         &mut self,
         key: Key,
@@ -5651,11 +5923,17 @@ impl Tier {
         call_exit: Option<&CallExit>,
         mutated_global: Option<(usize, u32)>,
         deopted_ic: Option<(u64, u32, bool)>,
+        deopted_input: Option<&(Key, Vec<JsValue>)>,
     ) {
         let samples = artifact.samples.get().saturating_add(1);
         artifact.samples.set(samples);
         if let Some(mutated) = mutated_global {
             self.handle_mutated_global(mutated, key, artifact, false);
+            return;
+        }
+        if let Some((deopt_key, actual_inputs)) = deopted_input
+            && self.handle_input_guard_deopt(*deopt_key, actual_inputs, key, artifact, false)
+        {
             return;
         }
         if let Some((code_id, pc, is_store)) = deopted_ic
@@ -5827,6 +6105,8 @@ impl PreparedEntry {
             (&raw mut (*ptr).deopted_ic_code).write(0);
             (&raw mut (*ptr).deopted_ic_pc).write(0);
             (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
+            (&raw mut (*ptr).deopted_input_code).write(0);
+            (&raw mut (*ptr).deopted_input_argc).write(0);
             let next_gen = (*self.const_gen).wrapping_add(1);
             *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
             (&raw mut (*ptr).const_gen).write(self.const_gen);
@@ -5880,7 +6160,9 @@ impl PreparedEntry {
             )
         });
         drop(jit_scope);
-        let finish = |execution: Execution, activation: &Activation| RunResult {
+        let finish = |execution: Execution,
+                      activation: &Activation,
+                      deopted_input: Option<(Key, Vec<JsValue>)>| RunResult {
             execution,
             loop_entries: activation.loop_entries.get(),
             loop_iterations: activation.loop_iterations.get(),
@@ -5894,12 +6176,13 @@ impl PreparedEntry {
                 activation.deopted_ic_pc as u32,
                 activation.deopted_ic_allow_retry != 0,
             )),
+            deopted_input,
             tail_call_bounced: activation.tail_call_bounced,
         };
         let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {
             if let Some(outcome) = boundary.outcome.take() {
-                return Some(finish(Execution::Boundary(outcome), activation));
+                return Some(finish(Execution::Boundary(outcome), activation, None));
             }
             resumed_nested = boundary.resumed_nested;
             boundary.remove_frame(ctx);
@@ -5909,9 +6192,19 @@ impl PreparedEntry {
             return Some(finish(
                 Execution::Return(unsafe { Value::from_bits(returned_bits).clone_value() }),
                 activation,
+                None,
             ));
         }
         let frames = std::mem::take(&mut activation.exit_frames);
+        let deopted_input = (activation.deopted_input_code != 0).then(|| {
+            let deopt_key = Key {
+                code: activation.deopted_input_code,
+                realm: self.key.realm,
+                arguments: activation.deopted_input_argc,
+            };
+            let vals = frames.first().map(|f| f.inputs.clone()).unwrap_or_default();
+            (deopt_key, vals)
+        });
         let construct_indices = std::mem::take(&mut activation.construct_exit_indices);
         let mut exit_environments = std::mem::take(&mut activation.exit_environments);
         with_roots(objects, || {
@@ -5945,13 +6238,17 @@ impl PreparedEntry {
             }
         });
         if activation.preempted {
-            return Some(finish(Execution::Preempted, activation));
+            return Some(finish(Execution::Preempted, activation, None));
         }
         if resumed_nested {
-            return Some(finish(Execution::Boundary(Outcome::Exit), activation));
+            return Some(finish(Execution::Boundary(Outcome::Exit), activation, None));
         }
         let call_exit = activation.call_exit.take();
-        Some(finish(Execution::GuardExit(call_exit), activation))
+        Some(finish(
+            Execution::GuardExit(call_exit),
+            activation,
+            deopted_input,
+        ))
     }
 }
 
@@ -6326,6 +6623,7 @@ fn try_function_prototype_call(
                         loop_exits: 0,
                         mutated_global: None,
                         deopted_ic: None,
+                        deopted_input: None,
                         tail_call_bounced: false,
                     }),
             )
@@ -6451,6 +6749,7 @@ fn try_ordinary_call(
                         loop_exits: 0,
                         mutated_global: None,
                         deopted_ic: None,
+                        deopted_input: None,
                         tail_call_bounced: false,
                     })
             } else {

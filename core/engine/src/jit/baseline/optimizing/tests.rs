@@ -11032,3 +11032,118 @@ fn slot_rep_object_or_null_stable_slot_shape_and_invalidation() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn observed_root_input_type_specialization_deopt_and_convergence() {
+    let source = r#"
+        const out = [];
+
+        // 1. Float parameter specialization (`key: Float`) + deopt on Int32, NaN, -0.0, string
+        const keys = [0.25, 0.75, 1.25, 1.75, 2.25];
+        function countBelow(key) {
+            let c = 0;
+            for (let i = 0; i < keys.length; i++) {
+                if (key < keys[i]) c++;
+            }
+            return c;
+        }
+        let fSum = 0;
+        for (let i = 0; i < 40; i++) {
+            fSum += countBelow(0.5 + (i % 3) * 0.5);
+        }
+        out.push(
+            fSum,
+            countBelow(1),
+            countBelow(NaN),
+            countBelow(-0.0),
+            countBelow("1.5"),
+        );
+        // Repeated mixed calls after widening must converge cleanly
+        let mixSum = 0;
+        for (let i = 0; i < 30; i++) {
+            mixSum += countBelow(i % 2 === 0 ? 1 : 1.5);
+        }
+        out.push(mixSum);
+
+        // 2. Int32 + Bool parameter specialization + widening across types
+        function step(n, flag) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += flag ? i : -i;
+            }
+            return acc;
+        }
+        let sWarm = 0;
+        for (let i = 0; i < 40; i++) {
+            sWarm += step(5, i % 2 === 0);
+        }
+        out.push(sWarm, step(4.5, true), step(4, 0), step("3", 1));
+
+        // 3. Loop-bearing method ObjectShape specialization (`this` + arg) + deopt + proto mutation
+        function Acc(base) {
+            this.base = base;
+        }
+        Acc.prototype.sumBox = function (box) {
+            let total = this.base;
+            for (let i = 0; i < box.n; i++) {
+                total += box.step;
+            }
+            return total;
+        };
+        function Box(n, step) {
+            this.n = n;
+            this.step = step;
+        }
+        const acc = new Acc(10);
+        const box = new Box(4, 3);
+        let objWarm = 0;
+        for (let i = 0; i < 40; i++) {
+            objWarm += acc.sumBox(box);
+        }
+        out.push(objWarm);
+        // Different shape for `box` argument -> input guard deopt + widen
+        out.push(acc.sumBox({ n: 3, step: 5, extra: 1 }));
+        // Different shape for `this` receiver via .call -> input guard deopt + widen
+        out.push(Acc.prototype.sumBox.call({ base: 100, extra: 2 }, box));
+        // Mutate Box.prototype -> stability dependency check
+        Object.defineProperty(Box.prototype, "step", {
+            value: 99,
+            configurable: true,
+            writable: true,
+        });
+        out.push(acc.sumBox(box));
+
+        // 4. Self-recursive function whose recursive call switches input type
+        function recSwitch(x) {
+            if (typeof x === "number") {
+                if (x <= 0) return recSwitch("done");
+                return 1 + recSwitch(x - 1);
+            }
+            return x;
+        }
+        let rWarm = 0;
+        for (let i = 0; i < 40; i++) {
+            const r = recSwitch(3);
+            rWarm += r.length;
+        }
+        out.push(rWarm, recSwitch(2));
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}
