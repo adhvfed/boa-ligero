@@ -334,7 +334,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -525,7 +528,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -553,7 +559,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -583,11 +592,14 @@ impl Duration {
         let item = args.get_or_undefined(0);
         // 1. If item is an Object and item has an [[InitializedTemporalDuration]] internal slot, then
         let object = item.as_object();
-        if let Some(duration) = object.as_ref().and_then(JsObject::downcast_ref::<Self>) {
+        if let Some(duration) = object.as_ref().and_then(|o| {
+            o.downcast_ref::<Self>()
+                .map(|s| super::OwnedTemporal { inner: *s.inner })
+        }) {
             // a. Return ! CreateTemporalDuration(item.[[Years]], item.[[Months]], item.[[Weeks]],
             // item.[[Days]], item.[[Hours]], item.[[Minutes]], item.[[Seconds]], item.[[Milliseconds]],
             // item.[[Microseconds]], item.[[Nanoseconds]]).
-            return create_temporal_duration(*duration.inner, None, context).map(Into::into);
+            return create_temporal_duration(duration.inner, None, context).map(Into::into);
         }
 
         // 2. Return ? ToTemporalDuration(item).
@@ -645,7 +657,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -770,7 +785,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -798,7 +816,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -827,7 +848,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -859,7 +883,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -891,7 +918,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -991,7 +1021,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1067,7 +1100,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1100,7 +1136,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;
@@ -1129,7 +1168,10 @@ impl Duration {
         let object = this.as_object();
         let duration = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a Duration object.")
             })?;

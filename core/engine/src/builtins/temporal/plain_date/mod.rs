@@ -334,7 +334,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -751,7 +751,10 @@ impl PlainDate {
         let options = args.get(1);
 
         let object = item.as_object();
-        if let Some(date) = object.as_ref().and_then(JsObject::downcast_ref::<Self>) {
+        if let Some(date) = object
+            .as_ref()
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
+        {
             let options = get_options_object(options.unwrap_or(&JsValue::undefined()))?;
             let _ = get_option::<Overflow>(&options, js_string!("overflow"), context)?;
             return create_temporal_date(date.inner.clone(), None, context).map(Into::into);
@@ -804,7 +807,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -834,7 +837,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -860,7 +863,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -896,7 +899,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -932,7 +935,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -981,7 +984,7 @@ impl PlainDate {
         // 2. Perform ? RequireInternalSlot(plainDate, [[InitializedTemporalDate]]).
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1010,7 +1013,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1041,7 +1044,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1070,7 +1073,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1101,7 +1104,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1137,7 +1140,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1199,7 +1202,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1228,7 +1231,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1267,7 +1270,7 @@ impl PlainDate {
         let object = this.as_object();
         let date = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a PlainDate object.")
             })?;
@@ -1346,11 +1349,14 @@ pub(crate) fn to_temporal_date(
     // 4. If Type(item) is Object, then
     if let Some(object) = item.as_object() {
         // a. If item has an [[InitializedTemporalDate]] internal slot, then
-        if let Some(date) = object.downcast_ref::<PlainDate>() {
+        if let Some(date) = object.downcast_ref::<PlainDate>().map(|d| d.inner.clone()) {
             let _options_obj = get_options_object(&options)?;
-            return Ok(date.inner.clone());
+            return Ok(date);
         // b. If item has an [[InitializedTemporalZonedDateTime]] internal slot, then
-        } else if let Some(zdt) = object.downcast_ref::<ZonedDateTime>() {
+        } else if let Some(plain_date) = object
+            .downcast_ref::<ZonedDateTime>()
+            .map(|zdt| zdt.inner.to_plain_date())
+        {
             let options_obj = get_options_object(&options)?;
             // i. Perform ? ToTemporalOverflow(options).
             let _overflow = get_option(&options_obj, js_string!("overflow"), context)?
@@ -1359,15 +1365,18 @@ pub(crate) fn to_temporal_date(
             // ii. Let instant be ! CreateTemporalInstant(item.[[Nanoseconds]]).
             // iii. Let plainDateTime be ? GetPlainDateTimeFor(item.[[TimeZone]], instant, item.[[Calendar]]).
             // iv. Return ! CreateTemporalDate(plainDateTime.[[ISOYear]], plainDateTime.[[ISOMonth]], plainDateTime.[[ISODay]], plainDateTime.[[Calendar]]).
-            return Ok(zdt.inner.to_plain_date());
+            return Ok(plain_date);
         // c. If item has an [[InitializedTemporalDateTime]] internal slot, then
-        } else if let Some(dt) = object.downcast_ref::<PlainDateTime>() {
+        } else if let Some(dt) = object
+            .downcast_ref::<PlainDateTime>()
+            .map(|dt| dt.inner.clone())
+        {
             let options_obj = get_options_object(&options)?;
             // i. Perform ? ToTemporalOverflow(options).
             let _overflow = get_option(&options_obj, js_string!("overflow"), context)?
                 .unwrap_or(Overflow::Constrain);
 
-            let date = InnerDate::from(dt.inner.clone());
+            let date = InnerDate::from(dt);
 
             // ii. Return ! CreateTemporalDate(item.[[ISOYear]], item.[[ISOMonth]], item.[[ISODay]], item.[[Calendar]]).
             return Ok(date);

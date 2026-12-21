@@ -288,7 +288,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -319,7 +322,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -353,7 +359,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -386,7 +395,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -419,7 +431,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -455,7 +470,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -489,7 +507,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -588,7 +609,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be an instant object.")
             })?;
@@ -597,7 +621,7 @@ impl Instant {
         let other = args.get_or_undefined(0);
         let other_instant = to_temporal_instant(other, context)?;
 
-        if *instant.inner != other_instant {
+        if instant.inner != other_instant {
             return Ok(false.into());
         }
         Ok(true.into())
@@ -618,7 +642,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -668,7 +695,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -680,7 +710,7 @@ impl Instant {
                 DateTimeFormattable, FormatDefaults, FormatType, format_temporal_to_locale_string,
             };
             format_temporal_to_locale_string(
-                DateTimeFormattable::Instant(*instant.inner),
+                DateTimeFormattable::Instant(instant.inner),
                 args.get_or_undefined(0),
                 args.get_or_undefined(1),
                 FormatType::Any,
@@ -713,7 +743,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")
@@ -763,7 +796,10 @@ impl Instant {
         let object = this.as_object();
         let instant = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>()
+                    .map(|s| super::OwnedTemporal { inner: *s.inner })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("the this object must be a Temporal.Instant object.")

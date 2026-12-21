@@ -1151,10 +1151,9 @@ impl DurationFormat {
     fn format(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let df be this value.
         // 2. Perform ? RequireInternalSlot(df, [[InitializedDurationFormat]]).
-        let object = this.as_object();
-        let df = object
-            .as_ref()
-            .and_then(|o| o.downcast_ref::<Self>())
+        let df_obj = this
+            .as_object()
+            .and_then(|o| o.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("`format` can only be called on a `DurationFormat` object")
@@ -1164,7 +1163,10 @@ impl DurationFormat {
         let record = to_duration_record(args.get_or_undefined(0), context)?;
 
         // 4-6. Format parts and concatenate.
-        let formatted = df.format_duration_record(&record, context.intl_provider())?;
+        let formatted = df_obj
+            .borrow()
+            .data()
+            .format_duration_record(&record, context.intl_provider())?;
         Ok(js_string!(formatted).into())
     }
 
@@ -1178,10 +1180,9 @@ impl DurationFormat {
     ) -> JsResult<JsValue> {
         // 1. Let df be this value.
         // 2. Perform ? RequireInternalSlot(df, [[InitializedDurationFormat]]).
-        let object = this.as_object();
-        let df = object
-            .as_ref()
-            .and_then(|o| o.downcast_ref::<Self>())
+        let df_obj = this
+            .as_object()
+            .and_then(|o| o.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("`formatToParts` can only be called on a `DurationFormat` object")
@@ -1191,7 +1192,10 @@ impl DurationFormat {
         let record = to_duration_record(args.get_or_undefined(0), context)?;
 
         // 4. Let parts be PartitionDurationFormatPattern(df, record).
-        let parts = df.partition_duration_format_pattern(&record, context.intl_provider())?;
+        let parts = df_obj
+            .borrow()
+            .data()
+            .partition_duration_format_pattern(&record, context.intl_provider())?;
 
         // 5-6. Convert parts to JS Array.
         let result = Array::array_create(0, None, context)

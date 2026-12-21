@@ -140,14 +140,14 @@ impl JsValue {
                 }
                 seen_objects.insert(obj.clone());
                 let mut value_by_prop_key = |property_key, context: &mut Context| {
-                    obj.borrow()
+                    let prop_val = obj
+                        .borrow()
                         .properties()
                         .get(&property_key)
-                        .and_then(|x| {
-                            x.value()
-                                .map(|val| val.to_json_inner(context, seen_objects))
-                        })
-                        .unwrap_or(Ok(Some(Value::Null)))
+                        .and_then(|x| x.value().cloned());
+                    prop_val.map_or(Ok(Some(Value::Null)), |val| {
+                        val.to_json_inner(context, seen_objects)
+                    })
                 };
 
                 if obj.is_array() {
@@ -170,7 +170,9 @@ impl JsValue {
                 } else {
                     let mut map = Map::new();
 
-                    for index in obj.borrow().properties().index_property_keys() {
+                    let index_keys: Vec<_> =
+                        obj.borrow().properties().index_property_keys().collect();
+                    for index in index_keys {
                         let key = index.to_string();
                         let value = value_by_prop_key(index.into(), context)?;
                         if let Some(value) = value {
@@ -178,7 +180,8 @@ impl JsValue {
                         }
                     }
 
-                    for property_key in obj.borrow().properties().shape.keys() {
+                    let shape_keys: Vec<_> = obj.borrow().properties().shape.keys();
+                    for property_key in shape_keys {
                         let key = match &property_key {
                             PropertyKey::String(string) => string.to_std_string_escaped(),
                             PropertyKey::Index(i) => i.get().to_string(),

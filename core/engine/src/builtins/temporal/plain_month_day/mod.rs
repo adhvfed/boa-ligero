@@ -196,7 +196,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -223,7 +223,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -281,7 +281,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -321,7 +321,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -349,7 +349,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -383,7 +383,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -422,7 +422,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -462,7 +462,7 @@ impl PlainMonthDay {
         let object = this.as_object();
         let month_day = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| o.downcast_ref::<Self>().map(|s| (*s).clone()))
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("this value must be a PlainMonthDay object.")
             })?;
@@ -582,13 +582,16 @@ fn to_temporal_month_day(
     // 2. If item is a Object, then
     if let Some(obj) = item.as_object() {
         // a. If item has an [[InitializedTemporalMonthDay]] internal slot, then
-        if let Some(md) = obj.downcast_ref::<PlainMonthDay>() {
+        if let Some(md) = obj
+            .downcast_ref::<PlainMonthDay>()
+            .map(|md| md.inner.clone())
+        {
             // i. Let resolvedOptions be ? GetOptionsObject(options).
             let options = get_options_object(options)?;
             // ii. Perform ? GetTemporalOverflowOption(resolvedOptions).
             let _ = get_option::<Overflow>(&options, js_string!("overflow"), context)?;
             // iii. Return ! CreateTemporalMonthDay(item.[[ISODate]], item.[[Calendar]]).
-            return Ok(md.inner.clone());
+            return Ok(md);
         }
 
         // b. Let calendar be ? GetTemporalCalendarIdentifierWithISODefault(item).

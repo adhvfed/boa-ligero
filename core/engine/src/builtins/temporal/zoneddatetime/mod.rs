@@ -481,7 +481,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -504,7 +508,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -532,7 +540,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -558,7 +570,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -581,7 +597,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -604,7 +624,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -627,7 +651,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -650,7 +678,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -673,7 +705,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -696,7 +732,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -719,7 +759,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -742,7 +786,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -765,7 +813,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -788,7 +840,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -811,7 +867,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -834,7 +894,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -857,7 +921,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -880,7 +948,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -903,7 +975,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -926,7 +1002,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -949,7 +1029,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -975,7 +1059,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -998,7 +1086,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1021,7 +1113,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1044,7 +1140,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1067,7 +1167,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1090,7 +1194,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1113,7 +1221,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1181,7 +1293,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1254,7 +1370,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1285,7 +1405,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1313,7 +1437,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1339,7 +1467,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1370,7 +1502,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1401,7 +1537,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1432,7 +1572,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1465,7 +1609,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1540,7 +1688,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1567,7 +1719,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1621,7 +1777,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1663,7 +1823,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1709,7 +1873,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1742,7 +1910,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1806,7 +1978,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1829,7 +2005,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1853,7 +2033,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1881,7 +2065,11 @@ impl ZonedDateTime {
         let object = this.as_object();
         let zdt = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<Self>)
+            .and_then(|o| {
+                o.downcast_ref::<Self>().map(|s| super::OwnedTemporal {
+                    inner: s.inner.as_ref().clone(),
+                })
+            })
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("the this object must be a ZonedDateTime object.")
             })?;
@@ -1938,7 +2126,10 @@ pub(crate) fn to_temporal_zoneddatetime(
     match value.variant() {
         JsVariant::Object(object) => {
             // a. If item has an [[InitializedTemporalZonedDateTime]] internal slot, then
-            if let Some(zdt) = object.downcast_ref::<ZonedDateTime>() {
+            if let Some(zdt) = object
+                .downcast_ref::<ZonedDateTime>()
+                .map(|zdt| zdt.inner.as_ref().clone())
+            {
                 // i. NOTE: The following steps, and similar ones below, read options
                 // and perform independent validation in alphabetical order
                 // (GetTemporalDisambiguationOption reads "disambiguation", GetTemporalOffsetOption
@@ -1957,7 +2148,7 @@ pub(crate) fn to_temporal_zoneddatetime(
                 let _overflow = get_option::<Overflow>(&options, js_string!("overflow"), context)?
                     .unwrap_or_default();
                 // vi. Return ! CreateTemporalZonedDateTime(item.[[EpochNanoseconds]], item.[[TimeZone]], item.[[Calendar]]).
-                return Ok(zdt.inner.as_ref().clone());
+                return Ok(zdt);
             }
             let partial = to_partial_zoneddatetime(&object, context)?;
             // f. If offsetString is unset, the

@@ -23,6 +23,12 @@ mod zoneddatetime;
 #[cfg(test)]
 mod tests;
 
+/// Stack-owned copy of a boxed Temporal inner value so `JsObject::downcast_ref`
+/// guards are released before any user-observable JS execution.
+pub(super) struct OwnedTemporal<T> {
+    pub(super) inner: T,
+}
+
 pub use self::{
     duration::*, instant::*, now::*, plain_date::*, plain_date_time::*, plain_month_day::*,
     plain_time::*, plain_year_month::*, zoneddatetime::*,

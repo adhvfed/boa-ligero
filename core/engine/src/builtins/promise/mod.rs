@@ -2363,31 +2363,34 @@ impl Promise {
         /// # Panics
         ///
         /// Panics if `Promise` is not pending.
-        fn fulfill_promise(promise: &JsObject<Promise>, value: JsValue, context: &mut Context) {
-            let mut promise = promise.borrow_mut();
-            let promise = promise.data_mut();
+        fn fulfill_promise(promise: &JsObject<Promise>, value: &JsValue, context: &mut Context) {
+            let reactions = {
+                let mut promise = promise.borrow_mut();
+                let promise = promise.data_mut();
 
-            // 1. Assert: The value of promise.[[PromiseState]] is pending.
-            assert!(
-                matches!(promise.state, PromiseState::Pending),
-                "promise was not pending"
-            );
+                // 1. Assert: The value of promise.[[PromiseState]] is pending.
+                assert!(
+                    matches!(promise.state, PromiseState::Pending),
+                    "promise was not pending"
+                );
 
-            // reordering these statements does not affect the semantics
+                // 2. Let reactions be promise.[[PromiseFulfillReactions]].
+                // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
+                let reactions = std::mem::take(&mut promise.fulfill_reactions);
 
-            // 2. Let reactions be promise.[[PromiseFulfillReactions]].
-            // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
-            let reactions = std::mem::take(&mut promise.fulfill_reactions);
+                // 5. Set promise.[[PromiseRejectReactions]] to undefined.
+                promise.reject_reactions.clear();
 
-            // 5. Set promise.[[PromiseRejectReactions]] to undefined.
-            promise.reject_reactions.clear();
+                // 3. Set promise.[[PromiseResult]] to value.
+                // 6. Set promise.[[PromiseState]] to fulfilled.
+                promise.state = PromiseState::Fulfilled(value.clone());
+
+                reactions
+            };
 
             // 7. Perform TriggerPromiseReactions(reactions, value).
-            trigger_promise_reactions(reactions, &value, context);
-
-            // 3. Set promise.[[PromiseResult]] to value.
-            // 6. Set promise.[[PromiseState]] to fulfilled.
-            promise.state = PromiseState::Fulfilled(value);
+            // Release the mutable borrow on `promise` before calling into the host `JobExecutor`.
+            trigger_promise_reactions(reactions, value, context);
 
             // 8. Return unused.
         }
@@ -2405,8 +2408,8 @@ impl Promise {
         /// # Panics
         ///
         /// Panics if `Promise` is not pending.
-        fn reject_promise(promise: &JsObject<Promise>, reason: JsValue, context: &mut Context) {
-            let handled = {
+        fn reject_promise(promise: &JsObject<Promise>, reason: &JsValue, context: &mut Context) {
+            let (reactions, handled) = {
                 let mut promise = promise.borrow_mut();
                 let promise = promise.data_mut();
 
@@ -2416,8 +2419,6 @@ impl Promise {
                     "Expected promise.[[PromiseState]] to be pending"
                 );
 
-                // reordering these statements does not affect the semantics
-
                 // 2. Let reactions be promise.[[PromiseRejectReactions]].
                 // 5. Set promise.[[PromiseRejectReactions]] to undefined.
                 let reactions = std::mem::take(&mut promise.reject_reactions);
@@ -2425,14 +2426,11 @@ impl Promise {
                 // 4. Set promise.[[PromiseFulfillReactions]] to undefined.
                 promise.fulfill_reactions.clear();
 
-                // 8. Perform TriggerPromiseReactions(reactions, reason).
-                trigger_promise_reactions(reactions, &reason, context);
-
                 // 3. Set promise.[[PromiseResult]] to reason.
                 // 6. Set promise.[[PromiseState]] to rejected.
-                promise.state = PromiseState::Rejected(reason);
+                promise.state = PromiseState::Rejected(reason.clone());
 
-                promise.handled
+                (reactions, promise.handled)
             };
 
             // 7. If promise.[[PromiseIsHandled]] is false, perform HostPromiseRejectionTracker(promise, "reject").
@@ -2443,6 +2441,10 @@ impl Promise {
                     context,
                 );
             }
+
+            // 8. Perform TriggerPromiseReactions(reactions, reason).
+            // Release the mutable borrow on `promise` before calling into the host `JobExecutor`.
+            trigger_promise_reactions(reactions, reason, context);
 
             // 9. Return unused.
         }
@@ -2481,7 +2483,7 @@ impl Promise {
                             .into_opaque(context);
 
                         //   b. Perform RejectPromise(promise, selfResolutionError).
-                        reject_promise(&promise, self_resolution_error.into(), context);
+                        reject_promise(&promise, &self_resolution_error.into(), context);
 
                         //   c. Return undefined.
                         return Ok(JsValue::undefined());
@@ -2490,7 +2492,7 @@ impl Promise {
                     let Some(then) = resolution.as_object() else {
                         // 8. If Type(resolution) is not Object, then
                         //   a. Perform FulfillPromise(promise, resolution).
-                        fulfill_promise(&promise, resolution.clone(), context);
+                        fulfill_promise(&promise, resolution, context);
 
                         //   b. Return undefined.
                         return Ok(JsValue::undefined());
@@ -2501,7 +2503,7 @@ impl Promise {
                         // 10. If then is an abrupt completion, then
                         Err(e) => {
                             //   a. Perform RejectPromise(promise, then.[[Value]]).
-                            reject_promise(&promise, e.into_opaque(context)?, context);
+                            reject_promise(&promise, &e.into_opaque(context)?, context);
 
                             //   b. Return undefined.
                             return Ok(JsValue::undefined());
@@ -2515,7 +2517,7 @@ impl Promise {
                         then_action.as_object().and_then(JsFunction::from_object)
                     else {
                         // a. Perform FulfillPromise(promise, resolution).
-                        fulfill_promise(&promise, resolution.clone(), context);
+                        fulfill_promise(&promise, resolution, context);
 
                         //   b. Return undefined.
                         return Ok(JsValue::undefined());
@@ -2569,7 +2571,7 @@ impl Promise {
                     };
 
                     // 7. Perform RejectPromise(promise, reason).
-                    reject_promise(&promise, args.get_or_undefined(0).clone(), context);
+                    reject_promise(&promise, args.get_or_undefined(0), context);
 
                     // 8. Return undefined.
                     Ok(JsValue::undefined())

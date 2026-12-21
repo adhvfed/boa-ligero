@@ -20,6 +20,7 @@ mod private_names;
 mod promise;
 mod property_flags;
 pub(crate) mod realm_free;
+mod reentrant_borrows;
 mod shareable_scripts;
 mod spread;
 mod to_string;

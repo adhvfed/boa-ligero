@@ -225,25 +225,26 @@ impl ListFormat {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/ListFormat/format
     fn format(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let lf be the this value.
-        // 2. Perform ? RequireInternalSlot(lf, [[InitializedListFormat]]).
-        let object = this.as_object();
-        let lf = object
-            .as_ref()
-            .and_then(|o| o.downcast_ref::<Self>())
+        // 2. Perform ? RequireInternalSlot(lf, [[InitializedListFormat]]).
+        let lf_obj = this
+            .as_object()
+            .and_then(|o| o.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("`format` can only be called on a `ListFormat` object")
             })?;
 
-        // 3. Let stringList be ? StringListFromIterable(list).
+        // 3. Let stringList be ? StringListFromIterable(list).
         // TODO: support for UTF-16 unpaired surrogates formatting
         let strings = string_list_from_iterable(args.get_or_undefined(0), context)?;
 
-        let formatted = lf
+        let formatted = lf_obj
+            .borrow()
+            .data()
             .native
             .format_to_string(strings.into_iter().map(|s| s.to_std_string_escaped()));
 
-        // 4. Return ! FormatList(lf, stringList).
+        // 4. Return ! FormatList(lf, stringList).
         Ok(js_string!(formatted).into())
     }
 
@@ -264,30 +265,32 @@ impl ListFormat {
         use writeable::Writeable;
 
         // 1. Let lf be the this value.
-        // 2. Perform ? RequireInternalSlot(lf, [[InitializedListFormat]]).
-        let object = this.as_object();
-        let lf = object
-            .as_ref()
-            .and_then(|o| o.downcast_ref::<Self>())
+        // 2. Perform ? RequireInternalSlot(lf, [[InitializedListFormat]]).
+        let lf_obj = this
+            .as_object()
+            .and_then(|o| o.downcast::<Self>().ok())
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("`formatToParts` can only be called on a `ListFormat` object")
             })?;
 
-        // 3. Let stringList be ? StringListFromIterable(list).
+        // 3. Let stringList be ? StringListFromIterable(list).
         // TODO: support for UTF-16 unpaired surrogates formatting
         let strings = string_list_from_iterable(args.get_or_undefined(0), context)?
             .into_iter()
             .map(|s| s.to_std_string_escaped());
 
-        // 4. Return ! FormatListToParts(lf, stringList).
+        // 4. Return ! FormatListToParts(lf, stringList).
 
         // Abstract operation `FormatListToParts ( listFormat, list )`
         // https://tc39.es/ecma402/#sec-formatlisttoparts
 
-        // 1. Let parts be ! CreatePartsFromList(listFormat, list).
+        // 1. Let parts be ! CreatePartsFromList(listFormat, list).
         let mut parts = PartsCollector::new(UnmarkedStyle::Ignore);
-        lf.native
+        lf_obj
+            .borrow()
+            .data()
+            .native
             .format(strings)
             .write_to_parts(&mut parts)
             .map_err(|e| JsNativeError::typ().with_message(e.to_string()))?;

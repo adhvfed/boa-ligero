@@ -340,14 +340,14 @@ impl RelativeTimeFormat {
 
     fn format(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let object = require_relative_time_format(this, "format")?;
+        let mut value = finite_decimal(args.get_or_undefined(0), context)?;
+        let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
         let relative_time = object
             .downcast_ref::<Self>()
             .expect("relative time format type was checked");
-        let mut value = finite_decimal(args.get_or_undefined(0), context)?;
         if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
             value.set_sign(Sign::None);
         }
-        let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
         let formatter = relative_time.formatter(unit, context)?;
         Ok(js_string!(formatter.format(value).write_to_string()).into())
     }
@@ -358,19 +358,22 @@ impl RelativeTimeFormat {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         let object = require_relative_time_format(this, "formatToParts")?;
-        let relative_time = object
-            .downcast_ref::<Self>()
-            .expect("relative time format type was checked");
         let mut value = finite_decimal(args.get_or_undefined(0), context)?;
-        if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
-            value.set_sign(Sign::None);
-        }
         let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
-        let formatter = relative_time.formatter(unit, context)?;
-        let relative_time_text = formatter
-            .format(value.clone())
-            .write_to_string()
-            .into_owned();
+        let (relative_time_text, locale) = {
+            let relative_time = object
+                .downcast_ref::<Self>()
+                .expect("relative time format type was checked");
+            if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
+                value.set_sign(Sign::None);
+            }
+            let formatter = relative_time.formatter(unit, context)?;
+            let relative_time_text = formatter
+                .format(value.clone())
+                .write_to_string()
+                .into_owned();
+            (relative_time_text, relative_time.locale.clone())
+        };
 
         // ICU4X's experimental relative-time Writeable currently marks the
         // whole numeric phrase as a literal. ECMA-402 instead preserves the
@@ -380,7 +383,7 @@ impl RelativeTimeFormat {
         // splice those structured number parts into the localized phrase.
         let decimal = DecimalFormatter::try_new_with_buffer_provider(
             context.intl_provider().erased_provider(),
-            DecimalFormatterPreferences::from(&relative_time.locale),
+            DecimalFormatterPreferences::from(&locale),
             DecimalFormatterOptions::default(),
         )
         .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;

@@ -2424,10 +2424,16 @@ fn async_module_execution_fulfilled(module: &Module, context: &mut Context) -> J
         });
 
     // 7. If module.[[TopLevelCapability]] is not empty, then
-    if let Some(cap) = module_src.status.borrow().top_level_capability() {
-        // a. Assert: module.[[CycleRoot]] and module are the same Module Record.
-        debug_assert_eq!(module_src.status.borrow().cycle_root(), Some(module));
-
+    let top_level_cap = {
+        let status = module_src.status.borrow();
+        let cap = status.top_level_capability().cloned();
+        if cap.is_some() {
+            // a. Assert: module.[[CycleRoot]] and module are the same Module Record.
+            debug_assert_eq!(status.cycle_root(), Some(module));
+        }
+        cap
+    };
+    if let Some(cap) = top_level_cap {
         // b. Perform ! Call(module.[[TopLevelCapability]].[[Resolve]], undefined, « undefined »).
         cap.resolve()
             .call(&JsValue::undefined(), &[], context)
@@ -2518,13 +2524,18 @@ fn async_module_execution_fulfilled(module: &Module, context: &mut Context) -> J
             _ => unreachable!(),
         });
 
-        let status = m_src.status.borrow();
+        let top_level_cap = {
+            let status = m_src.status.borrow();
+            let cap = status.top_level_capability().cloned();
+            if cap.is_some() {
+                // a. Assert: m.[[CycleRoot]] and m are the same Module Record..
+                debug_assert_eq!(status.cycle_root(), Some(&m));
+            }
+            cap
+        };
 
         // 3. If m.[[TopLevelCapability]] is not empty, then
-        if let Some(cap) = status.top_level_capability() {
-            // a. Assert: m.[[CycleRoot]] and m are the same Module Record..
-            debug_assert_eq!(status.cycle_root(), Some(&m));
-
+        if let Some(cap) = top_level_cap {
             // b. Perform ! Call(m.[[TopLevelCapability]].[[Resolve]], undefined, « undefined »).
             cap.resolve()
                 .call(&JsValue::undefined(), &[JsValue::undefined()], context)
@@ -2583,23 +2594,26 @@ fn async_module_execution_rejected(
     //    module's [[AsyncEvaluationOrder]] internal slot is unused when its
     //    [[EvaluationError]] internal slot is not empty.
 
-    {
+    let top_level_cap = {
         let status = module_src.status.borrow();
-
-        // 9. If module.[[TopLevelCapability]] is not empty, then
-        if let Some(cap) = status.top_level_capability() {
+        let cap = status.top_level_capability().cloned();
+        if cap.is_some() {
             // a. Assert: module.[[CycleRoot]] is module.
             debug_assert_eq!(status.cycle_root(), Some(module));
-
-            // b. Perform ! Call(module.[[TopLevelCapability]].[[Reject]], undefined, « error »).
-            cap.reject()
-                .call(
-                    &JsValue::undefined(),
-                    &[error.clone().into_opaque(context)?],
-                    context,
-                )
-                .js_expect("default `reject` function cannot fail")?;
         }
+        cap
+    };
+
+    // 9. If module.[[TopLevelCapability]] is not empty, then
+    if let Some(cap) = top_level_cap {
+        // b. Perform ! Call(module.[[TopLevelCapability]].[[Reject]], undefined, « error »).
+        cap.reject()
+            .call(
+                &JsValue::undefined(),
+                &[error.clone().into_opaque(context)?],
+                context,
+            )
+            .js_expect("default `reject` function cannot fail")?;
     }
 
     // 10. For each Cyclic Module Record m of module.[[AsyncParentModules]], do

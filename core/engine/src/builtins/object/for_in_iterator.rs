@@ -96,16 +96,18 @@ impl ForInIterator {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-%foriniteratorprototype%.next
     pub(crate) fn next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let object = this.as_object();
-        let mut iterator = object
-            .as_ref()
-            .and_then(|o| o.downcast_mut::<Self>())
+        let iterator_obj = this
+            .as_object()
+            .and_then(|o| o.downcast::<Self>().ok())
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not a ForInIterator"))?;
-        let mut object = iterator.object.to_object(context)?;
+        let target_val = iterator_obj.borrow().data().object.clone();
+        let mut object = target_val.to_object(context)?;
         loop {
-            if !iterator.object_was_visited {
+            if !iterator_obj.borrow().data().object_was_visited {
                 let keys = object
                     .__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;
+                let mut iter = iterator_obj.borrow_mut();
+                let iterator = iter.data_mut();
                 for k in keys {
                     match k {
                         PropertyKey::String(ref k) => {
@@ -119,14 +121,31 @@ impl ForInIterator {
                 }
                 iterator.object_was_visited = true;
             }
-            while let Some(r) = iterator.remaining_keys.pop_front() {
-                if !iterator.visited_keys.contains(&r)
-                    && let Some(desc) = object.__get_own_property__(
-                        &PropertyKey::from(r.clone()),
-                        &mut InternalMethodPropertyContext::new(context),
-                    )?
-                {
-                    iterator.visited_keys.insert(r.clone());
+            loop {
+                let next_key = {
+                    let mut iter = iterator_obj.borrow_mut();
+                    let iterator = iter.data_mut();
+                    let mut candidate = None;
+                    while let Some(r) = iterator.remaining_keys.pop_front() {
+                        if !iterator.visited_keys.contains(&r) {
+                            candidate = Some(r);
+                            break;
+                        }
+                    }
+                    candidate
+                };
+                let Some(r) = next_key else {
+                    break;
+                };
+                if let Some(desc) = object.__get_own_property__(
+                    &PropertyKey::from(r.clone()),
+                    &mut InternalMethodPropertyContext::new(context),
+                )? {
+                    iterator_obj
+                        .borrow_mut()
+                        .data_mut()
+                        .visited_keys
+                        .insert(r.clone());
                     if desc.expect_enumerable() {
                         return Ok(create_iter_result_object(JsValue::new(r), false, context));
                     }
@@ -145,6 +164,8 @@ impl ForInIterator {
                     ));
                 }
             }
+            let mut iter = iterator_obj.borrow_mut();
+            let iterator = iter.data_mut();
             iterator.object = JsValue::new(object.clone());
             iterator.object_was_visited = false;
         }

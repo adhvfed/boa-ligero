@@ -220,10 +220,15 @@ impl AsyncDisposableStack {
             let mut stack = stack.borrow_mut();
             let stack = stack.data_mut();
             if stack.disposed {
-                return Ok(JsPromise::resolve(JsValue::undefined(), context)?.into());
+                None
+            } else {
+                stack.disposed = true;
+                Some(std::mem::take(&mut stack.resources))
             }
-            stack.disposed = true;
-            std::mem::take(&mut stack.resources)
+        };
+
+        let Some(resources) = resources else {
+            return Ok(JsPromise::resolve(JsValue::undefined(), context)?.into());
         };
 
         if resources.is_empty() {

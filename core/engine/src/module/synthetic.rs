@@ -392,8 +392,18 @@ impl SyntheticModule {
         module_self: &Module,
         context: &mut Context,
     ) -> JsResult<JsPromise> {
-        let (environments, codeblock) = match &*self.state.borrow() {
-            ModuleStatus::Unlinked => {
+        enum EvalTarget {
+            Unlinked,
+            Linked((EnvironmentStack, Gc<CodeBlock>)),
+            Evaluated(JsPromise),
+        }
+        let target = match &*self.state.borrow() {
+            ModuleStatus::Unlinked => EvalTarget::Unlinked,
+            ModuleStatus::Linked { eval_context, .. } => EvalTarget::Linked(eval_context.clone()),
+            ModuleStatus::Evaluated { promise, .. } => EvalTarget::Evaluated(promise.clone()),
+        };
+        let (environments, codeblock) = match target {
+            EvalTarget::Unlinked => {
                 let (promise, ResolvingFunctions { reject, .. }) = JsPromise::new_pending(context);
                 reject
                     .call(
@@ -407,8 +417,8 @@ impl SyntheticModule {
                     .js_expect("native resolving functions cannot throw")?;
                 return Ok(promise);
             }
-            ModuleStatus::Linked { eval_context, .. } => eval_context.clone(),
-            ModuleStatus::Evaluated { promise, .. } => return Ok(promise.clone()),
+            EvalTarget::Linked(eval_context) => eval_context,
+            EvalTarget::Evaluated(promise) => return Ok(promise),
         };
         // 1. Let moduleContext be a new ECMAScript code execution context.
 
