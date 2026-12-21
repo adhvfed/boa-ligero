@@ -12711,6 +12711,8 @@ pub(super) struct VirtualStateEntry {
     pub(super) keys: Rc<[PropertyKey]>,
     #[unsafe_ignore_trace]
     pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
+    #[unsafe_ignore_trace]
+    pub(super) slot_bounds: Cell<[(u64, u64); 8]>,
 }
 
 #[derive(Finalize, Trace)]
@@ -13031,12 +13033,14 @@ impl VirtualConstructMeta {
                 slot_order.push(idx);
             }
             let inline_alloc = JsObject::jit_inline_ordinary_template(&final_shape, keys.len());
+            let slot_bounds = Cell::new(shape_slot_bounds::<8>(&final_shape, keys.len()));
             entries.push(VirtualStateEntry {
                 final_shape,
                 final_shape_addr,
                 slot_order: slot_order.into_boxed_slice(),
                 keys: Rc::from(keys.as_slice()),
                 inline_alloc,
+                slot_bounds,
             });
         }
         match &mut self.guard {
@@ -13782,22 +13786,17 @@ extern "C" fn materialize_live_virtual_object_state_slow(
     activation_ref.push_object_bits(obj)
 }
 
-/// Materializes a multi-state (growing) virtual object on a live execution
-/// path, selecting the exact shape and property insertion order for `state_id`,
-/// returning the tagged `JsObject` bits (`0` on failure).
-pub(super) extern "C" fn materialize_live_virtual_object_state(
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_state_refill(
     activation: *mut Activation,
     table: *const VirtualStateTable,
     state_id: usize,
     values: *const JsValue,
 ) -> u64 {
-    // SAFETY: activation, table, and spilled union field values stay live for
-    // the duration of the call. Check root capacity before allocating.
     let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
-    }
     let entry = unsafe { &(&*table).entries[state_id] };
+    let count = entry.slot_order.len();
     if let Some(tpl) = entry.inline_alloc.as_ref()
         // SAFETY: The table pins `final_shape` and `values` stay live.
         && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
@@ -13815,6 +13814,11 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
                 entry.final_shape.observe_slot_value(dst_idx as u32, value);
                 dst.add(dst_idx).write(value.clone_uncounted_object_slot());
             }
+            if count <= 8 {
+                entry
+                    .slot_bounds
+                    .set(shape_slot_bounds::<8>(&entry.final_shape, entry.keys.len()));
+            }
             if has_non_gc_owned {
                 mark_object_storage_non_gc_owned(slot.as_ptr());
             }
@@ -13823,6 +13827,71 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
         }
     }
     materialize_live_virtual_object_state_slow(activation, table, state_id, values)
+}
+
+/// Materializes a multi-state (growing) virtual object on a live execution
+/// path, selecting the exact shape and property insertion order for `state_id`,
+/// returning the tagged `JsObject` bits (`0` on failure).
+pub(super) extern "C" fn materialize_live_virtual_object_state(
+    activation: *mut Activation,
+    table: *const VirtualStateTable,
+    state_id: usize,
+    values: *const JsValue,
+) -> u64 {
+    // SAFETY: activation, table, and spilled union field values stay live for
+    // the duration of the call. Check root capacity before allocating.
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let entry = unsafe { &(&*table).entries[state_id] };
+    let count = entry.slot_order.len();
+    if count > 8 {
+        return materialize_live_virtual_object_state_refill(activation, table, state_id, values);
+    }
+    let bounds = entry.slot_bounds.get();
+    let mut ordered = [0u64; 8];
+    let mut max_word = i64::MIN;
+    let mut widen = false;
+    // SAFETY: `entry.slot_order` maps each property slot to a valid initialized union slot.
+    let words_base = values.cast::<u64>();
+    for (dst_idx, &src_idx) in entry.slot_order.iter().enumerate() {
+        let w = unsafe { words_base.add(src_idx).read() };
+        ordered[dst_idx] = w;
+        max_word = max_word.max(w as i64);
+        let (min, span) = bounds[dst_idx];
+        widen |= w.wrapping_sub(min) > span;
+    }
+    if max_word >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_state_slow(activation, table, state_id, values);
+    }
+    if widen {
+        return materialize_live_virtual_object_state_refill(activation, table, state_id, values);
+    }
+    if let Some(tpl) = entry.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate_inline(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_word >= (JsValue::JIT_STRING_TAG as i64) {
+                let mut owned = false;
+                for &w in &ordered[..count] {
+                    let Ok(r) = retain_fast_str_try(w) else {
+                        return retain_rc_overflow_u64();
+                    };
+                    owned |= r;
+                }
+                if owned {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            ptr::copy_nonoverlapping(ordered.as_ptr(), payload.cast::<u64>(), count);
+            let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, bits);
+        }
+    }
+    materialize_live_virtual_object_state_refill(activation, table, state_id, values)
 }
 
 // Both exit and live materialization use the state's insertion order, which
