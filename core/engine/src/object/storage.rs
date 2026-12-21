@@ -1,6 +1,6 @@
 use std::{
     mem::ManuallyDrop,
-    ops::{Deref, DerefMut},
+    ops::Deref,
     ptr::{self, NonNull},
     slice,
 };
@@ -13,13 +13,19 @@ use crate::JsValue;
 /// the data pointer and length without depending on Rust's `Vec` layout.
 ///
 /// The values live in one block, and `capacity` holds the storage kind/capacity, the
-/// object's `[[Extensible]]` bit, and whether the object has side-table `[[PrivateElements]]`:
+/// object's `[[Extensible]]` bit, whether the object has side-table `[[PrivateElements]]`,
+/// whether any non-GC-owned value (`JsString`, `JsSymbol`, `JsBigInt`) has ever been stored,
+/// and whether the storage lives inside a `GcBox<VTableObject<T>>`:
 ///
 /// - Bit 31 (`INLINE_TAG`): trailing slots of the object's own GC allocation, leased through
 ///   [`RawTrailingStorage`].
 /// - Bit 30 (`NON_EXTENSIBLE_TAG`): set when the owning object is non-extensible.
 /// - Bit 29 (`HAS_PRIVATE_ELEMENTS_TAG`): set when the owning object has private fields/brands.
-/// - Bits 0..29 (`CAPACITY_MASK`):
+/// - Bit 28 (`HAS_NON_GC_OWNED_TAG`): sticky flag set once any `JsString`, `JsSymbol`, or
+///   `JsBigInt` is written; when clear, sweep and drop skip scanning slots entirely.
+/// - Bit 27 (`HEAP_OWNED_TAG`): set once installed inside a `GcBox<VTableObject<T>>`, meaning
+///   `JsObject` slots are uncounted GC-graph edges guarded by the generational write barrier.
+/// - Bits 0..27 (`CAPACITY_MASK`):
 ///   - 0: no block.
 ///   - With `INLINE_TAG` (`1..=MAX_INLINE_VALUES`): inline trailing slots.
 ///   - Without `INLINE_TAG` (`1..=ARENA_VALUES`): a raw slot of the collector's arena (`boa_gc::raw`).
@@ -65,7 +71,20 @@ impl ObjectStorage {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    pub(crate) const JIT_HAS_NON_GC_OWNED_TAG: u32 = Self::HAS_NON_GC_OWNED_TAG;
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     pub(crate) const JIT_CAPACITY_MASK: u32 = Self::CAPACITY_MASK;
+
+    /// Byte offset of `PropertyMap::storage` inside every `GcBox<VTableObject<T>>`.
+    const OFFSET_IN_GC_BOX: usize = boa_gc::GcBox::<super::ErasedVTableObject>::VALUE_OFFSET
+        + std::mem::offset_of!(super::ErasedVTableObject, object)
+        + boa_gc::GcRefCell::<super::ErasedObject>::VALUE_OFFSET
+        + std::mem::offset_of!(super::ErasedObject, properties)
+        + std::mem::offset_of!(super::PropertyMap, storage);
 
     /// Constructs a prototype inline `ObjectStorage` header for JIT inline allocation templates
     /// with `initial_len` populated slots and `inline_capacity` total inline slots.
@@ -84,7 +103,7 @@ impl ObjectStorage {
         Self {
             data: NonNull::dangling(),
             length: initial_len as u32,
-            capacity: Self::inline_capacity(inline_capacity),
+            capacity: Self::inline_capacity(inline_capacity) | Self::HEAP_OWNED_TAG,
         }
     }
 
@@ -101,7 +120,12 @@ impl ObjectStorage {
     const INLINE_TAG: u32 = 1 << 31;
     const NON_EXTENSIBLE_TAG: u32 = 1 << 30;
     const HAS_PRIVATE_ELEMENTS_TAG: u32 = 1 << 29;
-    const OBJECT_FLAGS_MASK: u32 = Self::NON_EXTENSIBLE_TAG | Self::HAS_PRIVATE_ELEMENTS_TAG;
+    const HAS_NON_GC_OWNED_TAG: u32 = 1 << 28;
+    const HEAP_OWNED_TAG: u32 = 1 << 27;
+    const OBJECT_FLAGS_MASK: u32 = Self::NON_EXTENSIBLE_TAG
+        | Self::HAS_PRIVATE_ELEMENTS_TAG
+        | Self::HAS_NON_GC_OWNED_TAG
+        | Self::HEAP_OWNED_TAG;
     const CAPACITY_MASK: u32 = !(Self::INLINE_TAG | Self::OBJECT_FLAGS_MASK);
 
     #[inline]
@@ -144,6 +168,88 @@ impl ObjectStorage {
     }
 
     #[inline]
+    pub(crate) const fn has_non_gc_owned(&self) -> bool {
+        (self.capacity & Self::HAS_NON_GC_OWNED_TAG) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_heap_owned(&self) -> bool {
+        (self.capacity & Self::HEAP_OWNED_TAG) != 0
+    }
+
+    /// Fires the generational write barrier on the enclosing `GcBox<VTableObject<T>>` when this
+    /// storage is heap-owned.
+    #[inline]
+    fn write_barrier_if_heap_owned(&self) {
+        if self.is_heap_owned() {
+            let gc_box_addr = ptr::from_ref(self).addr() - Self::OFFSET_IN_GC_BOX;
+            // SAFETY: `HEAP_OWNED_TAG` is set exclusively on `ObjectStorage` embedded inside a
+            // live `GcBox<VTableObject<T>>` at exact offset `OFFSET_IN_GC_BOX`, whose provenance
+            // was exposed on allocation. `GcHeader` (bytes `0..8`) is disjoint from `&self`.
+            let owner = unsafe {
+                NonNull::new_unchecked(ptr::with_exposed_provenance_mut::<u8>(gc_box_addr))
+            };
+            // SAFETY: `owner` points to the live enclosing `GcBox` with `NO_PRE_SWEEP_BIT` set.
+            unsafe { boa_gc::write_barrier_raw(owner) };
+        }
+    }
+
+    /// Converts stack-owned storage (counted `JsObject` slots) into heap-owned storage (uncounted
+    /// `JsObject` edges) after its enclosing `GcBox<VTableObject<T>>` has been allocated.
+    ///
+    /// Returns `true` if any existing slot holds a `JsObject`.
+    #[inline]
+    pub(crate) fn adopt_into_gc_box(&mut self) -> bool {
+        if self.is_heap_owned() {
+            return false;
+        }
+        self.capacity |= Self::HEAP_OWNED_TAG;
+        let len = self.length as usize;
+        if len == 0 {
+            return false;
+        }
+        let mut saw_object = false;
+        let mut saw_non_gc_owned = false;
+        let base = self.data.as_ptr();
+        for i in 0..len {
+            // SAFETY: `i < len` is initialized.
+            let slot = unsafe { &*base.add(i) };
+            if slot.is_non_gc_owned() {
+                saw_non_gc_owned = true;
+            } else if let Some(obj) = slot.as_object_borrowed() {
+                saw_object = true;
+                // SAFETY: Stack-owned storage held one counted reference per `JsObject` slot;
+                // transferring into the `GcBox` converts it to an uncounted GC-graph edge.
+                unsafe { obj.release_counted_ref() };
+            }
+        }
+        if saw_non_gc_owned {
+            self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+        }
+        saw_object
+    }
+
+    /// Replaces the backing storage with `new_storage` while preserving object-level flags
+    /// (`NON_EXTENSIBLE_TAG`, `HAS_PRIVATE_ELEMENTS_TAG`, `HEAP_OWNED_TAG`) and maintaining
+    /// uncounted-object and write-barrier invariants.
+    pub(crate) fn replace_storage(&mut self, mut new_storage: Self) {
+        let keep_flags = self.capacity
+            & (Self::NON_EXTENSIBLE_TAG | Self::HAS_PRIVATE_ELEMENTS_TAG | Self::HEAP_OWNED_TAG);
+        let saw_object = if self.is_heap_owned() {
+            new_storage.adopt_into_gc_box()
+        } else {
+            false
+        };
+        new_storage.capacity = (new_storage.capacity
+            & !(Self::NON_EXTENSIBLE_TAG | Self::HAS_PRIVATE_ELEMENTS_TAG))
+            | keep_flags;
+        let _old = std::mem::replace(self, new_storage);
+        if saw_object {
+            self.write_barrier_if_heap_owned();
+        }
+    }
+
+    #[inline]
     pub(crate) const fn capacity(&self) -> usize {
         (self.capacity & Self::CAPACITY_MASK) as usize
     }
@@ -173,7 +279,7 @@ impl ObjectStorage {
             Self {
                 data,
                 length: 0,
-                capacity: Self::inline_capacity(capacity),
+                capacity: Self::inline_capacity(capacity) | Self::HEAP_OWNED_TAG,
             },
             ptr,
         )
@@ -205,11 +311,17 @@ impl ObjectStorage {
             let Some(value) = values.next() else {
                 return;
             };
-            // SAFETY: `len < capacity`, and `dst` owns `capacity` uninitialized slots.
-            // Updating `(*storage).length` on each write keeps GC tracing and unwind drop sound
-            // if `values.next()` collects or panics.
+            // SAFETY: `len < capacity`, `dst` owns `capacity` uninitialized slots, and `storage`
+            // is a freshly allocated (young) heap-owned inline `ObjectStorage`. Updating
+            // `(*storage).length` on each write keeps GC tracing and unwind drop sound if
+            // `values.next()` collects or panics.
             unsafe {
-                dst.add(len).write(value);
+                if value.is_non_gc_owned() {
+                    (*storage).capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                dst.add(len)
+                    .cast::<ManuallyDrop<JsValue>>()
+                    .write(value.into_uncounted_object_slot());
                 len += 1;
                 (*storage).length = len as u32;
             }
@@ -251,11 +363,17 @@ impl ObjectStorage {
             if len == capacity {
                 break;
             }
-            // SAFETY: `len < capacity`, and `dst` owns `capacity` uninitialized slots.
-            // Updating `(*storage).length` on each write keeps GC tracing and unwind drop sound
-            // if `values.next()` collects or panics.
+            // SAFETY: `len < capacity`, `dst` owns `capacity` uninitialized slots, and `storage`
+            // is a freshly allocated (young) heap-owned inline `ObjectStorage`. Updating
+            // `(*storage).length` on each write keeps GC tracing and unwind drop sound if
+            // `values.next()` collects or panics.
             unsafe {
-                dst.add(len).write(value);
+                if value.is_non_gc_owned() {
+                    (*storage).capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                dst.add(len)
+                    .cast::<ManuallyDrop<JsValue>>()
+                    .write(value.into_uncounted_object_slot());
                 len += 1;
                 (*storage).length = len as u32;
             }
@@ -287,11 +405,37 @@ impl ObjectStorage {
             realloc_empty(self, len);
         }
         let dst = self.data.as_ptr();
-        for (i, &value) in values.iter().enumerate() {
-            // SAFETY: `i < len <= self.capacity()`, and `JsValue::clone` cannot panic.
-            unsafe { dst.add(i).write(value.clone()) };
+        if self.is_heap_owned() {
+            let mut saw_object = false;
+            let mut saw_non_gc_owned = false;
+            for (i, &value) in values.iter().enumerate() {
+                if value.is_non_gc_owned() {
+                    saw_non_gc_owned = true;
+                } else if value.is_object() {
+                    saw_object = true;
+                }
+                // SAFETY: `i < len <= self.capacity()`, and cloning into an uncounted-object slot
+                // cannot panic.
+                unsafe {
+                    dst.add(i)
+                        .cast::<ManuallyDrop<JsValue>>()
+                        .write(value.clone_uncounted_object_slot());
+                }
+            }
+            if saw_non_gc_owned {
+                self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+            }
+            self.length = len as u32;
+            if saw_object {
+                self.write_barrier_if_heap_owned();
+            }
+        } else {
+            for (i, &value) in values.iter().enumerate() {
+                // SAFETY: `i < len <= self.capacity()`, and `JsValue::clone` cannot panic.
+                unsafe { dst.add(i).write(value.clone()) };
+            }
+            self.length = len as u32;
         }
-        self.length = len as u32;
     }
 
     /// Allocates an uninitialized block for at least `capacity` values. Returns it with its
@@ -377,13 +521,36 @@ impl ObjectStorage {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(super) unsafe fn drop_in_sweep(&mut self) {
-        for value in &mut **self {
-            // SAFETY: All slots are finalized and the caller relinquishes them.
-            unsafe { value.drop_in_sweep() };
+        if !self.is_heap_owned() || self.has_non_gc_owned() {
+            // SAFETY: All slots are initialized and the caller relinquishes them.
+            unsafe { self.drop_non_gc_owned_slots_in_sweep() };
         }
         // SAFETY: All initialized values that needed dropping have been dropped; free the block
         // once.
         unsafe { Self::deallocate(self.data, self.capacity) };
+    }
+
+    /// Drops all non-GC-owned (`JsString`, `JsSymbol`, `JsBigInt`) values in this storage during
+    /// GC sweep without touching `JsObject` reference counts or freeing the backing block.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and the caller must
+    /// release the backing block afterwards without dropping `self` again.
+    #[cfg(not(feature = "trace"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) unsafe fn drop_non_gc_owned_slots_in_sweep(&mut self) {
+        let len = self.length as usize;
+        let mut slot = self.data.as_ptr();
+        // SAFETY: `slot..end` spans all `len` initialized property slots.
+        let end = unsafe { slot.add(len) };
+        while slot < end {
+            // SAFETY: `slot < end`, and `drop_in_sweep` releases only non-GC-owned values.
+            unsafe { (*slot).drop_in_sweep() };
+            // SAFETY: `slot < end`, advancing within `slot..=end`.
+            slot = unsafe { slot.add(1) };
+        }
     }
 
     /// Attempts a leaf-friendly release of empty or non-deferred inline storage.
@@ -427,41 +594,6 @@ impl ObjectStorage {
                 RawTrailingStorage::finish_deferred_release(self.data.cast(), deferred_state);
             }
         }
-    }
-
-    /// Finishes finalizing and dropping storage slots in `slot..end` during GC sweep
-    /// (`!boa_gc::finalizer_safe()`), where `slot` is already known to hold a non-object
-    /// pointer value (or a `JsString` with refcount 1).
-    ///
-    /// # Safety
-    ///
-    /// - `slot < end`, and `slot..end` must point to initialized `JsValue`s in `self`.
-    /// - Preceding slots must already be finalized/dropped; the caller must deallocate the
-    ///   backing block afterwards and must not drop `self` again.
-    #[cfg(not(feature = "trace"))]
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) unsafe fn finalize_and_drop_values_range(
-        mut slot: *mut JsValue,
-        end: *mut JsValue,
-        cascade: &boa_gc::CascadeSink,
-    ) {
-        // SAFETY: Caller guarantees `slot < end` and `*slot` holds a non-object heap pointer
-        // or final-ref string.
-        unsafe { (*slot).finish_drop_in_sweep() };
-        // SAFETY: `slot < end`, advancing within `slot..=end`.
-        slot = unsafe { slot.add(1) };
-        if slot == end {
-            return;
-        }
-        let mut cursor = cascade.cursor();
-        while slot < end {
-            // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
-            unsafe { (*slot).finalize_and_drop_in_sweep(&mut cursor) };
-            // SAFETY: `slot < end`, advancing within `slot..=end`.
-            slot = unsafe { slot.add(1) };
-        }
-        cursor.finish();
     }
 
     /// Returns `true` if this storage directly owns its enclosing extended `GcBox`'s trailing
@@ -523,13 +655,117 @@ impl ObjectStorage {
         }
     }
 
+    /// Overwrites the initialized slot at `index` with `value`.
+    #[inline]
+    pub(crate) fn set(&mut self, index: usize, value: JsValue) {
+        assert!(index < self.length as usize, "slot index is out of bounds");
+        // SAFETY: `index < self.length` is initialized and uniquely borrowed.
+        unsafe {
+            let slot = self.data.as_ptr().add(index);
+            if self.is_heap_owned() {
+                let is_obj = value.is_object();
+                let had_non_gc_owned = self.has_non_gc_owned();
+                if value.is_non_gc_owned() {
+                    self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                let new_slot = value.into_uncounted_object_slot();
+                let slot_md = slot.cast::<ManuallyDrop<JsValue>>();
+                if had_non_gc_owned {
+                    let mut old = slot_md.read();
+                    slot_md.write(new_slot);
+                    JsValue::drop_uncounted_object_slot(&mut old);
+                } else {
+                    slot_md.write(new_slot);
+                }
+                if is_obj {
+                    self.write_barrier_if_heap_owned();
+                }
+            } else {
+                *slot = value;
+            }
+        }
+    }
+
+    /// Overwrites the initialized slot at `index` by cloning `value` directly without touching
+    /// `JsObject` reference counts when heap-owned.
+    #[inline]
+    pub(crate) fn set_cloned(&mut self, index: usize, value: &JsValue) {
+        assert!(index < self.length as usize, "slot index is out of bounds");
+        // SAFETY: `index < self.length` is initialized and uniquely borrowed.
+        unsafe {
+            let slot = self.data.as_ptr().add(index);
+            if self.is_heap_owned() {
+                let is_obj = value.is_object();
+                let had_non_gc_owned = self.has_non_gc_owned();
+                if value.is_non_gc_owned() {
+                    self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                let new_slot = value.clone_uncounted_object_slot();
+                let slot_md = slot.cast::<ManuallyDrop<JsValue>>();
+                if had_non_gc_owned {
+                    let mut old = slot_md.read();
+                    slot_md.write(new_slot);
+                    JsValue::drop_uncounted_object_slot(&mut old);
+                } else {
+                    slot_md.write(new_slot);
+                }
+                if is_obj {
+                    self.write_barrier_if_heap_owned();
+                }
+            } else {
+                *slot = value.clone();
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn push(&mut self, value: JsValue) {
         self.reserve_one();
         // SAFETY: The block has a spare slot at length, beyond all initialized values, and is
         // uniquely borrowed.
-        unsafe { self.data.as_ptr().add(self.length as usize).write(value) };
-        self.length += 1;
+        unsafe {
+            let slot = self.data.as_ptr().add(self.length as usize);
+            if self.is_heap_owned() {
+                let is_obj = value.is_object();
+                if value.is_non_gc_owned() {
+                    self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                slot.cast::<ManuallyDrop<JsValue>>()
+                    .write(value.into_uncounted_object_slot());
+                self.length += 1;
+                if is_obj {
+                    self.write_barrier_if_heap_owned();
+                }
+            } else {
+                slot.write(value);
+                self.length += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_cloned(&mut self, value: &JsValue) {
+        self.reserve_one();
+        // SAFETY: The block has a spare slot at length, beyond all initialized values, and is
+        // uniquely borrowed.
+        unsafe {
+            let slot = self.data.as_ptr().add(self.length as usize);
+            if self.is_heap_owned() {
+                let is_obj = value.is_object();
+                if value.is_non_gc_owned() {
+                    self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                slot.cast::<ManuallyDrop<JsValue>>()
+                    .write(value.clone_uncounted_object_slot());
+                self.length += 1;
+                if is_obj {
+                    self.write_barrier_if_heap_owned();
+                }
+            } else {
+                slot.write(value.clone());
+                self.length += 1;
+            }
+        }
     }
 
     #[inline]
@@ -542,9 +778,22 @@ impl ObjectStorage {
         unsafe {
             let slot = self.data.as_ptr().add(index);
             ptr::copy(slot, slot.add(1), len - index);
-            slot.write(value);
+            if self.is_heap_owned() {
+                let is_obj = value.is_object();
+                if value.is_non_gc_owned() {
+                    self.capacity |= Self::HAS_NON_GC_OWNED_TAG;
+                }
+                slot.cast::<ManuallyDrop<JsValue>>()
+                    .write(value.into_uncounted_object_slot());
+                self.length += 1;
+                if is_obj {
+                    self.write_barrier_if_heap_owned();
+                }
+            } else {
+                slot.write(value);
+                self.length += 1;
+            }
         }
-        self.length += 1;
     }
 
     #[inline]
@@ -555,7 +804,13 @@ impl ObjectStorage {
         // move down by one, so each initialized value is held once.
         unsafe {
             let slot = self.data.as_ptr().add(index);
-            let value = slot.read();
+            let value = if self.is_heap_owned() {
+                JsValue::take_from_uncounted_object_slot(
+                    slot.cast::<ManuallyDrop<JsValue>>().read(),
+                )
+            } else {
+                slot.read()
+            };
             ptr::copy(slot.add(1), slot, len - index - 1);
             self.length -= 1;
             value
@@ -641,19 +896,24 @@ impl Deref for ObjectStorage {
     }
 }
 
-impl DerefMut for ObjectStorage {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: the unique borrow covers the owned, initialized values.
-        unsafe { slice::from_raw_parts_mut(self.data.as_ptr(), self.length as usize) }
-    }
-}
-
 impl ObjectStorage {
     #[inline(never)]
     fn drop_non_empty(&mut self) {
         let len = self.length as usize;
         if len > 0 {
+            if self.is_heap_owned() {
+                if self.has_non_gc_owned() {
+                    let base = self.data.as_ptr().cast::<ManuallyDrop<JsValue>>();
+                    for i in 0..len {
+                        // SAFETY: `i < len` is initialized and will not be accessed or dropped
+                        // again.
+                        unsafe { JsValue::drop_uncounted_object_slot(&mut *base.add(i)) };
+                    }
+                }
+                // SAFETY: All non-GC-owned resources have been released; free the block once.
+                unsafe { Self::deallocate(self.data, self.capacity) };
+                return;
+            }
             #[cfg(not(feature = "trace"))]
             if !boa_gc::finalizer_safe() {
                 // SAFETY: Drop runs once and the collector already finalized the object edges.
@@ -683,7 +943,8 @@ impl Drop for ObjectStorage {
 
 impl Finalize for ObjectStorage {}
 
-// SAFETY: trace and finalize every initialized value held by storage.
+// SAFETY: trace every initialized value held by storage; heap-owned storage holds `JsObject`
+// values as uncounted GC-graph edges so `trace_non_roots` and `run_finalizer` skip them.
 unsafe impl Trace for ObjectStorage {
     #[inline]
     fn needs_finalize_resurrection_check() -> bool {
@@ -700,16 +961,20 @@ unsafe impl Trace for ObjectStorage {
 
     #[inline]
     unsafe fn trace_non_roots(&self) {
-        for value in &**self {
-            // SAFETY: Forwarding trace_non_roots to each initialized value in storage.
-            unsafe { Trace::trace_non_roots(value) };
+        if !self.is_heap_owned() {
+            for value in &**self {
+                // SAFETY: Forwarding trace_non_roots to each initialized value in storage.
+                unsafe { Trace::trace_non_roots(value) };
+            }
         }
     }
 
     #[inline]
     fn run_finalizer(&self) {
-        for value in &**self {
-            Trace::run_finalizer(value);
+        if !self.is_heap_owned() {
+            for value in &**self {
+                Trace::run_finalizer(value);
+            }
         }
     }
 }

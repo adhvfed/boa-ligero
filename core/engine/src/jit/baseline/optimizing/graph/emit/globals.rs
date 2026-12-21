@@ -679,7 +679,13 @@ impl Emitter<'_, '_> {
                     self.spec_written_global_slots
                         .push((access.object, field_index));
                 }
-                self.emit_write_slot(slot, src, src_kind, prev_non_owning, false, done);
+                let owner = self.word(access.object);
+                let prev_kind = if prev_non_owning {
+                    PrevSlotKind::NonOwning
+                } else {
+                    PrevSlotKind::Any
+                };
+                self.emit_write_object_slot_at(owner, slot, 0, src, src_kind, prev_kind, done);
                 self.builder.switch_to_block(fallback);
                 if speculate_ic {
                     self.emit_ic_deopt(function, pc, false, miss);

@@ -1046,6 +1046,25 @@ impl NanBoxedValue {
         }
     }
 
+    /// Returns `true` iff this value owns a non-GC heap resource (`JsString`, `JsSymbol`, or
+    /// `JsBigInt`) that requires `Rc` drop cleanup even when `JsObject` edges are uncounted.
+    #[inline(always)]
+    pub(crate) fn is_non_gc_owned(&self) -> bool {
+        self.value().cast_signed() >= bits::MASK_STRING.cast_signed()
+    }
+
+    /// Clones this value into an uncounted-object slot: primitives and `JsObject` copy bitwise
+    /// without touching `GcHeader::ref_count`, while `JsString`/`JsSymbol`/`JsBigInt` clone
+    /// normally.
+    #[inline(always)]
+    pub(crate) fn clone_uncounted_object_slot(&self) -> ManuallyDrop<Self> {
+        if self.is_non_gc_owned() {
+            ManuallyDrop::new(self.clone())
+        } else {
+            ManuallyDrop::new(Self { ptr: self.ptr })
+        }
+    }
+
     /// Skip finalized objects and immediates, and release shared or static strings.
     ///
     /// # Safety

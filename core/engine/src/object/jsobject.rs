@@ -100,6 +100,30 @@ impl<T: NativeObject> JsObject<T> {
     pub(crate) fn finalize_with_cascade_cursor(&self, cursor: &mut boa_gc::CascadeCursor<'_>) {
         cursor.finalize_gc(&self.inner);
     }
+
+    /// Acquires one counted reference on the underlying `GcBox` (used when moving an uncounted
+    /// edge out of `ObjectStorage` into a regular counted `JsValue`).
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `self` is live and balances the increment with a matching drop.
+    #[inline]
+    pub(crate) unsafe fn acquire_counted_ref(&self) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.inner.inc_ref_raw() };
+    }
+
+    /// Releases one counted reference on the underlying `GcBox` (used when converting a counted
+    /// `JsObject` into an uncounted `ObjectStorage` edge).
+    ///
+    /// # Safety
+    ///
+    /// Caller owns a counted reference to `self` and will not drop it again.
+    #[inline]
+    pub(crate) unsafe fn release_counted_ref(&self) {
+        // SAFETY: Forwarded to caller's contract.
+        unsafe { self.inner.dec_ref_raw() };
+    }
 }
 
 /// An `Object` whose internal-methods vtable is encoded as a packed 32-bit tag inside its
@@ -110,7 +134,7 @@ impl<T: NativeObject> JsObject<T> {
 #[allow(missing_debug_implementations)]
 #[repr(C)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
-    object: ManuallyDrop<GcRefCell<Object<T>>>,
+    pub(super) object: ManuallyDrop<GcRefCell<Object<T>>>,
 }
 
 impl<T: NativeObject + ?Sized> Drop for VTableObject<T> {
@@ -292,7 +316,7 @@ impl<T: NativeObject> VTableObject<T> {
         if !storage.is_empty() {
             shape.observe_slot_values(&storage);
         }
-        if Self::is_plain_zst() {
+        let gc = if Self::is_plain_zst() {
             // SAFETY: Plain ZST `VTableObject<T>` has identical layout and trace/finalize/drop
             // semantics to `ErasedVTableObject`; the initializer writes all fields without
             // panicking or collecting.
@@ -326,7 +350,9 @@ impl<T: NativeObject> VTableObject<T> {
                     );
                 })
             }
-        }
+        };
+        Gc::set_no_pre_sweep(&gc);
+        gc
     }
 
     /// Allocates a `VTableObject<T>` with exact inline trailing slots for `inline_slots` property
@@ -384,7 +410,9 @@ impl<T: NativeObject> VTableObject<T> {
                     extensible,
                     data,
                 );
-                (Gc::from_raw_box(gc_box), slots_ptr)
+                let gc = Gc::from_raw_box(gc_box);
+                Gc::set_no_pre_sweep(&gc);
+                (gc, slots_ptr)
             };
             // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
             // Populating via raw pointer avoids `GcRefCell::borrow_mut()` overhead and avoids
@@ -464,7 +492,9 @@ impl<T: NativeObject> VTableObject<T> {
                     extensible,
                     data,
                 );
-                (Gc::from_raw_box(gc_box), slots_ptr)
+                let gc = Gc::from_raw_box(gc_box);
+                Gc::set_no_pre_sweep(&gc);
+                (gc, slots_ptr)
             };
             // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
             unsafe {
@@ -540,7 +570,9 @@ impl<T: NativeObject> VTableObject<T> {
                     extensible,
                     data,
                 );
-                Gc::from_raw_box(gc_box)
+                let gc = Gc::from_raw_box(gc_box);
+                Gc::set_no_pre_sweep(&gc);
+                gc
             }
         } else {
             Self::alloc_parts_gc(
@@ -564,7 +596,7 @@ impl<T: NativeObject> VTableObject<T> {
         let value = Self {
             object: ManuallyDrop::new(GcRefCell::new_with_tag(vtable_tag(vtable), object)),
         };
-        if Self::is_plain_zst() {
+        let gc = if Self::is_plain_zst() {
             // SAFETY: Plain ZST `VTableObject<T>` has identical layout and trace/finalize/drop
             // semantics to `ErasedVTableObject`.
             unsafe {
@@ -578,7 +610,14 @@ impl<T: NativeObject> VTableObject<T> {
             unsafe { Gc::new_non_resurrecting(value) }
         } else {
             Gc::new(value)
+        };
+        Gc::set_no_pre_sweep(&gc);
+        // SAFETY: `gc` was just allocated and has no other handles or borrows yet; convert its
+        // `ObjectStorage` to heap-owned uncounted `JsObject` edges now that GC cannot run first.
+        unsafe {
+            (*gc.object.as_ptr()).properties.storage.adopt_into_gc_box();
         }
+        gc
     }
 }
 
@@ -590,6 +629,8 @@ impl<T: NativeObject> VTableObject<T> {
 impl JsObject {
     pub(crate) const JIT_REF_COUNT_OFFSET: usize = GcBox::<ErasedVTableObject>::REF_COUNT_OFFSET;
     pub(crate) const JIT_REF_COUNT_MASK: u32 = GcBox::<ErasedVTableObject>::REF_COUNT_MASK;
+    pub(crate) const JIT_NO_PRE_SWEEP_BIT: u32 = GcBox::<ErasedVTableObject>::NO_PRE_SWEEP_BIT;
+    pub(crate) const JIT_NEEDS_BARRIER_BIT: u32 = GcBox::<ErasedVTableObject>::NEEDS_BARRIER_BIT;
     const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedVTableObject, object);
     /// Byte offset of the packed 64-bit little-endian `(vtable_tag: u32, borrow: u32)` word.
@@ -690,6 +731,9 @@ impl JsObject {
     pub(super) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
         + std::mem::offset_of!(PropertyMap, storage)
         + ObjectStorage::DATA_OFFSET;
+    pub(crate) const JIT_STORAGE_CAPACITY_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
+        + std::mem::offset_of!(PropertyMap, storage)
+        + ObjectStorage::CAPACITY_OFFSET;
     pub(crate) const JIT_INDEXED_PROPERTIES_OFFSET: usize =
         Self::JIT_PROPERTIES_OFFSET + std::mem::offset_of!(PropertyMap, indexed_properties);
 }
@@ -760,7 +804,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
             let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
                 VTableObject<T>,
                 ErasedVTableObject,
-            >(base);
+            >(base, true);
             let cell_ptr = (&raw mut (*dst).object).cast::<GcRefCell<Object<T>>>();
             let obj_ptr = GcRefCell::init_tag_borrow_and_value_ptr(cell_ptr, vtable_tag(vtable));
             let props = &raw mut (*obj_ptr).properties;

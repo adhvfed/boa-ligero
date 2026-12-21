@@ -28,6 +28,12 @@ impl<T: Trace> GcBox<T> {
     pub const REF_COUNT_MASK: u32 = crate::internals::gc_header::REF_COUNT_MASK;
 
     #[doc(hidden)]
+    pub const NO_PRE_SWEEP_BIT: u32 = crate::internals::gc_header::NO_PRE_SWEEP_BIT;
+
+    #[doc(hidden)]
+    pub const NEEDS_BARRIER_BIT: u32 = crate::internals::gc_header::NEEDS_BARRIER_BIT;
+
+    #[doc(hidden)]
     pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, value);
 
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.
@@ -178,7 +184,8 @@ impl<T: Trace> GcBox<T> {
     }
 
     /// Like [`Self::write_header_in_extended_canonical`], but initializes `ref_count` to 0
-    /// for a prototype header whose live instances are rooted directly in a `with_roots` table.
+    /// (with `NO_PRE_SWEEP_BIT` set if `no_pre_sweep`) for a prototype header whose live
+    /// instances are rooted directly in a `with_roots` table.
     ///
     /// # Safety
     ///
@@ -187,11 +194,16 @@ impl<T: Trace> GcBox<T> {
     #[inline]
     pub(crate) unsafe fn write_header_in_extended_canonical_unrooted<C: Trace + 'static>(
         slot: std::ptr::NonNull<Self>,
+        no_pre_sweep: bool,
     ) -> *mut T {
         let raw = slot.as_ptr();
         // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
         unsafe {
-            std::ptr::addr_of_mut!((*raw).header).write(GcHeader::new_unrooted());
+            std::ptr::addr_of_mut!((*raw).header).write(if no_pre_sweep {
+                GcHeader::new_unrooted_no_pre_sweep()
+            } else {
+                GcHeader::new_unrooted()
+            });
             std::ptr::addr_of_mut!((*raw).vtable).write(extended_vtable_of_canonical::<T, C>());
             std::ptr::addr_of_mut!((*raw).value)
         }

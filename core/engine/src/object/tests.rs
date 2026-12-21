@@ -395,9 +395,9 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
         for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
             let off = idx * size_of::<u64>();
             if off == 0 {
-                // Template is unrooted (ref_count == 0); live `Gc` handle has ref_count == 1.
-                assert_eq!(tpl_word, 0);
-                assert_eq!(live_word, 1);
+                // Template is unrooted (NO_PRE_SWEEP_BIT | 0); live `Gc` handle has NO_PRE_SWEEP_BIT | 1.
+                assert_eq!(tpl_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT));
+                assert_eq!(live_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT | 1));
             } else if off == size_of::<u64>() {
                 // `GcBox.vtable`: promoted `&'static VTable` may live in different CGUs with identical contents.
                 assert_ne!(tpl_word, 0);
@@ -446,8 +446,8 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
     for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
         let off = idx * size_of::<u64>();
         if off == 0 {
-            assert_eq!(tpl_word, 0);
-            assert_eq!(live_word, 1);
+            assert_eq!(tpl_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT));
+            assert_eq!(live_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT | 1));
         } else if off == size_of::<u64>() {
             assert_ne!(tpl_word, 0);
             assert_ne!(live_word, 0);
@@ -774,4 +774,159 @@ fn packed_vtable_tag_invariants_and_compact_object_layout() {
             }
         }
     }
+}
+
+#[test]
+fn uncounted_object_storage_write_barrier_keeps_young_children_alive_across_minor_gc_and_collects_cycles()
+ {
+    use crate::{Context, JsValue, js_string, object::WeakJsObject};
+
+    let mut context = Context::default();
+    let parent = JsObject::with_object_proto(context.intrinsics());
+    parent
+        .set(js_string!("child"), JsValue::null(), false, &mut context)
+        .unwrap();
+
+    // Promote `parent` to the old generation (`NEEDS_BARRIER_BIT == 1`).
+    boa_gc::force_collect();
+
+    let weak_child;
+    let weak_grandchild;
+    {
+        let child = JsObject::with_object_proto(context.intrinsics());
+        let grandchild = JsObject::with_object_proto(context.intrinsics());
+        child
+            .set(js_string!("tag"), JsValue::new(42), false, &mut context)
+            .unwrap();
+        grandchild
+            .set(js_string!("tag"), JsValue::new(99), false, &mut context)
+            .unwrap();
+        // Create a cycle between two young objects.
+        child
+            .set(js_string!("peer"), grandchild.clone(), false, &mut context)
+            .unwrap();
+        grandchild
+            .set(js_string!("peer"), child.clone(), false, &mut context)
+            .unwrap();
+        weak_child = WeakJsObject::new(&child);
+        weak_grandchild = WeakJsObject::new(&grandchild);
+
+        // Store the young cycle into the old `parent` via an uncounted `ObjectStorage` edge.
+        parent
+            .set(js_string!("child"), child, false, &mut context)
+            .unwrap();
+    }
+
+    // Churn enough young objects to trigger multiple automatic minor collections (and retain_young).
+    for i in 0..40_000 {
+        let tmp = JsObject::with_object_proto(context.intrinsics());
+        tmp.set(js_string!("x"), JsValue::new(i), false, &mut context)
+            .unwrap();
+    }
+
+    assert!(
+        weak_child.upgrade().is_some(),
+        "young child reachable from old parent via uncounted ObjectStorage edge must survive minor GC"
+    );
+    assert!(
+        weak_grandchild.upgrade().is_some(),
+        "young grandchild reachable through young child must survive minor GC"
+    );
+    let read_child = parent
+        .get(js_string!("child"), &mut context)
+        .unwrap()
+        .as_object()
+        .expect("child object");
+    assert_eq!(
+        read_child
+            .get(js_string!("tag"), &mut context)
+            .unwrap()
+            .as_i32(),
+        Some(42)
+    );
+    let read_grand = read_child
+        .get(js_string!("peer"), &mut context)
+        .unwrap()
+        .as_object()
+        .expect("grandchild object");
+    assert_eq!(
+        read_grand
+            .get(js_string!("tag"), &mut context)
+            .unwrap()
+            .as_i32(),
+        Some(99)
+    );
+    drop(read_grand);
+    drop(read_child);
+
+    // Detach the cycle and verify full collection reclaims both objects cleanly.
+    parent
+        .set(js_string!("child"), JsValue::null(), false, &mut context)
+        .unwrap();
+    boa_gc::force_collect();
+    assert!(
+        weak_child.upgrade().is_none(),
+        "detached cyclic child must be collected on full GC"
+    );
+    assert!(
+        weak_grandchild.upgrade().is_none(),
+        "detached cyclic grandchild must be collected on full GC"
+    );
+}
+
+#[test]
+fn uncounted_object_storage_jit_writes_and_non_gc_owned_cleanup() {
+    use crate::{Context, Source};
+
+    let mut context = Context::default();
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+            function Node(v, next) {
+                this.v = v;
+                this.next = next;
+            }
+            var oldHolder = { left: null, right: null, label: 0 };
+            var globalRef = null;
+            function churn(n) {
+                var head = null;
+                for (var i = 0; i < n; i++) {
+                    head = new Node(i, head);
+                }
+                return head;
+            }
+            function writeOld(holder, a, b, s) {
+                holder.left = a;
+                holder.right = b;
+                holder.label = s;
+                globalRef = a;
+            }
+            // Warm up JIT and promote `oldHolder` through allocation churn.
+            for (var round = 0; round < 60; round++) {
+                var youngA = new Node(round, new Node(round + 1, null));
+                var youngB = { x: youngA, y: round * 2 };
+                var str = "tag-" + round + "-" + (round * 3);
+                writeOld(oldHolder, youngA, youngB, (round & 1) ? str : round);
+                // Churn young objects after writing into `oldHolder` and `globalRef`.
+                var dead = churn(500);
+                if (dead.v !== 499) throw new Error("bad churn");
+                if (oldHolder.left.v !== round || oldHolder.left.next.v !== round + 1) {
+                    throw new Error("lost young object via oldHolder.left");
+                }
+                if (oldHolder.right.x !== oldHolder.left || globalRef !== oldHolder.left) {
+                    throw new Error("lost young object via right/globalRef");
+                }
+                if ((round & 1) && oldHolder.label !== str) {
+                    throw new Error("corrupted string slot");
+                }
+            }
+            // Exercise Symbol and BigInt transitions over object/primitive slots too.
+            var sym = Symbol("k");
+            writeOld(oldHolder, sym, 123456789012345678901n, "done");
+            oldHolder.left === sym && oldHolder.right === 123456789012345678901n && oldHolder.label === "done";
+            "#,
+        ))
+        .unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    boa_gc::force_collect();
 }

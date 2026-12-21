@@ -81,8 +81,8 @@ use super::{
     new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
     push_array, read, read_indexed, read_unique, string_char_at, string_char_code_at,
     to_string_primitive, truthy, type_name_index, type_of, verify_field_reps, write,
-    write_captured, write_global, write_global_declarative, write_indexed, write_new_slot,
-    write_slot,
+    write_captured, write_global, write_global_declarative, write_indexed, write_new_object_slot,
+    write_object_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -116,6 +116,7 @@ mod operands;
 mod operation;
 mod predeclare;
 mod properties;
+use properties::PrevSlotKind;
 mod receivers;
 use receivers::ReceiverVtable;
 mod registers;

@@ -3042,7 +3042,11 @@ impl RegExp {
 
         // Standard RegExp template has writable `lastIndex` in slot 0.
         // Global `@@match` resets `lastIndex` to 0 at start and leaves it at 0 when done.
-        rx.try_borrow_mut().ok()?.properties_mut().storage[0] = JsValue::new(0);
+        rx.try_borrow_mut()
+            .ok()?
+            .properties_mut()
+            .storage
+            .set(0, JsValue::new(0));
 
         let full_unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
         let legacy_enabled = legacy_realm_id == context.realm().id();
@@ -3641,7 +3645,7 @@ impl RegExp {
                 let Ok(mut mut_obj) = object.try_borrow_mut() else {
                     return None;
                 };
-                mut_obj.properties_mut().storage[0] = JsValue::new(0);
+                mut_obj.properties_mut().storage.set(0, JsValue::new(0));
             }
             Some(result)
         }
@@ -3659,7 +3663,7 @@ impl RegExp {
             }
             if flags.contains(RegExpFlags::GLOBAL) {
                 if borrowed.properties().storage[0].as_i32() != Some(0) {
-                    borrowed.properties_mut().storage[0] = JsValue::new(0);
+                    borrowed.properties_mut().storage.set(0, JsValue::new(0));
                 }
             } else if borrowed.properties().storage[0].as_number().is_none() {
                 return None;
@@ -3714,7 +3718,12 @@ impl RegExp {
         let legacy_enabled = regexp.legacy_realm_id == intrinsics.realm_id();
         drop(regexp);
         if global {
-            object.try_borrow_mut().ok()?.properties_mut().storage[0] = JsValue::new(0);
+            object
+                .try_borrow_mut()
+                .ok()?
+                .properties_mut()
+                .storage
+                .set(0, JsValue::new(0));
         }
         Some(LiteralReplace {
             matcher,

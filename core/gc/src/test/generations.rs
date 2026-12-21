@@ -118,14 +118,14 @@ fn large_high_survival_heap_skips_futile_minor_collections_until_shrink() {
 
             gc.runtime.bytes_allocated = 40 * 1024 * 1024;
             gc.config.nursery_step = INITIAL_MAJOR_THRESHOLD;
-            Collector::finish_collection(&mut gc, false, 100_000, 60_000, true);
+            Collector::finish_collection(&mut gc, false, 100_000, 60_000, true, Vec::new());
             assert!(gc.config.major_threshold > INITIAL_MAJOR_THRESHOLD);
             assert_eq!(gc.config.nursery_step, gc.config.major_threshold);
             assert_eq!(gc.config.threshold, gc.config.major_threshold);
 
             // Once the live set shrinks below half the target occupancy, minor collections resume.
             gc.runtime.bytes_allocated = 1024 * 1024;
-            Collector::finish_collection(&mut gc, false, 100_000, 1_000, true);
+            Collector::finish_collection(&mut gc, false, 100_000, 1_000, true, Vec::new());
             assert_eq!(gc.config.major_threshold, INITIAL_MAJOR_THRESHOLD);
             assert_eq!(gc.config.nursery_step, NURSERY_CAPACITY);
 

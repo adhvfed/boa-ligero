@@ -227,6 +227,42 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
     }
 
+    /// Marks a freshly allocated `Gc<T>` as exempt from Phase 0.5 zero-RC pre-sweep and
+    /// cascade-drop (so it may hold or be referenced by uncounted GC-graph edges) and exposes its
+    /// `GcBox` pointer provenance so interior write barriers can access its `GcHeader` cleanly.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_no_pre_sweep(this: &Self) {
+        let _ = this.inner_ptr.as_ptr().expose_provenance();
+        // SAFETY: `this` is a live `Gc<T>`, so its header is valid.
+        unsafe { this.inner_ptr.as_ref().header.set_no_pre_sweep() };
+    }
+
+    /// Increments the underlying `GcBox` reference count directly.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure `this` is live and balances the increment with a matching decrement or
+    /// `Gc` drop.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn inc_ref_raw(&self) {
+        // SAFETY: Caller guarantees `self` is live.
+        unsafe { self.inner_ptr.as_ref().inc_ref_count() };
+    }
+
+    /// Decrements the underlying `GcBox` reference count directly.
+    ///
+    /// # Safety
+    ///
+    /// Caller must own a counted reference to `self` and must not drop it again.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn dec_ref_raw(&self) {
+        // SAFETY: Caller owns a counted reference to `self`.
+        unsafe { self.inner_ptr.as_ref().dec_ref_count() };
+    }
+
     /// Constructs a new non-resurrecting `Gc<T>` that is exempt from Phase 0.5 zero-RC pre-sweep
     /// and cascade-drop, so uncounted GC-graph edges that still mark `T` during Phase 2 remain
     /// valid until full sweep.

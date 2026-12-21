@@ -407,6 +407,7 @@ impl<T> Object<T> {
         data: T,
     ) {
         storage.set_extensible(extensible);
+        storage.adopt_into_gc_box();
         // SAFETY: Caller guarantees `dst` is valid for writes of `Object<T>`.
         unsafe {
             let props = &raw mut (*dst).properties;
@@ -528,40 +529,6 @@ impl<T: ?Sized> Object<T> {
     where
         T: Trace,
     {
-        #[inline(never)]
-        unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
-            this: &mut Object<T>,
-            slot: *mut JsValue,
-            end: *mut JsValue,
-            cascade: &boa_gc::CascadeSink,
-        ) {
-            // SAFETY: Preceding slots were already finalized and `*slot` holds a non-object
-            // pointer or final-ref string; finish `slot..end`, release storage, finalize/drop
-            // `data`, and handle `indexed`/`private_elements`.
-            unsafe {
-                ObjectStorage::finalize_and_drop_values_range(slot, end, cascade);
-                let private_key = this
-                    .properties
-                    .storage
-                    .has_private_elements()
-                    .then(|| this.private_elements_key());
-                if let Err(deferred_state) = this.properties.storage.try_deallocate_fast() {
-                    this.properties
-                        .storage
-                        .finish_deallocate_slow(deferred_state);
-                }
-                this.data.finalize_and_drop_in_sweep_in_place(cascade);
-                if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
-                {
-                    finalize_and_drop_rare(
-                        &mut this.properties.indexed_properties,
-                        private_key,
-                        cascade,
-                    );
-                }
-            }
-        }
-
         #[cold]
         #[inline(never)]
         unsafe fn finalize_and_drop_after_slots<T: Trace + ?Sized>(
@@ -618,29 +585,13 @@ impl<T: ?Sized> Object<T> {
         }
 
         // `self.properties.shape` holds an uncounted `SharedShape` (no-op) or counted `UniqueShape`.
-        // Finalize before constructing `cursor` so `cursor` never escapes to the stack.
         self.properties.shape.finalize_in_sweep(cascade);
-        let mut cursor = cascade.cursor();
-
-        let len = self.properties.storage.len();
-        if len > 0 {
-            let mut slot = self.properties.storage.as_mut_ptr();
-            // SAFETY: `slot..end` spans all `len` initialized property slots.
-            let end = unsafe { slot.add(len) };
-            while slot < end {
-                // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
-                if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
-                    cursor.finish();
-                    // SAFETY: Tail-call continuation finishes slots `slot..end` + rest of object,
-                    // keeping this hot path a leaf function with zero register spills.
-                    unsafe { finalize_and_drop_from_slot(self, slot, end, cascade) };
-                    return;
-                }
-                // SAFETY: `slot < end`, advancing within `start..=end`.
-                slot = unsafe { slot.add(1) };
-            }
+        debug_assert!(self.properties.storage.is_heap_owned());
+        if self.properties.storage.has_non_gc_owned() {
+            // SAFETY: Heap-owned `ObjectStorage` holds uncounted `JsObject` edges; only
+            // non-GC-owned (`JsString`, `JsSymbol`, `JsBigInt`) slots need dropping.
+            unsafe { self.properties.storage.drop_non_gc_owned_slots_in_sweep() };
         }
-        cursor.finish();
         let private_key = self
             .properties
             .storage
@@ -715,49 +666,6 @@ impl<T: ?Sized> Object<T> {
             boa_gc::DropStorage::Release
         }
 
-        #[inline(never)]
-        unsafe fn finalize_and_drop_from_slot<T: Trace + ?Sized>(
-            this: &mut Object<T>,
-            slot: *mut JsValue,
-            end: *mut JsValue,
-            own_payload: std::ptr::NonNull<u8>,
-            cascade: &boa_gc::CascadeSink,
-        ) -> boa_gc::DropStorage {
-            // SAFETY: Preceding slots were already finalized and `*slot` holds a non-object
-            // pointer or final-ref string; finish `slot..end`, release storage if not own inline,
-            // finalize/drop `data`, and handle `indexed`/`private_elements`.
-            unsafe {
-                ObjectStorage::finalize_and_drop_values_range(slot, end, cascade);
-                let private_key = this
-                    .properties
-                    .storage
-                    .has_private_elements()
-                    .then(|| this.private_elements_key());
-                let own_inline = this.properties.storage.is_own_inline(own_payload);
-                if !own_inline
-                    && let Err(deferred_state) = this.properties.storage.try_deallocate_fast()
-                {
-                    this.properties
-                        .storage
-                        .finish_deallocate_slow(deferred_state);
-                }
-                this.data.finalize_and_drop_in_sweep_in_place(cascade);
-                if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
-                {
-                    let _ = finalize_and_drop_rare(
-                        &mut this.properties.indexed_properties,
-                        private_key,
-                        cascade,
-                    );
-                }
-                if own_inline {
-                    boa_gc::DropStorage::Release
-                } else {
-                    boa_gc::release_dropped_head_from_payload(own_payload)
-                }
-            }
-        }
-
         #[cold]
         #[inline(never)]
         unsafe fn finalize_and_drop_non_own<T: Trace + ?Sized>(
@@ -793,38 +701,19 @@ impl<T: ?Sized> Object<T> {
         }
 
         // `self.properties.shape` holds an uncounted `SharedShape` (no-op) or counted `UniqueShape`.
-        // Finalize before constructing `cursor` so `cursor` never escapes to the stack.
         self.properties.shape.finalize_in_sweep(cascade);
-        let mut cursor = cascade.cursor();
-
-        let start = self.properties.storage.as_mut_ptr();
-        let len = self.properties.storage.len();
-        if len > 0 {
-            // SAFETY: `start..end` spans all `len` initialized property slots.
-            let end = unsafe { start.add(len) };
-            let mut slot = start;
-            while slot < end {
-                // SAFETY: `slot < end`, so the slot holds an initialized `JsValue`.
-                if !unsafe { (*slot).try_finalize_in_sweep_fast(&mut cursor) } {
-                    cursor.finish();
-                    // SAFETY: Tail-call continuation finishes slots `slot..end` + rest of object,
-                    // keeping this hot path a leaf function with zero register spills.
-                    return unsafe {
-                        finalize_and_drop_from_slot(self, slot, end, own_payload, cascade)
-                    };
-                }
-                // SAFETY: `slot < end`, advancing within `start..=end`.
-                slot = unsafe { slot.add(1) };
-            }
+        debug_assert!(self.properties.storage.is_heap_owned());
+        if self.properties.storage.has_non_gc_owned() {
+            // SAFETY: Heap-owned `ObjectStorage` holds uncounted `JsObject` edges; only
+            // non-GC-owned (`JsString`, `JsSymbol`, `JsBigInt`) slots need dropping.
+            unsafe { self.properties.storage.drop_non_gc_owned_slots_in_sweep() };
         }
-        cursor.finish();
-        if start.cast::<u8>() != own_payload.as_ptr() {
+        if !self.properties.storage.is_own_inline(own_payload) {
             debug_assert!(!self.properties.shape.has_inline_storage());
             // SAFETY: Storage grew or was swapped away from `own_payload`; release it normally
             // and inspect the trailing owner word in the cold tail-call helper.
             return unsafe { finalize_and_drop_non_own(self, own_payload, cascade) };
         }
-        debug_assert!(self.properties.storage.is_own_inline(own_payload));
         let private_key = self
             .properties
             .storage

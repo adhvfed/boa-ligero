@@ -734,8 +734,20 @@ impl Emitter<'_, '_> {
                             .ins()
                             .store(MemFlags::trusted(), src.bits, slot, 0);
                     } else {
+                        let owner = self
+                            .builder
+                            .ins()
+                            .band_imm(target.bits, JsValue::JIT_POINTER_MASK as i64);
                         let done = self.builder.create_block();
-                        self.emit_write_slot(slot, src, src_kind, true, false, done);
+                        self.emit_write_object_slot_at(
+                            owner,
+                            slot,
+                            0,
+                            src,
+                            src_kind,
+                            PrevSlotKind::NonOwning,
+                            done,
+                        );
                         self.builder.switch_to_block(done);
                     }
                 } else {

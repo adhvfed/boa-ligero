@@ -8392,7 +8392,7 @@ extern "C" fn write(
                     if entry.shape_addr == before_addr {
                         let properties = borrowed.properties_mut();
                         if entry.slot_index < properties.storage.len() {
-                            properties.storage[entry.slot_index].overwrite(value);
+                            properties.storage.set(entry.slot_index, value);
                             let epoch = watch.epoch();
                             let invalidates = if entry.checked_epoch.get() == epoch {
                                 entry.invalidates_const.get()
@@ -8468,7 +8468,7 @@ extern "C" fn write(
         let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
             return 0;
         };
-        obj_mut.properties_mut().storage[slot_index].overwrite(value);
+        obj_mut.properties_mut().storage.set(slot_index, value);
         ic.set(obj_mut.shape(), slot);
         drop(obj_mut);
         if shape.is_shared() {
@@ -8791,6 +8791,44 @@ unsafe fn try_alloc_ordinary_fast_undefined_bits(
 
 /// Move all fields into a matching inline template, returning the tagged `JsObject` bits.
 /// On a miss the ordinary allocator takes the same owned values.
+/// Sets `ObjectStorage::HAS_NON_GC_OWNED_TAG` in the freshly allocated or mutated `GcBox`.
+#[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+#[inline(always)]
+unsafe fn mark_object_storage_non_gc_owned(gc_box: *mut u8) {
+    // SAFETY: `gc_box` points to a valid `GcBox<VTableObject<T>>`.
+    unsafe {
+        let cap = gc_box
+            .add(JsObject::JIT_STORAGE_CAPACITY_OFFSET)
+            .cast::<u32>();
+        *cap |= ObjectStorage::JIT_HAS_NON_GC_OWNED_TAG;
+    }
+}
+
+/// Writes `fields` into a freshly allocated heap-owned inline `ObjectStorage` payload,
+/// converting `JsObject` values to uncounted edges and setting `HAS_NON_GC_OWNED_TAG` if any
+/// field owns a `JsString`, `JsSymbol`, or `JsBigInt`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+unsafe fn write_inline_fields_uncounted<const N: usize>(
+    gc_box: *mut u8,
+    payload: *mut JsValue,
+    fields: [JsValue; N],
+) {
+    let mut has_non_gc_owned = false;
+    let dst = payload.cast::<std::mem::ManuallyDrop<JsValue>>();
+    for (i, field) in fields.into_iter().enumerate() {
+        if field.is_non_gc_owned() {
+            has_non_gc_owned = true;
+        }
+        // SAFETY: `i < N` is reserved uninitialized inline storage.
+        unsafe { dst.add(i).write(field.into_uncounted_object_slot()) };
+    }
+    if has_non_gc_owned {
+        // SAFETY: `gc_box` is a freshly allocated `GcBox<VTableObject<T>>`.
+        unsafe { mark_object_storage_non_gc_owned(gc_box) };
+    }
+}
+
 #[allow(clippy::inline_always)]
 #[inline(always)]
 unsafe fn alloc_fixed_ordinary_bits_inner<const N: usize, const OBSERVE: bool>(
@@ -8807,10 +8845,10 @@ unsafe fn alloc_fixed_ordinary_bits_inner<const N: usize, const OBSERVE: bool>(
         if OBSERVE {
             shape.observe_slot_values(&fields);
         }
-        // SAFETY: Initialize the N reserved slots and root the object without
-        // any intervening allocation or possible unwind.
+        // SAFETY: Initialize the N reserved slots as uncounted-object edges and root the object
+        // without any intervening allocation or possible unwind.
         unsafe {
-            payload.cast::<[JsValue; N]>().write(fields);
+            write_inline_fields_uncounted(slot.as_ptr(), payload, fields);
             let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
             return activation.push_object_bits_unrooted_raw(bits);
         }
@@ -8851,11 +8889,11 @@ unsafe fn alloc_fixed_ordinary<const N: usize>(
         // thread's collector. All clones precede the reservation.
         && let Some((slot, payload)) = unsafe { tpl.try_allocate_exact::<N>(activation.fast_gc) }
     {
-        // SAFETY: Initialize the N reserved slots and root the object without
-        // any intervening allocation or possible unwind.
+        // SAFETY: Initialize the N reserved slots as uncounted-object edges and root the object
+        // without any intervening allocation or possible unwind.
         shape.observe_slot_values(&fields);
         unsafe {
-            payload.cast::<[JsValue; N]>().write(fields);
+            write_inline_fields_uncounted(slot.as_ptr(), payload, fields);
             let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
             return activation.push_object_bits_unrooted(bits);
         }
@@ -8995,9 +9033,10 @@ extern "C" fn new_object_literal_2(
             meta_ref.observe_bits_2_cold(shape, a, b);
         }
         unsafe {
-            if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
-                retain_fast_obj_or_str(a);
-                retain_fast_obj_or_str(b);
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                retain_fast_str(a);
+                retain_fast_str(b);
+                mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -9080,7 +9119,7 @@ unsafe fn try_alloc_array_fast_raw(
             slot.as_ptr()
                 .add(JsObject::JIT_REF_COUNT_OFFSET)
                 .cast::<u32>()
-                .write(1);
+                .write(JsObject::JIT_NO_PRE_SWEEP_BIT | 1);
         }
         payload.write(JsValue::new(len_u32));
         // The template's default indexed storage owns no allocation.
@@ -9216,7 +9255,7 @@ extern "C" fn define_own_property(
         let Ok(mut obj_mut) = object_ref.try_borrow_mut() else {
             return 0;
         };
-        obj_mut.properties_mut().storage[slot_index].overwrite(value);
+        obj_mut.properties_mut().write_slot(slot_index, value);
         return 1;
     }
 
@@ -9637,21 +9676,50 @@ extern "C" fn to_string_primitive<const ROOT_STRING: bool>(
 }
 
 extern "C" fn write_slot(slot: *mut JsValue, bits: u64) {
-    // SAFETY: the guards verified an ordinary unborrowed data slot. Clone
-    // its source before replacing it.
+    // SAFETY: the guards verified a counted data slot (environment binding or dense array).
+    // Clone its source before replacing it.
     unsafe {
         let value = Value::from_bits(bits).clone_value();
         (&mut *slot).overwrite(value);
     }
 }
 
-extern "C" fn write_new_slot(slot: *mut JsValue, bits: u64) {
-    // SAFETY: the guards verified an ordinary unborrowed object with spare
-    // storage capacity at `slot` (index == length < capacity). Initialize the
-    // uninitialized slot with a cloned value before bumping `storage.length`.
+extern "C" fn write_object_slot(owner_gc_box: *mut u8, slot: *mut JsValue, bits: u64) {
+    // SAFETY: the guards verified an ordinary unborrowed heap-owned `ObjectStorage` slot inside
+    // `owner_gc_box`.
     unsafe {
-        let value = Value::from_bits(bits).clone_value();
-        slot.write(value);
+        let src = value_from_bits(&bits);
+        let is_obj = src.is_object();
+        if src.is_non_gc_owned() {
+            mark_object_storage_non_gc_owned(owner_gc_box);
+        }
+        let new_slot = src.clone_uncounted_object_slot();
+        let slot_md = slot.cast::<std::mem::ManuallyDrop<JsValue>>();
+        let mut old = slot_md.read();
+        slot_md.write(new_slot);
+        JsValue::drop_uncounted_object_slot(&mut old);
+        if is_obj {
+            boa_gc::write_barrier_raw(ptr::NonNull::new_unchecked(owner_gc_box));
+        }
+    }
+}
+
+extern "C" fn write_new_object_slot(owner_gc_box: *mut u8, slot: *mut JsValue, bits: u64) {
+    // SAFETY: the guards verified an ordinary unborrowed object with spare heap-owned storage
+    // capacity at `slot` (index == length < capacity). Initialize the uninitialized slot before
+    // bumping `storage.length`.
+    unsafe {
+        let src = value_from_bits(&bits);
+        let is_obj = src.is_object();
+        if src.is_non_gc_owned() {
+            mark_object_storage_non_gc_owned(owner_gc_box);
+        }
+        let new_slot = src.clone_uncounted_object_slot();
+        slot.cast::<std::mem::ManuallyDrop<JsValue>>()
+            .write(new_slot);
+        if is_obj {
+            boa_gc::write_barrier_raw(ptr::NonNull::new_unchecked(owner_gc_box));
+        }
     }
 }
 
@@ -9864,11 +9932,12 @@ extern "C" fn write_global(function: *const Function, cache: usize, bits: u64) -
     {
         return 0;
     }
-    let Some(dest) = object.properties_mut().storage.get_mut(slot.index as usize) else {
+    let slot_index = slot.index as usize;
+    if slot_index >= object.properties().storage.len() {
         return 0;
-    };
+    }
     let value = unsafe { Value::from_bits(bits).clone_value() };
-    dest.overwrite(value);
+    object.properties_mut().storage.set(slot_index, value);
     1
 }
 
@@ -12689,24 +12758,13 @@ fn retain_rc_overflow() -> ! {
     std::process::abort();
 }
 
-/// Retains one live `JsValue` word known to be Primitive, Object, or String
-/// (`(bits as i64) < (JsValue::JIT_SYMBOL_TAG as i64)`).
+/// Retains one live `JsValue` word if it is a `JsString`
+/// (`(bits as i64) < (JsValue::JIT_SYMBOL_TAG as i64)`). Primitives and `JsObject`s (which are
+/// stored as uncounted GC-graph edges inside `ObjectStorage`) are no-ops.
 #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
 #[inline(always)]
-unsafe fn retain_fast_obj_or_str(bits: u64) {
-    let off = bits.wrapping_sub(JsValue::JIT_FIRST_POINTER_TAG);
-    if off <= JsValue::JIT_POINTER_MASK {
-        // SAFETY: `bits` has `JIT_FIRST_POINTER_TAG`, so `off` is the exact `GcBox` pointer.
-        let ptr = off as *mut u8;
-        unsafe {
-            let rc = ptr.add(JsObject::JIT_REF_COUNT_OFFSET).cast::<u32>();
-            let next = (*rc).wrapping_add(1);
-            if (next & JsObject::JIT_REF_COUNT_MASK) == 0 {
-                retain_rc_overflow();
-            }
-            *rc = next;
-        }
-    } else if (bits as i64) >= (JsValue::JIT_STRING_TAG as i64) {
+unsafe fn retain_fast_str(bits: u64) {
+    if (bits as i64) >= (JsValue::JIT_STRING_TAG as i64) {
         // SAFETY: `bits` is a live String tag; StringHeader sits at offset 0.
         let ptr = bits.wrapping_sub(JsValue::JIT_STRING_TAG) as *mut u8;
         unsafe {
@@ -12772,10 +12830,11 @@ pub(super) extern "C" fn materialize_live_virtual_object(
             .final_shape
             .with_shared(|s| s.observe_slot_bits_slice(words));
         unsafe {
-            if max_word >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
+            if max_word >= (JsValue::JIT_STRING_TAG as i64) {
                 for &w in words {
-                    retain_fast_obj_or_str(w);
+                    retain_fast_str(w);
                 }
+                mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             ptr::copy_nonoverlapping(words.as_ptr(), payload.cast::<u64>(), count);
             let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
@@ -12840,9 +12899,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
             tpl_ref.observe_bits_2_cold(a, b);
         }
         unsafe {
-            if max_ab >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
-                retain_fast_obj_or_str(a);
-                retain_fast_obj_or_str(b);
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                retain_fast_str(a);
+                retain_fast_str(b);
+                mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -12965,10 +13025,11 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
             tpl_ref.observe_bits_3_cold(a, b, c);
         }
         unsafe {
-            if max_abc >= (JsValue::JIT_FIRST_POINTER_TAG as i64) {
-                retain_fast_obj_or_str(a);
-                retain_fast_obj_or_str(b);
-                retain_fast_obj_or_str(c);
+            if max_abc >= (JsValue::JIT_STRING_TAG as i64) {
+                retain_fast_str(a);
+                retain_fast_str(b);
+                retain_fast_str(c);
+                mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let dst = payload.cast::<u64>();
             dst.write(a);
@@ -13080,13 +13141,21 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
         // SAFETY: The table pins `final_shape` and `values` stay live.
         && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
-        // SAFETY: `tpl` reserves `slot_order.len()` inline slots and `JsValue::clone`
-        // cannot allocate or trigger GC.
+        // SAFETY: `tpl` reserves `slot_order.len()` inline slots and cloning into uncounted-object
+        // slots cannot allocate or trigger GC.
         unsafe {
+            let mut has_non_gc_owned = false;
+            let dst = payload.cast::<std::mem::ManuallyDrop<JsValue>>();
             for (dst_idx, &src_idx) in entry.slot_order.iter().enumerate() {
-                let value = (&*values.add(src_idx)).clone();
-                entry.final_shape.observe_slot_value(dst_idx as u32, &value);
-                payload.add(dst_idx).write(value);
+                let value = &*values.add(src_idx);
+                if value.is_non_gc_owned() {
+                    has_non_gc_owned = true;
+                }
+                entry.final_shape.observe_slot_value(dst_idx as u32, value);
+                dst.add(dst_idx).write(value.clone_uncounted_object_slot());
+            }
+            if has_non_gc_owned {
+                mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
             return activation_ref.push_object_bits_unrooted_raw(bits);

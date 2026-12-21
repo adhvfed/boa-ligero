@@ -2283,7 +2283,7 @@ impl PropertyMap {
     #[inline]
     pub(crate) fn write_slot(&mut self, index: usize, value: JsValue) {
         self.shape.observe_slot_value(index as u32, &value);
-        self.storage[index] = value;
+        self.storage.set(index, value);
     }
 
     /// Clear `INLINE_STORAGE_BIT` on `self.shape` if `self.storage` moved out of
@@ -2338,25 +2338,31 @@ impl PropertyMap {
 
             if attributes.is_accessor_descriptor() {
                 if attributes.has_get() {
-                    self.storage[index] = property
-                        .get()
-                        .cloned()
-                        .map(JsValue::new)
-                        .unwrap_or_default();
+                    self.storage.set(
+                        index,
+                        property
+                            .get()
+                            .cloned()
+                            .map(JsValue::new)
+                            .unwrap_or_default(),
+                    );
                 }
                 if attributes.has_set() {
-                    self.storage[index + 1] = property
-                        .set()
-                        .cloned()
-                        .map(JsValue::new)
-                        .unwrap_or_default();
+                    self.storage.set(
+                        index + 1,
+                        property
+                            .set()
+                            .cloned()
+                            .map(JsValue::new)
+                            .unwrap_or_default(),
+                    );
                 }
                 self.shape.observe_slot_any(slot.index);
                 self.shape.observe_slot_any(slot.index + 1);
             } else {
-                let value = property.expect_value().clone();
-                self.shape.observe_slot_value(slot.index, &value);
-                self.storage[index] = value;
+                let value = property.expect_value();
+                self.shape.observe_slot_value(slot.index, value);
+                self.storage.set_cloned(index, value);
             }
             out_slot.index = slot.index;
             out_slot.attributes =
@@ -2406,7 +2412,7 @@ impl PropertyMap {
             SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE,
         );
         self.shape.observe_slot_value(index, value);
-        self.storage.push(value.clone());
+        self.storage.push_cloned(value);
         self.sync_inline_storage_bit();
         true
     }

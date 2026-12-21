@@ -17,14 +17,20 @@ pub(crate) const DROPPED_BOXED_MASK: u32 = DROPPED_MASK | 1;
 /// Bit 30 of `ref_count`: set iff this box's vtable has `can_resurrect() == true`.
 /// Bit 29 of `ref_count`: set iff this box may carry uncounted GC-graph edges and therefore
 /// must not be dropped by Phase 0.5 zero-RC pre-sweep or cascade-drop (collected only by full
-/// mark-and-sweep).
+/// mark-and-sweep or post-Phase-0 dead-young sweep).
+/// Bit 28 of `ref_count`: set iff this box is in the old generation (`old_strongs`), has
+/// `NO_PRE_SWEEP_BIT`, and is not yet recorded in the generational remembered set (`REMEMBERED`).
+/// Any uncounted outgoing GC-edge write into a box with `NEEDS_BARRIER_BIT == 1` clears this bit
+/// and pushes the owner box into `REMEMBERED` so the next minor (`young_only`) collection traces
+/// its children as additional roots.
 ///
 /// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
-/// increments (whose overflow guard triggers at `new_rc <= 0`, i.e., `0x7fff_ffff -> 0x8000_0000`),
-/// while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect() && !no_pre_sweep`.
+/// increments, while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect()
+/// && !no_pre_sweep && !needs_barrier`.
 pub(crate) const CAN_RESURRECT_BIT: u32 = 1 << (u32::BITS - 2);
 pub(crate) const NO_PRE_SWEEP_BIT: u32 = 1 << (u32::BITS - 3);
-pub(crate) const REF_COUNT_MASK: u32 = NO_PRE_SWEEP_BIT - 1;
+pub(crate) const NEEDS_BARRIER_BIT: u32 = 1 << (u32::BITS - 4);
+pub(crate) const REF_COUNT_MASK: u32 = NEEDS_BARRIER_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +88,16 @@ impl GcHeader {
         }
     }
 
+    /// Creates a new non-resurrecting [`GcHeader`] with a ref count of 0 and `NO_PRE_SWEEP_BIT`
+    /// set (for JIT-allocated objects with uncounted GC-graph edges).
+    #[inline]
+    pub(crate) const fn new_unrooted_no_pre_sweep() -> Self {
+        Self {
+            ref_count: Cell::new(NO_PRE_SWEEP_BIT),
+            non_root_count: Cell::new(0),
+        }
+    }
+
     /// Creates a new [`GcHeader`] with a ref count of 1 and `CAN_RESURRECT_BIT` set iff
     /// `can_resurrect` is `true`.
     #[inline]
@@ -100,6 +116,51 @@ impl GcHeader {
     #[inline]
     pub(crate) fn set_no_pre_sweep(&self) {
         self.ref_count.set(self.ref_count.get() | NO_PRE_SWEEP_BIT);
+    }
+
+    /// Returns whether writing an uncounted outgoing edge into this box must record it in the
+    /// generational remembered set.
+    #[inline]
+    pub(crate) fn needs_barrier(&self) -> bool {
+        self.ref_count.get() & NEEDS_BARRIER_BIT != 0
+    }
+
+    /// Arms the generational write barrier on this old box.
+    #[inline]
+    pub(crate) fn set_needs_barrier(&self) {
+        debug_assert!(self.ref_count.get() & NO_PRE_SWEEP_BIT != 0);
+        self.ref_count.set(self.ref_count.get() | NEEDS_BARRIER_BIT);
+    }
+
+    /// Disarms the generational write barrier on this box (called when recording it in
+    /// `REMEMBERED` or when demoting a young survivor back into the nursery).
+    #[inline]
+    pub(crate) fn clear_needs_barrier(&self) {
+        let rc = self.ref_count.get();
+        let cleared = rc & !NEEDS_BARRIER_BIT;
+        if rc != cleared {
+            self.ref_count.set(cleared);
+        }
+    }
+
+    /// Arms `NEEDS_BARRIER_BIT` iff `NO_PRE_SWEEP_BIT` is set when promoting a young box into
+    /// `old_strongs`.
+    #[inline]
+    pub(crate) fn promote_to_old_barrier(&self) {
+        const _: () = assert!((NO_PRE_SWEEP_BIT >> 1) == NEEDS_BARRIER_BIT);
+        let rc = self.ref_count.get();
+        let next = rc | ((rc & NO_PRE_SWEEP_BIT) >> 1);
+        if next != rc {
+            self.ref_count.set(next);
+        }
+    }
+
+    /// Clears mark bits, `non_root_count`, and `NEEDS_BARRIER_BIT` when retaining a young
+    /// survivor back in the nursery.
+    #[inline]
+    pub(crate) fn clear_mark_and_barrier(&self) {
+        self.clear_mark_and_non_root_count();
+        self.clear_needs_barrier();
     }
 
     /// Returns whether this box's finalizer may resurrect dead allocations.
@@ -481,6 +542,41 @@ mod tests {
         assert!(!is_zero);
         assert_eq!(nrc, 0);
         assert_eq!(header.ref_count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "too many references to a gc allocation")]
+    fn inc_ref_panics_needs_barrier() {
+        let header = GcHeader::new();
+        header
+            .ref_count
+            .set(NO_PRE_SWEEP_BIT | NEEDS_BARRIER_BIT | REF_COUNT_MASK);
+
+        header.inc_ref_count();
+    }
+
+    #[test]
+    fn needs_barrier_tracks_promotion_and_demotion() {
+        // Plain box (without NO_PRE_SWEEP_BIT) never gets NEEDS_BARRIER_BIT on promotion.
+        let plain = GcHeader::new();
+        plain.promote_to_old_barrier();
+        assert!(!plain.needs_barrier());
+
+        // Box with NO_PRE_SWEEP_BIT arms NEEDS_BARRIER_BIT on promotion and clears it on demotion.
+        let header = GcHeader::new();
+        header.set_no_pre_sweep();
+        assert!(!header.needs_barrier());
+        header.promote_to_old_barrier();
+        assert!(header.needs_barrier());
+        assert_eq!(header.ref_count(), 1);
+        assert!(!header.can_resurrect());
+        assert_eq!(header.pre_sweep_state(MARK_A), PreSweepState::UnmarkedKeep);
+
+        header.mark_and_reset_with(MARK_A);
+        header.clear_mark_and_barrier();
+        assert!(!header.is_marked_any());
+        assert!(!header.needs_barrier());
+        assert_eq!(header.ref_count(), 1);
     }
 
     /// Verifies `debug_assert!` panics if `inc_non_root_count` exceeds `ref_count`.

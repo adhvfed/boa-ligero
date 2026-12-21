@@ -235,7 +235,7 @@ impl RegExp {
             summary.publish(&re.matcher, flags, input, intrinsics);
         }
         if global && object.properties().storage[0].as_i32() != Some(0) {
-            object.properties_mut().storage[0] = JsValue::new(0);
+            object.properties_mut().storage.set(0, JsValue::new(0));
         }
         true
     }

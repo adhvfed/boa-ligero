@@ -28,16 +28,44 @@ use crate::{
 
 pub(super) fn copy_signature(builder: &mut FunctionBuilder<'_>, module: &impl Module) -> SigRef {
     let mut signature = module.make_signature();
-    signature.params.extend([AbiParam::new(types::I64); 2]);
+    signature.params.extend([AbiParam::new(types::I64); 3]);
     builder.import_signature(signature)
 }
 
-extern "C" fn copy_slot(destination: *mut JsValue, source: *const JsValue) {
-    // SAFETY: the emitter supplies two initialized slots in the current window
-    // or in an unborrowed object. Clone first because both pointers may alias.
+extern "C" fn copy_slot(_unused_owner: *mut u8, destination: *mut JsValue, source: *const JsValue) {
+    // SAFETY: the emitter supplies a counted destination register and an initialized source
+    // slot in an unborrowed object. Clone first because both pointers may alias.
     unsafe {
         let value = (&*source).clone();
         (&mut *destination).overwrite(value);
+    }
+}
+
+#[allow(clippy::cast_ptr_alignment)]
+extern "C" fn write_object_slot_ptr(
+    owner_gc_box: *mut u8,
+    destination: *mut JsValue,
+    source: *const JsValue,
+) {
+    // SAFETY: the emitter supplies a live `owner_gc_box`, an initialized slot inside its
+    // heap-owned `ObjectStorage`, and an initialized source value in the register window.
+    unsafe {
+        let src = &*source;
+        let is_obj = src.is_object();
+        if src.is_non_gc_owned() {
+            let cap = owner_gc_box
+                .add(JsObject::JIT_STORAGE_CAPACITY_OFFSET)
+                .cast::<u32>();
+            *cap |= ObjectStorage::JIT_HAS_NON_GC_OWNED_TAG;
+        }
+        let new_slot = src.clone_uncounted_object_slot();
+        let slot_md = destination.cast::<std::mem::ManuallyDrop<JsValue>>();
+        let mut old = slot_md.read();
+        slot_md.write(new_slot);
+        JsValue::drop_uncounted_object_slot(&mut old);
+        if is_obj {
+            boa_gc::write_barrier_raw(std::ptr::NonNull::new_unchecked(owner_gc_box));
+        }
     }
 }
 
@@ -159,14 +187,16 @@ impl Access {
             .ins()
             .brif(may_own, owned, &[], primitive, &[]);
         emitter.builder.switch_to_block(owned);
-        let copy_address = emitter
-            .builder
-            .ins()
-            .iconst(types::I64, copy_slot as *const () as i64);
+        let copy_fn = if self.write {
+            write_object_slot_ptr as *const () as i64
+        } else {
+            copy_slot as *const () as i64
+        };
+        let copy_address = emitter.builder.ins().iconst(types::I64, copy_fn);
         emitter
             .builder
             .ins()
-            .call_indirect(copy, copy_address, &[destination, source]);
+            .call_indirect(copy, copy_address, &[object, destination, source]);
         emitter.builder.ins().jump(next, &[]);
         emitter.builder.switch_to_block(primitive);
         emitter

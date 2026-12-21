@@ -3644,15 +3644,14 @@ impl PureGlobalAffineStepPlan {
         count: u64,
         context: &mut Context,
     ) -> Option<()> {
-        let mut update = |value: &mut JsValue| {
+        let mut compute = |value: &JsValue| {
             let initial = value.as_i32()?;
             // The sequence is monotone. If both endpoints fit, every
             // intermediate addition is exact and stays within int32.
             let result = i128::from(initial) + i128::from(self.delta) * i128::from(count);
             let result = i32::try_from(result).ok()?;
             context.consume_loop_iterations(count).ok()?;
-            *value = result.into();
-            Some(())
+            Some(JsValue::from(result))
         };
         match self.target {
             GlobalAffineTarget::Property { ic } => {
@@ -3669,17 +3668,18 @@ impl PureGlobalAffineStepPlan {
                 {
                     return None;
                 }
-                update(
-                    object
-                        .properties_mut()
-                        .storage
-                        .get_mut(slot.index as usize)?,
-                )
+                let slot_index = slot.index as usize;
+                let next = compute(object.properties().storage.get(slot_index)?)?;
+                object.properties_mut().storage.set(slot_index, next);
+                Some(())
             }
             GlobalAffineTarget::Lexical { slot } => {
                 let global = realm.environment().kind().as_global()?;
                 let mut bindings = global.bindings().try_borrow_mut().ok()?;
-                update(bindings.get_mut(slot as usize)?.as_mut()?)
+                let cell = bindings.get_mut(slot as usize)?.as_mut()?;
+                let next = compute(cell)?;
+                *cell = next;
+                Some(())
             }
         }
     }

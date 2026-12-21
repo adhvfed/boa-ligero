@@ -423,13 +423,12 @@ impl BuiltInConstructorWithPrototype<'_> {
                 })
                 .expect("The object should have a unique shape");
 
-            let extensible = prototype.extensible();
-            let mut new_storage: crate::object::ObjectStorage = self.prototype_storage.into();
-            new_storage.set_extensible(extensible);
-            let prototype_old_storage =
-                std::mem::replace(&mut prototype.properties_mut().storage, new_storage);
-
-            debug_assert_eq!(prototype_old_storage.len(), 0);
+            debug_assert_eq!(prototype.properties().storage.len(), 0);
+            let new_storage: crate::object::ObjectStorage = self.prototype_storage.into();
+            prototype
+                .properties_mut()
+                .storage
+                .replace_storage(new_storage);
         }
 
         {
@@ -452,13 +451,9 @@ impl BuiltInConstructorWithPrototype<'_> {
             })
             .expect("The object should have a unique shape");
 
-        let extensible = object.extensible();
-        let mut new_storage: crate::object::ObjectStorage = self.constructor_storage.into();
-        new_storage.set_extensible(extensible);
-        let object_old_storage =
-            std::mem::replace(&mut object.properties_mut().storage, new_storage);
-
-        debug_assert_eq!(object_old_storage.len(), 0);
+        debug_assert_eq!(object.properties().storage.len(), 0);
+        let new_storage: crate::object::ObjectStorage = self.constructor_storage.into();
+        object.properties_mut().storage.replace_storage(new_storage);
     }
 
     pub(crate) fn build_without_prototype(mut self) {
@@ -487,13 +482,9 @@ impl BuiltInConstructorWithPrototype<'_> {
             })
             .expect("The object should have a unique shape");
 
-        let extensible = object.extensible();
-        let mut new_storage: crate::object::ObjectStorage = self.constructor_storage.into();
-        new_storage.set_extensible(extensible);
-        let object_old_storage =
-            std::mem::replace(&mut object.properties_mut().storage, new_storage);
-
-        debug_assert_eq!(object_old_storage.len(), 0);
+        debug_assert_eq!(object.properties().storage.len(), 0);
+        let new_storage: crate::object::ObjectStorage = self.constructor_storage.into();
+        object.properties_mut().storage.replace_storage(new_storage);
     }
 }
 

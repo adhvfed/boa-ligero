@@ -319,6 +319,101 @@ impl JsValue {
         }
     }
 
+    /// Returns `true` iff this value owns a non-GC heap resource (`JsString`, `JsSymbol`, or
+    /// `JsBigInt`) that requires `Rc` drop cleanup when stored in uncounted-object storage.
+    #[inline]
+    pub(crate) fn is_non_gc_owned(&self) -> bool {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.is_non_gc_owned()
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            self.is_string() || self.is_symbol() || self.is_bigint()
+        }
+    }
+
+    /// Converts an owned counted `JsValue` into an uncounted-object slot: `JsObject` releases its
+    /// counted `GcHeader` reference while preserving its raw pointer, whereas primitives and
+    /// `JsString`/`JsSymbol`/`JsBigInt` transfer unchanged.
+    #[inline]
+    pub(crate) fn into_uncounted_object_slot(self) -> std::mem::ManuallyDrop<Self> {
+        let slot = std::mem::ManuallyDrop::new(self);
+        if let Some(obj) = slot.as_object_borrowed() {
+            // SAFETY: `self` owned one counted reference to `obj` and is now wrapped in
+            // `ManuallyDrop`, so decrementing transfers it to an uncounted GC-graph edge.
+            unsafe { obj.release_counted_ref() };
+        }
+        slot
+    }
+
+    /// Clones a `&JsValue` directly into an uncounted-object slot without incrementing
+    /// `JsObject::ref_count`.
+    #[inline]
+    pub(crate) fn clone_uncounted_object_slot(&self) -> std::mem::ManuallyDrop<Self> {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            let inner = self.0.clone_uncounted_object_slot();
+            // SAFETY: `JsValue` is `#[repr(transparent)]` around `InnerValue`.
+            std::mem::ManuallyDrop::new(Self(std::mem::ManuallyDrop::into_inner(inner)))
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            if self.is_non_gc_owned() {
+                std::mem::ManuallyDrop::new(self.clone())
+            } else {
+                // SAFETY: Non-`is_non_gc_owned` values are either `Copy` primitives or a
+                // `JsObject` whose `Gc` handle is copied bitwise as an uncounted edge wrapped in
+                // `ManuallyDrop`.
+                std::mem::ManuallyDrop::new(unsafe { std::ptr::read(self) })
+            }
+        }
+    }
+
+    /// Drops an uncounted-object slot, releasing only non-GC-owned resources (`JsString`,
+    /// `JsSymbol`, `JsBigInt`) and leaving `JsObject` reference counts untouched.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once per live uncounted-object slot; the slot must not be accessed
+    /// or dropped afterwards.
+    #[inline]
+    pub(crate) unsafe fn drop_uncounted_object_slot(slot: &mut std::mem::ManuallyDrop<Self>) {
+        #[cfg(not(feature = "trace"))]
+        {
+            // SAFETY: `drop_in_sweep` skips primitives and `JsObject` and drops only `JsString`,
+            // `JsSymbol`, and `JsBigInt` (none of which touch GC state).
+            unsafe { slot.drop_in_sweep() };
+        }
+        #[cfg(feature = "trace")]
+        {
+            if slot.is_non_gc_owned() {
+                // SAFETY: `slot` owns a live `JsString`/`JsSymbol`/`JsBigInt` and will not be
+                // accessed or dropped again.
+                unsafe { std::mem::ManuallyDrop::drop(slot) };
+            }
+        }
+    }
+
+    /// Moves an uncounted-object slot out into a regular counted `JsValue`, acquiring a counted
+    /// `GcHeader` reference if the slot holds a `JsObject`.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must hold a live value from an uncounted-object container and must not be read from
+    /// the container again.
+    #[inline]
+    pub(crate) unsafe fn take_from_uncounted_object_slot(
+        slot: std::mem::ManuallyDrop<Self>,
+    ) -> Self {
+        if let Some(obj) = slot.as_object_borrowed() {
+            // SAFETY: Caller guarantees `obj` is live; acquiring one counted reference makes
+            // the returned `JsValue` a normal counted handle.
+            unsafe { obj.acquire_counted_ref() };
+        }
+        std::mem::ManuallyDrop::into_inner(slot)
+    }
+
     /// Release a value whose GC edges have already been finalized.
     ///
     /// # Safety

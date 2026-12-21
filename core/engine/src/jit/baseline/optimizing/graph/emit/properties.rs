@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PrevSlotKind {
+pub(super) enum PrevSlotKind {
     Any,
     NonOwning,
     Object,
@@ -1229,16 +1229,52 @@ impl Emitter<'_, '_> {
         self.release_gc_box(ptr);
     }
 
-    /// Initializes a brand-new (uninitialized) property slot during an inline
-    /// shape transition, retaining `src` if owning without loading or dropping
-    /// any previous slot value.
-    fn emit_write_new_slot_at(
+    /// Emits the 1-bit generational write barrier on `owner` (`GcBox` pointer) after storing an
+    /// uncounted `JsObject` (or any `< JIT_STRING_TAG` value when `src_bits` is `Some`) into
+    /// `owner`'s `ObjectStorage`. Jumps to `done`.
+    fn emit_object_write_barrier(&mut self, owner: Value, src_bits: Option<Value>, done: Block) {
+        let rc = self.builder.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            owner,
+            JsObject::JIT_REF_COUNT_OFFSET as i32,
+        );
+        let needs = self
+            .builder
+            .ins()
+            .band_imm(rc, i64::from(JsObject::JIT_NEEDS_BARRIER_BIT));
+        let cold = self.builder.create_block();
+        self.builder.set_cold_block(cold);
+        self.builder.ins().brif(needs, cold, &[], done, &[]);
+        self.builder.switch_to_block(cold);
+        if let Some(bits) = src_bits {
+            // Caller verified `bits < JIT_STRING_TAG`, so `bits >= JIT_FIRST_POINTER_TAG` holds
+            // iff `bits` is a `JsObject`.
+            let is_obj = is_owning(self.builder, bits);
+            let record = self.builder.create_block();
+            self.builder.set_cold_block(record);
+            self.builder.ins().brif(is_obj, record, &[], done, &[]);
+            self.builder.switch_to_block(record);
+        }
+        self.invoke(
+            self.signatures.write_barrier,
+            boa_gc::record_remembered_cold as *const () as usize,
+            &[owner],
+        );
+        self.builder.ins().jump(done, &[]);
+    }
+
+    /// Initializes a brand-new (uninitialized) heap-owned `ObjectStorage` property slot during an
+    /// inline shape transition. `JsObject` edges are uncounted and guarded by the generational
+    /// write barrier; only `JsString`/`JsSymbol`/`JsBigInt` fall back to `write_new_object_slot`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_write_new_object_slot_at(
         &mut self,
+        owner: Value,
         base: Value,
         offset: i32,
         src: Pair,
         src_kind: WriteSrcKind,
-        cold_rc: bool,
         done: Block,
     ) {
         if matches!(src_kind, WriteSrcKind::NonOwning | WriteSrcKind::Nullish) {
@@ -1248,43 +1284,25 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(done, &[]);
             return;
         }
-        let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
-        if src_kind == WriteSrcKind::Any {
-            let owns = is_owning(self.builder, src.bits);
-            let owned = self.create_block();
-            if cold_rc {
-                self.builder.set_cold_block(owned);
-            }
-            let primitive = self.create_block();
-            self.builder.ins().brif(owns, owned, &[], primitive, &[]);
-            self.builder.switch_to_block(primitive);
+        if src_kind == WriteSrcKind::Object {
             self.builder
                 .ins()
                 .store(MemFlags::trusted(), src.bits, base, offset);
-            self.builder.ins().jump(done, &[]);
-            self.builder.switch_to_block(owned);
-
-            let is_obj = self.primitive_or_object(src.bits);
-            let obj_block = self.create_block();
-            if cold_rc {
-                self.builder.set_cold_block(obj_block);
-            }
-            self.builder
-                .ins()
-                .brif(is_obj, obj_block, &[], fallback, &[]);
-            self.builder.switch_to_block(obj_block);
+            self.emit_object_write_barrier(owner, None, done);
+            return;
         }
-        let prev_cold = self.cold;
-        if cold_rc {
-            self.cold = true;
-        }
-        self.retain_object(src.bits, fallback);
-        self.cold = prev_cold;
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let fast_block = self.create_block();
+        let fast = self.primitive_or_object(src.bits);
+        self.builder
+            .ins()
+            .brif(fast, fast_block, &[], fallback, &[]);
+        self.builder.switch_to_block(fast_block);
         self.builder
             .ins()
             .store(MemFlags::trusted(), src.bits, base, offset);
-        self.builder.ins().jump(done, &[]);
+        self.emit_object_write_barrier(owner, Some(src.bits), done);
 
         self.builder.switch_to_block(fallback);
         let slot = if offset == 0 {
@@ -1293,9 +1311,115 @@ impl Emitter<'_, '_> {
             self.builder.ins().iadd_imm(base, i64::from(offset))
         };
         self.invoke(
-            self.signatures.write_slot,
-            write_new_slot as *const () as usize,
-            &[slot, src.bits],
+            self.signatures.write_object_slot,
+            write_new_object_slot as *const () as usize,
+            &[owner, slot, src.bits],
+        );
+        self.builder.ins().jump(done, &[]);
+    }
+
+    /// Overwrites an initialized heap-owned `ObjectStorage` slot inside `owner` (`GcBox` pointer).
+    /// `JsObject` values require zero refcount traffic (only the 1-bit generational write barrier
+    /// on `owner`); only `JsString`/`JsSymbol`/`JsBigInt` in either `old` or `src` call
+    /// `write_object_slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_write_object_slot_at(
+        &mut self,
+        owner: Value,
+        base: Value,
+        offset: i32,
+        src: Pair,
+        src_kind: WriteSrcKind,
+        prev_kind: PrevSlotKind,
+        done: Block,
+    ) {
+        if matches!(prev_kind, PrevSlotKind::NonOwning | PrevSlotKind::Object) {
+            if matches!(src_kind, WriteSrcKind::NonOwning | WriteSrcKind::Nullish) {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, base, offset);
+                self.builder.ins().jump(done, &[]);
+                return;
+            }
+            if src_kind == WriteSrcKind::Object {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, base, offset);
+                self.emit_object_write_barrier(owner, None, done);
+                return;
+            }
+            let fallback = self.builder.create_block();
+            self.builder.set_cold_block(fallback);
+            let fast_block = self.create_block();
+            let fast = self.primitive_or_object(src.bits);
+            self.builder
+                .ins()
+                .brif(fast, fast_block, &[], fallback, &[]);
+            self.builder.switch_to_block(fast_block);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), src.bits, base, offset);
+            self.emit_object_write_barrier(owner, Some(src.bits), done);
+
+            self.builder.switch_to_block(fallback);
+            let slot = if offset == 0 {
+                base
+            } else {
+                self.builder.ins().iadd_imm(base, i64::from(offset))
+            };
+            self.invoke(
+                self.signatures.write_object_slot,
+                write_object_slot as *const () as usize,
+                &[owner, slot, src.bits],
+            );
+            self.builder.ins().jump(done, &[]);
+            return;
+        }
+
+        // `prev_kind == PrevSlotKind::Any`: load `old` so we catch any non-GC-owned
+        // (`JsString`/`JsSymbol`/`JsBigInt`) value being overwritten or written.
+        let old = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), base, offset);
+        let largest = if src_kind == WriteSrcKind::Any {
+            self.builder.ins().smax(src.bits, old)
+        } else {
+            old
+        };
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let fast_block = self.create_block();
+        let fast = self.primitive_or_object(largest);
+        self.builder
+            .ins()
+            .brif(fast, fast_block, &[], fallback, &[]);
+        self.builder.switch_to_block(fast_block);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, base, offset);
+        match src_kind {
+            WriteSrcKind::NonOwning | WriteSrcKind::Nullish => {
+                self.builder.ins().jump(done, &[]);
+            }
+            WriteSrcKind::Object => {
+                self.emit_object_write_barrier(owner, None, done);
+            }
+            WriteSrcKind::Any => {
+                self.emit_object_write_barrier(owner, Some(src.bits), done);
+            }
+        }
+
+        self.builder.switch_to_block(fallback);
+        let slot = if offset == 0 {
+            base
+        } else {
+            self.builder.ins().iadd_imm(base, i64::from(offset))
+        };
+        self.invoke(
+            self.signatures.write_object_slot,
+            write_object_slot as *const () as usize,
+            &[owner, slot, src.bits],
         );
         self.builder.ins().jump(done, &[]);
     }
@@ -1589,7 +1713,6 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
-        let cold_rc = !ic.observed_owning_write();
         let all_own_non_owning =
             speculate_ic && !own.is_empty() && own.iter().all(|e| e.slot_rep().is_non_owning());
         let all_own_object = speculate_ic
@@ -1657,6 +1780,8 @@ impl Emitter<'_, '_> {
             );
             (prepared.shape, None, Some(prepared))
         };
+        let owner_object =
+            inline_object.unwrap_or_else(|| self.verified_object_ptr(target.bits, known_object));
         let cmp_shape = if all_exact || (own.is_empty() && !has_transitions) {
             shape
         } else {
@@ -1730,9 +1855,6 @@ impl Emitter<'_, '_> {
                 + offset_of!(PropertyMap, storage)
                 + ObjectStorage::CAPACITY_OFFSET) as i32;
 
-            let non_inline_object = inline_object
-                .is_none()
-                .then(|| self.verified_object_ptr(target.bits, known_object));
             for (idx, tr) in transitions.iter().enumerate() {
                 let tr_hit = self.create_block();
                 let tr_other = self.create_block();
@@ -1752,9 +1874,7 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(matches, tr_hit, &[], tr_other, &[]);
                 self.builder.switch_to_block(tr_hit);
 
-                let object = inline_object.unwrap_or_else(|| {
-                    non_inline_object.expect("non-inline transition computes object pointer")
-                });
+                let object = owner_object;
 
                 if let Some(chain_ptr) = tr.chain_valid_ptr() {
                     let cell_addr = self.word(chain_ptr as usize);
@@ -1835,12 +1955,12 @@ impl Emitter<'_, '_> {
                     src_kind
                 };
                 let tr_commit = self.create_block();
-                self.emit_write_new_slot_at(
+                self.emit_write_new_object_slot_at(
+                    object,
                     slot_base,
                     slot_offset,
                     src,
                     tr_src_kind,
-                    cold_rc,
                     tr_commit,
                 );
                 self.builder.switch_to_block(tr_commit);
@@ -1922,18 +2042,26 @@ impl Emitter<'_, '_> {
                         .expect("non-inline write prepares receiver")
                         .data
                 });
-                self.emit_write_slot_at(
+                self.emit_write_object_slot_at(
+                    owner_object,
                     base,
                     offset,
                     src,
                     own_src_kind,
                     own_prev_kind,
-                    cold_rc,
                     done,
                 );
             } else {
                 let slot = self.builder.block_params(slots_block)[0];
-                self.emit_write_slot_at(slot, 0, src, own_src_kind, own_prev_kind, cold_rc, done);
+                self.emit_write_object_slot_at(
+                    owner_object,
+                    slot,
+                    0,
+                    src,
+                    own_src_kind,
+                    own_prev_kind,
+                    done,
+                );
             }
         }
         self.builder.switch_to_block(fallback);
