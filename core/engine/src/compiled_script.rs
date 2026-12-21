@@ -149,7 +149,7 @@ impl CompiledScript {
         let scope = Scope::new_global();
         let mut interner = Interner::default();
         let mut parser = Parser::new(src);
-        parser.set_identifier(context.next_parser_identifier());
+        parser.set_identifier(crate::context::next_off_thread_parser_identifier());
         if context.is_strict() {
             parser.set_strict();
         }
@@ -176,6 +176,7 @@ impl CompiledScript {
         let scope = Scope::new_global();
         let mut interner = Interner::default();
         let mut parser = Parser::new(src);
+        parser.set_identifier(crate::context::next_off_thread_parser_identifier());
         if strict {
             parser.set_strict();
         }
@@ -254,6 +255,9 @@ impl CompiledScript {
     /// Instantiates this compiled script directly into `realm`.
     #[must_use]
     pub fn instantiate_in_realm(&self, realm: Realm) -> Script {
+        if realm.scope().num_bindings() > 0 {
+            realm.set_has_late_global_lex();
+        }
         let scopes = self.inner.scopes.instantiate();
         let source_path = match &self.inner.path {
             Some(p) => SourcePath::Path(Rc::from(p.as_ref())),

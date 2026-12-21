@@ -181,44 +181,55 @@ impl Binding {
 /// A scope maps bound identifiers to their binding positions.
 ///
 /// It can be either a global scope or a function scope or a declarative scope.
-#[derive(Clone, PartialEq)]
+///
+/// [`Scope::default`] produces an unallocated empty global sentinel (`inner: None`)
+/// with zero heap allocation and no thread-local state, making freshly parsed ASTs
+/// safe to construct and move across threads.
+#[derive(Clone)]
 pub struct Scope {
-    inner: Rc<Inner>,
+    inner: Option<Rc<Inner>>,
+}
+
+const _: () = assert!(size_of::<Scope>() == size_of::<Rc<Inner>>());
+
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (None, Some(b)) | (Some(b), None) => b.is_empty_global(),
+        }
+    }
 }
 
 impl Debug for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Scope")
-            .field("outer", &self.inner.outer)
-            .field("index", &self.inner.index)
-            .field("bindings", &self.inner.bindings)
-            .field("function", &self.inner.function)
-            .finish()
+        if let Some(inner) = self.inner.as_deref() {
+            f.debug_struct("Scope")
+                .field("outer", &inner.outer)
+                .field("index", &inner.index)
+                .field("bindings", &inner.bindings)
+                .field("function", &inner.function)
+                .finish()
+        } else {
+            f.debug_struct("Scope")
+                .field("outer", &Option::<Scope>::None)
+                .field("index", &0u32)
+                .field("bindings", &Bindings::default())
+                .field("function", &true)
+                .finish()
+        }
     }
 }
 
 impl Default for Scope {
-    /// Returns an empty global scope.
+    /// Returns an unallocated empty global scope sentinel.
     ///
-    /// The parser gives every node that owns a scope this default, and the
-    /// scope analysis replaces it. All defaults of a thread therefore share one
-    /// scope, which nothing adds bindings to.
+    /// The parser gives every node that owns a scope this default, and scope
+    /// analysis replaces it before any bindings are added.
+    #[inline]
     fn default() -> Self {
-        SHARED_EMPTY.with(Clone::clone)
-    }
-}
-
-thread_local! {
-    /// The scope that [`Scope::default`] returns on this thread.
-    static SHARED_EMPTY: Scope = Scope::new_global();
-}
-
-impl Scope {
-    /// Returns `true` if this is the empty scope that every default shares.
-    /// Adding a binding to it would add the binding to every scope that is
-    /// still a default, so the methods that add bindings check this.
-    fn is_shared_empty(&self) -> bool {
-        SHARED_EMPTY.with(|empty| Rc::ptr_eq(&self.inner, &empty.inner))
+        Self { inner: None }
     }
 }
 
@@ -245,46 +256,71 @@ pub(crate) struct Inner {
     context: Rc<ScopeContext>,
 }
 
+impl Inner {
+    fn new_global() -> Self {
+        Self {
+            unique_id: 0,
+            outer: None,
+            index: Cell::default(),
+            bindings: RefCell::default(),
+            function: true,
+            this_escaped: Cell::new(false),
+            super_or_new_target_used: Cell::new(false),
+            context: Rc::default(),
+        }
+    }
+
+    fn is_empty_global(&self) -> bool {
+        self.unique_id == 0
+            && self.outer.is_none()
+            && self.index.get() == 0
+            && self.bindings.borrow().list.is_empty()
+            && self.function
+            && !self.this_escaped.get()
+            && !self.super_or_new_target_used.get()
+            && self.context.unique_id_ctr.get() == 0
+    }
+}
+
 impl Scope {
     /// Creates a new global scope.
     #[must_use]
     pub fn new_global() -> Self {
         Self {
-            inner: Rc::new(Inner {
-                unique_id: 0,
-                outer: None,
-                index: Cell::default(),
-                bindings: RefCell::default(),
-                function: true,
-                this_escaped: Cell::new(false),
-                super_or_new_target_used: Cell::new(false),
-                context: Rc::default(),
-            }),
+            inner: Some(Rc::new(Inner::new_global())),
         }
     }
 
     /// Creates a new scope.
     #[must_use]
     pub fn new(parent: Self, function: bool) -> Self {
+        let parent_rc = parent.inner.unwrap_or_else(|| Rc::new(Inner::new_global()));
+        let unique_id = parent_rc.context.next_unique_id();
+        let index = parent_rc.index.get() + 1;
+        let context = Rc::clone(&parent_rc.context);
         Self {
-            inner: Rc::new(Inner {
-                unique_id: parent.inner.context.next_unique_id(),
-                index: Cell::new(parent.inner.index.get() + 1),
+            inner: Some(Rc::new(Inner {
+                unique_id,
+                index: Cell::new(index),
                 bindings: RefCell::default(),
                 function,
                 this_escaped: Cell::new(false),
                 super_or_new_target_used: Cell::new(false),
-                context: parent.inner.context.clone(),
-                outer: Some(parent),
-            }),
+                context,
+                outer: Some(Self {
+                    inner: Some(parent_rc),
+                }),
+            })),
         }
     }
 
     /// Checks if the scope has only local bindings.
     #[must_use]
     pub fn all_bindings_local(&self) -> bool {
-        // if self.inner.function && self.inn
-        self.inner
+        let Some(inner) = self.inner.as_deref() else {
+            return true;
+        };
+        inner
             .bindings
             .borrow()
             .list
@@ -294,7 +330,10 @@ impl Scope {
 
     /// Marks all bindings in this scope as escaping.
     pub fn escape_all_bindings(&self) {
-        for binding in &mut self.inner.bindings.borrow_mut().list {
+        let Some(inner) = self.inner.as_deref() else {
+            return;
+        };
+        for binding in &mut inner.bindings.borrow_mut().list {
             binding.flags.insert(BindingFlags::ESCAPES);
         }
     }
@@ -302,7 +341,9 @@ impl Scope {
     /// Has this binding escaped.
     #[must_use]
     pub fn escaped_this(&self) -> bool {
-        self.inner.this_escaped.get()
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.this_escaped.get())
     }
 
     /// Does the code of this function refer to `super` or `new.target`.
@@ -310,13 +351,18 @@ impl Scope {
     /// Nested arrow functions count, other nested functions do not.
     #[must_use]
     pub(crate) fn super_or_new_target_used(&self) -> bool {
-        self.inner.super_or_new_target_used.get()
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.super_or_new_target_used.get())
     }
 
     /// Check if the scope has a lexical binding with the given name.
     #[must_use]
     pub fn has_lex_binding(&self, name: &JsString) -> bool {
-        self.inner
+        let Some(inner) = self.inner.as_deref() else {
+            return false;
+        };
+        inner
             .bindings
             .borrow()
             .get(name, name_hash(name))
@@ -327,7 +373,10 @@ impl Scope {
     /// Annex B.3.3 block-level function hoisting (excludes simple `catch (e)` bindings).
     #[must_use]
     pub fn has_annex_b_blocking_lex_binding(&self, name: &JsString) -> bool {
-        self.inner
+        let Some(inner) = self.inner.as_deref() else {
+            return false;
+        };
+        inner
             .bindings
             .borrow()
             .get(name, name_hash(name))
@@ -337,7 +386,10 @@ impl Scope {
     /// Check if the scope has a binding with the given name.
     #[must_use]
     pub fn has_binding(&self, name: &JsString) -> bool {
-        self.inner
+        let Some(inner) = self.inner.as_deref() else {
+            return false;
+        };
+        inner
             .bindings
             .borrow()
             .position(name, name_hash(name))
@@ -351,26 +403,23 @@ impl Scope {
         let hash = name_hash(&name);
         let mut current = self;
         loop {
-            let found = current
-                .inner
+            let Some(inner) = current.inner.as_deref() else {
+                return IdentifierReference::new(BindingLocator::global(name), false, true);
+            };
+            let found = inner
                 .bindings
                 .borrow()
                 .get(&name, hash)
                 .map(|binding| (binding.index, binding.flags));
             if let Some((index, flags)) = found {
                 return IdentifierReference::new(
-                    BindingLocator::declarative(
-                        name,
-                        current.inner.index.get(),
-                        index,
-                        current.inner.unique_id,
-                    ),
+                    BindingLocator::declarative(name, inner.index.get(), index, inner.unique_id),
                     flags.is_lex(),
                     flags.escapes(),
                 )
                 .always_initialized(flags.is_always_initialized());
             }
-            match &current.inner.outer {
+            match &inner.outer {
                 Some(outer) => current = outer,
                 None => {
                     return IdentifierReference::new(BindingLocator::global(name), false, true);
@@ -381,18 +430,20 @@ impl Scope {
 
     /// Reserves room for `additional` more bindings.
     pub(crate) fn reserve_bindings(&self, additional: usize) {
-        debug_assert!(
-            !self.is_shared_empty(),
-            "a binding was added to the shared empty scope"
-        );
-        self.inner.bindings.borrow_mut().list.reserve(additional);
+        let Some(inner) = self.inner.as_deref() else {
+            panic!("a binding was added to the shared empty scope");
+        };
+        inner.bindings.borrow_mut().list.reserve(additional);
     }
 
     /// Returns the number of bindings in this scope.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn num_bindings(&self) -> u32 {
-        self.inner.bindings.borrow().list.len() as u32
+        let Some(inner) = self.inner.as_deref() else {
+            return 0;
+        };
+        inner.bindings.borrow().list.len() as u32
     }
 
     /// Returns the number of bindings in this scope that are not local, which
@@ -405,7 +456,10 @@ impl Scope {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn num_bindings_non_local(&self) -> u32 {
-        self.inner
+        let Some(inner) = self.inner.as_deref() else {
+            return 0;
+        };
+        inner
             .bindings
             .borrow()
             .list
@@ -416,7 +470,10 @@ impl Scope {
 
     /// Adjust the binding indices to exclude local bindings.
     pub(crate) fn reorder_binding_indices(&self) {
-        let mut bindings = self.inner.bindings.borrow_mut();
+        let Some(inner) = self.inner.as_deref() else {
+            return;
+        };
+        let mut bindings = inner.bindings.borrow_mut();
         let mut index = 0;
         for binding in &mut bindings.list {
             if !binding.escapes() {
@@ -431,34 +488,41 @@ impl Scope {
     /// Returns the index of this scope.
     #[must_use]
     pub fn scope_index(&self) -> u32 {
-        self.inner.index.get()
+        self.inner.as_deref().map_or(0, |inner| inner.index.get())
     }
 
     /// Whether this scope has an environment at runtime. A scope whose index was not
     /// optimized has one.
     #[must_use]
     pub fn exists_at_runtime(&self) -> bool {
-        self.inner
-            .outer
-            .as_ref()
-            .is_none_or(|outer| self.scope_index() > outer.scope_index())
+        self.inner.as_deref().is_none_or(|inner| {
+            inner
+                .outer
+                .as_ref()
+                .is_none_or(|outer| inner.index.get() > outer.scope_index())
+        })
     }
 
     /// Set the index of this scope.
     pub(crate) fn set_index(&self, index: u32) {
-        self.inner.index.set(index);
+        let Some(inner) = self.inner.as_deref() else {
+            panic!("set_index called on the shared empty scope");
+        };
+        inner.index.set(index);
     }
 
     /// Check if the scope is a function scope.
     #[must_use]
     pub fn is_function(&self) -> bool {
-        self.inner.function
+        self.inner.as_deref().is_none_or(|inner| inner.function)
     }
 
     /// Check if the scope is a global scope.
     #[must_use]
     pub fn is_global(&self) -> bool {
-        self.inner.outer.is_none()
+        self.inner
+            .as_deref()
+            .is_none_or(|inner| inner.outer.is_none())
     }
 
     /// Check if a binding with the given name is mutable.
@@ -471,42 +535,40 @@ impl Scope {
         let hash = name_hash(name);
         let mut current = self;
         loop {
-            if let Some(binding) = current.inner.bindings.borrow().get(name, hash) {
+            let inner = current.inner.as_deref()?;
+            if let Some(binding) = inner.bindings.borrow().get(name, hash) {
                 return Some(binding.is_mutable());
             }
-            current = current.inner.outer.as_ref()?;
+            current = inner.outer.as_ref()?;
         }
     }
 
     /// Get the locator for a binding name.
     #[must_use]
     pub fn get_binding(&self, name: &JsString) -> Option<BindingLocator> {
-        let binding_index = self
-            .inner
-            .bindings
-            .borrow()
-            .get(name, name_hash(name))?
-            .index;
+        let inner = self.inner.as_deref()?;
+        let binding_index = inner.bindings.borrow().get(name, name_hash(name))?.index;
         Some(BindingLocator::declarative(
             name.clone(),
-            self.inner.index.get(),
+            inner.index.get(),
             binding_index,
-            self.inner.unique_id,
+            inner.unique_id,
         ))
     }
 
     /// Get the locator for a binding name.
     #[must_use]
     pub fn get_binding_reference(&self, name: &JsString) -> Option<IdentifierReference> {
-        let bindings = self.inner.bindings.borrow();
+        let inner = self.inner.as_deref()?;
+        let bindings = inner.bindings.borrow();
         let binding = bindings.get(name, name_hash(name))?;
         Some(
             IdentifierReference::new(
                 BindingLocator::declarative(
                     name.clone(),
-                    self.inner.index.get(),
+                    inner.index.get(),
                     binding.index,
-                    self.inner.unique_id,
+                    inner.unique_id,
                 ),
                 binding.is_lex(),
                 binding.escapes(),
@@ -528,7 +590,10 @@ impl Scope {
         let mut crossed_function_border = false;
         let mut current = self;
         loop {
-            let mut bindings = current.inner.bindings.borrow_mut();
+            let Some(inner) = current.inner.as_deref() else {
+                return;
+            };
+            let mut bindings = inner.bindings.borrow_mut();
             if let Some(position) = bindings.position(name, hash) {
                 let binding = &mut bindings.list[position];
                 binding.flags.insert(BindingFlags::ACCESSED);
@@ -538,8 +603,8 @@ impl Scope {
                 return;
             }
             drop(bindings);
-            if let Some(outer) = &current.inner.outer {
-                if current.inner.function {
+            if let Some(outer) = &inner.outer {
+                if inner.function {
                     crossed_function_border = true;
                 }
                 current = outer;
@@ -552,32 +617,39 @@ impl Scope {
     /// Marks this function environment's `this` binding as escaping.
     pub(crate) fn escape_this(&self) {
         debug_assert!(self.is_function());
-        self.inner.this_escaped.set(true);
+        if let Some(inner) = self.inner.as_deref() {
+            inner.this_escaped.set(true);
+        }
     }
 
     /// Marks that the code of this function refers to `super` or `new.target`.
     pub(crate) fn mark_super_or_new_target_used(&self) {
         debug_assert!(self.is_function());
-        self.inner.super_or_new_target_used.set(true);
+        if let Some(inner) = self.inner.as_deref() {
+            inner.super_or_new_target_used.set(true);
+        }
     }
 
     /// Creates a mutable binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on the unallocated default empty [`Scope`].
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn create_mutable_binding(&self, name: JsString, function_scope: bool) -> BindingLocator {
-        debug_assert!(
-            !self.is_shared_empty(),
-            "a binding was added to the shared empty scope"
-        );
+        let Some(inner) = self.inner.as_deref() else {
+            panic!("a binding was added to the shared empty scope");
+        };
         let hash = name_hash(&name);
-        let mut bindings = self.inner.bindings.borrow_mut();
+        let mut bindings = inner.bindings.borrow_mut();
         let binding_index = if let Some(binding) = bindings.get(&name, hash) {
             binding.index
         } else {
             let binding_index = bindings.list.len() as u32;
             let mut flags = BindingFlags::MUTABLE;
             flags.set(BindingFlags::LEX, !function_scope);
-            flags.set(BindingFlags::ESCAPES, self.is_global());
+            flags.set(BindingFlags::ESCAPES, inner.outer.is_none());
             bindings.push(Binding {
                 name: name.clone(),
                 hash,
@@ -587,18 +659,16 @@ impl Scope {
             binding_index
         };
         drop(bindings);
-        BindingLocator::declarative(
-            name,
-            self.inner.index.get(),
-            binding_index,
-            self.inner.unique_id,
-        )
+        BindingLocator::declarative(name, inner.index.get(), binding_index, inner.unique_id)
     }
 
     /// Marks a lexical binding that has its value before any code reads it.
     pub(crate) fn mark_initialized(&self, name: &JsString) {
+        let Some(inner) = self.inner.as_deref() else {
+            return;
+        };
         let hash = name_hash(name);
-        let mut bindings = self.inner.bindings.borrow_mut();
+        let mut bindings = inner.bindings.borrow_mut();
         if let Some(position) = bindings.position(name, hash) {
             bindings.list[position]
                 .flags
@@ -608,8 +678,11 @@ impl Scope {
 
     /// Marks a simple `catch (ident)` parameter binding.
     pub(crate) fn mark_catch_identifier(&self, name: &JsString) {
+        let Some(inner) = self.inner.as_deref() else {
+            return;
+        };
         let hash = name_hash(name);
-        let mut bindings = self.inner.bindings.borrow_mut();
+        let mut bindings = inner.bindings.borrow_mut();
         if let Some(position) = bindings.position(name, hash) {
             bindings.list[position]
                 .flags
@@ -620,8 +693,11 @@ impl Scope {
     /// Returns `true` if `name` is a simple `catch (ident)` parameter binding in this scope.
     #[must_use]
     pub fn is_catch_identifier(&self, name: &JsString) -> bool {
+        let Some(inner) = self.inner.as_deref() else {
+            return false;
+        };
         let hash = name_hash(name);
-        let bindings = self.inner.bindings.borrow();
+        let bindings = inner.bindings.borrow();
         bindings
             .position(name, hash)
             .is_some_and(|pos| bindings.list[pos].flags.is_catch_identifier())
@@ -630,8 +706,11 @@ impl Scope {
     /// Marks a binding that a sloppy direct `eval` added to the scope of a
     /// function, see [`Self::num_bindings_non_local`].
     pub(crate) fn mark_eval_binding(&self, name: &JsString) {
+        let Some(inner) = self.inner.as_deref() else {
+            return;
+        };
         let hash = name_hash(name);
-        let mut bindings = self.inner.bindings.borrow_mut();
+        let mut bindings = inner.bindings.borrow_mut();
         if let Some(position) = bindings.position(name, hash) {
             bindings.list[position].flags.insert(BindingFlags::EVAL);
         }
@@ -640,18 +719,17 @@ impl Scope {
     /// Crate an immutable binding.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn create_immutable_binding(&self, name: JsString, strict: bool) {
-        debug_assert!(
-            !self.is_shared_empty(),
-            "a binding was added to the shared empty scope"
-        );
+        let Some(inner) = self.inner.as_deref() else {
+            panic!("a binding was added to the shared empty scope");
+        };
         let hash = name_hash(&name);
-        let mut bindings = self.inner.bindings.borrow_mut();
+        let mut bindings = inner.bindings.borrow_mut();
         if bindings.position(&name, hash).is_some() {
             return;
         }
         let mut flags = BindingFlags::LEX;
         flags.set(BindingFlags::STRICT, strict);
-        flags.set(BindingFlags::ESCAPES, self.is_global());
+        flags.set(BindingFlags::ESCAPES, inner.outer.is_none());
         let index = bindings.list.len() as u32;
         bindings.push(Binding {
             name,
@@ -696,16 +774,23 @@ impl Scope {
         let hash = name_hash(&name);
         let mut current = self;
         loop {
-            if !function_scopes_only || current.is_function() {
-                let bindings = current.inner.bindings.borrow();
+            let Some(inner) = current.inner.as_deref() else {
+                return Ok(IdentifierReference::new(
+                    BindingLocator::global(name),
+                    false,
+                    true,
+                ));
+            };
+            if !function_scopes_only || inner.function {
+                let bindings = inner.bindings.borrow();
                 if let Some(binding) = bindings.get(&name, hash) {
                     return if binding.is_mutable() {
                         Ok(IdentifierReference::new(
                             BindingLocator::declarative(
                                 name,
-                                current.inner.index.get(),
+                                inner.index.get(),
                                 binding.index,
-                                current.inner.unique_id,
+                                inner.unique_id,
                             ),
                             binding.is_lex(),
                             binding.escapes(),
@@ -718,7 +803,7 @@ impl Scope {
                     };
                 }
             }
-            match &current.inner.outer {
+            match &inner.outer {
                 Some(outer) => current = outer,
                 None => {
                     return Ok(IdentifierReference::new(
@@ -734,18 +819,22 @@ impl Scope {
     /// Gets the outer scope of this scope.
     #[must_use]
     pub fn outer(&self) -> Option<&Self> {
-        self.inner.outer.as_ref()
+        self.inner.as_deref()?.outer.as_ref()
     }
 
     /// Checks if both values are the same scope.
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
+        match (&self.inner, &other.inner) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Returns the unique ID of this scope.
     #[must_use]
     pub fn unique_id(&self) -> u32 {
-        self.inner.unique_id
+        self.inner.as_deref().map_or(0, |inner| inner.unique_id)
     }
 }
 
@@ -969,22 +1058,21 @@ impl FunctionScopes {
     /// Returns if the arguments object is accessed in this function.
     #[must_use]
     pub fn arguments_object_accessed(&self) -> bool {
-        if self
-            .function_scope
-            .inner
-            .bindings
-            .borrow()
-            .list
-            .first()
-            .as_ref()
-            .is_some_and(|b| b.name == "arguments" && (b.is_accessed() || b.escapes()))
+        if let Some(inner) = self.function_scope.inner.as_deref()
+            && inner
+                .bindings
+                .borrow()
+                .list
+                .first()
+                .as_ref()
+                .is_some_and(|b| b.name == "arguments" && (b.is_accessed() || b.escapes()))
         {
             return true;
         }
 
         if let Some(scope) = &self.parameters_eval_scope
-            && scope
-                .inner
+            && let Some(inner) = scope.inner.as_deref()
+            && inner
                 .bindings
                 .borrow()
                 .list
@@ -1191,15 +1279,28 @@ pub struct PortableScopeTableBuilder {
 impl PortableScopeTableBuilder {
     /// Interns `scope` and its entire outer chain, returning the index of `scope`.
     pub fn intern(&mut self, scope: &Scope) -> usize {
-        let ptr = Rc::as_ptr(&scope.inner);
+        let ptr = scope.inner.as_ref().map_or(std::ptr::null(), Rc::as_ptr);
         if let Some(&idx) = self.seen.get(&ptr) {
             return idx;
         }
-        let outer = scope.inner.outer.as_ref().map(|parent| self.intern(parent));
-        let ctr = scope.inner.context.unique_id_ctr.get();
-        self.next_unique_id = self.next_unique_id.max(ctr).max(scope.inner.unique_id);
-        let bindings = scope
-            .inner
+        let Some(inner) = scope.inner.as_deref() else {
+            let idx = self.scopes.len();
+            self.scopes.push(PortableScope {
+                unique_id: 0,
+                outer: None,
+                index: 0,
+                function: true,
+                this_escaped: false,
+                super_or_new_target_used: false,
+                bindings: Box::default(),
+            });
+            self.seen.insert(ptr, idx);
+            return idx;
+        };
+        let outer = inner.outer.as_ref().map(|parent| self.intern(parent));
+        let ctr = inner.context.unique_id_ctr.get();
+        self.next_unique_id = self.next_unique_id.max(ctr).max(inner.unique_id);
+        let bindings = inner
             .bindings
             .borrow()
             .list
@@ -1214,12 +1315,12 @@ impl PortableScopeTableBuilder {
             .into_boxed_slice();
         let idx = self.scopes.len();
         self.scopes.push(PortableScope {
-            unique_id: scope.inner.unique_id,
+            unique_id: inner.unique_id,
             outer,
-            index: scope.inner.index.get(),
-            function: scope.inner.function,
-            this_escaped: scope.inner.this_escaped.get(),
-            super_or_new_target_used: scope.inner.super_or_new_target_used.get(),
+            index: inner.index.get(),
+            function: inner.function,
+            this_escaped: inner.this_escaped.get(),
+            super_or_new_target_used: inner.super_or_new_target_used.get(),
             bindings,
         });
         self.seen.insert(ptr, idx);
@@ -1258,7 +1359,7 @@ impl PortableScopeTable {
                 });
             }
             out.push(Scope {
-                inner: Rc::new(Inner {
+                inner: Some(Rc::new(Inner {
                     unique_id: entry.unique_id,
                     outer,
                     index: Cell::new(entry.index),
@@ -1267,7 +1368,7 @@ impl PortableScopeTable {
                     this_escaped: Cell::new(entry.this_escaped),
                     super_or_new_target_used: Cell::new(entry.super_or_new_target_used),
                     context: Rc::clone(&context),
-                }),
+                })),
             });
         }
         out

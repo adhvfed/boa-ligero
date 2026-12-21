@@ -128,7 +128,7 @@ pub mod prelude {
         error::{EngineError, JsError, JsNativeError, JsNativeErrorKind, RuntimeLimitError},
         host_defined::HostDefined,
         interop::{IntoJsFunctionCopied, UnsafeIntoJsFunction},
-        module::{IntoJsModule, Module},
+        module::{IntoJsModule, Module, ParsedModule},
         native_function::NativeFunction,
         object::{JsData, JsObject, NativeObject},
         script::{CompiledScript, Script},

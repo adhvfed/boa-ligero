@@ -257,6 +257,10 @@ pub(crate) struct SourceTextModule {
     loaded_modules: GcRefCell<FxHashMap<super::ModuleRequest, Module>>,
     async_parent_modules: GcRefCell<Vec<Module>>,
     import_meta: GcRefCell<Option<JsObject>>,
+    /// Private interner for modules parsed off-thread via [`super::ParsedModule`].
+    /// `None` for modules parsed via [`Module::parse`], which use `context.shared_interner()`.
+    #[unsafe_ignore_trace]
+    interner: Option<Rc<RefCell<Interner>>>,
     #[unsafe_ignore_trace]
     code: ModuleCode,
 }
@@ -496,6 +500,45 @@ impl SourceTextModule {
             loaded_modules: GcRefCell::default(),
             async_parent_modules: GcRefCell::default(),
             import_meta: GcRefCell::default(),
+            interner: None,
+            code: ModuleCode {
+                has_tla,
+                requested_modules,
+                path,
+                import_entries,
+                local_export_entries,
+                indirect_export_entries,
+                star_export_entries,
+            },
+        }
+    }
+
+    /// Creates a `SourceTextModule` directly from pre-analyzed off-thread [`super::ParsedModule`] parts.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_parsed_parts(
+        source: boa_ast::Module,
+        interner: Rc<RefCell<Interner>>,
+        source_text: SourceText,
+        path: Option<PathBuf>,
+        has_tla: bool,
+        requested_modules: IndexSet<
+            (super::ModuleRequest, ImportPhase),
+            BuildHasherDefault<FxHasher>,
+        >,
+        import_entries: Vec<ImportEntry>,
+        local_export_entries: Vec<LocalExportEntry>,
+        indirect_export_entries: Vec<IndirectExportEntry>,
+        star_export_entries: Vec<super::ModuleRequest>,
+    ) -> Self {
+        Self {
+            status: GcRefCell::new(ModuleStatus::Unlinked {
+                source,
+                source_text,
+            }),
+            loaded_modules: GcRefCell::default(),
+            async_parent_modules: GcRefCell::default(),
+            import_meta: GcRefCell::default(),
+            interner: Some(interner),
             code: ModuleCode {
                 has_tla,
                 requested_modules,
@@ -737,7 +780,7 @@ impl SourceTextModule {
         &self,
         module_self: &Module,
         export_star_set: &mut Vec<Module>,
-        interner: &Interner,
+        context_interner: &Interner,
     ) -> FxHashSet<JsString> {
         // 1. Assert: module.[[Status]] is not new.
         // 2. If exportStarSet is not present, set exportStarSet to a new empty List.
@@ -755,20 +798,25 @@ impl SourceTextModule {
         // 5. Let exportedNames be a new empty List.
         let mut exported_names = FxHashSet::default();
 
-        // 6. For each ExportEntry Record e of module.[[LocalExportEntries]], do
-        for e in &self.code.local_export_entries {
-            // a. Assert: module provides the direct binding for this export.
-            // b. Append e.[[ExportName]] to exportedNames.
-            let name = e.export_name().to_js_string(interner);
-            exported_names.insert(name);
-        }
+        {
+            let own_interner = self.interner.as_ref().map(|cell| cell.borrow());
+            let interner: &Interner = own_interner.as_deref().unwrap_or(context_interner);
 
-        // 7. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for e in &self.code.indirect_export_entries {
-            // a. Assert: module imports a specific binding for this export.
-            // b. Append e.[[ExportName]] to exportedNames.
-            let name = e.export_name().to_js_string(interner);
-            exported_names.insert(name);
+            // 6. For each ExportEntry Record e of module.[[LocalExportEntries]], do
+            for e in &self.code.local_export_entries {
+                // a. Assert: module provides the direct binding for this export.
+                // b. Append e.[[ExportName]] to exportedNames.
+                let name = e.export_name().to_js_string(interner);
+                exported_names.insert(name);
+            }
+
+            // 7. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
+            for e in &self.code.indirect_export_entries {
+                // a. Assert: module imports a specific binding for this export.
+                // b. Append e.[[ExportName]] to exportedNames.
+                let name = e.export_name().to_js_string(interner);
+                exported_names.insert(name);
+            }
         }
 
         // 8. For each ExportEntry Record e of module.[[StarExportEntries]], do
@@ -778,7 +826,7 @@ impl SourceTextModule {
 
             // b. Let starNames be requestedModule.GetExportedNames(exportStarSet).
             // c. For each element n of starNames, do
-            for n in requested_module.get_exported_names(export_star_set, interner) {
+            for n in requested_module.get_exported_names(export_star_set, context_interner) {
                 // i. If SameValue(n, "default") is false, then
                 if n != js_str!("default") {
                     // 1. If exportedNames does not contain n, then
@@ -801,7 +849,7 @@ impl SourceTextModule {
         module_self: &Module,
         export_name: &JsString,
         resolve_set: &mut FxHashSet<(Module, JsString)>,
-        interner: &Interner,
+        context_interner: &Interner,
     ) -> Result<ResolvedBinding, ResolveExportError> {
         // 1. Assert: module.[[Status]] is not new.
         // 2. If resolveSet is not present, set resolveSet to a new empty List.
@@ -817,55 +865,72 @@ impl SourceTextModule {
         // 4. Append the Record { [[Module]]: module, [[ExportName]]: exportName } to resolveSet.
         resolve_set.insert(value);
 
-        // 5. For each ExportEntry Record e of module.[[LocalExportEntries]], do
-        for e in &self.code.local_export_entries {
-            // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-            if export_name == &e.export_name().to_js_string(interner) {
-                // i. Assert: module provides the direct binding for this export.
-                // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
-                return Ok(ResolvedBinding {
-                    module: module_self.clone(),
-                    binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
-                });
-            }
-        }
+        let indirect_target: Option<(Module, JsString)> = {
+            let own_interner = self.interner.as_ref().map(|cell| cell.borrow());
+            let interner: &Interner = own_interner.as_deref().unwrap_or(context_interner);
 
-        // 6. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for e in &self.code.indirect_export_entries {
-            // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-            if export_name == &e.export_name().to_js_string(interner) {
-                // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-                let module_request = super::ModuleRequest::from_ast(
-                    e.module_request().to_js_string(interner),
-                    e.attributes(),
-                    interner,
-                );
-                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
-                return match e.import_name() {
-                    // ii. If e.[[ImportName]] is all, then
-                    //    1. Assert: module does not provide the direct binding for this export.
-                    //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
-                    ReExportImportName::Star => Ok(ResolvedBinding {
-                        module: imported_module,
-                        binding_name: BindingName::Namespace,
-                    }),
-                    ReExportImportName::DeferredStar => Ok(ResolvedBinding {
-                        module: imported_module,
-                        binding_name: BindingName::DeferredNamespace,
-                    }),
-                    ReExportImportName::Source => Ok(ResolvedBinding {
-                        module: imported_module,
-                        binding_name: BindingName::Source,
-                    }),
-                    // iii. Else,
-                    //    1. Assert: module imports a specific binding for this export.
-                    //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
-                    ReExportImportName::Name(name) => {
-                        let name = name.to_js_string(interner);
-                        imported_module.resolve_export(&name, resolve_set, interner)
-                    }
-                };
+            // 5. For each ExportEntry Record e of module.[[LocalExportEntries]], do
+            for e in &self.code.local_export_entries {
+                // a. If SameValue(exportName, e.[[ExportName]]) is true, then
+                if export_name == &e.export_name().to_js_string(interner) {
+                    // i. Assert: module provides the direct binding for this export.
+                    // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
+                    return Ok(ResolvedBinding {
+                        module: module_self.clone(),
+                        binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
+                    });
+                }
             }
+
+            // 6. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
+            let mut found_indirect = None;
+            for e in &self.code.indirect_export_entries {
+                // a. If SameValue(exportName, e.[[ExportName]]) is true, then
+                if export_name == &e.export_name().to_js_string(interner) {
+                    // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
+                    let module_request = super::ModuleRequest::from_ast(
+                        e.module_request().to_js_string(interner),
+                        e.attributes(),
+                        interner,
+                    );
+                    let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+                    match e.import_name() {
+                        // ii. If e.[[ImportName]] is all, then
+                        //    1. Assert: module does not provide the direct binding for this export.
+                        //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
+                        ReExportImportName::Star => {
+                            return Ok(ResolvedBinding {
+                                module: imported_module,
+                                binding_name: BindingName::Namespace,
+                            });
+                        }
+                        ReExportImportName::DeferredStar => {
+                            return Ok(ResolvedBinding {
+                                module: imported_module,
+                                binding_name: BindingName::DeferredNamespace,
+                            });
+                        }
+                        ReExportImportName::Source => {
+                            return Ok(ResolvedBinding {
+                                module: imported_module,
+                                binding_name: BindingName::Source,
+                            });
+                        }
+                        // iii. Else,
+                        //    1. Assert: module imports a specific binding for this export.
+                        //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
+                        ReExportImportName::Name(name) => {
+                            found_indirect = Some((imported_module, name.to_js_string(interner)));
+                            break;
+                        }
+                    }
+                }
+            }
+            found_indirect
+        };
+
+        if let Some((imported_module, name)) = indirect_target {
+            return imported_module.resolve_export(&name, resolve_set, context_interner);
         }
 
         // 7. If SameValue(exportName, "default") is true, then
@@ -885,7 +950,7 @@ impl SourceTextModule {
             let imported_module = self.loaded_modules.borrow()[e].clone();
             // b. Let resolution be importedModule.ResolveExport(exportName, resolveSet).
             let resolution =
-                match imported_module.resolve_export(export_name, resolve_set, interner) {
+                match imported_module.resolve_export(export_name, resolve_set, context_interner) {
                     // d. If resolution is not null, then
                     Ok(resolution) => resolution,
                     // c. If resolution is ambiguous, return ambiguous.
@@ -1807,27 +1872,30 @@ impl SourceTextModule {
         }
 
         {
+            let context_interner = context.interner();
+            let own_interner = self.interner.as_ref().map(|cell| cell.borrow());
+            let self_interner: &Interner = own_interner.as_deref().unwrap_or(&context_interner);
             // 1. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
             for e in &self.code.indirect_export_entries {
                 // a. Let resolution be module.ResolveExport(e.[[ExportName]]).
                 module_self
                     .resolve_export(
-                        &e.export_name().to_js_string(&context.interner()),
+                        &e.export_name().to_js_string(self_interner),
                         &mut HashSet::default(),
-                        &context.interner(),
+                        &context_interner,
                     )
                     // b. If resolution is either null or ambiguous, throw a SyntaxError exception.
                     .map_err(|err| match err {
                         ResolveExportError::NotFound => {
                             JsNativeError::syntax().with_message(format!(
                                 "could not find export `{}`",
-                                context.interner().resolve_expect(e.export_name())
+                                self_interner.resolve_expect(e.export_name())
                             ))
                         }
                         ResolveExportError::Ambiguous => {
                             JsNativeError::syntax().with_message(format!(
                                 "could not resolve ambiguous export `{}`",
-                                context.interner().resolve_expect(e.export_name())
+                                self_interner.resolve_expect(e.export_name())
                             ))
                         }
                     })?;
@@ -1839,6 +1907,9 @@ impl SourceTextModule {
         // 3. Let realm be module.[[Realm]].
         // 4. Assert: realm is not undefined.
         let realm = module_self.realm().clone();
+        if self.interner.is_some() && realm.scope().num_bindings() > 0 {
+            realm.set_has_late_global_lex();
+        }
 
         let status = self.status.borrow();
         let (source, source_text) = status
@@ -1850,9 +1921,14 @@ impl SourceTextModule {
         let env = source.scope().clone();
 
         let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
-        let shared_interner = context.shared_interner();
+        let context_interner_rc = context.shared_interner();
+        let shared_interner = self
+            .interner
+            .clone()
+            .unwrap_or_else(|| context_interner_rc.clone());
         let lazy_functions = context.lazy_functions().then(|| shared_interner.clone());
         let interner = shared_interner.borrow();
+        let context_interner = context_interner_rc.borrow();
         let mut compiler = ByteCompiler::new(
             js_string!("<main>"),
             true,
@@ -1889,7 +1965,7 @@ impl SourceTextModule {
                         // c. Else,
                         //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
                         let resolution = imported_module
-                            .resolve_export(&name, &mut HashSet::default(), compiler.interner())
+                            .resolve_export(&name, &mut HashSet::default(), &context_interner)
                             // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
                             .map_err(|err| match err {
                                 ResolveExportError::NotFound => JsNativeError::syntax()
@@ -2067,6 +2143,7 @@ impl SourceTextModule {
 
             (Gc::new(compiler.finish()), functions)
         };
+        drop(context_interner);
         drop(interner);
 
         // 8. Let moduleContext be a new ECMAScript code execution context.

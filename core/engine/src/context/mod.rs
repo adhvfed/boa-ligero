@@ -2063,6 +2063,15 @@ where
     }
 }
 
+/// Allocates a globally unique parser identifier for off-thread parsing
+/// ([`crate::CompiledScript::parse`], [`crate::ParsedModule::parse`]) in the
+/// upper half of the `u32` space so tagged template sites never collide with
+/// per-[`Context`] identifiers or across separately parsed files.
+pub(crate) fn next_off_thread_parser_identifier() -> u32 {
+    static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 31);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl<F> std::ops::Deref for ContextCleanupGuard<'_, F>
 where
     F: FnOnce(&mut Context) + 'static,

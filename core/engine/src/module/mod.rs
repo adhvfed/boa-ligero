@@ -42,6 +42,7 @@ pub(crate) use abstract_module_source::AbstractModuleSource;
 pub(crate) use loader::LazyDefaultModuleLoader;
 pub use loader::*;
 pub use namespace::ModuleNamespace;
+pub use parsed::{ParsedImportAttribute, ParsedModule, ParsedModuleRequest};
 use source::SourceTextModule;
 pub use synthetic::{SyntheticModule, SyntheticModuleInitializer};
 
@@ -61,6 +62,7 @@ mod abstract_module_source;
 mod loader;
 mod namespace;
 pub(crate) use namespace::MODULE_NAMESPACE_EXOTIC_INTERNAL_METHODS;
+mod parsed;
 mod source;
 mod synthetic;
 
@@ -365,6 +367,15 @@ impl Module {
                 path,
             }),
         })
+    }
+
+    /// Creates a [`Module`] from an off-thread [`ParsedModule`].
+    ///
+    /// Performs no re-parsing, no AST cloning, and preserves lazy compilation of
+    /// nested functions when [`Context::lazy_functions`] is enabled.
+    #[must_use]
+    pub fn from_parsed(parsed: ParsedModule, realm: Option<Realm>, context: &mut Context) -> Self {
+        parsed.into_module(realm, context)
     }
 
     /// Abstract operation [`CreateSyntheticModule ( exportNames, evaluationSteps, realm )`][spec].
