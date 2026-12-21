@@ -3686,10 +3686,7 @@ extern "C" fn fill_fast_dense(owner: *const JsValue, start: i64, end: i64, value
         }
     }
     let properties = array.properties_mut();
-    if !properties
-        .indexed_properties
-        .fill_dense_range(start, end, &JsValue::new(value))
-    {
+    if !properties.fill_dense_indexed_range(start, end, &JsValue::new(value)) {
         return 0;
     }
     if let Some(slot) = new_length {
@@ -3751,10 +3748,7 @@ extern "C" fn fill_fast_dense_view(
         DenseGrow::GrowSlot(slot) => Some(slot),
     };
     let properties = array.properties_mut();
-    if !properties
-        .indexed_properties
-        .fill_dense_range(start, end, &JsValue::new(value))
-    {
+    if !properties.fill_dense_indexed_range(start, end, &JsValue::new(value)) {
         return 0;
     }
     if let Some(slot) = new_length {

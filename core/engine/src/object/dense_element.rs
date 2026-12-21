@@ -19,6 +19,17 @@ const HEADER_SIZE: usize = size_of::<Header>();
 const HEADER_ALIGN: usize = align_of::<Header>();
 const ARENA_MAX_CAP: usize = (boa_gc::raw::MAX_BYTES - HEADER_SIZE) / size_of::<JsValue>();
 
+/// Sticky flag in `Header::cap` set once any non-GC-owned value (`JsString`, `JsSymbol`,
+/// `JsBigInt`) is stored into a heap-owned `DenseElementVec`. When clear on a heap-owned
+/// vector, sweep, drop, and truncate skip scanning element slots completely.
+const HAS_NON_GC_OWNED_BIT: usize = 1usize << (usize::BITS - 1);
+/// Flag in `Header::cap` set when this `DenseElementVec` is owned by an `IndexedProperties`
+/// inside a live `GcBox<VTableObject<T>>`, meaning `JsObject` elements are uncounted GC-graph
+/// edges guarded by the generational write barrier.
+const HEAP_OWNED_BIT: usize = 1usize << (usize::BITS - 2);
+const FLAGS_MASK: usize = HAS_NON_GC_OWNED_BIT | HEAP_OWNED_BIT;
+const CAP_MASK: usize = !FLAGS_MASK;
+
 const _: () = {
     assert!(HEADER_SIZE == 2 * size_of::<usize>());
     assert!(HEADER_ALIGN >= align_of::<JsValue>());
@@ -37,6 +48,13 @@ pub struct DenseElementVec {
 }
 
 impl DenseElementVec {
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_CAP_MASK: usize = CAP_MASK;
+
     /// Creates an empty, unallocated `DenseElementVec`.
     #[inline]
     #[must_use]
@@ -75,6 +93,7 @@ impl DenseElementVec {
     #[cold]
     #[inline(never)]
     fn allocate_heap(cap: usize) -> (NonNull<Header>, usize) {
+        assert!(cap <= CAP_MASK, "DenseElementVec capacity overflow");
         let bytes = cap
             .checked_mul(size_of::<JsValue>())
             .and_then(|n| n.checked_add(HEADER_SIZE))
@@ -86,6 +105,134 @@ impl DenseElementVec {
             handle_alloc_error(layout);
         };
         (ptr.cast::<Header>(), cap)
+    }
+
+    #[inline]
+    fn raw_cap(&self) -> usize {
+        // SAFETY: `self.ptr` always points to an initialized `Header`.
+        unsafe { (*self.ptr.as_ptr()).cap }
+    }
+
+    #[inline]
+    pub(crate) fn is_heap_owned(&self) -> bool {
+        (self.raw_cap() & HEAP_OWNED_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_non_gc_owned(&self) -> bool {
+        (self.raw_cap() & HAS_NON_GC_OWNED_BIT) != 0
+    }
+
+    /// Converts a stack-owned (counted) `DenseElementVec` into heap-owned uncounted-`JsObject`
+    /// storage once attached to a live `GcBox<VTableObject<T>>`. Returns `true` if any existing
+    /// slot holds a `JsObject`.
+    #[inline]
+    pub(crate) fn adopt_into_gc_box(&mut self) -> bool {
+        let raw = self.raw_cap();
+        let cap = raw & CAP_MASK;
+        if cap == 0 || (raw & HEAP_OWNED_BIT) != 0 {
+            return false;
+        }
+        // SAFETY: `cap != 0` guarantees `self.ptr` is a uniquely owned writable heap/arena header.
+        unsafe {
+            (*self.ptr.as_ptr()).cap = raw | HEAP_OWNED_BIT;
+        }
+        let len = self.len();
+        if len == 0 {
+            return false;
+        }
+        let mut saw_object = false;
+        let mut saw_non_gc_owned = false;
+        let base = self.as_ptr();
+        for i in 0..len {
+            // SAFETY: `i < len` is initialized.
+            let slot = unsafe { &*base.add(i) };
+            if slot.is_non_gc_owned() {
+                saw_non_gc_owned = true;
+            } else if let Some(obj) = slot.as_object_borrowed() {
+                saw_object = true;
+                // SAFETY: Stack-owned storage held one counted reference per `JsObject` slot;
+                // transferring into the `GcBox` converts it to an uncounted GC-graph edge.
+                unsafe { obj.release_counted_ref() };
+            }
+        }
+        if saw_non_gc_owned {
+            // SAFETY: `cap != 0` guarantees `self.ptr` is writable.
+            unsafe {
+                (*self.ptr.as_ptr()).cap |= HAS_NON_GC_OWNED_BIT;
+            }
+        }
+        saw_object
+    }
+
+    /// Marks an already-allocated `DenseElementVec` containing only primitive values (such as
+    /// widened `DenseI32` / `DenseF64` elements) as heap-owned in O(1) without scanning elements.
+    #[inline]
+    pub(crate) fn mark_heap_owned_primitives(&mut self) {
+        let raw = self.raw_cap();
+        let cap = raw & CAP_MASK;
+        if cap == 0 {
+            return;
+        }
+        debug_assert!(
+            self.as_slice()
+                .iter()
+                .all(|v| !v.is_object() && !v.is_non_gc_owned()),
+            "mark_heap_owned_primitives requires primitive-only elements"
+        );
+        // SAFETY: `cap != 0` guarantees `self.ptr` is uniquely owned and writable.
+        unsafe {
+            (*self.ptr.as_ptr()).cap = raw | HEAP_OWNED_BIT;
+        }
+    }
+
+    /// Converts a heap-owned (uncounted-`JsObject`) `DenseElementVec` back into stack-owned
+    /// (counted) storage before detaching it from its enclosing `GcBox` (e.g. moving into
+    /// `HoleyElements`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn detach_from_gc_box(&mut self) {
+        let raw = self.raw_cap();
+        if (raw & HEAP_OWNED_BIT) == 0 {
+            return;
+        }
+        let len = self.len();
+        let base = self.as_ptr();
+        for i in 0..len {
+            // SAFETY: `i < len` is initialized.
+            let slot = unsafe { &*base.add(i) };
+            if let Some(obj) = slot.as_object_borrowed() {
+                // SAFETY: Restoring counted ownership for a live object leaving heap-owned storage.
+                unsafe { obj.acquire_counted_ref() };
+            }
+        }
+        // SAFETY: `HEAP_OWNED_BIT` is only ever set on allocated writable headers (`cap != 0`).
+        unsafe {
+            (*self.ptr.as_ptr()).cap = raw & CAP_MASK;
+        }
+    }
+
+    /// Sets `HAS_NON_GC_OWNED_BIT` on the `Header` pointed to by `hdr`.
+    ///
+    /// # Safety
+    ///
+    /// `hdr` must point to a uniquely-borrowed, heap-allocated `DenseElementVec` header
+    /// (`cap != 0`).
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[allow(clippy::cast_ptr_alignment)]
+    #[inline]
+    pub(crate) unsafe fn set_has_non_gc_owned_raw(hdr: *mut u8) {
+        // SAFETY: Forwarded to caller's contract; `Header` is 8-byte aligned.
+        unsafe {
+            debug_assert!(hdr.cast::<Header>().is_aligned());
+            let header = &mut *hdr.cast::<Header>();
+            debug_assert!((header.cap & CAP_MASK) != 0);
+            header.cap |= HAS_NON_GC_OWNED_BIT;
+        }
     }
 
     #[inline]
@@ -122,17 +269,93 @@ impl DenseElementVec {
     }
 
     /// Creates a `DenseElementVec` with space for at least `capacity` elements
-    /// (`>= 1`) initialized with `first` at index `0`.
+    /// (`>= 1`) initialized with `first` at index `0`, adopting heap-owned uncounted-object
+    /// storage and firing the generational write barrier when `owner` is `Some`.
     #[inline]
     #[must_use]
-    pub fn with_capacity_and_one(capacity: usize, first: JsValue) -> Self {
+    pub(crate) fn with_capacity_and_one_owned(
+        capacity: usize,
+        first: JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> Self {
         let (ptr, cap) = Self::allocate_raw(capacity.max(1));
+        if let Some(gc_box) = owner {
+            let is_obj = first.is_object();
+            let mut flags = HEAP_OWNED_BIT;
+            if first.is_non_gc_owned() {
+                flags |= HAS_NON_GC_OWNED_BIT;
+            }
+            // SAFETY: `ptr` holds `Header` followed by at least `cap >= 1` writable slots.
+            unsafe {
+                ptr.as_ptr().write(Header {
+                    len: 1,
+                    cap: cap | flags,
+                });
+                ptr.as_ptr()
+                    .add(1)
+                    .cast::<ManuallyDrop<JsValue>>()
+                    .write(first.into_uncounted_object_slot());
+                if is_obj {
+                    boa_gc::write_barrier_raw(gc_box);
+                }
+            }
+            return Self { ptr };
+        }
         // SAFETY: `ptr` holds `Header` followed by at least `cap >= 1` writable `JsValue` slots.
         unsafe {
             ptr.as_ptr().write(Header { len: 1, cap });
             ptr.as_ptr().add(1).cast::<JsValue>().write(first);
         }
         Self { ptr }
+    }
+
+    /// Creates a `DenseElementVec` with space for at least `capacity` elements
+    /// (`>= 1`) initialized with a clone of `first` at index `0`, adopting heap-owned
+    /// uncounted-object storage without touching `JsObject` refcounts when `owner` is `Some`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_capacity_and_one_cloned_owned(
+        capacity: usize,
+        first: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> Self {
+        let (ptr, cap) = Self::allocate_raw(capacity.max(1));
+        if let Some(gc_box) = owner {
+            let is_obj = first.is_object();
+            let mut flags = HEAP_OWNED_BIT;
+            if first.is_non_gc_owned() {
+                flags |= HAS_NON_GC_OWNED_BIT;
+            }
+            // SAFETY: `ptr` holds `Header` followed by at least `cap >= 1` writable slots.
+            unsafe {
+                ptr.as_ptr().write(Header {
+                    len: 1,
+                    cap: cap | flags,
+                });
+                ptr.as_ptr()
+                    .add(1)
+                    .cast::<ManuallyDrop<JsValue>>()
+                    .write(first.clone_uncounted_object_slot());
+                if is_obj {
+                    boa_gc::write_barrier_raw(gc_box);
+                }
+            }
+            return Self { ptr };
+        }
+        // SAFETY: `ptr` holds `Header` followed by at least `cap >= 1` writable `JsValue` slots.
+        unsafe {
+            ptr.as_ptr().write(Header { len: 1, cap });
+            ptr.as_ptr().add(1).cast::<JsValue>().write(first.clone());
+        }
+        Self { ptr }
+    }
+
+    /// Creates a `DenseElementVec` with space for at least `capacity` elements
+    /// (`>= 1`) initialized with `first` at index `0`.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity_and_one(capacity: usize, first: JsValue) -> Self {
+        Self::with_capacity_and_one_owned(capacity, first, None)
     }
 
     /// Creates a `DenseElementVec` cloned from `slice`.
@@ -170,11 +393,25 @@ impl DenseElementVec {
         let vec = ManuallyDrop::new(self);
         let ptr = vec.ptr;
         // SAFETY: `ptr` always points to an initialized `Header`.
-        let (len, cap) = unsafe {
+        let (len, raw_cap) = unsafe {
             let hdr = &*ptr.as_ptr();
             (hdr.len, hdr.cap)
         };
-        if len != 0 {
+        let cap = raw_cap & CAP_MASK;
+        if (raw_cap & HEAP_OWNED_BIT) != 0 {
+            if len != 0 && (raw_cap & HAS_NON_GC_OWNED_BIT) != 0 {
+                // SAFETY: `len` initialized slots sit after `Header`; `JsObject` edges are
+                // uncounted, so only non-GC-owned (`JsString`/`JsSymbol`/`JsBigInt`) slots drop.
+                unsafe {
+                    let mut cur = ptr.as_ptr().add(1).cast::<JsValue>();
+                    let end = cur.add(len);
+                    while cur < end {
+                        (*cur).drop_in_sweep();
+                        cur = cur.add(1);
+                    }
+                }
+            }
+        } else if len != 0 {
             let mut cursor = cascade.cursor();
             // SAFETY: `len` initialized `JsValue` elements sit immediately after `Header`.
             unsafe {
@@ -212,8 +449,7 @@ impl DenseElementVec {
     #[inline]
     #[must_use]
     pub fn capacity(&self) -> usize {
-        // SAFETY: `self.ptr` always points to an initialized `Header`.
-        unsafe { (*self.ptr.as_ptr()).cap }
+        self.raw_cap() & CAP_MASK
     }
 
     /// Returns a pointer to the element buffer.
@@ -242,6 +478,10 @@ impl DenseElementVec {
     /// Returns the elements as a mutable slice.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [JsValue] {
+        debug_assert!(
+            !self.is_heap_owned(),
+            "cannot take `&mut [JsValue]` of a heap-owned DenseElementVec"
+        );
         let len = self.len();
         // SAFETY: `len` elements starting at `as_mut_ptr()` are initialized.
         unsafe { slice::from_raw_parts_mut(self.as_mut_ptr(), len) }
@@ -282,15 +522,31 @@ impl DenseElementVec {
         self.reallocate(required.max(doubled));
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_to_with_flags(&mut self, required: usize, extra_flags: usize) {
+        let doubled = self.capacity().saturating_mul(2).max(4);
+        self.reallocate_with_flags(required.max(doubled), extra_flags);
+    }
+
     fn reallocate(&mut self, min_cap: usize) {
+        self.reallocate_with_flags(min_cap, 0);
+    }
+
+    fn reallocate_with_flags(&mut self, min_cap: usize, extra_flags: usize) {
         let old_ptr = self.ptr;
         let len = self.len();
-        let old_cap = self.capacity();
+        let old_raw_cap = self.raw_cap();
+        let old_cap = old_raw_cap & CAP_MASK;
+        let flags = (old_raw_cap & FLAGS_MASK) | extra_flags;
         let (new_ptr, new_cap) = Self::allocate_raw(min_cap);
         // SAFETY: Both pointers are disjoint; `new_ptr` holds at least `len` elements.
         // Ownership of `len` `JsValue` elements moves bitwise from `old_ptr` to `new_ptr`.
         unsafe {
-            new_ptr.as_ptr().write(Header { len, cap: new_cap });
+            new_ptr.as_ptr().write(Header {
+                len,
+                cap: new_cap | flags,
+            });
             if len > 0 {
                 let src = old_ptr.as_ptr().add(1).cast::<JsValue>();
                 let dst = new_ptr.as_ptr().add(1).cast::<JsValue>();
@@ -301,9 +557,123 @@ impl DenseElementVec {
         }
     }
 
+    /// Overwrites the initialized element at `index` by cloning `value` directly without touching
+    /// `JsObject` reference counts when `owner` is `Some`.
+    #[inline]
+    pub(crate) fn set_element_cloned(
+        &mut self,
+        index: usize,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) {
+        assert!(
+            index < self.len(),
+            "DenseElementVec::set_element_cloned index out of bounds"
+        );
+        if let Some(gc_box) = owner {
+            debug_assert!(self.is_heap_owned());
+            let is_obj = value.is_object();
+            let had_non_gc_owned = self.has_non_gc_owned();
+            if value.is_non_gc_owned() {
+                // SAFETY: `index < self.len()` implies `self.ptr` is allocated and writable.
+                unsafe { (*self.ptr.as_ptr()).cap |= HAS_NON_GC_OWNED_BIT };
+            }
+            let new_slot = value.clone_uncounted_object_slot();
+            // SAFETY: `index < self.len()` is initialized and uniquely borrowed.
+            unsafe {
+                let slot_md = self.as_mut_ptr().add(index).cast::<ManuallyDrop<JsValue>>();
+                if had_non_gc_owned {
+                    let mut old = slot_md.read();
+                    slot_md.write(new_slot);
+                    JsValue::drop_uncounted_object_slot(&mut old);
+                } else {
+                    slot_md.write(new_slot);
+                }
+                if is_obj {
+                    boa_gc::write_barrier_raw(gc_box);
+                }
+            }
+        } else {
+            debug_assert!(!self.is_heap_owned());
+            // SAFETY: `index < self.len()` is initialized.
+            unsafe { *self.as_mut_ptr().add(index) = value.clone() };
+        }
+    }
+
+    /// Appends `value` to the back of the vector, maintaining heap-owned uncounted-`JsObject`
+    /// and generational write-barrier invariants when `owner` is `Some`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn push_element(&mut self, value: JsValue, owner: Option<NonNull<u8>>) {
+        let len = self.len();
+        if let Some(gc_box) = owner {
+            if len == self.capacity() {
+                self.grow_to_with_flags(len + 1, HEAP_OWNED_BIT);
+            }
+            debug_assert!(self.is_heap_owned());
+            let is_obj = value.is_object();
+            if value.is_non_gc_owned() {
+                // SAFETY: `len < capacity()` guarantees `self.ptr` is allocated and writable.
+                unsafe { (*self.ptr.as_ptr()).cap |= HAS_NON_GC_OWNED_BIT };
+            }
+            // SAFETY: `len < capacity()`.
+            unsafe {
+                self.as_mut_ptr()
+                    .add(len)
+                    .cast::<ManuallyDrop<JsValue>>()
+                    .write(value.into_uncounted_object_slot());
+                (*self.ptr.as_ptr()).len = len + 1;
+                if is_obj {
+                    boa_gc::write_barrier_raw(gc_box);
+                }
+            }
+        } else {
+            self.push(value);
+        }
+    }
+
+    /// Appends a clone of `value` directly without touching `JsObject` reference counts when
+    /// `owner` is `Some`.
+    #[inline]
+    pub(crate) fn push_element_cloned(&mut self, value: &JsValue, owner: Option<NonNull<u8>>) {
+        let len = self.len();
+        if let Some(gc_box) = owner {
+            if len == self.capacity() {
+                self.grow_to_with_flags(len + 1, HEAP_OWNED_BIT);
+            }
+            debug_assert!(self.is_heap_owned());
+            let is_obj = value.is_object();
+            if value.is_non_gc_owned() {
+                // SAFETY: `len < capacity()` guarantees `self.ptr` is allocated and writable.
+                unsafe { (*self.ptr.as_ptr()).cap |= HAS_NON_GC_OWNED_BIT };
+            }
+            // SAFETY: `len < capacity()`.
+            unsafe {
+                self.as_mut_ptr()
+                    .add(len)
+                    .cast::<ManuallyDrop<JsValue>>()
+                    .write(value.clone_uncounted_object_slot());
+                (*self.ptr.as_ptr()).len = len + 1;
+                if is_obj {
+                    boa_gc::write_barrier_raw(gc_box);
+                }
+            }
+        } else {
+            self.push(value.clone());
+        }
+    }
+
     /// Appends an element to the back of the vector.
     #[inline]
     pub fn push(&mut self, value: JsValue) {
+        debug_assert!(
+            !self.is_heap_owned(),
+            "use push_element on heap-owned DenseElementVec"
+        );
         let len = self.len();
         if len == self.capacity() {
             self.grow_to(len + 1);
@@ -326,12 +696,20 @@ impl DenseElementVec {
         // SAFETY: `new_len < len` is initialized and `self.ptr` is allocated (`len > 0`).
         unsafe {
             (*self.ptr.as_ptr()).len = new_len;
-            Some(self.as_ptr().add(new_len).read())
+            let slot = self.as_ptr().add(new_len);
+            if self.is_heap_owned() {
+                Some(JsValue::take_from_uncounted_object_slot(
+                    slot.cast::<ManuallyDrop<JsValue>>().read(),
+                ))
+            } else {
+                Some(slot.read())
+            }
         }
     }
 
     /// Inserts an element at `index`, shifting elements after it to the right.
     pub fn insert(&mut self, index: usize, value: JsValue) {
+        debug_assert!(!self.is_heap_owned());
         let len = self.len();
         assert!(index <= len, "DenseElementVec::insert index out of bounds");
         if len == self.capacity() {
@@ -355,7 +733,11 @@ impl DenseElementVec {
         // SAFETY: `index < len`, so `self.ptr` is allocated and `p` is initialized.
         unsafe {
             let p = self.as_mut_ptr().add(index);
-            let value = p.read();
+            let value = if self.is_heap_owned() {
+                JsValue::take_from_uncounted_object_slot(p.cast::<ManuallyDrop<JsValue>>().read())
+            } else {
+                p.read()
+            };
             let tail = len - index - 1;
             if tail > 0 {
                 ptr::copy(p.add(1), p, tail);
@@ -373,9 +755,20 @@ impl DenseElementVec {
             // SAFETY: `new_len < len`, so `self.ptr` is allocated and `new_len..len` are initialized.
             unsafe {
                 (*self.ptr.as_ptr()).len = new_len;
-                let tail =
-                    ptr::slice_from_raw_parts_mut(self.as_mut_ptr().add(new_len), len - new_len);
-                ptr::drop_in_place(tail);
+                if self.is_heap_owned() {
+                    if self.has_non_gc_owned() {
+                        let base = self.as_mut_ptr().cast::<ManuallyDrop<JsValue>>();
+                        for i in new_len..len {
+                            JsValue::drop_uncounted_object_slot(&mut *base.add(i));
+                        }
+                    }
+                } else {
+                    let tail = ptr::slice_from_raw_parts_mut(
+                        self.as_mut_ptr().add(new_len),
+                        len - new_len,
+                    );
+                    ptr::drop_in_place(tail);
+                }
             }
         }
     }
@@ -389,6 +782,7 @@ impl DenseElementVec {
     /// Resizes the vector in-place so that `len` is equal to `new_len`.
     #[allow(clippy::needless_pass_by_value)]
     pub fn resize(&mut self, new_len: usize, value: JsValue) {
+        debug_assert!(!self.is_heap_owned());
         let len = self.len();
         if new_len <= len {
             self.truncate(new_len);
@@ -405,8 +799,60 @@ impl DenseElementVec {
         }
     }
 
+    /// Overwrites `start..kept` and extends up to `new_len` with clones of `value`, maintaining
+    /// heap-owned uncounted-`JsObject` and write-barrier invariants when `owner` is `Some`.
+    pub(crate) fn fill_element_range(
+        &mut self,
+        start: usize,
+        kept: usize,
+        new_len: usize,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) {
+        if let Some(gc_box) = owner {
+            let len = self.len();
+            if new_len > self.capacity() {
+                self.grow_to_with_flags(new_len, HEAP_OWNED_BIT);
+            }
+            debug_assert!(self.is_heap_owned());
+            let is_obj = value.is_object();
+            let had_non_gc_owned = self.has_non_gc_owned();
+            if value.is_non_gc_owned() {
+                // SAFETY: `new_len > 0` guarantees `self.ptr` is allocated and writable.
+                unsafe { (*self.ptr.as_ptr()).cap |= HAS_NON_GC_OWNED_BIT };
+            }
+            // SAFETY: `start <= kept <= len <= new_len <= capacity()`.
+            unsafe {
+                let base = self.as_mut_ptr().cast::<ManuallyDrop<JsValue>>();
+                for i in start..kept {
+                    let slot_md = base.add(i);
+                    let new_slot = value.clone_uncounted_object_slot();
+                    if had_non_gc_owned {
+                        let mut old = slot_md.read();
+                        slot_md.write(new_slot);
+                        JsValue::drop_uncounted_object_slot(&mut old);
+                    } else {
+                        slot_md.write(new_slot);
+                    }
+                }
+                for i in len..new_len {
+                    base.add(i).write(value.clone_uncounted_object_slot());
+                    (*self.ptr.as_ptr()).len = i + 1;
+                }
+                if is_obj {
+                    boa_gc::write_barrier_raw(gc_box);
+                }
+            }
+        } else {
+            debug_assert!(!self.is_heap_owned());
+            self.as_mut_slice()[start..kept].fill(value.clone());
+            self.resize(new_len, value.clone());
+        }
+    }
+
     /// Appends clones of all elements from `other`.
     pub fn extend_from_slice(&mut self, other: &[JsValue]) {
+        debug_assert!(!self.is_heap_owned());
         if other.is_empty() {
             return;
         }
@@ -432,12 +878,22 @@ impl DenseElementVec {
             return Self::new();
         }
         let (ptr, cap) = Self::allocate_raw(tail_len);
-        // SAFETY: Moves `tail_len` initialized `JsValue` elements bitwise into `ptr`.
+        // SAFETY: Moves `tail_len` initialized `JsValue` elements into `ptr`, re-acquiring counted
+        // `JsObject` references when splitting off from a heap-owned vector.
         unsafe {
             ptr.as_ptr().write(Header { len: tail_len, cap });
             let src = self.as_ptr().add(at);
             let dst = ptr.as_ptr().add(1).cast::<JsValue>();
-            ptr::copy_nonoverlapping(src, dst, tail_len);
+            if self.is_heap_owned() {
+                let src_md = src.cast::<ManuallyDrop<JsValue>>();
+                for i in 0..tail_len {
+                    dst.add(i).write(JsValue::take_from_uncounted_object_slot(
+                        src_md.add(i).read(),
+                    ));
+                }
+            } else {
+                ptr::copy_nonoverlapping(src, dst, tail_len);
+            }
             (*self.ptr.as_ptr()).len = at;
         }
         Self { ptr }
@@ -494,12 +950,23 @@ impl Drop for DenseElementVec {
     #[inline]
     fn drop(&mut self) {
         let len = self.len();
-        let cap = self.capacity();
+        let raw_cap = self.raw_cap();
+        let cap = raw_cap & CAP_MASK;
         if len > 0 {
-            // SAFETY: `0..len` are initialized and will not be accessed again.
-            unsafe {
-                let slice = ptr::slice_from_raw_parts_mut(self.as_mut_ptr(), len);
-                ptr::drop_in_place(slice);
+            if (raw_cap & HEAP_OWNED_BIT) != 0 {
+                if (raw_cap & HAS_NON_GC_OWNED_BIT) != 0 {
+                    let base = self.as_mut_ptr().cast::<ManuallyDrop<JsValue>>();
+                    for i in 0..len {
+                        // SAFETY: `i < len` is initialized and will not be accessed again.
+                        unsafe { JsValue::drop_uncounted_object_slot(&mut *base.add(i)) };
+                    }
+                }
+            } else {
+                // SAFETY: `0..len` are initialized and will not be accessed again.
+                unsafe {
+                    let slice = ptr::slice_from_raw_parts_mut(self.as_mut_ptr(), len);
+                    ptr::drop_in_place(slice);
+                }
             }
         }
         if cap != 0 {
@@ -571,7 +1038,7 @@ pub struct IntoIter {
     ptr: NonNull<Header>,
     index: usize,
     len: usize,
-    cap: usize,
+    raw_cap: usize,
 }
 
 impl fmt::Debug for IntoIter {
@@ -594,13 +1061,15 @@ impl Iterator for IntoIter {
     fn next(&mut self) -> Option<JsValue> {
         if self.index < self.len {
             // SAFETY: `self.index < self.len` holds an initialized `JsValue` that we move out.
-            let value = unsafe {
-                self.ptr
-                    .as_ptr()
-                    .add(1)
-                    .cast::<JsValue>()
-                    .add(self.index)
-                    .read()
+            let slot = unsafe { self.ptr.as_ptr().add(1).cast::<JsValue>().add(self.index) };
+            let value = if (self.raw_cap & HEAP_OWNED_BIT) != 0 {
+                unsafe {
+                    JsValue::take_from_uncounted_object_slot(
+                        slot.cast::<ManuallyDrop<JsValue>>().read(),
+                    )
+                }
+            } else {
+                unsafe { slot.read() }
             };
             self.index += 1;
             Some(value)
@@ -621,16 +1090,34 @@ impl ExactSizeIterator for IntoIter {}
 impl Drop for IntoIter {
     fn drop(&mut self) {
         let rem = self.len - self.index;
+        let cap = self.raw_cap & CAP_MASK;
         if rem > 0 {
-            // SAFETY: `self.index..self.len` are initialized and unyielded.
-            unsafe {
-                let ptr = self.ptr.as_ptr().add(1).cast::<JsValue>().add(self.index);
-                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr, rem));
+            if (self.raw_cap & HEAP_OWNED_BIT) != 0 {
+                if (self.raw_cap & HAS_NON_GC_OWNED_BIT) != 0 {
+                    // SAFETY: `self.index..self.len` are initialized and unyielded.
+                    unsafe {
+                        let base = self
+                            .ptr
+                            .as_ptr()
+                            .add(1)
+                            .cast::<ManuallyDrop<JsValue>>()
+                            .add(self.index);
+                        for i in 0..rem {
+                            JsValue::drop_uncounted_object_slot(&mut *base.add(i));
+                        }
+                    }
+                }
+            } else {
+                // SAFETY: `self.index..self.len` are initialized and unyielded.
+                unsafe {
+                    let ptr = self.ptr.as_ptr().add(1).cast::<JsValue>().add(self.index);
+                    ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr, rem));
+                }
             }
         }
-        if self.cap != 0 {
-            // SAFETY: `self.cap != 0` guarantees `self.ptr` was allocated by `allocate_raw`.
-            unsafe { DenseElementVec::deallocate_raw(self.ptr, self.cap) };
+        if cap != 0 {
+            // SAFETY: `cap != 0` guarantees `self.ptr` was allocated by `allocate_raw`.
+            unsafe { DenseElementVec::deallocate_raw(self.ptr, cap) };
         }
     }
 }
@@ -646,7 +1133,7 @@ impl IntoIterator for DenseElementVec {
             ptr: vec.ptr,
             index: 0,
             len: vec.len(),
-            cap: vec.capacity(),
+            raw_cap: vec.raw_cap(),
         }
     }
 }

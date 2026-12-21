@@ -421,10 +421,14 @@ impl Emitter<'_, '_> {
         let dense_grow = self.builder.create_block();
         self.builder.set_cold_block(dense_grow);
 
-        let vec_cap = self
+        let raw_cap = self
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), hdr, THIN_VEC_CAP_OFFSET);
+        let vec_cap = self
+            .builder
+            .ins()
+            .band_imm(raw_cap, crate::object::DenseElementVec::JIT_CAP_MASK as i64);
         let full = self
             .builder
             .ins()
@@ -443,21 +447,11 @@ impl Emitter<'_, '_> {
             .brif(is_el, dense_el, &[], check_i32, &[]);
 
         self.builder.switch_to_block(dense_el);
-        if !arg_ty.is_non_owning() {
-            let store_el = self.create_block();
-            if !arg_ty.is_object() {
-                let owns = is_owning(self.builder, argument.bits);
-                let retain_obj = self.create_block();
-                self.builder
-                    .ins()
-                    .brif(owns, retain_obj, &[], store_el, &[]);
-                self.builder.switch_to_block(retain_obj);
-                let object = self.primitive_or_object(argument.bits);
-                self.require_nonzero(object, dense_grow);
-            }
-            self.retain_object(argument.bits, dense_grow);
-            self.builder.ins().jump(store_el, &[]);
-            self.builder.switch_to_block(store_el);
+        if !arg_ty.is_non_owning() && !arg_ty.is_object() {
+            // Non-GC-owned values (`JsString`/`JsSymbol`/`JsBigInt`) fall back to `dense_grow`
+            // so `HAS_NON_GC_OWNED_BIT` is set and their refcount is cloned.
+            let fast = self.primitive_or_object(argument.bits);
+            self.require_nonzero(fast, dense_grow);
         }
 
         let offset = self.builder.ins().ishl_imm(len64, 3);
@@ -477,7 +471,15 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
-        self.builder.ins().jump(done, &[new_len_bits.into()]);
+        if arg_ty.is_non_owning() {
+            self.builder.ins().jump(done, &[new_len_bits.into()]);
+        } else {
+            let pushed = self.builder.create_block();
+            let barrier_bits = (!arg_ty.is_object()).then_some(argument.bits);
+            self.emit_object_write_barrier(obj_ptr, barrier_bits, pushed);
+            self.builder.switch_to_block(pushed);
+            self.builder.ins().jump(done, &[new_len_bits.into()]);
+        }
 
         self.builder.switch_to_block(check_i32);
         let is_i32 =
@@ -571,6 +573,7 @@ impl Emitter<'_, '_> {
             (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64;
 
         self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
+        self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
@@ -681,13 +684,49 @@ impl Emitter<'_, '_> {
             IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
         );
         let owns = is_owning(self.builder, elem_bits);
-        let root_elem = self.builder.create_block();
+        let owning_elem = self.builder.create_block();
         let prim_elem = self.builder.create_block();
         self.builder
             .ins()
-            .brif(owns, root_elem, &[], prim_elem, &[]);
+            .brif(owns, owning_elem, &[], prim_elem, &[]);
 
-        self.builder.switch_to_block(root_elem);
+        self.builder.switch_to_block(owning_elem);
+        let is_obj = self.primitive_or_object(elem_bits);
+        let obj_elem = self.builder.create_block();
+        let non_gc_elem = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_obj, obj_elem, &[], non_gc_elem, &[]);
+
+        // Uncounted `JsObject` edges move directly into `ObjectRoots` with zero refcount traffic.
+        self.builder.switch_to_block(obj_elem);
+        let obj_len = self.root_count::<true>();
+        let obj_full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            obj_len,
+            runtime::MAX_ROOTS as i64,
+        );
+        self.check(obj_full, fallback);
+        let obj_slot = self.object_root_slot(obj_len);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), elem_bits, obj_slot, 0);
+        let next_obj_len = self.builder.ins().iadd_imm(obj_len, 1);
+        self.set_object_count(next_obj_len);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len64,
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().jump(done, &[elem_bits.into()]);
+
+        // Non-GC-owned (`JsString`/`JsSymbol`/`JsBigInt`) values transfer their single counted ref
+        // into `Activation::roots`.
+        self.builder.switch_to_block(non_gc_elem);
         let roots_len =
             self.builder
                 .ins()
@@ -793,7 +832,7 @@ impl Emitter<'_, '_> {
         record_var: Option<Variable>,
         index: Value,
         fallback: Block,
-    ) -> (Value, Value, Value) {
+    ) -> (Value, Value, Value, Value) {
         const INDEXED_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
 
@@ -847,7 +886,7 @@ impl Emitter<'_, '_> {
             .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
         self.check(oob, fallback);
 
-        (tag, hdr, idx64)
+        (obj_ptr, tag, hdr, idx64)
     }
 
     /// Hoists the dense backing `(data_ptr, len)` of a known array at a
@@ -1042,7 +1081,7 @@ impl Emitter<'_, '_> {
             return Pair::block_params(self.builder, joined);
         }
 
-        let (tag, hdr, idx64) = self.dense_index::<true>(
+        let (_obj_ptr, tag, hdr, idx64) = self.dense_index::<true>(
             object.bits,
             known_object,
             known_array,
@@ -1226,7 +1265,7 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
 
-        let (tag, hdr, idx64) = self.dense_index::<false>(
+        let (obj_ptr, tag, hdr, idx64) = self.dense_index::<false>(
             object.bits,
             known_object,
             known_array,
@@ -1354,11 +1393,12 @@ impl Emitter<'_, '_> {
             observed_kind,
             Some(IndexedKind::DenseI32 | IndexedKind::DenseF64)
         );
-        self.emit_write_slot(
+        self.emit_write_dense_element_slot(
+            obj_ptr,
+            hdr,
             slot,
             src_pair,
             WriteSrcKind::from_reg_type(src_ty),
-            false,
             cold_el,
             done,
         );
@@ -1405,5 +1445,61 @@ impl Emitter<'_, '_> {
         });
 
         self.builder.switch_to_block(done);
+    }
+
+    /// Overwrites an initialized heap-owned `DenseElementVec` slot inside `owner` (`GcBox`
+    /// pointer). Primitives and `JsObject` values require zero refcount traffic (only the 1-bit
+    /// generational write barrier on `owner`); only `JsString`/`JsSymbol`/`JsBigInt` in either
+    /// `old` or `src` call `write_dense_element_slot`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_write_dense_element_slot(
+        &mut self,
+        owner: Value,
+        hdr: Value,
+        slot: Value,
+        src: Pair,
+        src_kind: WriteSrcKind,
+        cold_el: bool,
+        done: Block,
+    ) {
+        let old = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        let largest = if src_kind == WriteSrcKind::Any {
+            self.builder.ins().smax(src.bits, old)
+        } else {
+            old
+        };
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let fast_block = self.create_block();
+        if cold_el {
+            self.builder.set_cold_block(fast_block);
+        }
+        let fast = self.primitive_or_object(largest);
+        self.builder
+            .ins()
+            .brif(fast, fast_block, &[], fallback, &[]);
+        self.builder.switch_to_block(fast_block);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, slot, 0);
+        match src_kind {
+            WriteSrcKind::NonOwning | WriteSrcKind::Nullish => {
+                self.builder.ins().jump(done, &[]);
+            }
+            WriteSrcKind::Object => {
+                self.emit_object_write_barrier(owner, None, done);
+            }
+            WriteSrcKind::Any => {
+                self.emit_object_write_barrier(owner, Some(src.bits), done);
+            }
+        }
+
+        self.builder.switch_to_block(fallback);
+        self.invoke(
+            self.signatures.write_dense_element_slot,
+            write_dense_element_slot as *const () as usize,
+            &[owner, hdr, slot, src.bits],
+        );
+        self.builder.ins().jump(done, &[]);
     }
 }

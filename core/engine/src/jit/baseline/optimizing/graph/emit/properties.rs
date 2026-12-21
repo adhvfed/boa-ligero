@@ -1232,7 +1232,12 @@ impl Emitter<'_, '_> {
     /// Emits the 1-bit generational write barrier on `owner` (`GcBox` pointer) after storing an
     /// uncounted `JsObject` (or any `< JIT_STRING_TAG` value when `src_bits` is `Some`) into
     /// `owner`'s `ObjectStorage`. Jumps to `done`.
-    fn emit_object_write_barrier(&mut self, owner: Value, src_bits: Option<Value>, done: Block) {
+    pub(super) fn emit_object_write_barrier(
+        &mut self,
+        owner: Value,
+        src_bits: Option<Value>,
+        done: Block,
+    ) {
         let rc = self.builder.ins().load(
             types::I32,
             MemFlags::trusted(),

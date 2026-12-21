@@ -613,9 +613,12 @@ impl<T: NativeObject> VTableObject<T> {
         };
         Gc::set_no_pre_sweep(&gc);
         // SAFETY: `gc` was just allocated and has no other handles or borrows yet; convert its
-        // `ObjectStorage` to heap-owned uncounted `JsObject` edges now that GC cannot run first.
+        // `ObjectStorage` and dense `IndexedProperties` to heap-owned uncounted `JsObject` edges
+        // now that GC cannot run first.
         unsafe {
-            (*gc.object.as_ptr()).properties.storage.adopt_into_gc_box();
+            let props = &mut (*gc.object.as_ptr()).properties;
+            props.storage.adopt_into_gc_box();
+            props.indexed_properties.adopt_into_gc_box();
         }
         gc
     }

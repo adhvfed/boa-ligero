@@ -556,6 +556,56 @@ impl IndexedProperties {
         (TAG_DENSE_ELEMENT..TAG_SHARED_I32).contains(&self.tag())
     }
 
+    /// Whether this indexed property storage is a non-dense variant (`HoleyElement`,
+    /// `SparseElement`, or `SparseProperty`) whose `JsObject` edges remain ref-counted even on a
+    /// heap-owned `Object`.
+    #[inline]
+    pub(super) fn is_non_dense_traced(&self) -> bool {
+        (TAG_HOLEY_ELEMENT..=TAG_SPARSE_PROPERTY).contains(&self.tag())
+    }
+
+    /// Converts stack-owned (counted) `DenseElement` / `DenseReadOnlyElement` storage into
+    /// heap-owned uncounted-`JsObject` storage once attached to a live `GcBox<VTableObject<T>>`.
+    /// Returns `true` if any existing slot holds a `JsObject`.
+    #[inline]
+    pub(crate) fn adopt_into_gc_box(&mut self) -> bool {
+        match self.tag() {
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                // SAFETY: Tag guarantees `untagged_ptr()` is a live `DenseElementVec` whose header
+                // pointer is not reallocated by `adopt_into_gc_box`.
+                let mut vec: ManuallyDrop<DenseElementVec> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                vec.adopt_into_gc_box()
+            }
+            _ => false,
+        }
+    }
+
+    /// Adopts `self` into `owner`'s `GcBox` (when `Some`) and fires the generational write barrier
+    /// if any adopted `DenseElement` / `DenseReadOnlyElement` slot holds a `JsObject`.
+    #[inline]
+    pub(crate) fn adopt_into_gc_box_with_barrier(&mut self, owner: Option<NonNull<u8>>) {
+        if let Some(gc_box) = owner
+            && self.adopt_into_gc_box()
+        {
+            // SAFETY: `owner` is a live `GcBox<VTableObject<T>>`.
+            unsafe { boa_gc::write_barrier_raw(gc_box) };
+        }
+    }
+
+    /// Converts heap-owned `DenseElement` / `DenseReadOnlyElement` storage back into stack-owned
+    /// (counted) storage before detaching it from its enclosing `GcBox` (e.g. `HoleyElements`).
+    #[inline]
+    pub(super) fn detach_from_gc_box(&mut self) {
+        if matches!(self.tag(), TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT) {
+            // SAFETY: Tag guarantees `untagged_ptr()` is a live `DenseElementVec` whose header
+            // pointer is not reallocated by `detach_from_gc_box`.
+            let mut vec: ManuallyDrop<DenseElementVec> =
+                unsafe { std::mem::transmute(self.untagged_ptr()) };
+            vec.detach_from_gc_box();
+        }
+    }
+
     /// Whether this indexed property storage is an unallocated empty `DenseI32` (the default for
     /// ordinary objects without indexed properties).
     #[inline]
@@ -672,7 +722,7 @@ impl IndexedProperties {
                 // SAFETY: The tag identifies a dense vector and ownership moves here.
                 let vec: DenseElementVec = unsafe { std::mem::transmute(untagged) };
                 #[cfg(not(feature = "trace"))]
-                if !vec.is_empty() && !boa_gc::finalizer_safe() {
+                if !vec.is_heap_owned() && !vec.is_empty() && !boa_gc::finalizer_safe() {
                     for value in vec {
                         // SAFETY: Object edges are finalized. The iterator transfers each slot once.
                         unsafe { ManuallyDrop::new(value).drop_in_sweep() };
@@ -782,12 +832,17 @@ unsafe impl Trace for IndexedProperties {
 
     #[inline]
     unsafe fn trace_non_roots(&self) {
-        match self.as_ref() {
-            IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::DenseF64(_) => {}
-            IndexedPropertiesRef::DenseElement(vec)
-            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
-                for value in vec {
-                    // SAFETY: Forwarding trace_non_roots to each element.
+        match self.tag() {
+            TAG_DENSE_I32 | TAG_DENSE_F64 | TAG_SHARED_I32 => {}
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                // SAFETY: Tag guarantees `untagged_ptr()` is a live `DenseElementVec`.
+                let vec: ManuallyDrop<DenseElementVec> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                if vec.is_heap_owned() {
+                    return;
+                }
+                for value in vec.as_slice() {
+                    // SAFETY: Forwarding trace_non_roots to each counted element.
                     unsafe { Trace::trace_non_roots(value) };
                 }
             }
@@ -800,11 +855,16 @@ unsafe impl Trace for IndexedProperties {
 
     #[inline]
     fn run_finalizer(&self) {
-        match self.as_ref() {
-            IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::DenseF64(_) => {}
-            IndexedPropertiesRef::DenseElement(vec)
-            | IndexedPropertiesRef::DenseReadOnlyElement(vec) => {
-                for value in vec {
+        match self.tag() {
+            TAG_DENSE_I32 | TAG_DENSE_F64 | TAG_SHARED_I32 => {}
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                // SAFETY: Tag guarantees `untagged_ptr()` is a live `DenseElementVec`.
+                let vec: ManuallyDrop<DenseElementVec> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                if vec.is_heap_owned() {
+                    return;
+                }
+                for value in vec.as_slice() {
                     Trace::run_finalizer(value);
                 }
             }
@@ -1210,22 +1270,29 @@ impl IndexedProperties {
     }
 
     /// Inserts a property descriptor with the specified key.
-    fn insert(&mut self, key: u32, property: PropertyDescriptor) -> bool {
+    fn insert(
+        &mut self,
+        key: u32,
+        property: PropertyDescriptor,
+        owner: Option<NonNull<u8>>,
+    ) -> bool {
         if let Some(value) = Self::property_readonly_value(&property) {
             let start_readonly = match self.as_mut() {
                 IndexedPropertiesMut::DenseI32(vec) if vec.is_empty() && key == 0 => true,
                 IndexedPropertiesMut::DenseReadOnlyElement(mut vec) if key <= vec.len() as u32 => {
                     if key == vec.len() as u32 {
-                        vec.push(value.clone());
+                        vec.push_element_cloned(value, owner);
                         return false;
                     }
-                    vec[key as usize] = value.clone();
+                    vec.set_element_cloned(key as usize, value, owner);
                     return true;
                 }
                 _ => false,
             };
             if start_readonly {
-                *self = Self::dense_readonly_element(DenseElementVec::from_iter([value.clone()]));
+                *self = Self::dense_readonly_element(
+                    DenseElementVec::with_capacity_and_one_cloned_owned(1, value, owner),
+                );
                 return false;
             }
             return self.convert_to_sparse_and_insert(key, property);
@@ -1235,7 +1302,7 @@ impl IndexedProperties {
             return self.convert_to_sparse_and_insert(key, property);
         };
 
-        if let Some(replaced) = self.insert_dense(key, value) {
+        if let Some(replaced) = self.insert_dense(key, value, owner) {
             return replaced;
         }
 
@@ -1266,7 +1333,8 @@ impl IndexedProperties {
                 }
                 let replaced = elements.insert(key, value);
                 if elements.is_full() {
-                    let dense = elements.take_dense();
+                    let mut dense = elements.take_dense();
+                    dense.adopt_into_gc_box_with_barrier(owner);
                     *self = dense;
                 }
                 replaced
@@ -1298,7 +1366,12 @@ impl IndexedProperties {
     ///
     /// Returns whether the value replaced another one, or `None` if the
     /// insertion needs another storage method.
-    fn insert_dense(&mut self, key: u32, value: &JsValue) -> Option<bool> {
+    fn insert_dense(
+        &mut self,
+        key: u32,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> Option<bool> {
         enum Widen {
             I32ToF64(f64),
             I32ToElement,
@@ -1355,20 +1428,20 @@ impl IndexedProperties {
                 //
                 // Since the previous key is the current key - 1. Meaning that the elements are continuous.
                 if key == len {
-                    vec.push(value.clone());
+                    vec.push_element_cloned(value, owner);
                     return Some(false);
                 }
 
                 // If the key points at an already taken index, set it.
-                vec[key as usize] = value.clone();
+                vec.set_element_cloned(key as usize, value, owner);
                 return Some(true);
             }
             _ => return None,
         };
         Some(match widen {
             Widen::I32ToF64(num) => self.widen_i32_to_f64_insert(key, num),
-            Widen::I32ToElement => self.widen_i32_to_element_insert(key, value),
-            Widen::F64ToElement => self.widen_f64_to_element_insert(key, value),
+            Widen::I32ToElement => self.widen_i32_to_element_insert(key, value, owner),
+            Widen::F64ToElement => self.widen_f64_to_element_insert(key, value, owner),
         })
     }
 
@@ -1457,7 +1530,7 @@ impl IndexedProperties {
     /// Delete indices at or above `len` in descending order. Only sparse
     /// descriptors can stop deletion. On failure, keep the highest blocking
     /// index and everything below it, and return that index.
-    pub(crate) fn truncate(&mut self, len: u32) -> Result<(), u32> {
+    pub(crate) fn truncate(&mut self, len: u32, owner: Option<NonNull<u8>>) -> Result<(), u32> {
         match self.as_mut() {
             IndexedPropertiesMut::HoleyElement(elements) => {
                 elements.truncate(len as usize);
@@ -1485,17 +1558,19 @@ impl IndexedProperties {
                 return Ok(());
             }
         }
-        self.normalize_holey();
+        self.normalize_holey(owner);
         Ok(())
     }
 
     /// Keep the most compact representation after removing holey elements.
-    fn normalize_holey(&mut self) {
+    fn normalize_holey(&mut self, owner: Option<NonNull<u8>>) {
         let IndexedPropertiesMut::HoleyElement(elements) = self.as_mut() else {
             unreachable!("holey storage");
         };
         if elements.is_full() {
-            *self = elements.take_dense();
+            let mut dense = elements.take_dense();
+            dense.adopt_into_gc_box_with_barrier(owner);
+            *self = dense;
         } else if !elements.is_dense_enough() {
             *self = Self::sparse_element(self.take_values());
         }
@@ -1504,7 +1579,7 @@ impl IndexedProperties {
     /// Replace an existing element of writable dense storage.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn replace_dense(&mut self, key: u32, value: &JsValue) -> bool {
+    fn replace_dense(&mut self, key: u32, value: &JsValue, owner: Option<NonNull<u8>>) -> bool {
         let index = key as usize;
         match self.as_mut() {
             IndexedPropertiesMut::DenseI32(vec) => {
@@ -1526,21 +1601,21 @@ impl IndexedProperties {
                 }
             }
             IndexedPropertiesMut::DenseElement(mut vec) => {
-                let Some(element) = vec.get_mut(index) else {
+                if index >= vec.len() {
                     return false;
-                };
-                *element = value.clone();
+                }
+                vec.set_element_cloned(index, value, owner);
                 return true;
             }
             _ => return false,
         }
-        self.promote_dense(index, value);
+        self.promote_dense(index, value, owner);
         true
     }
 
     /// Store an in-range element that requires a wider dense representation.
     #[cold]
-    fn promote_dense(&mut self, index: usize, value: &JsValue) {
+    fn promote_dense(&mut self, index: usize, value: &JsValue, owner: Option<NonNull<u8>>) {
         if let IndexedPropertiesRef::DenseI32(vec) = self.as_ref()
             && let Some(value) = value.as_number()
         {
@@ -1553,7 +1628,10 @@ impl IndexedProperties {
         let mut vec = self
             .to_dense_values()
             .expect("promotion requires writable dense elements");
-        vec[index] = value.clone();
+        if owner.is_some() {
+            vec.mark_heap_owned_primitives();
+        }
+        vec.set_element_cloned(index, value, owner);
         *self = Self::dense_element(vec);
     }
 
@@ -1587,7 +1665,7 @@ impl IndexedProperties {
     }
 
     /// Removes a property descriptor with the specified key.
-    fn remove(&mut self, key: u32) -> bool {
+    fn remove(&mut self, key: u32, owner: Option<NonNull<u8>>) -> bool {
         let mut create_hole = false;
         let mut holey_removed = None;
         let mut replacement = None;
@@ -1645,7 +1723,7 @@ impl IndexedProperties {
             *self = next;
             removed
         } else if let Some(removed) = holey_removed {
-            self.normalize_holey();
+            self.normalize_holey(owner);
             removed
         } else {
             unreachable!()
@@ -1698,24 +1776,35 @@ impl IndexedProperties {
     }
 
     #[inline(never)]
-    fn widen_i32_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
+    fn widen_i32_to_element_insert(
+        &mut self,
+        key: u32,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> bool {
         let Some(vec) = self.as_dense_i32_mut() else {
             unreachable!("expected DenseI32");
         };
         let len = vec.len();
-        let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
-        let replaced = if len == 0 {
-            new_vec.push(value.clone());
-            false
+        let (new_vec, replaced) = if len == 0 {
+            (
+                DenseElementVec::with_capacity_and_one_cloned_owned(4, value, owner),
+                false,
+            )
         } else {
+            let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
             new_vec.extend(vec.iter().copied().map(JsValue::from));
-            if key as usize == len {
-                new_vec.push(value.clone());
+            if owner.is_some() {
+                new_vec.mark_heap_owned_primitives();
+            }
+            let replaced = if key as usize == len {
+                new_vec.push_element_cloned(value, owner);
                 false
             } else {
-                new_vec[key as usize] = value.clone();
+                new_vec.set_element_cloned(key as usize, value, owner);
                 true
-            }
+            };
+            (new_vec, replaced)
         };
         // SAFETY: `DenseI32Vec::drop` cannot unwind; dropping `vec` directly and writing the
         // new tagged pointer avoids running the full `IndexedProperties::drop` match.
@@ -1728,24 +1817,35 @@ impl IndexedProperties {
 
     #[cold]
     #[inline(never)]
-    fn widen_f64_to_element_insert(&mut self, key: u32, value: &JsValue) -> bool {
+    fn widen_f64_to_element_insert(
+        &mut self,
+        key: u32,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> bool {
         debug_assert_eq!(self.tag(), TAG_DENSE_F64);
         // SAFETY: Tag confirmed `DenseF64`. We take ownership and overwrite `*self` below.
         let old_vec: ThinVec<f64> = unsafe { std::mem::transmute(self.untagged_ptr()) };
         let len = old_vec.len();
-        let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
-        let replaced = if len == 0 {
-            new_vec.push(value.clone());
-            false
+        let (new_vec, replaced) = if len == 0 {
+            (
+                DenseElementVec::with_capacity_and_one_cloned_owned(4, value, owner),
+                false,
+            )
         } else {
+            let mut new_vec = DenseElementVec::with_capacity((len + 1).max(4));
             new_vec.extend(old_vec.iter().copied().map(JsValue::from));
-            if key as usize == len {
-                new_vec.push(value.clone());
+            if owner.is_some() {
+                new_vec.mark_heap_owned_primitives();
+            }
+            let replaced = if key as usize == len {
+                new_vec.push_element_cloned(value, owner);
                 false
             } else {
-                new_vec[key as usize] = value.clone();
+                new_vec.set_element_cloned(key as usize, value, owner);
                 true
-            }
+            };
+            (new_vec, replaced)
         };
         drop(old_vec);
         // SAFETY: `old_vec` was just dropped; write the new `DenseElement` directly into `self`.
@@ -1759,7 +1859,7 @@ impl IndexedProperties {
     /// the storage is sparse and the caller should fall back to the slow path.
     ///
     /// Handles type transitions: `DenseI32` → `DenseF64` → `DenseElement`.
-    pub(crate) fn push_dense(&mut self, value: &JsValue) -> bool {
+    pub(crate) fn push_dense(&mut self, value: &JsValue, owner: Option<NonNull<u8>>) -> bool {
         enum Widen {
             I32ToF64(u32, f64),
             I32ToElement(u32),
@@ -1784,7 +1884,7 @@ impl IndexedProperties {
                 Widen::F64ToElement(vec.len() as u32)
             }
             IndexedPropertiesMut::DenseElement(mut vec) => {
-                vec.push(value.clone());
+                vec.push_element_cloned(value, owner);
                 return true;
             }
             IndexedPropertiesMut::DenseReadOnlyElement(_)
@@ -1797,10 +1897,10 @@ impl IndexedProperties {
                 self.widen_i32_to_f64_insert(len, n);
             }
             Widen::I32ToElement(len) => {
-                self.widen_i32_to_element_insert(len, value);
+                self.widen_i32_to_element_insert(len, value, owner);
             }
             Widen::F64ToElement(len) => {
-                self.widen_f64_to_element_insert(len, value);
+                self.widen_f64_to_element_insert(len, value, owner);
             }
         }
         true
@@ -1814,7 +1914,7 @@ impl IndexedProperties {
         not(feature = "jsvalue-enum")
     ))]
     #[inline]
-    pub(crate) fn push_dense_owned(&mut self, value: JsValue) -> bool {
+    pub(crate) fn push_dense_owned(&mut self, value: JsValue, owner: Option<NonNull<u8>>) -> bool {
         enum Widen {
             I32ToF64(u32, f64),
             EmptyI32ToElement,
@@ -1842,7 +1942,7 @@ impl IndexedProperties {
                 Widen::F64ToElement(vec.len() as u32)
             }
             IndexedPropertiesMut::DenseElement(mut vec) => {
-                vec.push(value);
+                vec.push_element(value, owner);
                 return true;
             }
             IndexedPropertiesMut::DenseReadOnlyElement(_)
@@ -1855,7 +1955,7 @@ impl IndexedProperties {
                 self.widen_i32_to_f64_insert(len, n);
             }
             Widen::EmptyI32ToElement => {
-                let new_vec = DenseElementVec::with_capacity_and_one(4, value);
+                let new_vec = DenseElementVec::with_capacity_and_one_owned(4, value, owner);
                 // SAFETY: `self` is empty `DenseI32`; drop it directly and overwrite `*self`.
                 unsafe {
                     if let Some(vec) = self.as_dense_i32_mut() {
@@ -1865,10 +1965,10 @@ impl IndexedProperties {
                 }
             }
             Widen::I32ToElement(len) => {
-                self.widen_i32_to_element_insert(len, &value);
+                self.widen_i32_to_element_insert(len, &value, owner);
             }
             Widen::F64ToElement(len) => {
-                self.widen_f64_to_element_insert(len, &value);
+                self.widen_f64_to_element_insert(len, &value, owner);
             }
         }
         true
@@ -1879,7 +1979,13 @@ impl IndexedProperties {
     /// storage when `value` needs it.
     /// Returns `false`, and changes nothing, when the storage is not writable
     /// dense storage or `start` is past its end.
-    pub(crate) fn fill_dense_range(&mut self, start: usize, end: usize, value: &JsValue) -> bool {
+    pub(crate) fn fill_dense_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> bool {
         let Some(len) = self.dense_len() else {
             return false;
         };
@@ -1908,8 +2014,7 @@ impl IndexedProperties {
                 return true;
             }
             IndexedPropertiesMut::DenseElement(mut vec) => {
-                vec[start..kept].fill(value.clone());
-                vec.resize(end.max(len), value.clone());
+                vec.fill_element_range(start, kept, end.max(len), value, owner);
                 return true;
             }
             _ => None,
@@ -1921,8 +2026,10 @@ impl IndexedProperties {
         let mut values = self
             .to_dense_values()
             .expect("writable dense storage has values");
-        values[start..kept].fill(value.clone());
-        values.resize(end.max(len), value.clone());
+        if owner.is_some() {
+            values.mark_heap_owned_primitives();
+        }
+        values.fill_element_range(start, kept, end.max(len), value, owner);
         *self = Self::dense_element(values);
         true
     }
@@ -2125,6 +2232,26 @@ unsafe impl Trace for PropertyMap {
 }
 
 impl PropertyMap {
+    /// Byte offset of `Object::properties` inside every `GcBox<VTableObject<T>>`.
+    const OFFSET_IN_GC_BOX: usize = boa_gc::GcBox::<super::ErasedVTableObject>::VALUE_OFFSET
+        + std::mem::offset_of!(super::ErasedVTableObject, object)
+        + boa_gc::GcRefCell::<super::ErasedObject>::VALUE_OFFSET
+        + std::mem::offset_of!(super::ErasedObject, properties);
+
+    /// Returns the enclosing `GcBox<VTableObject<T>>` pointer when this `PropertyMap` lives on
+    /// the GC heap (as indicated by `storage.is_heap_owned()`).
+    #[inline]
+    fn owner_gc_box(&self) -> Option<NonNull<u8>> {
+        if !self.storage.is_heap_owned() {
+            return None;
+        }
+        let addr = ptr::from_ref(self).addr() - Self::OFFSET_IN_GC_BOX;
+        // SAFETY: `self.storage.is_heap_owned()` guarantees `self` lives inside a live
+        // `GcBox<VTableObject<T>>` at exact offset `OFFSET_IN_GC_BOX`, whose provenance was
+        // exposed at allocation time in `boa_gc::Gc`.
+        Some(unsafe { NonNull::new_unchecked(ptr::with_exposed_provenance_mut(addr)) })
+    }
+
     /// Create a new [`PropertyMap`].
     #[must_use]
     #[inline]
@@ -2309,7 +2436,8 @@ impl PropertyMap {
         out_slot: &mut Slot,
     ) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.insert(index.get(), property);
+            let owner = self.owner_gc_box();
+            return self.indexed_properties.insert(index.get(), property, owner);
         }
 
         let attributes = property.to_slot_attributes();
@@ -2434,7 +2562,8 @@ impl PropertyMap {
     /// Remove the property with the given key from the [`PropertyMap`].
     pub fn remove(&mut self, key: &PropertyKey) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.remove(index.get());
+            let owner = self.owner_gc_box();
+            return self.indexed_properties.remove(index.get(), owner);
         }
         if let Some(slot) = self.shape.lookup(key) {
             // shift all elements when removing.
@@ -2453,7 +2582,59 @@ impl PropertyMap {
 
     /// Overrides all the indexed properties, setting it to dense storage.
     pub(crate) fn override_indexed_properties(&mut self, properties: DenseElementVec) {
+        let owner = self.owner_gc_box();
         self.indexed_properties = IndexedProperties::dense_element(properties);
+        self.indexed_properties
+            .adopt_into_gc_box_with_barrier(owner);
+    }
+
+    /// Replaces `indexed_properties`, adopting any `DenseElement` / `DenseReadOnlyElement` storage
+    /// into this map's enclosing `GcBox` when heap-owned.
+    pub(crate) fn set_indexed_properties(&mut self, indexed: IndexedProperties) {
+        let owner = self.owner_gc_box();
+        self.indexed_properties = indexed;
+        self.indexed_properties
+            .adopt_into_gc_box_with_barrier(owner);
+    }
+
+    /// Pushes `value` to dense indexed storage, maintaining heap-owned uncounted-`JsObject`
+    /// invariants and generational write barriers.
+    #[inline]
+    pub(crate) fn push_dense_indexed(&mut self, value: &JsValue) -> bool {
+        let owner = self.owner_gc_box();
+        self.indexed_properties.push_dense(value, owner)
+    }
+
+    /// Owned counterpart of [`Self::push_dense_indexed`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn push_dense_indexed_owned(&mut self, value: JsValue) -> bool {
+        let owner = self.owner_gc_box();
+        self.indexed_properties.push_dense_owned(value, owner)
+    }
+
+    /// Sets `start..end` of writable dense indexed storage to `value`.
+    #[inline]
+    pub(crate) fn fill_dense_indexed_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        value: &JsValue,
+    ) -> bool {
+        let owner = self.owner_gc_box();
+        self.indexed_properties
+            .fill_dense_range(start, end, value, owner)
+    }
+
+    /// Truncates indexed properties to `len`, adopting any normalized dense storage into the GC box.
+    #[inline]
+    pub(crate) fn truncate_indexed(&mut self, len: u32) -> Result<(), u32> {
+        let owner = self.owner_gc_box();
+        self.indexed_properties.truncate(len, owner)
     }
 
     /// Get an own indexed data property's value without materializing its full
@@ -2633,7 +2814,8 @@ impl PropertyMap {
     /// property is absent or the storage keeps property attributes.
     #[inline]
     pub(crate) fn replace_element(&mut self, index: u32, value: &JsValue) -> bool {
-        self.indexed_properties.replace_dense(index, value)
+        let owner = self.owner_gc_box();
+        self.indexed_properties.replace_dense(index, value, owner)
             || self.indexed_properties.replace_other(index, value)
     }
 
@@ -2998,7 +3180,7 @@ mod tests {
     fn contiguous_readonly_properties_use_dense_storage() {
         let mut properties = IndexedProperties::default();
         for index in 0..100 {
-            assert!(!properties.insert(index, readonly(index as i32)));
+            assert!(!properties.insert(index, readonly(index as i32), None));
         }
         assert!(matches!(
             properties.as_ref(),
@@ -3032,9 +3214,9 @@ mod tests {
         ] {
             let mut properties = IndexedProperties::default();
             for index in indices.clone() {
-                properties.insert(index, writable(index));
+                properties.insert(index, writable(index), None);
             }
-            properties.truncate(len).unwrap();
+            properties.truncate(len, None).unwrap();
             let expected: Vec<_> = indices.clone().take_while(|&i| i < len).collect();
             assert_eq!(keys(&properties), expected, "truncate to {len}");
             if len <= 4 {
@@ -3044,7 +3226,7 @@ mod tests {
                 ));
             }
             for index in 0..260 {
-                let replaced = properties.insert(index, writable(index));
+                let replaced = properties.insert(index, writable(index), None);
                 assert_eq!(replaced, expected.contains(&index));
             }
             assert!(matches!(
@@ -3058,17 +3240,17 @@ mod tests {
     fn truncate_preserves_readonly_and_sparse_values() {
         let mut properties = IndexedProperties::default();
         for index in 0..8 {
-            properties.insert(index, readonly(index as i32));
+            properties.insert(index, readonly(index as i32), None);
         }
-        properties.truncate(2).unwrap();
+        properties.truncate(2, None).unwrap();
         assert_eq!(keys(&properties), [0, 1]);
         assert_eq!(properties.get(1).unwrap().writable(), Some(false));
 
         let mut sparse = IndexedProperties::default();
         for index in [1, 100_000, u32::MAX - 1] {
-            sparse.insert(index, writable(index));
+            sparse.insert(index, writable(index), None);
         }
-        sparse.truncate(100_000).unwrap();
+        sparse.truncate(100_000, None).unwrap();
         assert_eq!(keys(&sparse), [1]);
     }
 
@@ -3082,7 +3264,7 @@ mod tests {
                     IndexedPropertiesRef::DenseI32(_) | IndexedPropertiesRef::HoleyElement(_)
                 ));
                 assert!(!properties.contains_key(index));
-                assert!(!properties.insert(index, writable(index)));
+                assert!(!properties.insert(index, writable(index), None));
                 assert_eq!(keys(&properties), (index..len).collect::<Vec<_>>());
             }
             let IndexedPropertiesRef::DenseI32(values) = properties.as_ref() else {
@@ -3095,10 +3277,10 @@ mod tests {
     #[test]
     fn holey_storage_keeps_absent_indices_and_mixed_values() {
         let mut properties = IndexedProperties::default();
-        assert!(!properties.insert(70, writable(1)));
-        assert!(!properties.insert(3, writable(0.5)));
-        assert!(!properties.insert(5, writable(crate::js_string!("text"))));
-        assert!(properties.insert(3, writable(-0.0)));
+        assert!(!properties.insert(70, writable(1), None));
+        assert!(!properties.insert(3, writable(0.5), None));
+        assert!(!properties.insert(5, writable(crate::js_string!("text")), None));
+        assert!(properties.insert(3, writable(-0.0), None));
         assert!(matches!(
             properties.as_ref(),
             IndexedPropertiesRef::HoleyElement(_)
@@ -3108,10 +3290,10 @@ mod tests {
         assert_eq!(value.unwrap().to_bits(), (-0.0_f64).to_bits());
         assert!(properties.get(0).is_none() && properties.get(71).is_none());
 
-        assert!(!properties.remove(4));
-        assert!(properties.remove(70));
+        assert!(!properties.remove(4, None));
+        assert!(properties.remove(70, None));
         assert_eq!(keys(&properties), [3, 5]);
-        assert!(!properties.insert(70, readonly(2)));
+        assert!(!properties.insert(70, readonly(2), None));
         assert!(matches!(
             properties.as_ref(),
             IndexedPropertiesRef::SparseProperty(_)
@@ -3124,24 +3306,24 @@ mod tests {
     fn removed_dense_elements_leave_holes_that_can_be_filled() {
         let mut properties = IndexedProperties::default();
         for index in 0..130 {
-            properties.insert(index, writable(index));
+            properties.insert(index, writable(index), None);
         }
-        assert!(properties.remove(64));
-        assert!(!properties.remove(64));
+        assert!(properties.remove(64, None));
+        assert!(!properties.remove(64, None));
         assert!(matches!(
             properties.as_ref(),
             IndexedPropertiesRef::HoleyElement(_)
         ));
         assert_eq!(keys(&properties).len(), 129);
         for index in (65..130).rev() {
-            assert!(properties.remove(index));
+            assert!(properties.remove(index, None));
         }
         assert!(matches!(
             properties.as_ref(),
             IndexedPropertiesRef::DenseI32(values) if values.len() == 64
         ));
-        assert!(!properties.insert(65, writable(65)));
-        assert!(!properties.insert(64, writable(64)));
+        assert!(!properties.insert(65, writable(65), None));
+        assert!(!properties.insert(64, writable(64), None));
         assert!(matches!(
             properties.as_ref(),
             IndexedPropertiesRef::DenseI32(values) if values.len() == 66
@@ -3151,8 +3333,8 @@ mod tests {
     #[test]
     fn distant_elements_use_sparse_storage() {
         let mut properties = IndexedProperties::default();
-        properties.insert(0, writable(0));
-        properties.insert(u32::MAX - 1, writable(1));
+        properties.insert(0, writable(0), None);
+        properties.insert(u32::MAX - 1, writable(1), None);
         assert!(matches!(
             properties.as_ref(),
             IndexedPropertiesRef::SparseElement(_)
@@ -3162,7 +3344,7 @@ mod tests {
         // Short gaps stay contiguous only while enough indices are present.
         let mut properties = IndexedProperties::default();
         for index in (0..4096).step_by(512) {
-            properties.insert(index, writable(index));
+            properties.insert(index, writable(index), None);
         }
         assert!(matches!(
             properties.as_ref(),
@@ -3283,7 +3465,7 @@ mod tests {
         assert_eq!(Rc::strong_count(&literal), 3);
         assert_eq!(a.dense_len(), Some(3));
         assert!(!a.needs_trace());
-        assert!(a.replace_dense(1, &11.into()));
+        assert!(a.replace_dense(1, &11.into(), None));
         assert_eq!(a.dense_value(1), Some(11.into()));
         assert_eq!(b.dense_value(1), Some(5.into()));
         assert_eq!(Rc::strong_count(&literal), 2);

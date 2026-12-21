@@ -70,7 +70,7 @@ fn push(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> 
     }
     let properties = array.properties_mut();
     for value in args {
-        let pushed = properties.indexed_properties.push_dense(value);
+        let pushed = properties.push_dense_indexed(value);
         debug_assert!(pushed, "dense storage always accepts a push");
     }
     properties.write_slot(0, JsValue::new(new_length));

@@ -58,7 +58,7 @@ impl HoleyElements {
             if value.is_some() && holes != 0 {
                 present[index / WORD_BITS] |= 1 << (index % WORD_BITS);
             }
-            let pushed = elements.push_dense(value.unwrap_or(&zero));
+            let pushed = elements.push_dense(value.unwrap_or(&zero), None);
             debug_assert!(pushed, "new storage remains dense");
         }
         if holes == 0 {
@@ -78,7 +78,10 @@ impl HoleyElements {
     }
 
     /// Track the indices of dense storage, all of which are present.
-    pub(super) fn from_dense(elements: IndexedProperties) -> Self {
+    pub(super) fn from_dense(mut elements: IndexedProperties) -> Self {
+        // `HoleyElements` stores counted `JsObject` edges; restore refcounts if detaching from a
+        // heap-owned `GcBox`.
+        elements.detach_from_gc_box();
         let len = elements.dense_len().expect("dense storage");
         let mut present = vec![u64::MAX; len.div_ceil(WORD_BITS)];
         if !len.is_multiple_of(WORD_BITS) {
@@ -133,7 +136,7 @@ impl HoleyElements {
     /// Replace a present property. An absent one leaves the storage as it is.
     #[inline]
     pub(super) fn replace(&mut self, key: u32, value: &JsValue) -> bool {
-        self.contains(key) && self.elements.replace_dense(key, value)
+        self.contains(key) && self.elements.replace_dense(key, value, None)
     }
 
     /// Insert a property that `can_extend` accepts, and return whether it
@@ -151,7 +154,7 @@ impl HoleyElements {
         }
         self.present[index / WORD_BITS] |= 1 << (index % WORD_BITS);
         self.elements
-            .insert_dense(key, value)
+            .insert_dense(key, value, None)
             .expect("contiguous storage");
         replaced
     }
@@ -162,7 +165,7 @@ impl HoleyElements {
         }
         let index = key as usize;
         self.present[index / WORD_BITS] &= !(1 << (index % WORD_BITS));
-        self.elements.replace_dense(key, &JsValue::new(0));
+        self.elements.replace_dense(key, &JsValue::new(0), None);
         self.holes += 1;
         self.trim_trailing_holes();
         true

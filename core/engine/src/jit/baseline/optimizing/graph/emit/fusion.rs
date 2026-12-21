@@ -563,6 +563,10 @@ impl Emitter<'_, '_> {
             self.emit_loop_site(frame, site, callers);
         }
         let target_pair = frame.registers[usize::from(target)].get_pair(self.builder);
+        let owner_gc_box = self
+            .builder
+            .ins()
+            .band_imm(target_pair.bits, JsValue::JIT_POINTER_MASK as i64);
         let data = verified_storage_data(self.builder, target_pair.bits);
         let slot_ptr = self
             .builder
@@ -573,9 +577,9 @@ impl Emitter<'_, '_> {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
                 let index = self.word(array_index);
                 self.invoke(
-                    self.signatures.materialize_lazy_vm_env,
+                    self.signatures.compact_roots,
                     new_i32_array_into_slot as *const () as usize,
-                    &[self.activation, function, slot_ptr, index],
+                    &[self.activation, function, owner_gc_box, slot_ptr, index],
                 );
                 self.invalidate_slot_cache_gc();
                 let last_bits = JsValue::new(last_val).jit_bits();
@@ -604,9 +608,15 @@ impl Emitter<'_, '_> {
                     }
                 };
                 let ok = self.helper(
-                    self.signatures.write_captured,
+                    self.signatures.runtime_call,
                     concat_strings_3_into_slot as *const () as usize,
-                    &[slot_ptr, first.bits, second.bits, third_pair.bits],
+                    &[
+                        owner_gc_box,
+                        slot_ptr,
+                        first.bits,
+                        second.bits,
+                        third_pair.bits,
+                    ],
                 );
                 self.require_nonzero(ok, miss);
                 self.invalidate_slot_cache_gc();

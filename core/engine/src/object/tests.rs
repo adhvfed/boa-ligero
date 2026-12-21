@@ -930,3 +930,175 @@ fn uncounted_object_storage_jit_writes_and_non_gc_owned_cleanup() {
     assert_eq!(result.as_boolean(), Some(true));
     boa_gc::force_collect();
 }
+
+#[test]
+fn uncounted_dense_elements_write_barrier_and_holey_transitions() {
+    use crate::{Context, JsValue, builtins::Array, js_string, object::WeakJsObject};
+
+    let mut context = Context::default();
+    let arr = context
+        .intrinsics()
+        .templates()
+        .array()
+        .create(Array, [JsValue::new(0)]);
+    arr.set(0, JsValue::null(), false, &mut context).unwrap();
+    arr.set(1, JsValue::new(1), false, &mut context).unwrap();
+
+    // Promote `arr` to the old generation (`NEEDS_BARRIER_BIT == 1`).
+    boa_gc::force_collect();
+
+    let weak_a;
+    let weak_b;
+    {
+        let a = JsObject::with_object_proto(context.intrinsics());
+        let b = JsObject::with_object_proto(context.intrinsics());
+        a.set(js_string!("v"), JsValue::new(101), false, &mut context)
+            .unwrap();
+        b.set(js_string!("v"), JsValue::new(202), false, &mut context)
+            .unwrap();
+        // Cycle between young objects stored only in old `arr`'s DenseElement storage.
+        a.set(js_string!("peer"), b.clone(), false, &mut context)
+            .unwrap();
+        b.set(js_string!("peer"), a.clone(), false, &mut context)
+            .unwrap();
+        weak_a = WeakJsObject::new(&a);
+        weak_b = WeakJsObject::new(&b);
+
+        arr.set(0, a.clone(), false, &mut context).unwrap();
+        assert!(
+            arr.borrow_mut()
+                .properties_mut()
+                .push_dense_indexed(&b.into())
+        );
+    }
+
+    // Churn young objects to force automatic minor collections.
+    for i in 0..40_000 {
+        let tmp = JsObject::with_object_proto(context.intrinsics());
+        tmp.set(js_string!("x"), JsValue::new(i), false, &mut context)
+            .unwrap();
+    }
+
+    assert!(
+        weak_a.upgrade().is_some(),
+        "arr[0] young object must survive minor GC"
+    );
+    assert!(
+        weak_b.upgrade().is_some(),
+        "arr[2] pushed young object must survive minor GC"
+    );
+
+    // Transition DenseElement -> HoleyElement -> DenseElement and verify edges stay intact.
+    assert!(arr.delete_property_or_throw(1, &mut context).unwrap());
+    boa_gc::force_collect();
+    arr.set(1, JsValue::new(77), false, &mut context).unwrap();
+    assert_eq!(
+        arr.get(0, &mut context)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get(js_string!("v"), &mut context)
+            .unwrap()
+            .as_i32(),
+        Some(101)
+    );
+
+    // Pop and overwrite with non-GC-owned string, then detach and collect cycle.
+    let popped = arr
+        .borrow_mut()
+        .properties_mut()
+        .indexed_properties
+        .pop_dense();
+    assert!(popped.is_some());
+    drop(popped);
+    arr.set(
+        0,
+        JsValue::from(js_string!("replaced")),
+        false,
+        &mut context,
+    )
+    .unwrap();
+    boa_gc::force_collect();
+    assert!(
+        weak_a.upgrade().is_none(),
+        "detached cyclic a must be collected"
+    );
+    assert!(
+        weak_b.upgrade().is_none(),
+        "detached cyclic b must be collected"
+    );
+}
+
+#[test]
+fn uncounted_dense_elements_jit_push_pop_store_and_literal_fusion() {
+    use crate::{Context, Source};
+
+    let mut context = Context::default();
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+            function Box(v) {
+                this.v = v;
+            }
+            var oldArr = [null, null, null];
+            var stack = [];
+            function churn(n) {
+                var out = null;
+                for (var i = 0; i < n; i++) {
+                    out = { array: [0, 1, 2, 3], string: "s-" + i + "-end" };
+                }
+                return out;
+            }
+            function writeSlot(a, i, v) {
+                a[i] = v;
+            }
+            function pushOne(a, v) {
+                return a.push(v);
+            }
+            function popOne(a) {
+                return a.pop();
+            }
+            // Warm up JIT paths and promote `oldArr` and `stack`.
+            for (var round = 0; round < 80; round++) {
+                var young0 = new Box(round);
+                var young1 = new Box(round + 1000);
+                var str = "k-" + round + "-tail";
+                writeSlot(oldArr, 0, young0);
+                writeSlot(oldArr, 1, (round & 1) ? str : young1);
+                writeSlot(oldArr, 2, (round % 3 === 0) ? 42 : young0);
+                pushOne(stack, young1);
+                pushOne(stack, str);
+                pushOne(stack, round);
+
+                var dead = churn(400);
+                if (dead.array[3] !== 3 || dead.string !== "s-399-end") {
+                    throw new Error("bad fused literal");
+                }
+                if (oldArr[0].v !== round) {
+                    throw new Error("lost oldArr[0] across minor GC");
+                }
+                if (round & 1) {
+                    if (oldArr[1] !== str) throw new Error("corrupted oldArr[1] string");
+                } else if (oldArr[1].v !== round + 1000) {
+                    throw new Error("lost oldArr[1] young object");
+                }
+                var poppedNum = popOne(stack);
+                var poppedStr = popOne(stack);
+                var poppedObj = popOne(stack);
+                if (poppedNum !== round || poppedStr !== str || poppedObj.v !== round + 1000) {
+                    throw new Error("corrupted pop results");
+                }
+            }
+            // Also exercise shift, truncate, and Symbol/BigInt writes over object slots.
+            pushOne(oldArr, new Box(777));
+            var shifted = oldArr.shift();
+            writeSlot(oldArr, 0, Symbol("s"));
+            writeSlot(oldArr, 1, 98765432109876543210n);
+            oldArr.length = 2;
+            shifted.v === 79 && oldArr.length === 2 && oldArr[1] === 98765432109876543210n;
+            "#,
+        ))
+        .unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    boa_gc::force_collect();
+}

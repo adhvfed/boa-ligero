@@ -299,9 +299,12 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             Trace::trace_non_roots(&self.properties.shape);
             Trace::trace_non_roots(&self.properties.storage);
             Trace::trace_non_roots(&self.data);
-            if self.properties.indexed_properties.needs_trace()
-                || self.properties.storage.has_private_elements()
-            {
+            let indexed_needs = if self.properties.storage.is_heap_owned() {
+                self.properties.indexed_properties.is_non_dense_traced()
+            } else {
+                self.properties.indexed_properties.needs_trace()
+            };
+            if indexed_needs || self.properties.storage.has_private_elements() {
                 let private_key = self
                     .properties
                     .storage
@@ -335,9 +338,12 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
         Trace::run_finalizer(&self.properties.shape);
         Trace::run_finalizer(&self.properties.storage);
         Trace::run_finalizer(&self.data);
-        if self.properties.indexed_properties.needs_trace()
-            || self.properties.storage.has_private_elements()
-        {
+        let indexed_needs = if self.properties.storage.is_heap_owned() {
+            self.properties.indexed_properties.is_non_dense_traced()
+        } else {
+            self.properties.indexed_properties.needs_trace()
+        };
+        if indexed_needs || self.properties.storage.has_private_elements() {
             let private_key = self
                 .properties
                 .storage
@@ -402,12 +408,13 @@ impl<T> Object<T> {
         dst: *mut Self,
         shape: Shape,
         mut storage: ObjectStorage,
-        indexed_properties: IndexedProperties,
+        mut indexed_properties: IndexedProperties,
         extensible: bool,
         data: T,
     ) {
         storage.set_extensible(extensible);
         storage.adopt_into_gc_box();
+        indexed_properties.adopt_into_gc_box();
         // SAFETY: Caller guarantees `dst` is valid for writes of `Object<T>`.
         unsafe {
             let props = &raw mut (*dst).properties;

@@ -9360,15 +9360,20 @@ extern "C" fn new_i32_array(
 extern "C" fn new_i32_array_into_slot(
     activation: *const Activation,
     function: *const Function,
+    owner_gc_box: *mut u8,
     slot: *mut JsValue,
     index: usize,
 ) {
-    // SAFETY: The activation and function stay live. The slot holds undefined
-    // in an unescaped, rooted literal whose storage cannot be reallocated.
+    // SAFETY: The activation and function stay live. The slot holds undefined in an unescaped,
+    // heap-owned object literal rooted by the activation. Storing the array as an uncounted edge
+    // plus firing the generational write barrier preserves `ObjectStorage` invariants even if
+    // `nested_i32_array` promoted `owner_gc_box` during allocation.
     let array = unsafe { nested_i32_array(&*activation, &*function, index) };
     unsafe {
         debug_assert!((*slot).is_undefined());
-        ptr::write(slot, JsValue::from(array));
+        slot.cast::<std::mem::ManuallyDrop<JsValue>>()
+            .write(JsValue::from(array).into_uncounted_object_slot());
+        boa_gc::write_barrier_raw(ptr::NonNull::new_unchecked(owner_gc_box));
     }
 }
 
@@ -9401,11 +9406,7 @@ extern "C" fn new_array_one(
             .templates()
             .array()
             .create(Array, [JsValue::new(1)]);
-        let pushed = array
-            .borrow_mut()
-            .properties_mut()
-            .indexed_properties
-            .push_dense(arg);
+        let pushed = array.borrow_mut().properties_mut().push_dense_indexed(arg);
         debug_assert!(pushed);
         array
     };
@@ -9435,7 +9436,7 @@ extern "C" fn push_array(array_bits: u64, bits: u64) -> u8 {
         return 0;
     };
     let value = unsafe { value_from_bits(&bits) };
-    if object.properties_mut().indexed_properties.push_dense(value) {
+    if object.properties_mut().push_dense_indexed(value) {
         object
             .properties_mut()
             .write_slot(0, JsValue::new(next_len));
@@ -9618,18 +9619,20 @@ extern "C" fn concat_strings_3(
 }
 
 extern "C" fn concat_strings_3_into_slot(
+    owner_gc_box: *mut u8,
     slot: *mut JsValue,
     a_bits: u64,
     b_bits: u64,
     c_bits: u64,
 ) -> u8 {
     // SAFETY: live operand words stay valid for the activation; `slot` points
-    // into an unescaped object literal rooted by the activation.
+    // into an unescaped heap-owned object literal rooted by the activation.
     let Some(result) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
         return 0;
     };
     unsafe {
         debug_assert!((*slot).is_undefined());
+        mark_object_storage_non_gc_owned(owner_gc_box);
         ptr::write(slot, JsValue::from(result));
     }
     1
@@ -9681,6 +9684,31 @@ extern "C" fn write_slot(slot: *mut JsValue, bits: u64) {
     unsafe {
         let value = Value::from_bits(bits).clone_value();
         (&mut *slot).overwrite(value);
+    }
+}
+
+extern "C" fn write_dense_element_slot(
+    owner_gc_box: *mut u8,
+    hdr: *mut u8,
+    slot: *mut JsValue,
+    bits: u64,
+) {
+    // SAFETY: the guards verified an unborrowed heap-owned `DenseElementVec` slot inside
+    // `owner_gc_box` whose header is `hdr`.
+    unsafe {
+        let src = value_from_bits(&bits);
+        let is_obj = src.is_object();
+        if src.is_non_gc_owned() {
+            crate::object::DenseElementVec::set_has_non_gc_owned_raw(hdr);
+        }
+        let new_slot = src.clone_uncounted_object_slot();
+        let slot_md = slot.cast::<std::mem::ManuallyDrop<JsValue>>();
+        let mut old = slot_md.read();
+        slot_md.write(new_slot);
+        JsValue::drop_uncounted_object_slot(&mut old);
+        if is_obj {
+            boa_gc::write_barrier_raw(ptr::NonNull::new_unchecked(owner_gc_box));
+        }
     }
 }
 
@@ -11048,7 +11076,7 @@ extern "C" fn write_indexed(
         }
     };
     let properties = array.properties_mut();
-    let pushed = dense_append && properties.indexed_properties.push_dense(value);
+    let pushed = dense_append && properties.push_dense_indexed(value);
     if !pushed {
         properties.insert(
             &key,
@@ -11267,7 +11295,7 @@ extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoM
     // cannot dangle across reallocation.
     let value = unsafe { Value::from_bits(bits).clone_value() };
     let properties = array.properties_mut();
-    let pushed = properties.indexed_properties.push_dense(&value);
+    let pushed = properties.push_dense_indexed(&value);
     debug_assert!(pushed, "dense storage always accepts a push");
     properties.write_slot(0, JsValue::new(new_length));
     JsValue::new(new_length).jit_bits()
@@ -11288,7 +11316,7 @@ extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits:
         return JsValue::null().jit_bits();
     };
     let properties = array.properties_mut();
-    let pushed = properties.indexed_properties.push_dense_owned(value);
+    let pushed = properties.push_dense_indexed_owned(value);
     debug_assert!(pushed, "dense storage always accepts a push");
     // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
     properties.write_slot(0, unsafe { JsValue::from_jit_primitive(new_len_bits) });
@@ -11329,7 +11357,7 @@ extern "C" fn array_pop(
         array.properties().indexed_properties.as_ref(),
         crate::object::IndexedPropertiesRef::DenseElement(_)
     );
-    if needs_root && unsafe { (*activation).roots.is_full() } {
+    if needs_root && unsafe { (*activation).roots.is_full() || (*activation).objects_is_full() } {
         return 0;
     }
     let properties = array.properties_mut();

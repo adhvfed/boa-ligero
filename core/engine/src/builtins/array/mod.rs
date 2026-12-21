@@ -2471,8 +2471,7 @@ impl Array {
             let filled = o
                 .borrow_mut()
                 .properties_mut()
-                .indexed_properties
-                .fill_dense_range(k, chunk_end, value);
+                .fill_dense_indexed_range(k, chunk_end, value);
             debug_assert!(filled, "the storage stays writable and dense");
             k = chunk_end;
         }
@@ -3410,11 +3409,13 @@ impl Array {
                 context.check_deadline_and_interrupt()?;
             }
             for value in chunk {
-                let pushed = indexed.push_dense(value);
+                let pushed = indexed.push_dense(value, None);
                 debug_assert!(pushed, "the result storage remains dense and writable");
             }
         }
-        arr.borrow_mut().properties_mut().indexed_properties = indexed;
+        arr.borrow_mut()
+            .properties_mut()
+            .set_indexed_properties(indexed);
 
         // 9. Return A.
         Ok(arr.into())
@@ -4289,11 +4290,7 @@ fn array_set_length(
     // greater than or equal to newLen, in descending numeric index order, do
     // Arrays use ordinary deletion. No JS can run between removals, so
     // storage can discard the suffix up to the first non-configurable index.
-    let deleted = obj
-        .borrow_mut()
-        .properties
-        .indexed_properties
-        .truncate(new_len);
+    let deleted = obj.borrow_mut().properties.truncate_indexed(new_len);
     if let Err(index) = deleted {
         // i. Set newLenDesc.[[Value]] to ! ToUint32(P) + 1𝔽.
         new_len_desc = new_len_desc.value(index + 1);
