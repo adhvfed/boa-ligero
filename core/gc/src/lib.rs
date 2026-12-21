@@ -134,6 +134,26 @@ pub mod jit {
         class: usize,
         element_size: usize,
     ) -> Option<NonNull<u8>> {
+        if class >= arena::BITMAP_MIN_CLASS
+            && gc.arena.has_uncounted_current_words(class, element_size)
+        {
+            let refunded = gc.arena.close_uncounted_word(class);
+            gc.runtime.bytes_allocated -= refunded;
+            if gc.runtime.bytes_allocated > gc.config.threshold {
+                gc.arena.release_uncounted_current(class);
+                return None;
+            }
+            let budget_slots = ((gc.config.threshold - gc.runtime.bytes_allocated) / element_size)
+                .saturating_add(1);
+            if let Some((slot, charged_bytes)) =
+                gc.arena
+                    .refill_uncounted_current_word(class, element_size, budget_slots)
+            {
+                let _ = slot.as_ptr().expose_provenance();
+                gc.runtime.bytes_allocated += charged_bytes;
+                return Some(slot);
+            }
+        }
         let refunded = gc.arena.close_nursery_class(class);
         gc.runtime.bytes_allocated -= refunded;
         if gc.runtime.bytes_allocated > gc.config.threshold {
@@ -149,9 +169,9 @@ pub mod jit {
             gc.runtime.bytes_allocated += charged_bytes;
             return Some(slot);
         }
-        // Fallback when no free page exists in existing chunks and `class` has recyclable
-        // sparse partial pages: reuse them via `box_alloc` + `uncounted_young` so memory
-        // stays strictly bounded without mapping a new chunk.
+        // Fallback for `class < BITMAP_MIN_CLASS` when no free page exists in existing chunks
+        // and `class` has recyclable sparse partial pages: reuse them via `box_alloc` +
+        // `uncounted_young` so memory stays strictly bounded without mapping a new chunk.
         let slot = gc.arena.reserve_box_class(class);
         let _ = slot.as_ptr().expose_provenance();
         gc.uncounted_young.push(slot.cast());
@@ -162,9 +182,10 @@ pub mod jit {
     /// Pure inline fast-path reservation for a non-resurrecting extended pure-tracing box
     /// (`IN_UNCOUNTED_LIST_BIT`), with zero out-of-line calls so hot callers stay leaf functions.
     ///
-    /// Serves directly from the budget-capped nursery cursor (`ptr < end && head_size == expected`,
-    /// single cache line, no `bytes_allocated` read/write) or from delegated recycled partial pages
-    /// in `box_alloc[class]`. Returns `None` when a page refill or collection is required.
+    /// Serves directly from the budget-capped nursery/uncounted cursor (`ptr < end` bump or
+    /// `bits != 0` bitmap word, single cache line, no `bytes_allocated` or `uncounted_young`
+    /// traffic) or, for `class < BITMAP_MIN_CLASS`, from delegated recycled partial pages in
+    /// `box_alloc[class]`. Returns `None` when a page refill or collection is required.
     ///
     /// # Safety
     ///
@@ -184,7 +205,7 @@ pub mod jit {
             let _ = slot.as_ptr().expose_provenance();
             return Some(slot);
         }
-        if gc.arena.nursery_class_is_delegated(class) {
+        if class < arena::BITMAP_MIN_CLASS && gc.arena.nursery_class_is_delegated(class) {
             let bytes = gc.runtime.bytes_allocated;
             if bytes <= gc.config.threshold {
                 let cur = gc.uncounted_young.cur;
@@ -470,6 +491,7 @@ thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     resurrecting_dead: Vec::default(),
     pending_ephemerons: Vec::default(),
     cleared_entries: Vec::default(),
+    promoted_uncounted_scratch: Vec::default(),
     mark_bit: internals::MARK_A,
     leaf_edge_offset: 0,
     leaf_edge_mask: 0,
@@ -735,6 +757,9 @@ struct BoaGc {
     pending_ephemerons: Vec<EphemeronPointer>,
     /// Scratch buffer for cleared weak-map entries, reused across collections.
     cleared_entries: Vec<ClearedEntry>,
+    /// Scratch buffer recording `(page, young_survived_bits)` for dedicated uncounted bitmap
+    /// pages promoted during a minor sweep so `retained_young` can demote them in O(pages).
+    promoted_uncounted_scratch: Vec<(NonNull<arena::Page>, [u64; 4])>,
     /// Active mark epoch bit (`MARK_A` or `MARK_B`); flipped on every full collection so
     /// surviving old boxes never need an eager mark-clearing pass before Phase 0.
     mark_bit: u32,
@@ -1985,6 +2010,8 @@ impl Collector {
             // Flip the active mark epoch so every surviving old strong box (carrying the previous
             // epoch bit) is immediately treated as unmarked without an eager O(old) clearing pass.
             gc.mark_bit ^= internals::MARK_BITS;
+            // Clear per-page mark bitmaps on dedicated pure-uncounted bitmap pages before Phase 0.
+            gc.arena.clear_uncounted_mark_bits();
             // Old ephemerons keep their marks between full collections (I1); `old_weaks` is tiny
             // so clear them eagerly for `trace_non_roots` / `mark_heap`.
             for eph in &gc.old_weaks {
@@ -1997,12 +2024,12 @@ impl Collector {
         };
 
         let mark_bit = gc.mark_bit;
-        // Minor collections skip old boxes and mostly visit recently
-        // allocated objects. Delay header loads only on full traversals.
+        // Delay header loads on full traversals and on large minor collections whose young heap
+        // exceeds L2 cache (e.g. `earley-boyer` cons graphs).
         let mut tracer = Tracer::from_vec(
             mem::take(&mut gc.mark_stack),
             mark_bit,
-            !young_only,
+            !young_only || young_count_before >= 4096,
             gc.leaf_edge_offset,
             gc.leaf_edge_mask,
         );
@@ -2275,7 +2302,8 @@ impl Collector {
         };
         let uncounted_active_empty = gc.uncounted_young.is_empty()
             && !gc.arena.has_nursery_pages()
-            && (young_only || gc.uncounted_old.is_empty());
+            && !gc.arena.has_dirty_uncounted_pages()
+            && (young_only || (gc.uncounted_old.is_empty() && !gc.arena.has_uncounted_pages()));
         if ephemerons_empty
             && gc.strongs.is_empty()
             && old_remaining_empty
@@ -2316,6 +2344,8 @@ impl Collector {
                 young_count_before,
                 young_promoted_phase05,
                 0,
+                0,
+                Vec::new(),
                 !has_resurrecting_young && ephemerons_empty,
                 remembered,
             );
@@ -2559,33 +2589,41 @@ impl Collector {
             });
         }
 
+        let mut promoted_uncounted = mem::take(&mut gc.promoted_uncounted_scratch);
+        promoted_uncounted.clear();
+
         // SAFETY: All heap vectors contain valid allocations, and every unmarked box with
         // `can_resurrect() == true` was finalized above if `ran_resurrecting_pass`.
-        let (surviving_resurrecting, young_promoted_sweep, uncounted_promoted) =
-            gc.strongs.with_vec(|strongs| {
-                gc.uncounted_young.with_vec(|uncounted_young| unsafe {
-                    Self::fused_sweep(
-                        has_strong_dead,
-                        ran_resurrecting_pass,
-                        has_weak_dead,
-                        young_only,
-                        old_partitioned,
-                        has_resurrecting_young,
-                        may_have_resurrecting,
-                        mark_bit,
-                        &mut unmarked_old,
-                        strongs,
-                        &mut gc.old_strongs,
-                        uncounted_young,
-                        &mut gc.uncounted_old,
-                        &mut gc.weaks,
-                        (!young_only).then_some(&mut gc.old_weaks),
-                        &mut gc.runtime.bytes_allocated,
-                        &mut gc.arena,
-                        tight_trim,
-                    )
-                })
-            });
+        let (
+            surviving_resurrecting,
+            young_promoted_sweep,
+            uncounted_promoted_vec,
+            uncounted_promoted_bitmap,
+        ) = gc.strongs.with_vec(|strongs| {
+            gc.uncounted_young.with_vec(|uncounted_young| unsafe {
+                Self::fused_sweep(
+                    has_strong_dead,
+                    ran_resurrecting_pass,
+                    has_weak_dead,
+                    young_only,
+                    old_partitioned,
+                    has_resurrecting_young,
+                    may_have_resurrecting,
+                    mark_bit,
+                    &mut unmarked_old,
+                    strongs,
+                    &mut gc.old_strongs,
+                    uncounted_young,
+                    &mut gc.uncounted_old,
+                    &mut promoted_uncounted,
+                    &mut gc.weaks,
+                    (!young_only).then_some(&mut gc.old_weaks),
+                    &mut gc.runtime.bytes_allocated,
+                    &mut gc.arena,
+                    tight_trim,
+                )
+            })
+        });
         if young_only {
             gc.has_resurrecting_old |= saw_resurrecting_young_marked | surviving_resurrecting;
         } else {
@@ -2627,10 +2665,34 @@ impl Collector {
             young_only,
             young_count_before,
             young_promoted_phase05 + young_promoted_sweep,
-            uncounted_promoted,
+            uncounted_promoted_vec,
+            uncounted_promoted_bitmap,
+            promoted_uncounted,
             !has_resurrecting_young && ephemerons_empty,
             remembered,
         );
+    }
+
+    fn demote_uncounted_pages(
+        arena: &mut Arena,
+        promoted_uncounted: &mut Vec<(NonNull<arena::Page>, [u64; 4])>,
+    ) {
+        for (page, surv_bits) in promoted_uncounted.drain(..) {
+            // SAFETY: `page` is an active dedicated uncounted bitmap page owned by
+            // `arena`, and `surv_bits` marks its surviving young slots.
+            let (stride, first_slot) = unsafe { arena.demote_uncounted_survivors(page, surv_bits) };
+            for (w, mut bits) in surv_bits.into_iter().enumerate() {
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let idx = (w << 6) | b;
+                    // SAFETY: `idx < capacity` lies inside `page` and holds a live box.
+                    let slot = unsafe { first_slot.add(idx * stride) };
+                    let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                    unsafe { GcHeader::from_erased(&node) }.demote_to_young();
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2639,11 +2701,13 @@ impl Collector {
         young_only: bool,
         young_count_before: usize,
         counted_promoted: usize,
-        uncounted_promoted: usize,
+        uncounted_promoted_vec: usize,
+        uncounted_promoted_bitmap: usize,
+        mut promoted_uncounted: Vec<(NonNull<arena::Page>, [u64; 4])>,
         can_retain_young: bool,
         remembered: Vec<GcErasedPointer>,
     ) {
-        let young_survived = counted_promoted + uncounted_promoted;
+        let young_survived = counted_promoted + uncounted_promoted_vec + uncounted_promoted_bitmap;
         if young_only {
             // Keep a small surviving cohort in the nursery. A collection can interrupt a
             // burst of temporary allocations while their last owner is still on the stack.
@@ -2682,8 +2746,9 @@ impl Collector {
                 demote_tail(
                     &mut gc.uncounted_old,
                     &mut gc.uncounted_young,
-                    uncounted_promoted,
+                    uncounted_promoted_vec,
                 );
+                Self::demote_uncounted_pages(&mut gc.arena, &mut promoted_uncounted);
                 // Demoted young boxes may still be referenced by old boxes in `remembered`, so
                 // keep those old boxes remembered (with `NEEDS_BARRIER_BIT == 0`) for the next
                 // minor collection.
@@ -2698,8 +2763,16 @@ impl Collector {
                     unsafe { GcHeader::from_erased(&node) }.set_needs_barrier();
                 }
             }
+            promoted_uncounted.clear();
+            if promoted_uncounted.capacity() > 0 {
+                gc.promoted_uncounted_scratch = promoted_uncounted;
+            }
             gc.config.adjust_nursery(young_count_before, young_survived);
         } else {
+            promoted_uncounted.clear();
+            if promoted_uncounted.capacity() > 0 {
+                gc.promoted_uncounted_scratch = promoted_uncounted;
+            }
             if gc.old_strongs.capacity() > gc.old_strongs.len().saturating_mul(2).max(4096) {
                 gc.old_strongs.shrink_to_fit();
             }
@@ -3884,22 +3957,25 @@ impl Collector {
         old_strongs: &mut Vec<GcErasedPointer>,
         uncounted_young: &mut Vec<GcErasedPointer>,
         uncounted_old: &mut Vec<GcErasedPointer>,
+        promoted_uncounted: &mut Vec<(NonNull<arena::Page>, [u64; 4])>,
         weak: &mut Vec<EphemeronPointer>,
         old_weak: Option<&mut Vec<EphemeronPointer>>,
         total_allocated: &mut usize,
         arena: &mut Arena,
         tight_trim: bool,
-    ) -> (bool, usize, usize) {
+    ) -> (bool, usize, usize, usize) {
         let _guard = DropGuard::new();
 
         let mut surviving_resurrecting = false;
         let mut freed_bytes = 0usize;
         let young_promoted;
-        let mut uncounted_promoted = 0usize;
+        let mut uncounted_promoted_vec = 0usize;
+        let mut uncounted_promoted_bitmap = 0usize;
 
         let need_sweep_uncounted = !uncounted_young.is_empty()
             || arena.has_nursery_pages()
-            || (!young_only && !uncounted_old.is_empty());
+            || arena.has_dirty_uncounted_pages()
+            || (!young_only && (!uncounted_old.is_empty() || arena.has_uncounted_pages()));
 
         if has_strong_dead || need_sweep_uncounted {
             let mut batch = ReleaseBatch::new();
@@ -4192,8 +4268,330 @@ impl Collector {
                         drop_non_resurrecting_dead!(node, node_ref);
                     }
                 });
-                uncounted_promoted += uncounted_old.len() - u_old_before;
+                uncounted_promoted_vec += uncounted_old.len() - u_old_before;
                 uncounted_young.clear();
+            }
+
+            // Sweep dedicated pure-uncounted bitmap pages BEFORE adopting newly swept nursery
+            // pages so each page is visited at most once per collection.
+            if young_only {
+                if arena.has_dirty_uncounted_pages() {
+                    let dirty = arena.take_dirty_uncounted_pages();
+                    for &(page, old_mark) in &dirty {
+                        // SAFETY: `page` is a sealed dedicated uncounted page owned by `arena`.
+                        let arena::UncountedPageMeta {
+                            class,
+                            capacity,
+                            head_size,
+                            released,
+                            has_non_trivial_drop,
+                            free_bits,
+                            mark_bits,
+                            first_slot,
+                        } = unsafe { Arena::uncounted_page_meta(page) };
+                        let stride = class * arena::BOX_ALIGNMENT;
+                        let cap_mask = arena::slot_mask(capacity);
+                        let mut dead = [0u64; 4];
+                        let mut young_surv = [0u64; 4];
+                        let mut dead_count = 0u32;
+                        let mut young_surv_count = 0u32;
+                        for w in 0..4 {
+                            dead[w] = cap_mask[w] & !free_bits[w] & !mark_bits[w];
+                            young_surv[w] = mark_bits[w] & !old_mark[w];
+                            dead_count += dead[w].count_ones();
+                            young_surv_count += young_surv[w].count_ones();
+                        }
+
+                        #[cfg(debug_assertions)]
+                        if young_surv_count > 0 {
+                            for (w, mut bits) in young_surv.into_iter().enumerate() {
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = (w << 6) | b;
+                                    // SAFETY: `idx < capacity` holds a newly-marked young box.
+                                    let slot = unsafe { first_slot.add(idx * stride) };
+                                    let node: GcErasedPointer =
+                                        unsafe { NonNull::new_unchecked(slot) }.cast();
+                                    let node_ref = unsafe { node.as_ref() };
+                                    debug_assert!(node_ref.is_marked_with(mark_bit));
+                                    debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                                    debug_assert!(node_ref.header.needs_barrier());
+                                }
+                            }
+                        }
+
+                        if dead_count == 0 {
+                            if young_surv_count > 0 {
+                                uncounted_promoted_bitmap += young_surv_count as usize;
+                                promoted_uncounted.push((page, young_surv));
+                            }
+                            continue;
+                        }
+
+                        freed_bytes += (dead_count as usize) * head_size;
+                        if has_non_trivial_drop {
+                            let mut leased = [0u64; 4];
+                            let mut leased_count = 0u32;
+                            for (w, mut bits) in dead.into_iter().enumerate() {
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = (w << 6) | b;
+                                    // SAFETY: `idx < capacity` holds an unmarked dead young box.
+                                    let slot = unsafe { first_slot.add(idx * stride) };
+                                    let node: GcErasedPointer =
+                                        unsafe { NonNull::new_unchecked(slot) }.cast();
+                                    let node_ref = unsafe { node.as_ref() };
+                                    debug_assert!(!node_ref.is_marked_with(mark_bit));
+                                    if !node_ref.header.is_trivial_drop() {
+                                        let finalize_and_drop_fn =
+                                            node_ref.vtable.finalize_and_drop_fn();
+                                        // SAFETY: `!finalizer_safe()`, unmarked non-resurrecting.
+                                        let storage = unsafe {
+                                            finalize_and_drop_fn(node, &disabled_cascade)
+                                        };
+                                        debug_assert_ne!(storage, DropStorage::Boxed);
+                                        if storage == DropStorage::Leased {
+                                            arena.defer_box_release();
+                                            leased[w] |= 1u64 << b;
+                                            leased_count += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if leased_count == 0 {
+                                let new_released = released + dead_count;
+                                if new_released as usize == capacity {
+                                    debug_assert_eq!(young_surv_count, 0);
+                                    // SAFETY: Every slot on `page` is free and none has a lease.
+                                    unsafe { arena.retire_uncounted_page(page) };
+                                } else {
+                                    let new_free = [
+                                        free_bits[0] | dead[0],
+                                        free_bits[1] | dead[1],
+                                        free_bits[2] | dead[2],
+                                        free_bits[3] | dead[3],
+                                    ];
+                                    // SAFETY: `new_free` marks exactly `new_released` free slots.
+                                    unsafe {
+                                        arena.update_uncounted_page_free(
+                                            page,
+                                            new_free,
+                                            new_released,
+                                        );
+                                    }
+                                    if young_surv_count > 0 {
+                                        uncounted_promoted_bitmap += young_surv_count as usize;
+                                        promoted_uncounted.push((page, young_surv));
+                                    }
+                                }
+                            } else {
+                                // Cold fallback: evacuate page to `box_pages` and track live boxes
+                                // in `uncounted_old` (push `old_mark` before `young_surv` so any
+                                // `retained_young` tail demotion only touches `young_surv`).
+                                for (w, mut bits) in old_mark.into_iter().enumerate() {
+                                    while bits != 0 {
+                                        let b = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let idx = (w << 6) | b;
+                                        let slot = unsafe { first_slot.add(idx * stride) };
+                                        uncounted_old
+                                            .push(unsafe { NonNull::new_unchecked(slot) }.cast());
+                                    }
+                                }
+                                for (w, mut bits) in young_surv.into_iter().enumerate() {
+                                    while bits != 0 {
+                                        let b = bits.trailing_zeros() as usize;
+                                        bits &= bits - 1;
+                                        let idx = (w << 6) | b;
+                                        let slot = unsafe { first_slot.add(idx * stride) };
+                                        uncounted_old
+                                            .push(unsafe { NonNull::new_unchecked(slot) }.cast());
+                                    }
+                                }
+                                uncounted_promoted_vec += young_surv_count as usize;
+                                let new_free = [
+                                    free_bits[0] | (dead[0] & !leased[0]),
+                                    free_bits[1] | (dead[1] & !leased[1]),
+                                    free_bits[2] | (dead[2] & !leased[2]),
+                                    free_bits[3] | (dead[3] & !leased[3]),
+                                ];
+                                let new_released = released + dead_count - leased_count;
+                                // SAFETY: `new_free` excludes live and leased slots.
+                                unsafe {
+                                    arena.evacuate_uncounted_page_to_box(
+                                        page,
+                                        new_free,
+                                        new_released,
+                                    );
+                                }
+                            }
+                        } else {
+                            let new_released = released + dead_count;
+                            if new_released as usize == capacity {
+                                debug_assert_eq!(young_surv_count, 0);
+                                // SAFETY: Every slot on `page` is free and none has a lease.
+                                unsafe { arena.retire_uncounted_page(page) };
+                            } else {
+                                let new_free = [
+                                    free_bits[0] | dead[0],
+                                    free_bits[1] | dead[1],
+                                    free_bits[2] | dead[2],
+                                    free_bits[3] | dead[3],
+                                ];
+                                // SAFETY: `new_free` marks exactly `new_released` free slots.
+                                unsafe {
+                                    arena.update_uncounted_page_free(page, new_free, new_released);
+                                }
+                                if young_surv_count > 0 {
+                                    uncounted_promoted_bitmap += young_surv_count as usize;
+                                    promoted_uncounted.push((page, young_surv));
+                                }
+                            }
+                        }
+                    }
+                    arena.restore_dirty_uncounted_pages(dirty);
+                }
+            } else {
+                arena.clear_dirty_uncounted_pages();
+                let mut i = arena.uncounted_all_len();
+                while i > 0 {
+                    i -= 1;
+                    if i >= 8 {
+                        let pf = arena.uncounted_all_get(i - 8).as_ptr().cast::<u8>();
+                        prefetch_read(pf);
+                    }
+                    let page = arena.uncounted_all_get(i);
+                    // SAFETY: `page` is a sealed dedicated uncounted page owned by `arena`.
+                    let arena::UncountedPageMeta {
+                        class,
+                        capacity,
+                        head_size,
+                        released,
+                        has_non_trivial_drop,
+                        free_bits,
+                        mark_bits,
+                        first_slot,
+                    } = unsafe { Arena::uncounted_page_meta(page) };
+                    let stride = class * arena::BOX_ALIGNMENT;
+                    let cap_mask = arena::slot_mask(capacity);
+                    let mut dead = [0u64; 4];
+                    let mut dead_count = 0u32;
+                    for w in 0..4 {
+                        dead[w] = cap_mask[w] & !free_bits[w] & !mark_bits[w];
+                        dead_count += dead[w].count_ones();
+                    }
+
+                    #[cfg(debug_assertions)]
+                    for (w, mut bits) in mark_bits.into_iter().enumerate() {
+                        while bits != 0 {
+                            let b = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let idx = (w << 6) | b;
+                            // SAFETY: `idx < capacity` holds a live box on `page`.
+                            let slot = unsafe { first_slot.add(idx * stride) };
+                            let node: GcErasedPointer =
+                                unsafe { NonNull::new_unchecked(slot) }.cast();
+                            let node_ref = unsafe { node.as_ref() };
+                            debug_assert!(node_ref.is_marked_with(mark_bit));
+                            debug_assert!(node_ref.header.needs_barrier());
+                        }
+                    }
+
+                    if dead_count == 0 {
+                        continue;
+                    }
+
+                    freed_bytes += (dead_count as usize) * head_size;
+                    if has_non_trivial_drop {
+                        let mut leased = [0u64; 4];
+                        let mut leased_count = 0u32;
+                        for (w, mut bits) in dead.into_iter().enumerate() {
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let idx = (w << 6) | b;
+                                // SAFETY: `idx < capacity` holds an unmarked dead box.
+                                let slot = unsafe { first_slot.add(idx * stride) };
+                                let node: GcErasedPointer =
+                                    unsafe { NonNull::new_unchecked(slot) }.cast();
+                                let node_ref = unsafe { node.as_ref() };
+                                debug_assert!(!node_ref.is_marked_with(mark_bit));
+                                if !node_ref.header.is_trivial_drop() {
+                                    let finalize_and_drop_fn =
+                                        node_ref.vtable.finalize_and_drop_fn();
+                                    // SAFETY: `!finalizer_safe()`, unmarked non-resurrecting.
+                                    let storage =
+                                        unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                                    debug_assert_ne!(storage, DropStorage::Boxed);
+                                    if storage == DropStorage::Leased {
+                                        arena.defer_box_release();
+                                        leased[w] |= 1u64 << b;
+                                        leased_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if leased_count == 0 {
+                            let new_released = released + dead_count;
+                            if new_released as usize == capacity {
+                                // SAFETY: Every slot on `page` is free and none has a lease.
+                                unsafe { arena.retire_uncounted_page(page) };
+                            } else {
+                                let new_free = [
+                                    free_bits[0] | dead[0],
+                                    free_bits[1] | dead[1],
+                                    free_bits[2] | dead[2],
+                                    free_bits[3] | dead[3],
+                                ];
+                                // SAFETY: `new_free` marks exactly `new_released` free slots.
+                                unsafe {
+                                    arena.update_uncounted_page_free(page, new_free, new_released);
+                                }
+                            }
+                        } else {
+                            for (w, mut bits) in mark_bits.into_iter().enumerate() {
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = (w << 6) | b;
+                                    let slot = unsafe { first_slot.add(idx * stride) };
+                                    uncounted_old
+                                        .push(unsafe { NonNull::new_unchecked(slot) }.cast());
+                                }
+                            }
+                            let new_free = [
+                                free_bits[0] | (dead[0] & !leased[0]),
+                                free_bits[1] | (dead[1] & !leased[1]),
+                                free_bits[2] | (dead[2] & !leased[2]),
+                                free_bits[3] | (dead[3] & !leased[3]),
+                            ];
+                            let new_released = released + dead_count - leased_count;
+                            // SAFETY: `new_free` excludes live and leased slots.
+                            unsafe {
+                                arena.evacuate_uncounted_page_to_box(page, new_free, new_released);
+                            }
+                        }
+                    } else {
+                        let new_released = released + dead_count;
+                        if new_released as usize == capacity {
+                            // SAFETY: Every slot on `page` is free and none has a lease.
+                            unsafe { arena.retire_uncounted_page(page) };
+                        } else {
+                            let new_free = [
+                                free_bits[0] | dead[0],
+                                free_bits[1] | dead[1],
+                                free_bits[2] | dead[2],
+                                free_bits[3] | dead[3],
+                            ];
+                            // SAFETY: `new_free` marks exactly `new_released` free slots.
+                            unsafe {
+                                arena.update_uncounted_page_free(page, new_free, new_released);
+                            }
+                        }
+                    }
+                }
             }
 
             // Sweep dedicated bump-allocated nursery pages (`PageState::Nursery`).
@@ -4283,56 +4681,126 @@ impl Collector {
                     continue;
                 }
 
-                // Page has at least one survivor: single linear scan to promote live boxes to
-                // `uncounted_old`, drop dead non-trivial boxes, and record free slots directly.
+                // Page has at least one survivor: for `class >= BITMAP_MIN_CLASS`, use `Page::mark_bits`
+                // directly so dead trivial-drop slots are never read and surviving pages enter the
+                // dedicated pure-uncounted bitmap pool (zero `uncounted_old` pushes).
                 if class >= arena::BITMAP_MIN_CLASS {
-                    let mut free_bits = [0u64; 4];
-                    let mut free_count = 0u32;
-                    let mut live_or_leased = 0u32;
-                    let mut slot = first_slot;
-                    for idx in 0..allocated {
-                        // SAFETY: `slot` is an initialized nursery box on `page`.
-                        let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
-                        let node_ref = unsafe { node.as_ref() };
-                        debug_assert!(node_ref.header.in_uncounted_list());
-                        debug_assert!(!node_ref.vtable.can_resurrect());
-                        debug_assert_eq!(node_ref.vtable.size(), head_size);
-                        if node_ref.is_marked_with(mark_bit) {
+                    // SAFETY: `page` is a valid sealed `PageState::Nursery` page.
+                    let mark_bits = unsafe { Arena::page_mark_bits(page) };
+                    let alloc_mask = arena::slot_mask(allocated);
+                    let cap_mask = arena::slot_mask(capacity);
+                    let mut live_count = 0u32;
+                    for w in 0..4 {
+                        debug_assert_eq!(mark_bits[w] & !alloc_mask[w], 0);
+                        live_count += mark_bits[w].count_ones();
+                    }
+                    debug_assert!(live_count >= 1);
+                    #[cfg(debug_assertions)]
+                    for (w, mut bits) in mark_bits.into_iter().enumerate() {
+                        while bits != 0 {
+                            let b = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let idx = (w << 6) | b;
+                            // SAFETY: `idx < allocated` holds a marked live nursery box.
+                            let slot = unsafe { first_slot.add(idx * stride) };
+                            let node: GcErasedPointer =
+                                unsafe { NonNull::new_unchecked(slot) }.cast();
+                            let node_ref = unsafe { node.as_ref() };
+                            debug_assert!(node_ref.header.in_uncounted_list());
+                            debug_assert!(!node_ref.vtable.can_resurrect());
+                            debug_assert_eq!(node_ref.vtable.size(), head_size);
+                            debug_assert!(node_ref.is_marked_with(mark_bit));
                             debug_assert_eq!(node_ref.header.non_root_count(), 0);
-                            node_ref.header.promote_to_old_barrier();
-                            uncounted_old.push(node);
-                            freed_bytes -= head_size;
-                            uncounted_promoted += 1;
-                            live_or_leased += 1;
-                        } else if node_ref.header.is_trivial_drop() {
-                            free_bits[idx >> 6] |= 1u64 << (idx & 63);
-                            free_count += 1;
-                        } else {
-                            let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
-                            // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
-                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                            debug_assert_ne!(storage, DropStorage::Boxed);
-                            if storage == DropStorage::Leased {
-                                arena.defer_box_release();
-                                live_or_leased += 1;
-                            } else {
-                                free_bits[idx >> 6] |= 1u64 << (idx & 63);
-                                free_count += 1;
+                            debug_assert!(node_ref.header.needs_barrier());
+                        }
+                    }
+                    freed_bytes -= (live_count as usize) * head_size;
+
+                    if has_non_trivial_drop {
+                        let mut leased = [0u64; 4];
+                        let mut leased_count = 0u32;
+                        for w in 0..4 {
+                            let mut dead_w = alloc_mask[w] & !mark_bits[w];
+                            while dead_w != 0 {
+                                let b = dead_w.trailing_zeros() as usize;
+                                dead_w &= dead_w - 1;
+                                let idx = (w << 6) | b;
+                                // SAFETY: `idx < allocated` holds an unmarked dead nursery box.
+                                let slot = unsafe { first_slot.add(idx * stride) };
+                                let node: GcErasedPointer =
+                                    unsafe { NonNull::new_unchecked(slot) }.cast();
+                                let node_ref = unsafe { node.as_ref() };
+                                debug_assert!(!node_ref.is_marked_with(mark_bit));
+                                if !node_ref.header.is_trivial_drop() {
+                                    let finalize_and_drop_fn =
+                                        node_ref.vtable.finalize_and_drop_fn();
+                                    // SAFETY: `!finalizer_safe()`, unmarked non-resurrecting.
+                                    let storage =
+                                        unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                                    debug_assert_ne!(storage, DropStorage::Boxed);
+                                    if storage == DropStorage::Leased {
+                                        arena.defer_box_release();
+                                        leased[w] |= 1u64 << b;
+                                        leased_count += 1;
+                                    }
+                                }
                             }
                         }
-                        slot = unsafe { slot.add(stride) };
-                    }
-                    if live_or_leased == 0 {
-                        // SAFETY: No survivors or leases on `page`.
-                        unsafe { arena.retire_nursery_page(page) };
-                    } else {
-                        for idx in allocated..capacity {
-                            free_bits[idx >> 6] |= 1u64 << (idx & 63);
-                            free_count += 1;
+                        if leased_count == 0 {
+                            let free_bits = [
+                                cap_mask[0] & !mark_bits[0],
+                                cap_mask[1] & !mark_bits[1],
+                                cap_mask[2] & !mark_bits[2],
+                                cap_mask[3] & !mark_bits[3],
+                            ];
+                            #[allow(clippy::cast_possible_truncation)]
+                            let free_count = (capacity as u32) - live_count;
+                            // SAFETY: `free_bits` is the exact complement of `mark_bits`.
+                            unsafe {
+                                arena.adopt_nursery_page_uncounted(page, free_bits, free_count);
+                            }
+                            if young_only {
+                                uncounted_promoted_bitmap += live_count as usize;
+                                promoted_uncounted.push((page, mark_bits));
+                            }
+                        } else {
+                            for (w, mut bits) in mark_bits.into_iter().enumerate() {
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = (w << 6) | b;
+                                    let slot = unsafe { first_slot.add(idx * stride) };
+                                    uncounted_old
+                                        .push(unsafe { NonNull::new_unchecked(slot) }.cast());
+                                }
+                            }
+                            uncounted_promoted_vec += live_count as usize;
+                            let free_bits = [
+                                cap_mask[0] & !(mark_bits[0] | leased[0]),
+                                cap_mask[1] & !(mark_bits[1] | leased[1]),
+                                cap_mask[2] & !(mark_bits[2] | leased[2]),
+                                cap_mask[3] & !(mark_bits[3] | leased[3]),
+                            ];
+                            #[allow(clippy::cast_possible_truncation)]
+                            let free_count = (capacity as u32) - live_count - leased_count;
+                            // SAFETY: `free_bits` marks every free slot on `page`.
+                            unsafe { arena.adopt_nursery_page_bitmap(page, free_bits, free_count) };
                         }
-                        debug_assert_eq!(free_count as usize + live_or_leased as usize, capacity);
-                        // SAFETY: `free_bits` marks exactly `free_count` free slots of `page`.
-                        unsafe { arena.adopt_nursery_page_bitmap(page, free_bits, free_count) };
+                    } else {
+                        let free_bits = [
+                            cap_mask[0] & !mark_bits[0],
+                            cap_mask[1] & !mark_bits[1],
+                            cap_mask[2] & !mark_bits[2],
+                            cap_mask[3] & !mark_bits[3],
+                        ];
+                        #[allow(clippy::cast_possible_truncation)]
+                        let free_count = (capacity as u32) - live_count;
+                        // SAFETY: `free_bits` is the exact complement of `mark_bits` in `0..capacity`.
+                        unsafe { arena.adopt_nursery_page_uncounted(page, free_bits, free_count) };
+                        if young_only {
+                            uncounted_promoted_bitmap += live_count as usize;
+                            promoted_uncounted.push((page, mark_bits));
+                        }
                     }
                 } else {
                     let mut free_head: Option<arena::Slot> = None;
@@ -4351,7 +4819,7 @@ impl Collector {
                             node_ref.header.promote_to_old_barrier();
                             uncounted_old.push(node);
                             freed_bytes -= head_size;
-                            uncounted_promoted += 1;
+                            uncounted_promoted_vec += 1;
                             live_or_leased += 1;
                         } else if node_ref.header.is_trivial_drop() {
                             // SAFETY: Dead trivial-drop slot belongs to `page`.
@@ -4489,7 +4957,12 @@ impl Collector {
         // A10: return trimmed raw slots from the cache to the arena so empty chunks can unmap.
         raw::trim_after_collection(arena, tight_trim);
 
-        (surviving_resurrecting, young_promoted, uncounted_promoted)
+        (
+            surviving_resurrecting,
+            young_promoted,
+            uncounted_promoted_vec,
+            uncounted_promoted_bitmap,
+        )
     }
 
     /// Drops a zero-RC non-resurrecting box and drains its immediate FIFO cascade during
@@ -4805,6 +5278,8 @@ impl Collector {
             }
         }
 
+        Self::dump_uncounted_pages(&mut gc.arena);
+
         for node in mem::take(&mut gc.old_strongs)
             .into_iter()
             .chain(gc.strongs.take_vec())
@@ -4847,6 +5322,48 @@ impl Collector {
 }
 
 impl Collector {
+    /// Drops all non-trivial-drop boxes residing on dedicated pure-uncounted bitmap pages during
+    /// heap shutdown (`Collector::dump`).
+    fn dump_uncounted_pages(arena: &mut Arena) {
+        for page in arena.take_uncounted_all_pages() {
+            // SAFETY: `page` is a sealed dedicated uncounted page owned by `arena`.
+            let arena::UncountedPageMeta {
+                class,
+                capacity,
+                has_non_trivial_drop,
+                free_bits,
+                first_slot,
+                ..
+            } = unsafe { Arena::uncounted_page_meta(page) };
+            if !has_non_trivial_drop {
+                continue;
+            }
+            let stride = class * arena::BOX_ALIGNMENT;
+            let cap_mask = arena::slot_mask(capacity);
+            for w in 0..4 {
+                let mut live_w = cap_mask[w] & !free_bits[w];
+                while live_w != 0 {
+                    let b = live_w.trailing_zeros() as usize;
+                    live_w &= live_w - 1;
+                    let idx = (w << 6) | b;
+                    // SAFETY: `idx < capacity` holds an initialized box and the heap is shutting down.
+                    let slot = unsafe { first_slot.add(idx * stride) };
+                    let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                    let node_ref = unsafe { node.as_ref() };
+                    if !node_ref.header.is_trivial_drop() {
+                        let vtable = node_ref.vtable;
+                        // SAFETY: `node`'s value is dropped once while `!finalizer_safe()`.
+                        let storage = unsafe { (vtable.drop_value_fn())(node) };
+                        debug_assert_ne!(storage, DropStorage::Boxed);
+                        if storage == DropStorage::Leased {
+                            arena.defer_box_release();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a box or an ephemeron of the heap has a handle outside the heap. Counts the handles
     /// inside the heap as a full collection does, and compares them with the reference counts.
     fn has_external_handles(gc: &BoaGc) -> bool {

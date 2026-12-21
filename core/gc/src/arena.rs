@@ -275,10 +275,12 @@ pub(crate) unsafe fn set_next_free(slot: Slot, next: Option<Slot>) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageState {
-    /// The current page of its class.
+    /// The current page of its class (`box_pages` or `raw_pages`).
     Current,
     /// Dedicated bump-allocated nursery page for pure-tracing young boxes.
     Nursery,
+    /// Dedicated recycled pure-uncounted bitmap page currently backing `nursery_alloc[class]`.
+    UncountedCurrent,
     /// In the list of its class's partial pages with at least 25% free slots.
     PartialSparse,
     /// In the list of its class's partial pages with fewer than 25% free slots.
@@ -287,6 +289,26 @@ enum PageState {
     Full,
     /// In the pool of empty pages.
     Empty,
+}
+
+/// Returns a 4-word bitmask with bits `0..count` set (`count <= 256`).
+#[inline]
+pub(crate) const fn slot_mask(count: usize) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    let mut w = 0;
+    while w < 4 {
+        let start = w * 64;
+        if count > start {
+            let rem = count - start;
+            mask[w] = if rem >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << rem) - 1
+            };
+        }
+        w += 1;
+    }
+    mask
 }
 
 /// Minimum box size class that tracks recycled slots in a per-page 256-bit
@@ -324,15 +346,19 @@ pub(crate) struct Page {
     /// Slots released since the class last took this page's free list (used for
     /// `raw` pages and box classes `< BITMAP_MIN_CLASS`).
     free: Cell<Option<Slot>>,
-    /// 256-bit free-slot bitmap for recycled box pages with `class >= BITMAP_MIN_CLASS`.
+    /// 256-bit free-slot bitmap for recycled box pages and uncounted bitmap pages (`class >= BITMAP_MIN_CLASS`).
     free_bits: [Cell<u64>; 4],
+    /// 256-bit mark-slot bitmap for `Nursery` and dedicated `uncounted` bitmap pages (`class >= BITMAP_MIN_CLASS`).
+    mark_bits: [Cell<u64>; 4],
     /// The number of slots in `free` or `free_bits`.
     released: Cell<u32>,
     /// The number of slots in the page.
     capacity: Cell<u32>,
     /// Number of bump-allocated slots in this page while in `PageState::Nursery`.
     nursery_allocated: Cell<u32>,
-    /// `size_of::<GcBox<T>>()` charged per box on this nursery page (`<= class * BOX_ALIGNMENT`).
+    /// Index of this page in `Arena::uncounted_all_pages` while `uncounted == true`.
+    uncounted_index: Cell<u32>,
+    /// `size_of::<GcBox<T>>()` charged per box on this nursery / uncounted bitmap page.
     nursery_head_size: Cell<u16>,
     /// The size class of the page, unless it is empty.
     class: Cell<u8>,
@@ -341,8 +367,12 @@ pub(crate) struct Page {
     state: Cell<PageState>,
     /// Set by `Tracer` if at least one box on this nursery page was marked live.
     has_survivors: Cell<bool>,
-    /// Set if any box on this nursery page may require `finalize_and_drop_fn` on sweep.
+    /// Set if any box on this nursery / uncounted page may require `finalize_and_drop_fn` on sweep.
     has_non_trivial_drop: Cell<bool>,
+    /// Set while this page belongs to `Arena::uncounted_all_pages` (dedicated pure-uncounted bitmap page).
+    uncounted: Cell<bool>,
+    /// Set while this uncounted bitmap page is recorded in `Arena::dirty_uncounted_pages`.
+    dirty_uncounted: Cell<bool>,
     /// The neighbours in the list of the class's pages with free slots. A free page or nursery
     /// page uses `next` for its singly-linked list (`Chunk::free` or `Arena::nursery_pages`).
     prev: Cell<Option<NonNull<Page>>>,
@@ -368,15 +398,19 @@ impl Page {
             page.write(Self {
                 free: Cell::new(None),
                 free_bits: [const { Cell::new(0) }; 4],
+                mark_bits: [const { Cell::new(0) }; 4],
                 released: Cell::new(0),
                 capacity: Cell::new(0),
                 nursery_allocated: Cell::new(0),
+                uncounted_index: Cell::new(0),
                 nursery_head_size: Cell::new(0),
                 class: Cell::new(0),
                 raw: Cell::new(false),
                 state: Cell::new(PageState::Empty),
                 has_survivors: Cell::new(false),
                 has_non_trivial_drop: Cell::new(false),
+                uncounted: Cell::new(false),
+                dirty_uncounted: Cell::new(false),
                 prev: Cell::new(None),
                 next: Cell::new(None),
             });
@@ -388,6 +422,101 @@ impl Page {
         for w in &self.free_bits {
             w.set(0);
         }
+    }
+
+    #[inline]
+    fn clear_mark_bits(&self) {
+        for w in &self.mark_bits {
+            w.set(0);
+        }
+    }
+
+    #[inline]
+    fn get_free_bits(&self) -> [u64; 4] {
+        [
+            self.free_bits[0].get(),
+            self.free_bits[1].get(),
+            self.free_bits[2].get(),
+            self.free_bits[3].get(),
+        ]
+    }
+
+    #[inline]
+    fn set_free_bits(&self, bits: [u64; 4]) {
+        for (dst, val) in self.free_bits.iter().zip(bits) {
+            dst.set(val);
+        }
+    }
+
+    #[inline]
+    fn get_mark_bits(&self) -> [u64; 4] {
+        [
+            self.mark_bits[0].get(),
+            self.mark_bits[1].get(),
+            self.mark_bits[2].get(),
+            self.mark_bits[3].get(),
+        ]
+    }
+
+    /// Takes up to `max_slots` (`>= 1`) free slots from the next non-empty 64-slot bitmap word
+    /// of `self`, returning `(first_slot, block_base, remaining_bits, word_idx, taken_count)`.
+    #[inline]
+    unsafe fn take_bitmap_word_capped(
+        page: NonNull<Self>,
+        class: usize,
+        max_slots: usize,
+    ) -> Option<(Slot, *mut u8, u64, u8, u8)> {
+        let page_ref = unsafe { page.as_ref() };
+        let stride = class * BOX_ALIGNMENT;
+        let max_slots = max_slots.max(1);
+        for (w, cell) in page_ref.free_bits.iter().enumerate() {
+            let bits = cell.get();
+            if bits != 0 {
+                let avail = bits.count_ones() as usize;
+                let (taken, leftover, taken_count) = if avail <= max_slots {
+                    (bits, 0u64, avail)
+                } else {
+                    let mut rem = bits;
+                    let mut taken = 0u64;
+                    for _ in 0..max_slots {
+                        let lowest = rem & rem.wrapping_neg();
+                        taken |= lowest;
+                        rem ^= lowest;
+                    }
+                    (taken, rem, max_slots)
+                };
+                cell.set(leftover);
+                #[allow(clippy::cast_possible_truncation)]
+                page_ref
+                    .released
+                    .set(page_ref.released.get() - (taken_count as u32));
+                let bit = taken.trailing_zeros() as usize;
+                let rest = taken & (taken - 1);
+                let base = page.cast::<u8>().as_ptr();
+                // SAFETY: `FIRST_SLOT + (w * 64 + bit) * stride < PAGE_SIZE`.
+                let block_base = unsafe { base.add(Self::FIRST_SLOT + w * 64 * stride) };
+                let first = unsafe { NonNull::new_unchecked(block_base.add(bit * stride)) };
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    let mut pf_bits = rest;
+                    for _ in 0..4 {
+                        if pf_bits == 0 {
+                            break;
+                        }
+                        let pb = pf_bits.trailing_zeros() as usize;
+                        pf_bits &= pf_bits - 1;
+                        let pf = unsafe { block_base.add(pb * stride) };
+                        crate::prefetch_write(pf);
+                        if class > 8 {
+                            crate::prefetch_write(pf.wrapping_add(64));
+                        }
+                    }
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                return Some((first, block_base, rest, w as u8, taken_count as u8));
+            }
+        }
+        None
     }
 
     /// Takes the next non-empty 64-slot bitmap word from `self`, returning
@@ -535,6 +664,18 @@ struct PageList {
     partial_dense: Option<NonNull<Page>>,
 }
 
+/// Sweep metadata snapshot for a dedicated pure-uncounted bitmap page.
+pub(crate) struct UncountedPageMeta {
+    pub(crate) class: usize,
+    pub(crate) capacity: usize,
+    pub(crate) head_size: usize,
+    pub(crate) released: u32,
+    pub(crate) has_non_trivial_drop: bool,
+    pub(crate) free_bits: [u64; 4],
+    pub(crate) mark_bits: [u64; 4],
+    pub(crate) first_slot: *mut u8,
+}
+
 /// See `Arena::usage`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ArenaUsage {
@@ -617,18 +758,20 @@ impl FastAlloc {
     }
 }
 
-/// Per-class bump cursor and uniform `head_size` for active pure-tracing young nursery pages.
+/// Per-class fast cursor and uniform `head_size` for active pure-tracing young allocations.
 ///
-/// Kept together in a single 24-byte struct at the start of [`Arena`] so the hot JIT bump
-/// fast path checks `ptr < end && head_size == expected` in one cache line with no `bytes_allocated`
-/// load/store (the page's usable slot budget is charged up-front at refill and unused slots are
-/// refunded on seal or rotation).
+/// Serves either a fresh bump nursery page (`ptr < end`, `bits == 0`) or a 64-slot free-bitmap
+/// block from a recycled dedicated pure-uncounted bitmap page (`end == null`, `bits != 0`,
+/// `class >= BITMAP_MIN_CLASS`). Kept at 32 bytes (power-of-two stride `class << 5`) at the start
+/// of [`Arena`] so hot JIT allocation touches a single cache line with zero `bytes_allocated` or
+/// `uncounted_young` traffic.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct NurseryAlloc {
     pub(crate) ptr: *mut u8,
     pub(crate) end: *mut u8,
     pub(crate) head_size: usize,
+    pub(crate) bits: u64,
 }
 
 impl NurseryAlloc {
@@ -636,14 +779,16 @@ impl NurseryAlloc {
         ptr: std::ptr::null_mut(),
         end: std::ptr::null_mut(),
         head_size: 0,
+        bits: 0,
     };
 
-    /// Sentinel state (`ptr > end`) indicating a nursery class temporarily delegated to
-    /// `box_alloc` partial-page reuse while `free_pages == 0`.
+    /// Sentinel state (`ptr > end`, `bits == 0`) indicating a `< BITMAP_MIN_CLASS` nursery class
+    /// temporarily delegated to `box_alloc` partial-page reuse while `free_pages == 0`.
     const DELEGATED: Self = Self {
         ptr: std::ptr::without_provenance_mut(1),
         end: std::ptr::null_mut(),
         head_size: 0,
+        bits: 0,
     };
 
     #[inline]
@@ -652,6 +797,17 @@ impl NurseryAlloc {
             ptr: start,
             end,
             head_size,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    const fn bitmap(block_base: *mut u8, bits: u64, head_size: usize) -> Self {
+        Self {
+            ptr: block_base,
+            end: std::ptr::null_mut(),
+            head_size,
+            bits,
         }
     }
 }
@@ -659,24 +815,37 @@ impl NurseryAlloc {
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct Arena {
-    /// Bump-only fast allocation cursors for pure-tracing young nursery pages, placed first so
-    /// hot JIT fast-slot allocation touches one cache line per size class.
+    /// Fast allocation cursors for pure-tracing young nursery and recycled uncounted bitmap pages,
+    /// placed first so hot JIT fast-slot allocation touches one cache line per size class.
     pub(crate) nursery_alloc: [NurseryAlloc; CLASSES],
     /// Fast allocation cursors of each box class's current page, separated from page metadata so
     /// hot allocation indexes by `class << 4` with no multiply.
     pub(crate) box_alloc: [FastAlloc; CLASSES],
     box_pages: [PageList; CLASSES],
+    /// Dedicated partial lists for pure-uncounted bitmap pages (`class >= BITMAP_MIN_CLASS`).
+    uncounted_pages: [PageList; CLASSES],
     /// Active bump nursery page per size class (also linked in `nursery_pages`).
     nursery_current: [Option<NonNull<Page>>; CLASSES],
+    /// Active recycled pure-uncounted bitmap page per size class currently backing `nursery_alloc`.
+    uncounted_current: [Option<NonNull<Page>>; CLASSES],
+    /// Bitmap word index (`0..4`) currently held in `nursery_alloc[class].bits` for `uncounted_current`.
+    uncounted_word: [u8; CLASSES],
+    /// Number of slots initially taken into `nursery_alloc[class]` (including the returned first slot).
+    uncounted_word_taken: [u8; CLASSES],
     /// Singly-linked list (via `Page::next`) of all active and filled `PageState::Nursery` pages
     /// awaiting minor/full nursery sweep.
     nursery_pages: Option<NonNull<Page>>,
-    /// Bitset of size classes with a live `nursery_current[class]`.
+    /// All active dedicated pure-uncounted bitmap pages (`class >= BITMAP_MIN_CLASS`), swept via
+    /// per-page `mark_bits` on full collections without per-object `uncounted_old` lists.
+    uncounted_all_pages: Vec<NonNull<Page>>,
+    /// Subset of `uncounted_all_pages` that received young allocations (or `retained_young`
+    /// demotions) since the last GC, paired with each page's pre-mutator `old_mark` bitmask.
+    dirty_uncounted_pages: Vec<(NonNull<Page>, [u64; 4])>,
+    /// Bitset of size classes with a live `nursery_current[class]` or `uncounted_current[class]`.
     nursery_active_classes: u128,
-    /// Bitset of size classes temporarily delegated (`FastAlloc::DELEGATED`) to `box_alloc`.
+    /// Bitset of `< BITMAP_MIN_CLASS` size classes temporarily delegated (`DELEGATED`) to `box_alloc`.
     nursery_delegated_classes: u128,
-    /// Total boxes allocated on filled nursery pages that have already rotated out of
-    /// `nursery_current`.
+    /// Total boxes allocated on filled nursery pages and closed uncounted bitmap words.
     nursery_full_objects: usize,
     /// The classes of raw slots (A10). Their pages hold no boxes.
     raw_alloc: [FastAlloc; CLASSES],
@@ -713,8 +882,14 @@ impl Default for Arena {
             nursery_alloc: [NurseryAlloc::EMPTY; CLASSES],
             box_alloc: [FastAlloc::EMPTY; CLASSES],
             box_pages: [PageList::default(); CLASSES],
+            uncounted_pages: [PageList::default(); CLASSES],
             nursery_current: [None; CLASSES],
+            uncounted_current: [None; CLASSES],
+            uncounted_word: [0; CLASSES],
+            uncounted_word_taken: [0; CLASSES],
             nursery_pages: None,
+            uncounted_all_pages: Vec::new(),
+            dirty_uncounted_pages: Vec::new(),
             nursery_active_classes: 0,
             nursery_delegated_classes: 0,
             nursery_full_objects: 0,
@@ -782,17 +957,29 @@ impl Arena {
         self.deferred_boxes
     }
 
-    /// Marks the containing arena page as having at least one surviving nursery box.
+    /// Marks `slot` in its page's `mark_bits` bitmap (when `class >= BITMAP_MIN_CLASS`) and flags
+    /// `has_survivors` for young boxes so nursery and uncounted-page sweep can inspect live slots
+    /// without reading surviving objects.
     ///
     /// # Safety
     ///
     /// `slot` must lie within a live arena `Page` owned by this thread's collector.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) unsafe fn mark_nursery_survivor(slot: Slot) {
+    pub(crate) unsafe fn mark_uncounted_slot(slot: Slot, is_young: bool) {
         // SAFETY: Caller guarantees `slot` lies within a live arena `Page`.
         let page = unsafe { Page::of(slot).as_ref() };
-        if !page.has_survivors.get() {
+        let class = usize::from(page.class.get());
+        if class >= BITMAP_MIN_CLASS {
+            let off = (slot.as_ptr().addr() & (PAGE_SIZE - 1)) - Page::FIRST_SLOT;
+            // SAFETY: `BITMAP_MIN_CLASS <= class < CLASSES`.
+            let recip = unsafe { *SLOT_RECIP.get_unchecked(class) } as usize;
+            let idx = (off * recip) >> SLOT_RECIP_SHIFT;
+            // SAFETY: `idx < capacity <= 256`, so `idx >> 6 < 4`.
+            let word = unsafe { page.mark_bits.get_unchecked(idx >> 6) };
+            word.set(word.get() | (1u64 << (idx & 63)));
+        }
+        if is_young && !page.has_survivors.get() {
             page.has_survivors.set(true);
         }
     }
@@ -811,9 +998,9 @@ impl Arena {
         }
     }
 
-    /// Bump-allocates a slot from the active nursery page of `class` if its uniform head size
-    /// matches `head_size`, returning `None` when the page is exhausted, inactive, or serves a
-    /// different head size.
+    /// Allocates a slot from the active nursery bump cursor or recycled uncounted bitmap word of
+    /// `class` if its uniform head size matches `head_size`, returning `None` when exhausted,
+    /// inactive, or serving a different head size.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn try_reserve_nursery_class(
@@ -831,26 +1018,138 @@ impl Arena {
             alloc.ptr = unsafe { ptr.add(class * BOX_ALIGNMENT) };
             return Some(unsafe { NonNull::new_unchecked(ptr) });
         }
+        if class >= BITMAP_MIN_CLASS {
+            let bits = alloc.bits;
+            if bits != 0 && alloc.head_size == head_size {
+                let bit = bits.trailing_zeros() as usize;
+                alloc.bits = bits & (bits - 1);
+                let stride = class * BOX_ALIGNMENT;
+                // SAFETY: `bit` is a valid free slot index within the current 64-slot block.
+                let slot = unsafe { NonNull::new_unchecked(ptr.add(bit * stride)) };
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    let pf = slot.as_ptr().wrapping_add(4 * stride);
+                    crate::prefetch_write(pf);
+                    if class > 8 {
+                        crate::prefetch_write(pf.wrapping_add(64));
+                    }
+                }
+                return Some(slot);
+            }
+        }
         None
     }
 
-    /// Returns whether `nursery_alloc[class]` is currently delegated (`ptr > end`) to recycled
-    /// partial pages in `box_alloc[class]`.
+    /// Returns whether `nursery_alloc[class]` is currently delegated (`ptr > end`, `bits == 0`) to
+    /// recycled partial pages in `box_alloc[class]` (only used for `class < BITMAP_MIN_CLASS`).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn nursery_class_is_delegated(&self, class: usize) -> bool {
         debug_assert!(class > 0 && class < CLASSES);
         // SAFETY: Callers only pass valid box size classes `1..CLASSES`.
         let alloc = unsafe { self.nursery_alloc.get_unchecked(class) };
-        alloc.ptr.addr() > alloc.end.addr()
+        alloc.ptr.addr() > alloc.end.addr() && alloc.bits == 0
     }
 
-    /// Closes the active nursery page of `class` (if any), recording its exact allocated count
-    /// and returning any pre-charged unused bytes to refund to `bytes_allocated`.
+    /// Returns whether `uncounted_current[class]` is active with matching `head_size` and has
+    /// remaining free slots in its page bitmap.
+    #[inline]
+    pub(crate) fn has_uncounted_current_words(&self, class: usize, head_size: usize) -> bool {
+        if let Some(page) = self.uncounted_current[class] {
+            // SAFETY: The arena owns `uncounted_current[class]`.
+            let page_ref = unsafe { page.as_ref() };
+            usize::from(page_ref.nursery_head_size.get()) == head_size
+                && page_ref.released.get() > 0
+        } else {
+            false
+        }
+    }
+
+    /// Closes the current 64-slot bitmap word on `uncounted_current[class]` while keeping the
+    /// page active as `UncountedCurrent`, returning refunded unused bytes.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn close_uncounted_word(&mut self, class: usize) -> usize {
+        debug_assert!((BITMAP_MIN_CLASS..CLASSES).contains(&class));
+        let page = self.uncounted_current[class].expect("uncounted_current must be active");
+        let alloc = self.nursery_alloc[class];
+        self.nursery_alloc[class] = NurseryAlloc::EMPTY;
+        let rem_bits = alloc.bits;
+        let rem_count = rem_bits.count_ones();
+        let taken = u32::from(self.uncounted_word_taken[class]);
+        debug_assert!(taken >= rem_count);
+        self.nursery_full_objects += (taken - rem_count) as usize;
+        self.uncounted_word_taken[class] = 0;
+        if rem_count > 0 {
+            // SAFETY: The arena owns `page`.
+            let page_ref = unsafe { page.as_ref() };
+            let w = usize::from(self.uncounted_word[class]);
+            let prev = page_ref.free_bits[w].get();
+            debug_assert_eq!(prev & rem_bits, 0);
+            page_ref.free_bits[w].set(prev | rem_bits);
+            page_ref.released.set(page_ref.released.get() + rem_count);
+        }
+        (rem_count as usize) * alloc.head_size
+    }
+
+    /// Releases an active `uncounted_current[class]` page (after its word was already closed via
+    /// [`Self::close_uncounted_word`]) back into `uncounted_pages[class]` (`Full` / `Partial*`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn release_uncounted_current(&mut self, class: usize) {
+        let Some(page) = self.uncounted_current[class].take() else {
+            return;
+        };
+        self.nursery_active_classes &= !(1u128 << class);
+        self.nursery_alloc[class] = NurseryAlloc::EMPTY;
+        // SAFETY: The arena owns `page`.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert_eq!(page_ref.state.get(), PageState::UncountedCurrent);
+        let released = page_ref.released.get();
+        if released == 0 {
+            page_ref.state.set(PageState::Full);
+        } else {
+            let target = if Self::is_sparse_partial(released, page_ref.capacity.get()) {
+                PageState::PartialSparse
+            } else {
+                PageState::PartialDense
+            };
+            self.link(page, target);
+        }
+    }
+
+    /// Takes the next non-empty bitmap word from the active `uncounted_current[class]` page,
+    /// capped to `max_slots`, returning `(first_slot, charged_bytes)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refill_uncounted_current_word(
+        &mut self,
+        class: usize,
+        head_size: usize,
+        max_slots: usize,
+    ) -> Option<(Slot, usize)> {
+        let page = self.uncounted_current[class]?;
+        // SAFETY: The arena owns `page`, which is `PageState::UncountedCurrent`.
+        let (first, block_base, rest, word_idx, taken_count) =
+            unsafe { Page::take_bitmap_word_capped(page, class, max_slots) }?;
+        self.uncounted_word[class] = word_idx;
+        self.uncounted_word_taken[class] = taken_count;
+        self.nursery_active_classes |= 1u128 << class;
+        self.nursery_alloc[class] = NurseryAlloc::bitmap(block_base, rest, head_size);
+        Some((first, usize::from(taken_count) * head_size))
+    }
+
+    /// Closes the active nursery or uncounted page of `class` (if any), recording its exact
+    /// allocated count and returning any pre-charged unused bytes to refund to `bytes_allocated`.
     #[cold]
     #[inline(never)]
     pub(crate) fn close_nursery_class(&mut self, class: usize) -> usize {
         debug_assert!(class > 0 && class < CLASSES);
+        if self.uncounted_current[class].is_some() {
+            let refunded = self.close_uncounted_word(class);
+            self.release_uncounted_current(class);
+            return refunded;
+        }
         let Some(prev) = self.nursery_current[class].take() else {
             return 0;
         };
@@ -871,14 +1170,12 @@ impl Arena {
         unused * alloc.head_size
     }
 
-    /// Refills `nursery_alloc[class]` with a fresh bump nursery page of uniform `head_size`,
-    /// capping its active bump window to `max_slots` slots, and returns `(first_slot, charged_bytes)`.
+    /// Refills `nursery_alloc[class]` with either a recycled sparse pure-uncounted bitmap page
+    /// (when `class >= BITMAP_MIN_CLASS` and `free_pages == 0`) or a fresh bump nursery page of
+    /// uniform `head_size`, capped to `max_slots` slots, returning `(first_slot, charged_bytes)`.
     ///
-    /// Caller must call [`Self::close_nursery_class`] first if a nursery page is active for `class`.
-    /// Returns `None` if no free page is available in existing chunks AND `class` has recyclable
-    /// sparse partial pages (or recycled freelist slots in `box_alloc[class]`), marking `class`
-    /// as [`NurseryAlloc::DELEGATED`] so subsequent allocations serve inline from `box_alloc[class]`
-    /// until the partial page drains or the next GC frees pages.
+    /// Caller must call [`Self::close_nursery_class`] first if a page is active for `class`.
+    /// Returns `None` only for `class < BITMAP_MIN_CLASS` when delegating to `box_alloc[class]`.
     #[cold]
     #[inline(never)]
     pub(crate) fn refill_nursery_class(
@@ -890,13 +1187,36 @@ impl Arena {
         debug_assert!(class > 0 && class < CLASSES);
         debug_assert!(head_size > 0 && head_size <= class * BOX_ALIGNMENT);
         debug_assert!(self.nursery_current[class].is_none());
-        if self.free_pages == 0
+        debug_assert!(self.uncounted_current[class].is_none());
+
+        if class >= BITMAP_MIN_CLASS {
+            if self.free_pages == 0
+                && let Some(partial) = self.uncounted_pages[class].partial_sparse
+            {
+                // SAFETY: The arena owns every page in `uncounted_pages`.
+                let page_ref = unsafe { partial.as_ref() };
+                if usize::from(page_ref.nursery_head_size.get()) == head_size {
+                    self.unlink(partial);
+                    page_ref.state.set(PageState::UncountedCurrent);
+                    if !page_ref.dirty_uncounted.get() {
+                        page_ref.dirty_uncounted.set(true);
+                        self.dirty_uncounted_pages
+                            .push((partial, page_ref.get_mark_bits()));
+                    }
+                    let (first, block_base, rest, word_idx, taken_count) =
+                        unsafe { Page::take_bitmap_word_capped(partial, class, max_slots) }
+                            .expect("a partial uncounted bitmap page has a free slot");
+                    self.uncounted_current[class] = Some(partial);
+                    self.uncounted_word[class] = word_idx;
+                    self.uncounted_word_taken[class] = taken_count;
+                    self.nursery_active_classes |= 1u128 << class;
+                    self.nursery_alloc[class] = NurseryAlloc::bitmap(block_base, rest, head_size);
+                    return Some((first, usize::from(taken_count) * head_size));
+                }
+            }
+        } else if self.free_pages == 0
             && (self.box_pages[class].partial_sparse.is_some()
-                || if class >= BITMAP_MIN_CLASS {
-                    self.box_alloc[class].bits != 0
-                } else {
-                    !self.box_alloc[class].ptr.is_null() && self.box_alloc[class].end.is_null()
-                })
+                || (!self.box_alloc[class].ptr.is_null() && self.box_alloc[class].end.is_null()))
         {
             self.nursery_alloc[class] = NurseryAlloc::DELEGATED;
             self.nursery_delegated_classes |= 1u128 << class;
@@ -919,8 +1239,11 @@ impl Arena {
             .nursery_allocated
             .set(u32::try_from(usable).expect("page slots fit in u32"));
         page_ref.nursery_head_size.set(head_u16);
+        page_ref.clear_mark_bits();
         page_ref.has_survivors.set(false);
         page_ref.has_non_trivial_drop.set(false);
+        page_ref.uncounted.set(false);
+        page_ref.dirty_uncounted.set(false);
         page_ref.prev.set(None);
         page_ref.next.set(self.nursery_pages);
         self.nursery_pages = Some(page);
@@ -930,7 +1253,8 @@ impl Arena {
         Some((first, usable * head_size))
     }
 
-    /// Returns total pre-charged bytes across active nursery pages that have not yet been allocated.
+    /// Returns total pre-charged bytes across active nursery and uncounted bitmap cursors that
+    /// have not yet been allocated.
     #[inline]
     pub(crate) fn nursery_unused_bytes(&self) -> usize {
         let mut unused = 0usize;
@@ -939,8 +1263,12 @@ impl Arena {
             let class = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let alloc = self.nursery_alloc[class];
-            let stride = class * BOX_ALIGNMENT;
-            let rem = (alloc.end.addr() - alloc.ptr.addr()) / stride;
+            let rem = if alloc.end.is_null() {
+                alloc.bits.count_ones() as usize
+            } else {
+                let stride = class * BOX_ALIGNMENT;
+                (alloc.end.addr() - alloc.ptr.addr()) / stride
+            };
             unused += rem * alloc.head_size;
         }
         unused
@@ -952,8 +1280,40 @@ impl Arena {
         self.nursery_pages.is_some()
     }
 
-    /// Seals all active nursery bump cursors before a collection or heap dump, recording exact
-    /// allocated slot counts on every active page and returning `(total_objects, unused_bytes)`.
+    /// Returns whether any dedicated pure-uncounted bitmap pages exist.
+    #[inline]
+    pub(crate) const fn has_uncounted_pages(&self) -> bool {
+        !self.uncounted_all_pages.is_empty()
+    }
+
+    /// Returns whether any dedicated pure-uncounted bitmap pages received young allocations or
+    /// `retained_young` demotions since the last collection.
+    #[inline]
+    pub(crate) const fn has_dirty_uncounted_pages(&self) -> bool {
+        !self.dirty_uncounted_pages.is_empty()
+    }
+
+    /// Clears `mark_bits` and `has_survivors` on every dedicated pure-uncounted bitmap page
+    /// before a full-collection mark phase.
+    pub(crate) fn clear_uncounted_mark_bits(&mut self) {
+        let pages = &self.uncounted_all_pages;
+        let len = pages.len();
+        let ptr = pages.as_ptr();
+        for i in 0..len {
+            if i + 8 < len {
+                // SAFETY: `i + 8 < len`.
+                let pf = unsafe { *ptr.add(i + 8) }.as_ptr().cast::<u8>();
+                crate::prefetch_write(pf);
+            }
+            // SAFETY: `i < len`, and the arena owns every page in `uncounted_all_pages`.
+            let page_ref = unsafe { (*ptr.add(i)).as_ref() };
+            page_ref.clear_mark_bits();
+            page_ref.has_survivors.set(false);
+        }
+    }
+
+    /// Seals all active nursery bump cursors and uncounted bitmap cursors before a collection or
+    /// heap dump, recording exact allocated slot counts and returning `(total_objects, unused_bytes)`.
     pub(crate) fn seal_nursery(&mut self) -> (usize, usize) {
         let mut delegated = std::mem::take(&mut self.nursery_delegated_classes);
         while delegated != 0 {
@@ -967,6 +1327,39 @@ impl Arena {
         while mask != 0 {
             let class = mask.trailing_zeros() as usize;
             mask &= mask - 1;
+            if let Some(page) = self.uncounted_current[class].take() {
+                let alloc = self.nursery_alloc[class];
+                self.nursery_alloc[class] = NurseryAlloc::EMPTY;
+                let rem_bits = alloc.bits;
+                let rem_count = rem_bits.count_ones();
+                let taken = u32::from(self.uncounted_word_taken[class]);
+                debug_assert!(taken >= rem_count);
+                total += (taken - rem_count) as usize;
+                unused_bytes += (rem_count as usize) * alloc.head_size;
+                self.uncounted_word_taken[class] = 0;
+                // SAFETY: The arena owns `page`.
+                let page_ref = unsafe { page.as_ref() };
+                debug_assert_eq!(page_ref.state.get(), PageState::UncountedCurrent);
+                if rem_count > 0 {
+                    let w = usize::from(self.uncounted_word[class]);
+                    let prev = page_ref.free_bits[w].get();
+                    debug_assert_eq!(prev & rem_bits, 0);
+                    page_ref.free_bits[w].set(prev | rem_bits);
+                    page_ref.released.set(page_ref.released.get() + rem_count);
+                }
+                let released = page_ref.released.get();
+                if released == 0 {
+                    page_ref.state.set(PageState::Full);
+                } else {
+                    let target = if Self::is_sparse_partial(released, page_ref.capacity.get()) {
+                        PageState::PartialSparse
+                    } else {
+                        PageState::PartialDense
+                    };
+                    self.link(page, target);
+                }
+                continue;
+            }
             let alloc = self.nursery_alloc[class];
             self.nursery_alloc[class] = NurseryAlloc::EMPTY;
             if let Some(page) = self.nursery_current[class].take() {
@@ -986,6 +1379,305 @@ impl Arena {
             }
         }
         (total, unused_bytes)
+    }
+
+    /// Reads the `mark_bits` bitmap of a sealed nursery page (`class >= BITMAP_MIN_CLASS`).
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `Page` owned by this arena.
+    #[inline]
+    pub(crate) unsafe fn page_mark_bits(page: NonNull<Page>) -> [u64; 4] {
+        // SAFETY: Forwarded to caller.
+        unsafe { page.as_ref() }.get_mark_bits()
+    }
+
+    /// Reads sweep metadata for a dedicated pure-uncounted bitmap page.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be an active dedicated pure-uncounted bitmap page owned by this arena.
+    #[inline]
+    pub(crate) unsafe fn uncounted_page_meta(page: NonNull<Page>) -> UncountedPageMeta {
+        // SAFETY: Caller guarantees `page` is a valid arena `Page`.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert!(page_ref.uncounted.get());
+        debug_assert!((page_ref.class.get() as usize) >= BITMAP_MIN_CLASS);
+        let class = usize::from(page_ref.class.get());
+        let capacity = page_ref.capacity.get() as usize;
+        let head_size = usize::from(page_ref.nursery_head_size.get());
+        let released = page_ref.released.get();
+        let has_non_trivial_drop = page_ref.has_non_trivial_drop.get();
+        let _ = page_ref.dirty_uncounted.replace(false);
+        let free_bits = page_ref.get_free_bits();
+        let mark_bits = page_ref.get_mark_bits();
+        // SAFETY: `Page::FIRST_SLOT < PAGE_SIZE` lies inside `page`.
+        let first_slot = unsafe { page.cast::<u8>().as_ptr().add(Page::FIRST_SLOT) };
+        UncountedPageMeta {
+            class,
+            capacity,
+            head_size,
+            released,
+            has_non_trivial_drop,
+            free_bits,
+            mark_bits,
+            first_slot,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_dirty_uncounted_pages(&mut self) -> Vec<(NonNull<Page>, [u64; 4])> {
+        debug_assert_eq!(self.nursery_active_classes, 0);
+        std::mem::take(&mut self.dirty_uncounted_pages)
+    }
+
+    #[inline]
+    pub(crate) fn restore_dirty_uncounted_pages(
+        &mut self,
+        mut buf: Vec<(NonNull<Page>, [u64; 4])>,
+    ) {
+        buf.clear();
+        if self.dirty_uncounted_pages.is_empty() {
+            self.dirty_uncounted_pages = buf;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_dirty_uncounted_pages(&mut self) {
+        self.dirty_uncounted_pages.clear();
+    }
+
+    #[inline]
+    pub(crate) fn uncounted_all_len(&self) -> usize {
+        self.uncounted_all_pages.len()
+    }
+
+    #[inline]
+    pub(crate) fn uncounted_all_get(&self, idx: usize) -> NonNull<Page> {
+        self.uncounted_all_pages[idx]
+    }
+
+    #[inline]
+    pub(crate) fn take_uncounted_all_pages(&mut self) -> Vec<NonNull<Page>> {
+        std::mem::take(&mut self.uncounted_all_pages)
+    }
+
+    /// Transitions a swept bitmap-class `PageState::Nursery` page with surviving boxes (and no
+    /// trailing leases) into the dedicated `uncounted_pages[class]` pool and `uncounted_all_pages`.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a detached `PageState::Nursery` page with `class >= BITMAP_MIN_CLASS` owned
+    /// by this arena, `free_bits` must mark exactly `free_count` free slots, and `page.mark_bits`
+    /// must hold the exact complement of live slots (`free_bits | mark_bits == slot_mask(capacity)`).
+    pub(crate) unsafe fn adopt_nursery_page_uncounted(
+        &mut self,
+        page: NonNull<Page>,
+        free_bits: [u64; 4],
+        free_count: u32,
+    ) {
+        // SAFETY: Caller guarantees `page` is an arena-owned detached nursery page.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert_eq!(page_ref.state.get(), PageState::Nursery);
+        debug_assert!((page_ref.class.get() as usize) >= BITMAP_MIN_CLASS);
+        debug_assert!(!page_ref.raw.get());
+        debug_assert!(!page_ref.uncounted.get());
+        let capacity = page_ref.capacity.get();
+        debug_assert!(free_count < capacity);
+        debug_assert_eq!(
+            free_bits.iter().map(|w| w.count_ones()).sum::<u32>(),
+            free_count
+        );
+        #[cfg(debug_assertions)]
+        {
+            let cap_mask = slot_mask(capacity as usize);
+            let mark = page_ref.get_mark_bits();
+            for w in 0..4 {
+                debug_assert_eq!(free_bits[w] & mark[w], 0);
+                debug_assert_eq!(free_bits[w] | mark[w], cap_mask[w]);
+            }
+        }
+        page_ref.free.set(None);
+        page_ref.set_free_bits(free_bits);
+        page_ref.released.set(free_count);
+        page_ref.uncounted.set(true);
+        page_ref.dirty_uncounted.set(false);
+        let idx = u32::try_from(self.uncounted_all_pages.len()).expect("page count fits in u32");
+        page_ref.uncounted_index.set(idx);
+        self.uncounted_all_pages.push(page);
+        if free_count == 0 {
+            page_ref.state.set(PageState::Full);
+        } else {
+            let target = if Self::is_sparse_partial(free_count, capacity) {
+                PageState::PartialSparse
+            } else {
+                PageState::PartialDense
+            };
+            self.link(page, target);
+        }
+    }
+
+    /// Updates `free_bits` and `released` of an active dedicated pure-uncounted bitmap page after
+    /// sweeping dead slots, relinking it in `uncounted_pages[class]` if its fullness bucket changed.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a sealed dedicated pure-uncounted bitmap page owned by this arena with
+    /// `0 < free_count < capacity`.
+    pub(crate) unsafe fn update_uncounted_page_free(
+        &mut self,
+        page: NonNull<Page>,
+        free_bits: [u64; 4],
+        free_count: u32,
+    ) {
+        // SAFETY: Caller guarantees `page` is a valid arena `Page`.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert!(page_ref.uncounted.get());
+        let capacity = page_ref.capacity.get();
+        debug_assert!(free_count > 0 && free_count < capacity);
+        debug_assert_eq!(
+            free_bits.iter().map(|w| w.count_ones()).sum::<u32>(),
+            free_count
+        );
+        page_ref.set_free_bits(free_bits);
+        page_ref.released.set(free_count);
+        let target = if Self::is_sparse_partial(free_count, capacity) {
+            PageState::PartialSparse
+        } else {
+            PageState::PartialDense
+        };
+        let prev_state = page_ref.state.get();
+        if prev_state != target {
+            if matches!(
+                prev_state,
+                PageState::PartialSparse | PageState::PartialDense
+            ) {
+                self.unlink(page);
+            } else {
+                debug_assert_eq!(prev_state, PageState::Full);
+            }
+            self.link(page, target);
+        }
+    }
+
+    /// Unlinks a 100%-dead dedicated pure-uncounted bitmap page from `uncounted_pages[class]` and
+    /// `uncounted_all_pages`, then retires it back to its chunk in O(1).
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a sealed dedicated pure-uncounted bitmap page owned by this arena with zero
+    /// surviving boxes and zero trailing leases.
+    pub(crate) unsafe fn retire_uncounted_page(&mut self, page: NonNull<Page>) {
+        // SAFETY: Caller guarantees `page` is an active uncounted page owned by this arena.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert!(page_ref.uncounted.get());
+        let state = page_ref.state.get();
+        if matches!(state, PageState::PartialSparse | PageState::PartialDense) {
+            self.unlink(page);
+        } else {
+            debug_assert_eq!(state, PageState::Full);
+        }
+        let idx = page_ref.uncounted_index.get() as usize;
+        debug_assert_eq!(self.uncounted_all_pages[idx], page);
+        self.uncounted_all_pages.swap_remove(idx);
+        if idx < self.uncounted_all_pages.len() {
+            // SAFETY: The swapped page belongs to `uncounted_all_pages`.
+            let moved = unsafe { self.uncounted_all_pages[idx].as_ref() };
+            #[allow(clippy::cast_possible_truncation)]
+            moved.uncounted_index.set(idx as u32);
+        }
+        page_ref.uncounted.set(false);
+        page_ref.dirty_uncounted.set(false);
+        page_ref.clear_free_bits();
+        page_ref.clear_mark_bits();
+        page_ref.released.set(0);
+        self.retire(page);
+    }
+
+    /// Cold fallback for a dedicated pure-uncounted bitmap page where a dead box returned
+    /// `DropStorage::Leased`: removes it from `uncounted_pages`/`uncounted_all_pages` and adopts
+    /// it into `box_pages[class]` (caller pushes all live boxes on `page` into `uncounted_old`).
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a sealed dedicated pure-uncounted bitmap page owned by this arena, and
+    /// `free_bits` must mark exactly `free_count` free slots (`< capacity`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn evacuate_uncounted_page_to_box(
+        &mut self,
+        page: NonNull<Page>,
+        free_bits: [u64; 4],
+        free_count: u32,
+    ) {
+        // SAFETY: Caller guarantees `page` is an active uncounted page owned by this arena.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert!(page_ref.uncounted.get());
+        let state = page_ref.state.get();
+        if matches!(state, PageState::PartialSparse | PageState::PartialDense) {
+            self.unlink(page);
+        } else {
+            debug_assert_eq!(state, PageState::Full);
+        }
+        let idx = page_ref.uncounted_index.get() as usize;
+        debug_assert_eq!(self.uncounted_all_pages[idx], page);
+        self.uncounted_all_pages.swap_remove(idx);
+        if idx < self.uncounted_all_pages.len() {
+            // SAFETY: The swapped page belongs to `uncounted_all_pages`.
+            let moved = unsafe { self.uncounted_all_pages[idx].as_ref() };
+            #[allow(clippy::cast_possible_truncation)]
+            moved.uncounted_index.set(idx as u32);
+        }
+        page_ref.uncounted.set(false);
+        page_ref.dirty_uncounted.set(false);
+        page_ref.clear_mark_bits();
+        page_ref.free.set(None);
+        page_ref.set_free_bits(free_bits);
+        page_ref.released.set(free_count);
+        let capacity = page_ref.capacity.get();
+        debug_assert!(free_count < capacity);
+        if free_count == 0 {
+            page_ref.state.set(PageState::Full);
+        } else {
+            let target = if Self::is_sparse_partial(free_count, capacity) {
+                PageState::PartialSparse
+            } else {
+                PageState::PartialDense
+            };
+            self.link(page, target);
+        }
+    }
+
+    /// Demotes surviving young slots `surv_bits` on a dedicated pure-uncounted bitmap page back to
+    /// the young generation (`retained_young`), clearing their `mark_bits` and registering the page
+    /// in `dirty_uncounted_pages` for the next minor sweep.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be an active dedicated pure-uncounted bitmap page owned by this arena, and
+    /// `surv_bits` must be a subset of `page.mark_bits`.
+    pub(crate) unsafe fn demote_uncounted_survivors(
+        &mut self,
+        page: NonNull<Page>,
+        surv_bits: [u64; 4],
+    ) -> (usize, *mut u8) {
+        // SAFETY: Caller guarantees `page` is an active uncounted page owned by this arena.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert!(page_ref.uncounted.get());
+        debug_assert!(!page_ref.dirty_uncounted.get());
+        let mut remaining_old = [0u64; 4];
+        for w in 0..4 {
+            let cur = page_ref.mark_bits[w].get();
+            debug_assert_eq!(cur & surv_bits[w], surv_bits[w]);
+            remaining_old[w] = cur & !surv_bits[w];
+            page_ref.mark_bits[w].set(remaining_old[w]);
+        }
+        page_ref.dirty_uncounted.set(true);
+        self.dirty_uncounted_pages.push((page, remaining_old));
+        let stride = usize::from(page_ref.class.get()) * BOX_ALIGNMENT;
+        // SAFETY: `Page::FIRST_SLOT < PAGE_SIZE` lies inside `page`.
+        let first_slot = unsafe { page.cast::<u8>().as_ptr().add(Page::FIRST_SLOT) };
+        (stride, first_slot)
     }
 
     /// Detaches the singly-linked list of sealed nursery pages for sweep or shutdown drop.
@@ -1443,8 +2135,13 @@ impl Arena {
             .class
             .set(u8::try_from(class).expect("there are fewer than 256 classes"));
         page_ref.raw.set(raw);
+        page_ref.uncounted.set(false);
+        page_ref.dirty_uncounted.set(false);
+        page_ref.has_survivors.set(false);
+        page_ref.has_non_trivial_drop.set(false);
         page_ref.free.set(None);
         page_ref.clear_free_bits();
+        page_ref.clear_mark_bits();
         page_ref.released.set(0);
 
         let base = page.cast::<u8>().as_ptr();
@@ -1471,6 +2168,7 @@ impl Arena {
     unsafe fn release_batch(&mut self, page: NonNull<Page>, head: Slot, tail: Slot, count: u32) {
         // SAFETY: The arena owns `page`.
         let page_ref = unsafe { page.as_ref() };
+        debug_assert!(!page_ref.uncounted.get());
         let released = page_ref.released.get() + count;
 
         match page_ref.state.get() {
@@ -1534,8 +2232,8 @@ impl Arena {
                     page_ref.released.set(released);
                 }
             }
-            PageState::Nursery => {
-                unreachable!("a box was released via ReleaseBatch into a nursery page")
+            PageState::Nursery | PageState::UncountedCurrent => {
+                unreachable!("a box was released via ReleaseBatch into a nursery/uncounted page")
             }
             PageState::Empty => unreachable!("a box was released into a free page"),
         }
@@ -1547,7 +2245,11 @@ impl Arena {
     unsafe fn release_batch_bitmap(&mut self, page: NonNull<Page>, count: u32) {
         // SAFETY: The arena owns `page`.
         let page_ref = unsafe { page.as_ref() };
-        debug_assert!(!page_ref.raw.get() && (page_ref.class.get() as usize) >= BITMAP_MIN_CLASS);
+        debug_assert!(
+            !page_ref.raw.get()
+                && !page_ref.uncounted.get()
+                && (page_ref.class.get() as usize) >= BITMAP_MIN_CLASS
+        );
         let released = page_ref.released.get() + count;
 
         match page_ref.state.get() {
@@ -1596,8 +2298,8 @@ impl Arena {
                     page_ref.released.set(released);
                 }
             }
-            PageState::Nursery => {
-                unreachable!("a box was released via ReleaseBatch into a nursery page")
+            PageState::Nursery | PageState::UncountedCurrent => {
+                unreachable!("a box was released via ReleaseBatch into a nursery/uncounted page")
             }
             PageState::Empty => unreachable!("a box was released into a free page"),
         }
@@ -1770,7 +2472,17 @@ impl Arena {
         ));
         // SAFETY: The arena owns the page and the pages in its lists.
         let page_ref = unsafe { page.as_ref() };
-        let class = &mut self.page_table(page_ref.raw.get())[usize::from(page_ref.class.get())];
+        let is_raw = page_ref.raw.get();
+        let is_uncounted = page_ref.uncounted.get();
+        debug_assert!(!(is_raw && is_uncounted));
+        let table = if is_raw {
+            &mut self.raw_pages
+        } else if is_uncounted {
+            &mut self.uncounted_pages
+        } else {
+            &mut self.box_pages
+        };
+        let class = &mut table[usize::from(page_ref.class.get())];
         let head = if target == PageState::PartialSparse {
             &mut class.partial_sparse
         } else {
@@ -1804,7 +2516,17 @@ impl Arena {
             // SAFETY: See above.
             unsafe { prev.as_ref() }.next.set(next);
         } else {
-            let class = &mut self.page_table(page_ref.raw.get())[usize::from(page_ref.class.get())];
+            let is_raw = page_ref.raw.get();
+            let is_uncounted = page_ref.uncounted.get();
+            debug_assert!(!(is_raw && is_uncounted));
+            let table = if is_raw {
+                &mut self.raw_pages
+            } else if is_uncounted {
+                &mut self.uncounted_pages
+            } else {
+                &mut self.box_pages
+            };
+            let class = &mut table[usize::from(page_ref.class.get())];
             if state == PageState::PartialSparse {
                 class.partial_sparse = next;
             } else {
@@ -2014,6 +2736,18 @@ impl Drop for Arena {
         while let Some(page) = nursery {
             // SAFETY: The arena owns every page in `nursery_pages`.
             nursery = unsafe { page.as_ref() }.next.take();
+            self.retire(page);
+        }
+        self.dirty_uncounted_pages.clear();
+        for page in std::mem::take(&mut self.uncounted_all_pages) {
+            // SAFETY: The arena owns every page in `uncounted_all_pages`.
+            let page_ref = unsafe { page.as_ref() };
+            let state = page_ref.state.get();
+            if matches!(state, PageState::PartialSparse | PageState::PartialDense) {
+                self.unlink(page);
+            }
+            page_ref.uncounted.set(false);
+            page_ref.dirty_uncounted.set(false);
             self.retire(page);
         }
         for raw in [false, true] {

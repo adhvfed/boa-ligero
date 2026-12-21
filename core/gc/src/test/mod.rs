@@ -30,7 +30,8 @@ impl Harness {
             (
                 gc.strongs.is_empty()
                     && gc.uncounted_young.is_empty()
-                    && !gc.arena.has_nursery_pages(),
+                    && !gc.arena.has_nursery_pages()
+                    && !gc.arena.has_dirty_uncounted_pages(),
                 gc.runtime.bytes_allocated,
             )
         });

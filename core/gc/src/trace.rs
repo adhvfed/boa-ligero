@@ -22,12 +22,14 @@ const PREFETCH_DISTANCE: usize = 16;
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn on_marked_node(node: GcErasedPointer, rc: u32) {
-    if (rc & (crate::internals::IN_UNCOUNTED_LIST_BIT | crate::internals::NEEDS_BARRIER_BIT))
-        == crate::internals::IN_UNCOUNTED_LIST_BIT
-    {
+fn on_marked_node(node: GcErasedPointer, header: &crate::internals::GcHeader, rc: u32) {
+    if (rc & crate::internals::IN_UNCOUNTED_LIST_BIT) != 0 {
+        let is_young = (rc & crate::internals::NEEDS_BARRIER_BIT) == 0;
+        if is_young {
+            header.promote_to_old_barrier();
+        }
         // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
-        unsafe { crate::arena::Arena::mark_nursery_survivor(node.cast()) };
+        unsafe { crate::arena::Arena::mark_uncounted_slot(node.cast(), is_young) };
     }
 }
 
@@ -100,7 +102,8 @@ impl MarkCursor<'_> {
     /// # Safety
     ///
     /// The cursor must have capacity for one entry.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub unsafe fn enqueue_prefetched_unchecked<T: Trace + ?Sized>(&mut self, gc: &crate::Gc<T>) {
         let node = gc.as_erased_pointer();
         if !self.tracer.prefetch {
@@ -147,10 +150,13 @@ impl MarkCursor<'_> {
     unsafe fn enqueue_erased_ptr_unchecked(&mut self, node: GcErasedPointer) {
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
-        if node_ref.header.raw_non_root_count() != self.mark_bit {
+        let prev_nrc = node_ref.header.raw_non_root_count();
+        if prev_nrc != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
             let rc = node_ref.header.raw_ref_count();
-            on_marked_node(node, rc);
+            if (prev_nrc & self.mark_bit) == 0 {
+                on_marked_node(node, &node_ref.header, rc);
+            }
             // SAFETY: Forwarded to `LEAF_TRACE_BIT` invariant.
             if unsafe {
                 can_skip_leaf_push(
@@ -340,10 +346,13 @@ impl Tracer {
         let node = gc.as_erased_pointer();
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
-        if node_ref.header.raw_non_root_count() != self.mark_bit {
+        let prev_nrc = node_ref.header.raw_non_root_count();
+        if prev_nrc != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
             let rc = node_ref.header.raw_ref_count();
-            on_marked_node(node, rc);
+            if (prev_nrc & self.mark_bit) == 0 {
+                on_marked_node(node, &node_ref.header, rc);
+            }
             // SAFETY: Forwarded to `LEAF_TRACE_BIT` invariant.
             if unsafe {
                 can_skip_leaf_push(
@@ -370,10 +379,13 @@ impl Tracer {
     pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
         // SAFETY: All enqueued nodes are live GC boxes belonging to the current heap.
         let node_ref = unsafe { node.as_ref() };
-        if node_ref.header.raw_non_root_count() != self.mark_bit {
+        let prev_nrc = node_ref.header.raw_non_root_count();
+        if prev_nrc != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
             let rc = node_ref.header.raw_ref_count();
-            on_marked_node(node, rc);
+            if (prev_nrc & self.mark_bit) == 0 {
+                on_marked_node(node, &node_ref.header, rc);
+            }
             // SAFETY: Forwarded to `LEAF_TRACE_BIT` invariant.
             if unsafe {
                 can_skip_leaf_push(
@@ -412,7 +424,7 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         node_ref.header.mark_and_reset_with(self.mark_bit);
         let rc = node_ref.header.raw_ref_count();
-        on_marked_node(node, rc);
+        on_marked_node(node, &node_ref.header, rc);
         self.marked_count += 1;
         let before = self.marked_count;
         let trace_fn = node_ref.trace_fn();

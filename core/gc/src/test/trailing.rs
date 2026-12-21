@@ -730,4 +730,133 @@ mod nursery_tests {
             BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
         });
     }
+
+    #[test]
+    fn uncounted_bitmap_pages_retain_demote_recycle_and_evacuate_leases() {
+        run_test(|| {
+            without_stress();
+            // `WideHeadNode` (32B payload -> 48B GcBox) + 8B owner + 24B trailing = 80B (class 10 >= BITMAP_MIN_CLASS).
+            let layout = jit::extended_box_layout::<WideHeadNode>(24).unwrap();
+            assert!(layout.class() >= crate::arena::BITMAP_MIN_CLASS);
+            let head = size_of::<GcBox<WideHeadNode>>();
+            let roots = RawRoots(RefCell::new(Vec::new()));
+
+            // 1. Allocate > 1024 trivial bitmap-class boxes and keep a small surviving cohort
+            //    (<= 25%) so `finish_collection` triggers `retained_young` demotion onto
+            //    `dirty_uncounted_pages` while `uncounted_old` stays empty.
+            with_roots(&roots, || {
+                for i in 0..1200u64 {
+                    // SAFETY: Valid nursery allocation.
+                    let slot =
+                        unsafe { alloc_nursery(&layout, WideHeadNode { _words: [i; 4] }, true) };
+                    if i % 50 == 0 {
+                        roots.0.borrow_mut().push(slot.cast());
+                    }
+                }
+                force_collect_young();
+                Harness::assert_exact_bytes_allocated(24 * head);
+                BOA_GC.with(|gc| {
+                    let gc = gc.borrow();
+                    assert_eq!(gc.uncounted_old.len(), 0);
+                    assert!(gc.arena.has_uncounted_pages());
+                    assert!(gc.arena.has_dirty_uncounted_pages());
+                });
+
+                // Unroot half of the demoted young cohort and run another minor GC: the demoted
+                // boxes must be reclaimed by minor sweep of `dirty_uncounted_pages`, not pinned!
+                roots.0.borrow_mut().truncate(12);
+                force_collect_young();
+                Harness::assert_exact_bytes_allocated(12 * head);
+            });
+
+            // Drop remaining roots and run a full GC: all uncounted bitmap pages must retire cleanly.
+            force_collect();
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| {
+                let gc = gc.borrow();
+                assert!(!gc.arena.has_uncounted_pages());
+                assert!(!gc.arena.has_dirty_uncounted_pages());
+                gc.arena.check_free_pages();
+            });
+
+            // 2. Non-trivial bitmap-class uncounted page with a `DropStorage::Leased` box must
+            //    evacuate its surviving neighbor to `uncounted_old` / `box_pages` without UAF or
+            //    double-drop when the lease later ends.
+            NURSERY_DROPS.with(|c| c.set(0));
+            let drop_layout = jit::extended_box_layout::<DropNode>(32).unwrap();
+            assert!(drop_layout.class() >= crate::arena::BITMAP_MIN_CLASS);
+            let payload_off = trailing::payload_offset::<DropNode>();
+            let mut lease: Option<RawTrailingStorage> = None;
+            let roots2 = RawRoots(RefCell::new(Vec::new()));
+
+            with_roots(&roots2, || {
+                // SAFETY: Valid nursery allocations; `survivor` owns its own trailing lease so
+                // dropping it releases the slot immediately, whereas `leased_box`'s lease is held
+                // externally in `lease`.
+                let survivor = unsafe {
+                    alloc_nursery_with(
+                        &drop_layout,
+                        |slot| DropNode {
+                            id: 1,
+                            counted: true,
+                            lease: Some(RawTrailingStorage::from_raw(slot.byte_add(payload_off))),
+                        },
+                        false,
+                    )
+                };
+                let leased_box = unsafe {
+                    alloc_nursery(
+                        &drop_layout,
+                        DropNode {
+                            id: 2,
+                            counted: true,
+                            lease: None,
+                        },
+                        false,
+                    )
+                };
+                roots2.0.borrow_mut().push(survivor.cast());
+                // Promote both first onto an uncounted bitmap page, then take a lease on `leased_box`
+                // and unroot it so the full GC evacuates the uncounted page!
+                roots2.0.borrow_mut().push(leased_box.cast());
+                force_collect();
+                BOA_GC.with(|gc| {
+                    let gc = gc.borrow();
+                    assert!(gc.arena.has_uncounted_pages());
+                    assert_eq!(gc.uncounted_old.len(), 0);
+                });
+
+                // SAFETY: `payload_off` points to the 32-byte trailing storage of `leased_box`.
+                let payload = unsafe { leased_box.byte_add(payload_off) };
+                unsafe { payload.cast::<[u64; 4]>().as_ptr().write([0xBEEF; 4]) };
+                // SAFETY: `write_extended_prototype_header_canonical_unrooted` initialized the owner word.
+                lease = Some(unsafe { RawTrailingStorage::from_raw(payload) });
+
+                // Unroot `leased_box` while keeping `survivor` live.
+                roots2.0.borrow_mut().pop();
+                force_collect();
+                assert_eq!(NURSERY_DROPS.with(Cell::get), 1);
+                // SAFETY: `lease` keeps the trailing bytes alive and unoverwritten.
+                assert_eq!(unsafe { *payload.cast::<[u64; 4]>().as_ptr() }, [0xBEEF; 4]);
+                BOA_GC.with(|gc| {
+                    let gc = gc.borrow();
+                    assert_eq!(gc.arena.deferred_boxes(), 1);
+                    assert_eq!(gc.uncounted_old.len(), 1);
+                    assert!(!gc.arena.has_uncounted_pages());
+                });
+            });
+
+            // Drop `survivor` and then release the lease; everything must drop cleanly once.
+            force_collect();
+            assert_eq!(NURSERY_DROPS.with(Cell::get), 2);
+            drop(lease);
+            force_collect();
+            release_free_memory();
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| {
+                assert_eq!(gc.borrow().arena.deferred_boxes(), 0);
+                gc.borrow().arena.check_free_pages();
+            });
+        });
+    }
 }
