@@ -208,6 +208,14 @@ impl Emitter<'_, '_> {
         )
     }
 
+    fn ensure_word_block(&mut self, slot: &mut Option<Block>) -> Block {
+        *slot.get_or_insert_with(|| {
+            let block = self.create_block();
+            self.builder.append_block_param(block, WORD);
+            block
+        })
+    }
+
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub(super) fn load(
         &mut self,
@@ -234,15 +242,9 @@ impl Emitter<'_, '_> {
         let ic = &function.code().ic[index];
         let cache = ic.native_own_slot();
         let inherited = ic.native_inherited_slots();
-        let slots = self.create_block();
-        self.builder.append_block_param(slots, WORD);
-        let own_slots = if transient_shared && !transient {
-            let block = self.create_block();
-            self.builder.append_block_param(block, WORD);
-            block
-        } else {
-            slots
-        };
+        let own_slots_separate = transient_shared && !transient;
+        let mut slots: Option<Block> = None;
+        let mut own_slots: Option<Block> = None;
         let own = ic.native_own_snapshots();
         let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
         let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
@@ -314,7 +316,8 @@ impl Emitter<'_, '_> {
                     .brif(changed, replaced, &[], joined, &[bits.into()]);
                 self.builder.switch_to_block(replaced);
             }
-            self.builder.ins().jump(slots, &[slot.into()]);
+            let slots_blk = self.ensure_word_block(&mut slots);
+            self.builder.ins().jump(slots_blk, &[slot.into()]);
             self.builder.switch_to_block(object_path);
         }
         let method_all_selected = method.is_some_and(|method| {
@@ -504,7 +507,8 @@ impl Emitter<'_, '_> {
                     if method_all_selected {
                         self.builder.ins().jump(fallback, &[]);
                     } else {
-                        self.builder.ins().jump(slots, &[slot.into()]);
+                        let slots_blk = self.ensure_word_block(&mut slots);
+                        self.builder.ins().jump(slots_blk, &[slot.into()]);
                     }
 
                     self.builder.switch_to_block(verified);
@@ -561,10 +565,12 @@ impl Emitter<'_, '_> {
                     if method_all_selected {
                         self.builder.ins().jump(fallback, &[]);
                     } else {
-                        self.builder.ins().jump(slots, &[slot.into()]);
+                        let slots_blk = self.ensure_word_block(&mut slots);
+                        self.builder.ins().jump(slots_blk, &[slot.into()]);
                     }
                 } else {
-                    self.builder.ins().jump(slots, &[slot.into()]);
+                    let slots_blk = self.ensure_word_block(&mut slots);
+                    self.builder.ins().jump(slots_blk, &[slot.into()]);
                 }
             }
             self.builder.switch_to_block(other);
@@ -623,7 +629,7 @@ impl Emitter<'_, '_> {
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
         } else if let Some(object) = inline_object {
-            if !transient && own_slots == slots && !skip_retain_on_load {
+            if !transient && !own_slots_separate && !skip_retain_on_load {
                 let block = self.builder.create_block();
                 self.builder.append_block_param(block, WORD);
                 inline_retain = Some(block);
@@ -662,18 +668,29 @@ impl Emitter<'_, '_> {
                 let prepared = ReadReceiver::known(shape, data, shape);
                 if let Some(try_inherited_cache) = try_inherited_cache {
                     let slot = prepared.slot(self.builder, try_inherited_cache, &cache);
-                    self.builder.ins().jump(own_slots, &[slot.into()]);
+                    let target = self.ensure_word_block(if own_slots_separate {
+                        &mut own_slots
+                    } else {
+                        &mut slots
+                    });
+                    self.builder.ins().jump(target, &[slot.into()]);
                     self.builder.switch_to_block(try_inherited_cache);
                     let inherited_cache = ic.native_inherited_cache();
                     let slot =
                         prepared.inherited_cache_slot(self.builder, fallback, &inherited_cache);
                     self.event(6);
-                    self.builder.ins().jump(slots, &[slot.into()]);
+                    let slots_blk = self.ensure_word_block(&mut slots);
+                    self.builder.ins().jump(slots_blk, &[slot.into()]);
                     self.dependencies.inherited_caches.push(inherited_cache);
                     self.dependencies.caches.push(cache);
                 } else {
                     let slot = prepared.slot(self.builder, fallback, &cache);
-                    self.builder.ins().jump(own_slots, &[slot.into()]);
+                    let target = self.ensure_word_block(if own_slots_separate {
+                        &mut own_slots
+                    } else {
+                        &mut slots
+                    });
+                    self.builder.ins().jump(target, &[slot.into()]);
                     self.dependencies.caches.push(cache);
                 }
             }
@@ -704,24 +721,40 @@ impl Emitter<'_, '_> {
                 self.builder.switch_to_block(hit);
                 let slot = prepared.indexed_slot(self.builder, fallback, entry.index);
                 self.event(10);
-                self.builder.ins().jump(own_slots, &[slot.into()]);
+                let target = self.ensure_word_block(if own_slots_separate {
+                    &mut own_slots
+                } else {
+                    &mut slots
+                });
+                self.builder.ins().jump(target, &[slot.into()]);
                 self.builder.switch_to_block(other);
             }
             if speculate_ic {
                 self.builder.ins().jump(fallback, &[]);
             } else if let Some(try_inherited_cache) = try_inherited_cache {
                 let slot = prepared.slot(self.builder, try_inherited_cache, &cache);
-                self.builder.ins().jump(own_slots, &[slot.into()]);
+                let target = self.ensure_word_block(if own_slots_separate {
+                    &mut own_slots
+                } else {
+                    &mut slots
+                });
+                self.builder.ins().jump(target, &[slot.into()]);
                 self.builder.switch_to_block(try_inherited_cache);
                 let inherited_cache = ic.native_inherited_cache();
                 let slot = prepared.inherited_cache_slot(self.builder, fallback, &inherited_cache);
                 self.event(6);
-                self.builder.ins().jump(slots, &[slot.into()]);
+                let slots_blk = self.ensure_word_block(&mut slots);
+                self.builder.ins().jump(slots_blk, &[slot.into()]);
                 self.dependencies.inherited_caches.push(inherited_cache);
                 self.dependencies.caches.push(cache);
             } else {
                 let slot = prepared.slot(self.builder, fallback, &cache);
-                self.builder.ins().jump(own_slots, &[slot.into()]);
+                let target = self.ensure_word_block(if own_slots_separate {
+                    &mut own_slots
+                } else {
+                    &mut slots
+                });
+                self.builder.ins().jump(target, &[slot.into()]);
                 self.dependencies.caches.push(cache);
             }
         }
@@ -742,24 +775,27 @@ impl Emitter<'_, '_> {
                 offset_of!(UniqueOwnSlot, index),
             );
             self.event(10);
-            self.builder.ins().jump(slots, &[slot.into()]);
+            let slots_blk = self.ensure_word_block(&mut slots);
+            self.builder.ins().jump(slots_blk, &[slot.into()]);
         }
         self.dependencies.own_snapshots.extend(own);
         self.dependencies.inherited_slots.extend(inherited);
-        self.builder.switch_to_block(slots);
-        let slot = self.builder.block_params(slots)[0];
-        if transient || skip_retain_on_load {
-            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            self.builder.ins().jump(joined, &[bits.into()]);
-        } else if all_own_object {
-            let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-            self.borrow_object(bits, miss);
-            self.event(5);
-            self.builder.ins().jump(joined, &[bits.into()]);
-        } else {
-            self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
+        if let Some(slots) = slots {
+            self.builder.switch_to_block(slots);
+            let slot = self.builder.block_params(slots)[0];
+            if transient || skip_retain_on_load {
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                self.builder.ins().jump(joined, &[bits.into()]);
+            } else if all_own_object {
+                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                self.borrow_object(bits, miss);
+                self.event(5);
+                self.builder.ins().jump(joined, &[bits.into()]);
+            } else {
+                self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
+            }
         }
-        if own_slots != slots {
+        if let Some(own_slots) = own_slots {
             self.builder.switch_to_block(own_slots);
             let slot = self.builder.block_params(own_slots)[0];
             let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);

@@ -11688,9 +11688,11 @@ extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoM
 extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits: u64) -> u64 {
     // SAFETY: Caller already verified receiver is an unborrowed extensible plain
     // dense array with clean prototype chain and `len == dense_len < i32::MAX`.
-    // Clone before mutating `indexed_properties` so a transient value pointing
-    // into the same array cannot dangle across reallocation.
-    let value = unsafe { Value::from_bits(bits).clone_value() };
+    // Passing `&JsValue` from the local `bits` word avoids an extra counted
+    // `Gc::inc_ref` + `dec_ref` roundtrip on `JsObject` pushes; reallocation copies
+    // raw element words without dropping existing elements, so self-referential
+    // values remain live until `clone_uncounted_object_slot` finishes.
+    let value = unsafe { &*ptr::from_ref(&bits).cast::<JsValue>() };
     let Some(object) =
         (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
     else {
@@ -11700,7 +11702,7 @@ extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits:
         return JsValue::null().jit_bits();
     };
     let properties = array.properties_mut();
-    let pushed = properties.push_dense_indexed_owned(value);
+    let pushed = properties.push_dense_indexed(value);
     debug_assert!(pushed, "dense storage always accepts a push");
     // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
     properties.write_slot(0, unsafe { JsValue::from_jit_primitive(new_len_bits) });

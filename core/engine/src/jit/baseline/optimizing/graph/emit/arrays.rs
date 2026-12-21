@@ -990,6 +990,8 @@ impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_indexed(
         &mut self,
+        function: &Gc<Function>,
+        pc: u32,
         object: Pair,
         known_object: bool,
         known_array: Option<KnownArray>,
@@ -1002,6 +1004,10 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         use crate::vm::IndexedKind;
 
+        let speculate_ic = self.allow_speculate_ic
+            && !self
+                .ic_fallback_sites
+                .contains(&(function.code().debug_id, pc));
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
@@ -1054,17 +1060,21 @@ impl Emitter<'_, '_> {
                 IndexedKind::SparseData => unreachable!("SparseData is never hoisted"),
             }
             self.builder.switch_to_block(fallback);
-            self.with_cold(|this| {
-                let out = this.call_result.values(this.builder, 1);
-                let ok = this.helper(
-                    this.signatures.read_indexed,
-                    read_indexed as *const () as usize,
-                    &[this.activation, object.bits, index, out],
-                );
-                this.require_nonzero(ok, miss);
-                let value = Pair::load(this.builder, out, 0);
-                this.builder.ins().jump(joined, &[value.bits.into()]);
-            });
+            if speculate_ic {
+                self.emit_ic_deopt(function, pc, true, miss);
+            } else {
+                self.with_cold(|this| {
+                    let out = this.call_result.values(this.builder, 1);
+                    let ok = this.helper(
+                        this.signatures.read_indexed,
+                        read_indexed as *const () as usize,
+                        &[this.activation, object.bits, index, out],
+                    );
+                    this.require_nonzero(ok, miss);
+                    let value = Pair::load(this.builder, out, 0);
+                    this.builder.ins().jump(joined, &[value.bits.into()]);
+                });
+            }
             self.builder.switch_to_block(joined);
             return Pair::block_params(self.builder, joined);
         }
@@ -1077,6 +1087,79 @@ impl Emitter<'_, '_> {
             index,
             fallback,
         );
+
+        if speculate_ic
+            && let Some(
+                kind @ (IndexedKind::DenseElement | IndexedKind::DenseI32 | IndexedKind::DenseF64),
+            ) = observed_kind
+        {
+            let matched = match kind {
+                IndexedKind::DenseElement => self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                ),
+                IndexedKind::DenseI32 => self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                ),
+                IndexedKind::DenseF64 => self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    IndexedProperties::JIT_DENSE_F64_TAG,
+                ),
+                IndexedKind::SparseData => unreachable!(),
+            };
+            let fast = self.builder.create_block();
+            self.builder.ins().brif(matched, fast, &[], fallback, &[]);
+            self.builder.switch_to_block(fast);
+            match kind {
+                IndexedKind::DenseElement => {
+                    let offset = self.builder.ins().ishl_imm(idx64, 3);
+                    let addr = self.builder.ins().iadd(hdr, offset);
+                    let slot = self
+                        .builder
+                        .ins()
+                        .iadd_imm(addr, IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64);
+                    if transient {
+                        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+                        self.builder.ins().jump(joined, &[bits.into()]);
+                    } else {
+                        self.retain_slot_no_gc(slot, no_gc_object, joined, miss);
+                    }
+                }
+                IndexedKind::DenseI32 => {
+                    let offset = self.builder.ins().ishl_imm(idx64, 2);
+                    let addr = self.builder.ins().iadd(hdr, offset);
+                    let value = self.builder.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        addr,
+                        IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+                    );
+                    let boxed = self.integer_value(value);
+                    self.builder.ins().jump(joined, &[boxed.bits.into()]);
+                }
+                IndexedKind::DenseF64 => {
+                    let offset = self.builder.ins().ishl_imm(idx64, 3);
+                    let addr = self.builder.ins().iadd(hdr, offset);
+                    let value = self.builder.ins().load(
+                        types::F64,
+                        MemFlags::trusted(),
+                        addr,
+                        IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+                    );
+                    let bits = self.float_bits(value);
+                    self.builder.ins().jump(joined, &[bits.into()]);
+                }
+                IndexedKind::SparseData => unreachable!(),
+            }
+            self.builder.switch_to_block(fallback);
+            self.emit_ic_deopt(function, pc, true, miss);
+            self.builder.switch_to_block(joined);
+            return Pair::block_params(self.builder, joined);
+        }
 
         let dense_i32 = self.builder.create_block();
         let dense_el = self.builder.create_block();

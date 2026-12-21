@@ -1862,61 +1862,6 @@ impl IndexedProperties {
     pub(crate) fn push_dense(&mut self, value: &JsValue, owner: Option<NonNull<u8>>) -> bool {
         enum Widen {
             I32ToF64(u32, f64),
-            I32ToElement(u32),
-            F64ToElement(u32),
-        }
-        let widen = match self.as_mut() {
-            IndexedPropertiesMut::DenseI32(vec) => {
-                if let Some(i) = value.as_i32() {
-                    vec.push(i);
-                    return true;
-                } else if let Some(n) = value.as_number() {
-                    Widen::I32ToF64(vec.len() as u32, n)
-                } else {
-                    Widen::I32ToElement(vec.len() as u32)
-                }
-            }
-            IndexedPropertiesMut::DenseF64(mut vec) => {
-                if let Some(n) = value.as_number() {
-                    vec.push(n);
-                    return true;
-                }
-                Widen::F64ToElement(vec.len() as u32)
-            }
-            IndexedPropertiesMut::DenseElement(mut vec) => {
-                vec.push_element_cloned(value, owner);
-                return true;
-            }
-            IndexedPropertiesMut::DenseReadOnlyElement(_)
-            | IndexedPropertiesMut::HoleyElement(_)
-            | IndexedPropertiesMut::SparseElement(_)
-            | IndexedPropertiesMut::SparseProperty(_) => return false,
-        };
-        match widen {
-            Widen::I32ToF64(len, n) => {
-                self.widen_i32_to_f64_insert(len, n);
-            }
-            Widen::I32ToElement(len) => {
-                self.widen_i32_to_element_insert(len, value, owner);
-            }
-            Widen::F64ToElement(len) => {
-                self.widen_f64_to_element_insert(len, value, owner);
-            }
-        }
-        true
-    }
-
-    /// Owned counterpart of [`Self::push_dense`], moving `value` directly into
-    /// dense storage without an extra `JsValue::clone` / `drop` pair.
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    #[inline]
-    pub(crate) fn push_dense_owned(&mut self, value: JsValue, owner: Option<NonNull<u8>>) -> bool {
-        enum Widen {
-            I32ToF64(u32, f64),
             EmptyI32ToElement,
             I32ToElement(u32),
             F64ToElement(u32),
@@ -1942,7 +1887,7 @@ impl IndexedProperties {
                 Widen::F64ToElement(vec.len() as u32)
             }
             IndexedPropertiesMut::DenseElement(mut vec) => {
-                vec.push_element(value, owner);
+                vec.push_element_cloned(value, owner);
                 return true;
             }
             IndexedPropertiesMut::DenseReadOnlyElement(_)
@@ -1955,7 +1900,7 @@ impl IndexedProperties {
                 self.widen_i32_to_f64_insert(len, n);
             }
             Widen::EmptyI32ToElement => {
-                let new_vec = DenseElementVec::with_capacity_and_one_owned(4, value, owner);
+                let new_vec = DenseElementVec::with_capacity_and_one_cloned_owned(4, value, owner);
                 // SAFETY: `self` is empty `DenseI32`; drop it directly and overwrite `*self`.
                 unsafe {
                     if let Some(vec) = self.as_dense_i32_mut() {
@@ -1965,10 +1910,10 @@ impl IndexedProperties {
                 }
             }
             Widen::I32ToElement(len) => {
-                self.widen_i32_to_element_insert(len, &value, owner);
+                self.widen_i32_to_element_insert(len, value, owner);
             }
             Widen::F64ToElement(len) => {
-                self.widen_f64_to_element_insert(len, &value, owner);
+                self.widen_f64_to_element_insert(len, value, owner);
             }
         }
         true
@@ -2603,18 +2548,6 @@ impl PropertyMap {
     pub(crate) fn push_dense_indexed(&mut self, value: &JsValue) -> bool {
         let owner = self.owner_gc_box();
         self.indexed_properties.push_dense(value, owner)
-    }
-
-    /// Owned counterpart of [`Self::push_dense_indexed`].
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    #[inline]
-    pub(crate) fn push_dense_indexed_owned(&mut self, value: JsValue) -> bool {
-        let owner = self.owner_gc_box();
-        self.indexed_properties.push_dense_owned(value, owner)
     }
 
     /// Sets `start..end` of writable dense indexed storage to `value`.

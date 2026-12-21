@@ -602,40 +602,6 @@ impl DenseElementVec {
 
     /// Appends `value` to the back of the vector, maintaining heap-owned uncounted-`JsObject`
     /// and generational write-barrier invariants when `owner` is `Some`.
-    #[cfg(all(
-        feature = "jit",
-        target_pointer_width = "64",
-        not(feature = "jsvalue-enum")
-    ))]
-    #[inline]
-    pub(crate) fn push_element(&mut self, value: JsValue, owner: Option<NonNull<u8>>) {
-        let len = self.len();
-        if let Some(gc_box) = owner {
-            if len == self.capacity() {
-                self.grow_to_with_flags(len + 1, HEAP_OWNED_BIT);
-            }
-            debug_assert!(self.is_heap_owned());
-            let is_obj = value.is_object();
-            if value.is_non_gc_owned() {
-                // SAFETY: `len < capacity()` guarantees `self.ptr` is allocated and writable.
-                unsafe { (*self.ptr.as_ptr()).cap |= HAS_NON_GC_OWNED_BIT };
-            }
-            // SAFETY: `len < capacity()`.
-            unsafe {
-                self.as_mut_ptr()
-                    .add(len)
-                    .cast::<ManuallyDrop<JsValue>>()
-                    .write(value.into_uncounted_object_slot());
-                (*self.ptr.as_ptr()).len = len + 1;
-                if is_obj {
-                    boa_gc::write_barrier_raw(gc_box);
-                }
-            }
-        } else {
-            self.push(value);
-        }
-    }
-
     /// Appends a clone of `value` directly without touching `JsObject` reference counts when
     /// `owner` is `Some`.
     #[inline]

@@ -916,6 +916,8 @@ impl Emitter<'_, '_> {
                         .get(ic_index)
                         .and_then(crate::vm::ElementIC::indexed_kind);
                     let value = self.load_indexed(
+                        frame.function,
+                        op.pc,
                         object,
                         obj_ty.is_object(),
                         known_array,
