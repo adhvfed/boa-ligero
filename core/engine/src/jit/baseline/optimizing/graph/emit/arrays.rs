@@ -130,22 +130,14 @@ impl Emitter<'_, '_> {
             record_var,
             slow,
         );
-        // Load both storage fields from the same unboxed address. Only
-        // dereference the data pointer after checking the slot exists.
-        let len = self.builder.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            object,
-            STORAGE_OFFSET + ObjectStorage::LENGTH_OFFSET as i32,
-        );
+        // Every genuine Array (`VTABLE_TAG_ARRAY`) keeps non-configurable `"length"` at slot 0
+        // (`Array::length_slot`), so `storage.len >= 1` holds unconditionally.
         let data = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             object,
             STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
         );
-        let empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
-        self.check(empty, slow);
         let bits = self.builder.ins().load(WORD, MemFlags::trusted(), data, 0);
         if speculate_i32 {
             let tag = self.tag(bits);
@@ -214,6 +206,9 @@ impl Emitter<'_, '_> {
         &mut self,
         receiver: Pair,
         receiver_ty: KnownType,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        facts: Option<ReceiverFacts>,
         argument: Pair,
         arg_ty: KnownType,
         fast_ptrs: Option<(usize, usize, usize, usize)>,
@@ -231,6 +226,10 @@ impl Emitter<'_, '_> {
         let Some((array_shape_addr, chain_valid_ptr, array_proto_ptr, object_proto_ptr)) =
             fast_ptrs
         else {
+            if let Some(var) = record_var {
+                let zero = self.builder.ins().iconst(types::I8, 0);
+                self.builder.def_var(var, zero);
+            }
             let meta_ptr = self.word(meta_addr);
             let bits = self.helper(
                 self.signatures.array_push,
@@ -246,6 +245,7 @@ impl Emitter<'_, '_> {
             return Pair { bits };
         };
 
+        let array_shape_inline = array_shape_addr | Shape::JIT_INLINE_STORAGE_BIT;
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
@@ -254,25 +254,46 @@ impl Emitter<'_, '_> {
         let obj_ptr = self.guard_array_access::<false>(
             receiver.bits,
             receiver_ty == KnownType::Object,
-            None,
-            None,
+            known_array,
+            record_var,
             fallback,
         );
-        let raw_shape = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
-        );
-        let shape_ptr = self
-            .builder
-            .ins()
-            .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
+        let raw_shape = if let Some(facts) = facts {
+            let known = self.builder.use_var(facts.shape);
+            let load_shape = self.create_block();
+            let have_shape = self.create_block();
+            self.builder.append_block_param(have_shape, WORD);
+            self.builder
+                .ins()
+                .brif(known, have_shape, &[known.into()], load_shape, &[]);
+            self.builder.switch_to_block(load_shape);
+            let loaded = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                obj_ptr,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            );
+            self.builder.ins().jump(have_shape, &[loaded.into()]);
+            self.builder.switch_to_block(have_shape);
+            self.builder.block_params(have_shape)[0]
+        } else {
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                obj_ptr,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            )
+        };
         let wrong_shape =
             self.builder
                 .ins()
-                .icmp_imm(IntCC::NotEqual, shape_ptr, array_shape_addr as i64);
+                .icmp_imm(IntCC::NotEqual, raw_shape, array_shape_inline as i64);
         self.check(wrong_shape, fallback);
+        if let Some(facts) = facts {
+            let shape_const = self.word(array_shape_inline);
+            self.nonzero.push(shape_const);
+            self.builder.def_var(facts.shape, shape_const);
+        }
         let storage_cap = self.builder.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -350,16 +371,12 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(ok);
         }
 
-        let storage_data = self.builder.ins().load(
+        let len_bits = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             obj_ptr,
-            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
         );
-        let len_bits = self
-            .builder
-            .ins()
-            .load(WORD, MemFlags::trusted(), storage_data, 0);
         let len_tag = self.tag(len_bits);
         let len_not_i32 =
             self.builder
@@ -456,9 +473,12 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len_bits,
+            obj_ptr,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
+        );
         if arg_ty.is_non_owning() {
             self.builder.ins().jump(done, &[new_len_bits.into()]);
         } else {
@@ -504,9 +524,12 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len_bits,
+            obj_ptr,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
+        );
         self.builder.ins().jump(done, &[new_len_bits.into()]);
 
         self.builder.switch_to_block(dense_grow);
@@ -542,17 +565,19 @@ impl Emitter<'_, '_> {
         Pair { bits }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_array_pop(
         &mut self,
         receiver: Pair,
         receiver_ty: KnownType,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        facts: Option<ReceiverFacts>,
         array_shape_addr: usize,
         miss: Block,
     ) -> Pair {
         const SHAPE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
-        const STORAGE_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
         const INDEXED_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
         const ROOTS_LEN_OFFSET: i32 =
@@ -562,6 +587,8 @@ impl Emitter<'_, '_> {
 
         self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
         self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+        let array_shape_inline =
+            (array_shape_addr - SharedShape::JIT_VALUE_OFFSET) | Shape::JIT_INLINE_STORAGE_BIT;
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
@@ -570,37 +597,53 @@ impl Emitter<'_, '_> {
         let obj_ptr = self.guard_array_access::<false>(
             receiver.bits,
             receiver_ty == KnownType::Object,
-            None,
-            None,
+            known_array,
+            record_var,
             fallback,
         );
-        let raw_shape = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
-        );
-        let shape_ptr = self
-            .builder
-            .ins()
-            .band_imm(raw_shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
-        let wrong_shape = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            shape_ptr,
-            (array_shape_addr - SharedShape::JIT_VALUE_OFFSET) as i64,
-        );
+        let raw_shape = if let Some(facts) = facts {
+            let known = self.builder.use_var(facts.shape);
+            let load_shape = self.create_block();
+            let have_shape = self.create_block();
+            self.builder.append_block_param(have_shape, WORD);
+            self.builder
+                .ins()
+                .brif(known, have_shape, &[known.into()], load_shape, &[]);
+            self.builder.switch_to_block(load_shape);
+            let loaded = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                obj_ptr,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            );
+            self.builder.ins().jump(have_shape, &[loaded.into()]);
+            self.builder.switch_to_block(have_shape);
+            self.builder.block_params(have_shape)[0]
+        } else {
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                obj_ptr,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            )
+        };
+        let wrong_shape =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, raw_shape, array_shape_inline as i64);
         self.check(wrong_shape, fallback);
+        if let Some(facts) = facts {
+            let shape_const = self.word(array_shape_inline);
+            self.nonzero.push(shape_const);
+            self.builder.def_var(facts.shape, shape_const);
+        }
 
-        let storage_data = self.builder.ins().load(
+        let len_bits = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             obj_ptr,
-            STORAGE_OFFSET + ObjectStorage::DATA_OFFSET as i32,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
         );
-        let len_bits = self
-            .builder
-            .ins()
-            .load(WORD, MemFlags::trusted(), storage_data, 0);
         let len_tag = self.tag(len_bits);
         let len_not_i32 =
             self.builder
@@ -707,9 +750,12 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len_bits,
+            obj_ptr,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
+        );
         self.builder.ins().jump(done, &[elem_bits.into()]);
 
         // Non-GC-owned (`JsString`/`JsSymbol`/`JsBigInt`) values transfer their single counted ref
@@ -747,9 +793,12 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len_bits,
+            obj_ptr,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
+        );
         self.builder.ins().jump(done, &[elem_bits.into()]);
 
         self.builder.switch_to_block(prim_elem);
@@ -759,9 +808,12 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len_bits,
+            obj_ptr,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
+        );
         self.builder.ins().jump(done, &[elem_bits.into()]);
 
         self.builder.switch_to_block(check_i32);
@@ -789,9 +841,12 @@ impl Emitter<'_, '_> {
             hdr,
             IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
         );
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), new_len_bits, storage_data, 0);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_len_bits,
+            obj_ptr,
+            JsObject::JIT_PAYLOAD_OFFSET as i32,
+        );
         let boxed = self.integer_value(elem32);
         self.builder.ins().jump(done, &[boxed.bits.into()]);
 

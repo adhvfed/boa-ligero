@@ -10056,3 +10056,79 @@ fn shape_preserving_call_and_indexed_write_precise_clobber() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn slack_capacity_virtual_ctor_and_inline_array_push_pop() {
+    let source = r#"
+        function SlackNode(k, v) {
+            this.k = k;
+            this.v = v;
+        }
+        SlackNode.prototype.left = null;
+        SlackNode.prototype.right = null;
+
+        function buildAndSum(n, useSym) {
+            const stack = [];
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const payload = useSym ? Symbol("s") : (i % 3 === 0 ? "k" + i : { x: i });
+                const node = new SlackNode(i, payload);
+                if (i > 0) {
+                    const prev = stack.pop();
+                    node.left = prev;
+                    node.right = new SlackNode(i + 1, i * 2);
+                }
+                stack.push(node);
+                acc += stack.length + node.k;
+                if (typeof node.v === "string") {
+                    acc += node.v.length;
+                } else if (typeof node.v === "object" && node.v !== null) {
+                    acc += node.v.x;
+                }
+            }
+            while (stack.length > 0) {
+                const top = stack.pop();
+                acc += top.k + (top.right ? top.right.v : 0);
+            }
+            return acc;
+        }
+
+        // Exercise non-default array shape and array-like fallback on push/pop/length.
+        function mixedPushPop(arr, v) {
+            const before = arr.length;
+            arr.push(v);
+            const mid = arr.length;
+            const popped = arr.pop();
+            return before + mid + arr.length + popped;
+        }
+
+        let total = buildAndSum(120, false);
+        total += buildAndSum(20, true);
+        const plain = [1, 2];
+        const custom = [3, 4];
+        custom.extra = 99;
+        const arrayLike = { 0: 7, length: 1, push: Array.prototype.push, pop: Array.prototype.pop };
+        for (let i = 0; i < 40; i++) {
+            total += mixedPushPop(plain, i);
+            total += mixedPushPop(custom, i);
+            total += mixedPushPop(arrayLike, i);
+        }
+        total;
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

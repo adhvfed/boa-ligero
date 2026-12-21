@@ -208,6 +208,14 @@ impl Emitter<'_, '_> {
                 let argument = frame.operands[first + 2].get(self.builder);
                 let receiver_ty = frame.types.operand(op_index, first);
                 let arg_ty = frame.types.operand(op_index, first + 2);
+                let recv_class = frame.classes.operand(op_index, first);
+                let recv_alias = self.alias_for_class(frame, recv_class);
+                let known_array = (recv_alias != 0)
+                    .then(|| self.known_arrays.get(&recv_alias).copied())
+                    .flatten();
+                let record_var = (recv_alias != 0 && known_array.is_none())
+                    .then(|| self.builder.declare_var(types::I8));
+                let recv_facts = frame.class_facts.get(&recv_class).copied();
                 let meta = Box::new(ArrayProtoMeta::new(&frame.function.realm));
                 let fast_ptrs = meta.inline_fast_ptrs();
                 let meta_addr = std::ptr::from_ref(&*meta) as usize;
@@ -215,12 +223,19 @@ impl Emitter<'_, '_> {
                 let out = self.emit_array_push(
                     receiver,
                     receiver_ty,
+                    known_array,
+                    record_var,
+                    recv_facts,
                     argument,
                     arg_ty,
                     fast_ptrs,
                     meta_addr,
                     miss,
                 );
+                if let Some(var) = record_var {
+                    self.known_arrays
+                        .insert(recv_alias, KnownArray::Guarded(var));
+                }
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
                 self.downgrade_hoisted_dense_arrays();
@@ -232,6 +247,14 @@ impl Emitter<'_, '_> {
             Intrinsic::ArrayPop => {
                 let receiver = frame.operands[first].get(self.builder);
                 let receiver_ty = frame.types.operand(op_index, first);
+                let recv_class = frame.classes.operand(op_index, first);
+                let recv_alias = self.alias_for_class(frame, recv_class);
+                let known_array = (recv_alias != 0)
+                    .then(|| self.known_arrays.get(&recv_alias).copied())
+                    .flatten();
+                let record_var = (recv_alias != 0 && known_array.is_none())
+                    .then(|| self.builder.declare_var(types::I8));
+                let recv_facts = frame.class_facts.get(&recv_class).copied();
                 let array_shape_addr = frame
                     .function
                     .realm
@@ -240,7 +263,19 @@ impl Emitter<'_, '_> {
                     .array()
                     .shape()
                     .to_addr_usize();
-                let out = self.emit_array_pop(receiver, receiver_ty, array_shape_addr, miss);
+                let out = self.emit_array_pop(
+                    receiver,
+                    receiver_ty,
+                    known_array,
+                    record_var,
+                    recv_facts,
+                    array_shape_addr,
+                    miss,
+                );
+                if let Some(var) = record_var {
+                    self.known_arrays
+                        .insert(recv_alias, KnownArray::Guarded(var));
+                }
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
                 self.downgrade_hoisted_dense_arrays();

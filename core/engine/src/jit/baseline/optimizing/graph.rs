@@ -9268,9 +9268,7 @@ extern "C" fn new_object_literal_2_refill(
         if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
             meta_ref.observe_bits_2_cold(shape, a, b);
         }
-        if let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
-        {
+        if let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) } {
             let max_ab = (a as i64).max(b as i64);
             unsafe {
                 if max_ab >= (JsValue::JIT_STRING_TAG as i64)
@@ -13644,8 +13642,7 @@ extern "C" fn materialize_live_virtual_object_2_refill(
         tpl_ref.observe_bits_2_cold(a, b);
     }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
         let max_ab = (a as i64).max(b as i64);
         unsafe {
@@ -13711,6 +13708,55 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
     materialize_live_virtual_object_2_refill(activation, template, a, b)
 }
 
+/// Fast inline nursery materializer for 2-field constructors carrying slack inline capacity
+/// (`inline_capacity > 2`, e.g. `SplayTree.Node` with later property transitions).
+pub(super) extern "C" fn materialize_live_virtual_object_2_slack(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let max_ab = (a as i64).max(b as i64);
+    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_2_slow(activation, template, a, b);
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        return materialize_live_virtual_object_2_refill(activation, template, a, b);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<4>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_refill(activation, template, a, b)
+}
+
 #[cold]
 #[inline(never)]
 extern "C" fn materialize_live_virtual_object_2_prim_slow(
@@ -13753,8 +13799,7 @@ extern "C" fn materialize_live_virtual_object_2_prim_refill(
         tpl_ref.observe_bits_2_cold(a, b);
     }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
         unsafe {
             let dst = payload.cast::<u64>();
@@ -13787,6 +13832,40 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_prim_refill(activation, template, a, b)
+}
+
+/// Primitive-only fast inline nursery materializer for 2-field constructors carrying slack inline
+/// capacity (`inline_capacity > 2`).
+pub(super) extern "C" fn materialize_live_virtual_object_2_prim_slack(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
+        return materialize_live_virtual_object_2_prim_refill(activation, template, a, b);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) =
+            unsafe { tpl.try_allocate_exact_inline::<4>(activation_ref.fast_gc) }
     {
         unsafe {
             let dst = payload.cast::<u64>();
@@ -13843,8 +13922,7 @@ extern "C" fn materialize_live_virtual_object_3_refill(
         tpl_ref.observe_bits_3_cold(a, b, c);
     }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
         let max_abc = (a as i64).max(b as i64).max(c as i64);
         unsafe {
@@ -13967,8 +14045,7 @@ extern "C" fn materialize_live_virtual_object_3_prim_refill(
         tpl_ref.observe_bits_3_cold(a, b, c);
     }
     if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
         unsafe {
             let dst = payload.cast::<u64>();

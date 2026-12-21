@@ -254,18 +254,24 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         // SAFETY: `template_addr` points to a boxed `MaterializeTemplate` owned by
         // `self.dependencies.virtual_construct_metas` for the duration of compilation.
-        let template_shape = unsafe { &*(template_addr as *const MaterializeTemplate) }
-            .final_shape
-            .with_shared(Clone::clone);
+        let template_ref = unsafe { &*(template_addr as *const MaterializeTemplate) };
+        let template_shape = template_ref.final_shape.with_shared(Clone::clone);
+        let has_slack = template_ref
+            .inline_alloc
+            .as_ref()
+            .is_some_and(|tpl| tpl.inline_capacity() != fields.len());
         let template = self.word(template_addr);
         let bits = match *fields {
             [a, b] => {
                 let a = load(a, self.builder).bits;
                 let b = load(b, self.builder).bits;
-                let helper = if all_primitive {
-                    materialize_live_virtual_object_2_prim as *const () as usize
-                } else {
-                    materialize_live_virtual_object_2 as *const () as usize
+                let helper = match (all_primitive, has_slack) {
+                    (true, false) => materialize_live_virtual_object_2_prim as *const () as usize,
+                    (true, true) => {
+                        materialize_live_virtual_object_2_prim_slack as *const () as usize
+                    }
+                    (false, false) => materialize_live_virtual_object_2 as *const () as usize,
+                    (false, true) => materialize_live_virtual_object_2_slack as *const () as usize,
                 };
                 self.helper(
                     self.signatures.read,

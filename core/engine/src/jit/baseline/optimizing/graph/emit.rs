@@ -74,6 +74,7 @@ use super::{
     instance_of, is_speculative_length_i32, is_speculative_store_ic, is_tail_return_after_call,
     length, materialize_lazy_vm_env, materialize_live_virtual_object,
     materialize_live_virtual_object_2, materialize_live_virtual_object_2_prim,
+    materialize_live_virtual_object_2_prim_slack, materialize_live_virtual_object_2_slack,
     materialize_live_virtual_object_3, materialize_live_virtual_object_3_prim,
     materialize_live_virtual_object_state, materialize_virtual_arguments,
     materialize_virtual_closure, materialize_virtual_object, materialize_virtual_object_state,
