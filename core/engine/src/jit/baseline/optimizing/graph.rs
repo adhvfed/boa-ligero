@@ -9393,7 +9393,8 @@ unsafe fn slot_shapes_8_triple_mismatch_cold(shapes: &[usize; 8], a: u64, b: u64
     }
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 unsafe fn slot_shapes_slice_mismatch(shapes: &[usize; 8], words: &[u64]) -> bool {
     for (i, &w) in words.iter().enumerate() {
         if unsafe { slot_shape_mismatch(w, shapes[i]) } {
@@ -9997,120 +9998,106 @@ fn nested_i32_array(activation: &Activation, func: &Function, index: usize) -> J
         .create_with_indexed_properties(Array, [JsValue::new(len)], dense)
 }
 
-/// Creates a 2-property object literal with one constant integer array
-/// and one 3-part string concatenation in a single helper call, returning
-/// the tagged `JsObject` bits (`0` on failure).
-extern "C" fn new_object_literal_i32_array_concat3(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a_bits: u64,
-    b_bits: u64,
-    c_bits: u64,
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_i32_array_concat3_outer_slow(
+    activation_ref: &Activation,
+    func: &Function,
+    meta: &ObjectLiteralMeta,
+    shape: &Shape,
+    arr_tpl: &JitInlineTemplate<Array>,
+    outer_slot: ptr::NonNull<u8>,
+    outer_payload: *mut JsValue,
+    len: u32,
+    dense: IndexedProperties,
+    string: JsString,
 ) -> u64 {
-    // SAFETY: activation, function metadata, boxed literal metadata and
-    // live operand words stay live for the native call.
-    let activation_ref = unsafe { &*activation };
-    if activation_ref.objects_is_full() {
-        return 0;
+    // First attempt to refill the array nursery class (cannot trigger GC).
+    let dense =
+        match unsafe { try_alloc_array_fast_raw(activation_ref, arr_tpl, len, dense, false) } {
+            Ok(arr_slot) => {
+                let arr_bits = (arr_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                let str_val = JsValue::from(string);
+                let str_bits = str_val.jit_bits();
+                if meta.slot_bounds.get()[0].1 != u64::MAX {
+                    let (b0, b1) = if meta.array_slot == 0 {
+                        (arr_bits, str_bits)
+                    } else {
+                        (str_bits, arr_bits)
+                    };
+                    meta.observe_fixed_pair_once_cold(shape, b0, b1);
+                }
+                unsafe {
+                    if str_val.is_non_gc_owned() {
+                        mark_object_storage_non_gc_owned(outer_slot.as_ptr());
+                    }
+                    if meta.array_slot == 0 {
+                        outer_payload.cast::<u64>().write(arr_bits);
+                        outer_payload.add(1).write(str_val);
+                    } else {
+                        outer_payload.write(str_val);
+                        outer_payload.add(1).cast::<u64>().write(arr_bits);
+                    }
+                    let outer_bits = (outer_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                    return activation_ref.push_object_bits_unrooted_raw(outer_bits);
+                }
+            }
+            Err(dense) => dense,
+        };
+    // Nested array missed the fast arena (GC due); initialize and root `outer_slot` before
+    // falling back to slow array allocation (which may trigger GC).
+    unsafe {
+        outer_payload.write(JsValue::undefined());
+        outer_payload.add(1).write(JsValue::undefined());
+        #[allow(clippy::cast_ptr_alignment)]
+        outer_slot
+            .as_ptr()
+            .add(JsObject::JIT_REF_COUNT_OFFSET)
+            .cast::<u32>()
+            .write(
+                JsObject::JIT_NO_PRE_SWEEP_BIT
+                    | JsObject::JIT_IN_UNCOUNTED_LIST_BIT
+                    | JsObject::JIT_NO_COUNTED_EDGES_BIT
+                    | 1,
+            );
+        boa_gc::clear_trivial_drop_raw(outer_slot);
+        boa_gc::record_rc_candidate_cold(outer_slot.as_ptr());
+        let outer = JsObject::from_raw(outer_slot.cast());
+        let array = func
+            .realm
+            .intrinsics()
+            .templates()
+            .array()
+            .create_with_indexed_properties(Array, [JsValue::new(len)], dense);
+        let (v0, v1) = if meta.array_slot == 0 {
+            (JsValue::from(array), JsValue::from(string))
+        } else {
+            (JsValue::from(string), JsValue::from(array))
+        };
+        if meta.slot_bounds.get()[0].1 != u64::MAX {
+            meta.observe_fixed_pair_once_cold(shape, v0.jit_bits(), v1.jit_bits());
+        }
+        {
+            let mut obj_mut = outer.borrow_mut();
+            obj_mut.properties_mut().storage.set(0, v0);
+            obj_mut.properties_mut().storage.set(1, v1);
+        }
+        activation_ref.push_object_bits(outer)
     }
-    // Validate and build the concatenated string before allocating any GC
-    // objects so a deopt leaves VM state untouched.
-    let Some(string) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
-        return 0;
-    };
-    let meta = unsafe { &*meta };
-    let func = unsafe { &*function };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn new_object_literal_i32_array_concat3_slow(
+    activation_ref: &Activation,
+    func: &Function,
+    meta: &ObjectLiteralMeta,
+    string: JsString,
+) -> u64 {
     let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
         return 0;
     };
-    if let Some(tpl) = inline_alloc.as_ref().filter(|_| meta.keys.len() == 2)
-        && let Some(arr_tpl) = &func.array_alloc
-    {
-        let (len, dense) = func.plan.i32_arrays[meta.array_index].instantiate();
-        // Allocate the outer object first so a fast-slot miss never leaves an unrooted nested array.
-        if let Some((outer_slot, outer_payload)) =
-            // SAFETY: The metadata pins the template and `fast_gc` belongs to this thread.
-            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
-        {
-            // SAFETY: No GC point occurs between allocating `outer_slot` and initializing both slots.
-            match unsafe { try_alloc_array_fast_raw(activation_ref, arr_tpl, len, dense, false) } {
-                Ok(arr_slot) => {
-                    let arr_bits = (arr_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-                    let str_val = JsValue::from(string);
-                    let str_bits = str_val.jit_bits();
-                    if meta.slot_bounds.get()[0].1 != u64::MAX {
-                        let (b0, b1) = if meta.array_slot == 0 {
-                            (arr_bits, str_bits)
-                        } else {
-                            (str_bits, arr_bits)
-                        };
-                        meta.observe_fixed_pair_once_cold(shape, b0, b1);
-                    }
-                    // SAFETY: Both `outer_slot` and `arr_slot` are unrooted young objects; storing
-                    // `arr_bits` as an uncounted edge and `str_val` with `HAS_NON_GC_OWNED_TAG`
-                    // (clearing `TRIVIAL_DROP_BIT`) keeps GC invariants exact with zero RC traffic.
-                    unsafe {
-                        if str_val.is_non_gc_owned() {
-                            mark_object_storage_non_gc_owned(outer_slot.as_ptr());
-                        }
-                        if meta.array_slot == 0 {
-                            outer_payload.cast::<u64>().write(arr_bits);
-                            outer_payload.add(1).write(str_val);
-                        } else {
-                            outer_payload.write(str_val);
-                            outer_payload.add(1).cast::<u64>().write(arr_bits);
-                        }
-                        let outer_bits =
-                            (outer_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-                        return activation_ref.push_object_bits_unrooted_raw(outer_bits);
-                    }
-                }
-                Err(dense) => {
-                    // Nested array missed the fast arena; initialize and root `outer_slot` before
-                    // falling back to slow array allocation (which may trigger GC).
-                    unsafe {
-                        outer_payload.write(JsValue::undefined());
-                        outer_payload.add(1).write(JsValue::undefined());
-                        #[allow(clippy::cast_ptr_alignment)]
-                        outer_slot
-                            .as_ptr()
-                            .add(JsObject::JIT_REF_COUNT_OFFSET)
-                            .cast::<u32>()
-                            .write(
-                                JsObject::JIT_NO_PRE_SWEEP_BIT
-                                    | JsObject::JIT_IN_UNCOUNTED_LIST_BIT
-                                    | JsObject::JIT_NO_COUNTED_EDGES_BIT
-                                    | 1,
-                            );
-                        boa_gc::clear_trivial_drop_raw(outer_slot);
-                        boa_gc::record_rc_candidate_cold(outer_slot.as_ptr());
-                        let outer = JsObject::from_raw(outer_slot.cast());
-                        let array = func
-                            .realm
-                            .intrinsics()
-                            .templates()
-                            .array()
-                            .create_with_indexed_properties(Array, [JsValue::new(len)], dense);
-                        let (v0, v1) = if meta.array_slot == 0 {
-                            (JsValue::from(array), JsValue::from(string))
-                        } else {
-                            (JsValue::from(string), JsValue::from(array))
-                        };
-                        if meta.slot_bounds.get()[0].1 != u64::MAX {
-                            meta.observe_fixed_pair_once_cold(shape, v0.jit_bits(), v1.jit_bits());
-                        }
-                        {
-                            let mut obj_mut = outer.borrow_mut();
-                            obj_mut.properties_mut().storage.set(0, v0);
-                            obj_mut.properties_mut().storage.set(1, v1);
-                        }
-                        return activation_ref.push_object_bits(outer);
-                    }
-                }
-            }
-        }
-    }
     let array = nested_i32_array(activation_ref, func, meta.array_index);
     let (v0, v1) = if meta.array_slot == 0 {
         (JsValue::from(array), JsValue::from(string))
@@ -10130,6 +10117,100 @@ extern "C" fn new_object_literal_i32_array_concat3(
             [v0, v1],
         )
     }
+}
+
+/// Creates a 2-property object literal with one constant integer array
+/// and one 3-part string concatenation in a single helper call, returning
+/// the tagged `JsObject` bits (`0` on failure).
+extern "C" fn new_object_literal_i32_array_concat3(
+    activation: *mut Activation,
+    function: *const Function,
+    meta: *const ObjectLiteralMeta,
+    a_bits: u64,
+    b_bits: u64,
+    c_bits: u64,
+) -> u64 {
+    // SAFETY: activation, function metadata, boxed literal metadata and
+    // live operand words stay live for the native call.
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    // Validate and build the concatenated string before allocating any GC
+    // objects so a deopt leaves VM state untouched.
+    let Some(string) = (unsafe { build_concat_strings_3(a_bits, b_bits, c_bits) }) else {
+        return 0;
+    };
+    let meta = unsafe { &*meta };
+    let func = unsafe { &*function };
+    if let Some((shape, Some(tpl))) = meta.cached.get()
+        && meta.keys.len() == 2
+        && let Some(arr_tpl) = &func.array_alloc
+        && let Some((outer_slot, outer_payload)) =
+            // SAFETY: The metadata pins the template and `fast_gc` belongs to this thread.
+            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
+    {
+        let (len, dense) = func.plan.i32_arrays[meta.array_index].instantiate();
+        if let Some((arr_slot, arr_payload)) =
+            unsafe { arr_tpl.try_allocate_exact_inline::<1>(activation_ref.fast_gc) }
+        {
+            let is_trivial_drop = dense.is_trivial_drop();
+            let arr_bits = (arr_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            let str_val = JsValue::from(string);
+            let str_bits = str_val.jit_bits();
+            if meta.slot_bounds.get()[0].1 != u64::MAX {
+                let (b0, b1) = if meta.array_slot == 0 {
+                    (arr_bits, str_bits)
+                } else {
+                    (str_bits, arr_bits)
+                };
+                meta.observe_fixed_pair_once_cold(shape, b0, b1);
+            }
+            // SAFETY: Both `outer_slot` and `arr_slot` are unrooted young objects allocated
+            // without any intervening GC point.
+            unsafe {
+                if !is_trivial_drop {
+                    boa_gc::clear_trivial_drop_raw(arr_slot);
+                }
+                arr_payload.write(JsValue::new(len));
+                #[allow(clippy::cast_ptr_alignment)]
+                arr_slot
+                    .as_ptr()
+                    .add(JsObject::JIT_INDEXED_PROPERTIES_OFFSET)
+                    .cast::<IndexedProperties>()
+                    .write(dense);
+                if str_val.is_non_gc_owned() {
+                    mark_object_storage_non_gc_owned(outer_slot.as_ptr());
+                }
+                if meta.array_slot == 0 {
+                    outer_payload.cast::<u64>().write(arr_bits);
+                    outer_payload.add(1).write(str_val);
+                } else {
+                    outer_payload.write(str_val);
+                    outer_payload.add(1).cast::<u64>().write(arr_bits);
+                }
+                let outer_bits = (outer_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                return objects.push_object_bits_unrooted_at(obj_idx, outer_bits);
+            }
+        }
+        return unsafe {
+            finish_i32_array_concat3_outer_slow(
+                activation_ref,
+                func,
+                meta,
+                shape,
+                arr_tpl,
+                outer_slot,
+                outer_payload,
+                len,
+                dense,
+                string,
+            )
+        };
+    }
+    unsafe { new_object_literal_i32_array_concat3_slow(activation_ref, func, meta, string) }
 }
 
 extern "C" fn define_own_property(
@@ -10517,32 +10598,24 @@ fn format_i32_latin1(value: i32, buf: &mut [u8; 16]) -> &[u8] {
     &buf[pos..]
 }
 
-#[inline]
+struct Concat3Last {
+    a_bits: u64,
+    b_bits: u64,
+    c_bits: u64,
+    // Keep all three input strings alive so their raw pointer bits cannot be freed and
+    // reused by a different string allocation while cached here.
+    _inputs: [JsString; 3],
+    result: JsString,
+}
+
+thread_local! {
+    static CONCAT3_LAST: std::cell::UnsafeCell<Option<Concat3Last>> =
+        const { std::cell::UnsafeCell::new(None) };
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
 unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Option<JsString> {
-    struct Concat3Last {
-        a_bits: u64,
-        b_bits: u64,
-        c_bits: u64,
-        // Keep all three input strings alive so their raw pointer bits cannot be freed and
-        // reused by a different string allocation while cached here.
-        _inputs: [JsString; 3],
-        result: JsString,
-    }
-
-    thread_local! {
-        static CONCAT3_LAST: std::cell::UnsafeCell<Option<Concat3Last>> =
-            const { std::cell::UnsafeCell::new(None) };
-    }
-
-    fn concat(parts: [JsStr<'_>; 3]) -> Option<JsString> {
-        use crate::builtins::string::String as StringBuiltIn;
-
-        let first_two =
-            StringBuiltIn::checked_concat_length(parts[0].len(), parts[1].len()).ok()?;
-        StringBuiltIn::checked_concat_length(first_two, parts[2].len()).ok()?;
-        Some(JsString::concat_array(&parts))
-    }
-
     if let Ok(Some(hit)) = CONCAT3_LAST.try_with(|cell| {
         // SAFETY: Thread-local and non-reentrant; `JsString::clone` never calls back here.
         let cached = unsafe { &*cell.get() };
@@ -10557,6 +10630,20 @@ unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Optio
         }
     }) {
         return Some(hit);
+    }
+    unsafe { build_concat_strings_3_miss(a_bits, b_bits, c_bits) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn build_concat_strings_3_miss(a_bits: u64, b_bits: u64, c_bits: u64) -> Option<JsString> {
+    fn concat(parts: [JsStr<'_>; 3]) -> Option<JsString> {
+        use crate::builtins::string::String as StringBuiltIn;
+
+        let first_two =
+            StringBuiltIn::checked_concat_length(parts[0].len(), parts[1].len()).ok()?;
+        StringBuiltIn::checked_concat_length(first_two, parts[2].len()).ok()?;
+        Some(JsString::concat_array(&parts))
     }
 
     // SAFETY: caller guarantees all three words hold live `JsValue` bit patterns.
@@ -13418,6 +13505,16 @@ impl MaterializeTemplate {
 
     #[cold]
     #[inline(never)]
+    fn observe_bits_1_cold(&self, a: u64) {
+        self.final_shape
+            .with_shared(|s| s.observe_slot_bits_slice(&[a]));
+        self.slot_bounds
+            .set(shape_slot_bounds::<8>(&self.final_shape, 1));
+        self.refresh_slot_shapes(1);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn observe_bits_2_cold(&self, a: u64, b: u64) {
         self.final_shape
             .with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
@@ -14189,6 +14286,177 @@ pub(super) extern "C" fn materialize_live_virtual_object(
 unsafe fn clone_field(word: u64) -> JsValue {
     // SAFETY: Each word is the exact representation of a live JsValue.
     unsafe { (&*ptr::from_ref(&word).cast::<JsValue>()).clone() }
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_1_slow(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let template = unsafe { &*template };
+    let inline_capacity = template
+        .inline_alloc
+        .as_ref()
+        .map_or(1, JitInlineTemplate::inline_capacity);
+    unsafe {
+        alloc_owned_ordinary_bits(
+            activation_ref,
+            &template.final_shape,
+            inline_capacity,
+            [clone_field(a)],
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_1_refill(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), ..] = tpl_ref.slot_bounds.get();
+    if a.wrapping_sub(min0) > span0
+        || (tpl_ref.has_slot_shapes.get()
+            && unsafe { slot_shape_mismatch(a, tpl_ref.slot_shapes.get()[0]) })
+    {
+        tpl_ref.observe_bits_1_cold(a);
+    }
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if (a as i64) >= (JsValue::JIT_STRING_TAG as i64) && retain_fast_str(a) {
+                mark_object_storage_non_gc_owned(slot.as_ptr());
+            }
+            payload.cast::<u64>().write(a);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return activation_ref.push_object_bits_unrooted_raw(obj_bits);
+        }
+    }
+    materialize_live_virtual_object_1_slow(activation, template, a)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn finish_materialize_live_virtual_object_1(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    let tpl_ref = unsafe { &*template };
+    if let Some(tpl) = tpl_ref.inline_alloc.as_ref()
+        && let Some((slot, payload)) = unsafe { tpl.try_allocate_inline(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if (a as i64) >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            payload.cast::<u64>().write(a);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_1_refill(activation, template, a)
+}
+
+#[inline(never)]
+extern "C" fn materialize_live_virtual_object_1_shapes(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+) -> u64 {
+    let tpl_ref = unsafe { &*template };
+    if unsafe { slot_shape_mismatch(a, tpl_ref.slot_shapes.get()[0]) } {
+        return materialize_live_virtual_object_1_refill(activation, template, a);
+    }
+    finish_materialize_live_virtual_object_1(activation, template, a)
+}
+
+pub(super) extern "C" fn materialize_live_virtual_object_1(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    if (a as i64) >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_1_slow(activation, template, a);
+    }
+    let tpl_ref = unsafe { &*template };
+    let [(min0, span0), ..] = tpl_ref.slot_bounds.get();
+    if a.wrapping_sub(min0) > span0 {
+        return materialize_live_virtual_object_1_refill(activation, template, a);
+    }
+    if tpl_ref.has_slot_shapes.get() {
+        return materialize_live_virtual_object_1_shapes(activation, template, a);
+    }
+    finish_materialize_live_virtual_object_1(activation, template, a)
+}
+
+/// Fast leaf materializer for 2-field templates whose `SharedShape` slots are already
+/// permanently widened to `SlotRep::Any` with verified exact 2-slot inline layout,
+/// eliminating `slot_bounds`, `has_slot_shapes`, `Option`, and class checks.
+pub(super) extern "C" fn materialize_live_virtual_object_2_any(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    a: u64,
+    b: u64,
+) -> u64 {
+    let activation_ref = unsafe { &*activation };
+    let objects = unsafe { &*activation_ref.objects };
+    let obj_idx = objects.len.get();
+    if obj_idx >= MAX_ROOTS {
+        return 0;
+    }
+    let max_ab = (a as i64).max(b as i64);
+    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
+        return materialize_live_virtual_object_2_slow(activation, template, a, b);
+    }
+    let tpl_ref = unsafe { &*template };
+    // SAFETY: Caller verified `inline_alloc` is `Some` with `matches_exact_slots::<2>()`
+    // and both slots are permanently `SlotRep::Any`.
+    let tpl = unsafe { tpl_ref.inline_alloc.as_ref().unwrap_unchecked() };
+    if let Some((slot, payload)) =
+        unsafe { tpl.try_allocate_exact_inline_verified::<2>(activation_ref.fast_gc) }
+    {
+        unsafe {
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
+                let Ok(ra) = retain_fast_str_try(a) else {
+                    return retain_rc_overflow_u64();
+                };
+                let Ok(rb) = retain_fast_str_try(b) else {
+                    return retain_rc_overflow_u64();
+                };
+                if ra | rb {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
+            }
+            let dst = payload.cast::<u64>();
+            dst.write(a);
+            dst.add(1).write(b);
+            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
+        }
+    }
+    materialize_live_virtual_object_2_refill(activation, template, a, b)
 }
 
 #[cold]

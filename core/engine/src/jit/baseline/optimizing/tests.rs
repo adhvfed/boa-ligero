@@ -10825,3 +10825,110 @@ fn method_receiver_shape_specialization_valuetypes_and_invalidation() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn lean_materialization_1_2any_and_i32_array_concat3_refill_soundness() {
+    let source = r#"
+        const out = [];
+
+        // 1. 1-field virtual object materialization (`materialize_live_virtual_object_1`):
+        //    object -> slot-shape widening -> string -> symbol -> nursery refill.
+        function OneBox(v) {
+            this.v = v;
+        }
+        function makeOne(v) {
+            return new OneBox(v);
+        }
+        const shapeA = { a: 1 };
+        const shapeB = { a: 1, b: 2 };
+        let oneCount = 0;
+        for (let i = 0; i < 60; i++) {
+            oneCount += makeOne(shapeA).v.a;
+        }
+        out.push(oneCount);
+        // Widen slot shape on field 0
+        out.push(makeOne(shapeB).v.b);
+        // Widen to string (non-GC owned retention) and refill nursery across >500 allocations
+        let strLenSum = 0;
+        for (let i = 0; i < 550; i++) {
+            const b = makeOne("s:" + i);
+            strLenSum += b.v.length;
+        }
+        out.push(strLenSum);
+        // Symbol slow path
+        const sym = Symbol("one-sym");
+        out.push(makeOne(sym).v === sym);
+
+        // 2. Permanently widened 2-field virtual object (`materialize_live_virtual_object_2_any`):
+        //    widen both slots to SlotRep::Any BEFORE `makePair` compiles.
+        function Pair(car, cdr) {
+            this.car = car;
+            this.cdr = cdr;
+        }
+        const pre1 = new Pair(1, "pre");
+        const pre2 = new Pair({ x: 1 }, 2);
+        const pre3 = new Pair("s", { y: 2 });
+        function makePair(a, b) {
+            return new Pair(a, b);
+        }
+        let pairSum = pre1.car + pre2.cdr + pre3.car.length;
+        for (let i = 0; i < 600; i++) {
+            const p = makePair(i % 2 === 0 ? i : "k" + i, i % 3 === 0 ? shapeA : "v" + i);
+            pairSum += typeof p.car === "number" ? p.car : p.car.length;
+            pairSum += typeof p.cdr === "object" ? p.cdr.a : p.cdr.length;
+        }
+        out.push(pairSum);
+        // Symbol slow path in either slot
+        const pSymA = makePair(sym, 42);
+        const pSymB = makePair(42, sym);
+        out.push(pSymA.car === sym, pSymA.cdr, pSymB.car, pSymB.cdr === sym);
+
+        // 3. Fused 2-property object literal with i32 array + 3-part string concat
+        //    (`new_object_literal_i32_array_concat3`), testing CONCAT3_LAST cache hit/miss,
+        //    array + outer nursery page refills (>600 allocations), and object toString deopt.
+        function makeLeaf(tag) {
+            return {
+                array: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                string: "String for key " + tag + " in leaf node",
+            };
+        }
+        let leafAcc = 0;
+        let lastLeaf = null;
+        for (let i = 0; i < 650; i++) {
+            // Mix repeated tags (CONCAT3_LAST hit) and changing tags (miss)
+            const tag = i < 400 ? "42" : String(i);
+            const leaf = makeLeaf(tag);
+            leafAcc += leaf.array[9] + leaf.string.length;
+            lastLeaf = leaf;
+        }
+        out.push(leafAcc, lastLeaf.array.join(","), lastLeaf.string);
+
+        // Coerced object tag forces clean deopt before allocation
+        let sideEffects = 0;
+        const coercedLeaf = makeLeaf({
+            toString() {
+                sideEffects += 1;
+                return "DEOPT-" + sideEffects;
+            },
+        });
+        out.push(sideEffects, coercedLeaf.string, coercedLeaf.array.length);
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

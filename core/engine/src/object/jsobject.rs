@@ -980,6 +980,18 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         None
     }
 
+    /// Returns whether this template's arena layout matches `SLOTS` exact inline properties.
+    #[inline]
+    pub(crate) fn matches_exact_slots<const SLOTS: usize>(&self) -> bool {
+        if let Some(exact) = const {
+            boa_gc::jit::extended_box_layout::<VTableObject<T>>(SLOTS * size_of::<JsValue>())
+        } {
+            self.layout.class() == exact.class()
+        } else {
+            false
+        }
+    }
+
     /// Pure inline variant of [`Self::try_allocate_exact`] with zero out-of-line calls,
     /// keeping hot JIT materialization helpers as zero-push leaf functions.
     ///
@@ -1000,6 +1012,47 @@ impl<T: NativeObject> JitInlineTemplate<T> {
             return unsafe { self.try_allocate_with_layout::<true>(gc, &exact) };
         }
         None
+    }
+
+    /// Pure inline variant when the caller has already verified `self.matches_exact_slots::<SLOTS>()`,
+    /// eliminating the runtime size-class check on hot leaf paths while still respecting
+    /// null `gc` (e.g. under `gc-stress` or reentrant borrows).
+    ///
+    /// # Safety
+    ///
+    /// `self.matches_exact_slots::<SLOTS>()` must be true, and all `Self::try_allocate`
+    /// invariants apply.
+    #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_allocate_exact_inline_verified<const SLOTS: usize>(
+        &self,
+        gc: *mut u8,
+    ) -> Option<(NonNull<u8>, *mut JsValue)> {
+        if gc.is_null() {
+            return None;
+        }
+        let exact = const {
+            boa_gc::jit::extended_box_layout::<VTableObject<T>>(SLOTS * size_of::<JsValue>())
+                .expect("verified SLOTS must fit in extended box layout")
+        };
+        debug_assert_eq!(self.layout.class(), exact.class());
+        // SAFETY: Checked `gc != null` and caller verified `self.layout.class() == exact.class()`.
+        unsafe {
+            let slot = boa_gc::jit::try_alloc_fast_slot_inline(gc, &exact)?;
+            let base = slot.as_ptr();
+            std::ptr::copy_nonoverlapping(
+                self.words.as_ptr().cast::<u8>(),
+                base,
+                JsObject::JIT_PAYLOAD_OFFSET,
+            );
+            #[cfg(feature = "trace")]
+            boa_gc::clear_trivial_drop_raw(slot);
+            let payload = base.add(JsObject::JIT_PAYLOAD_OFFSET).cast::<JsValue>();
+            base.add(JsObject::JIT_STORAGE_DATA_OFFSET)
+                .cast::<*mut JsValue>()
+                .write(payload);
+            Some((slot, payload))
+        }
     }
 }
 

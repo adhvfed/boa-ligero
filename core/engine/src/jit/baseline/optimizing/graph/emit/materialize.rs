@@ -262,16 +262,45 @@ impl Emitter<'_, '_> {
             .is_some_and(|tpl| tpl.inline_capacity() != fields.len());
         let template = self.word(template_addr);
         let bits = match *fields {
+            [a] => {
+                let a = load(a, self.builder).bits;
+                self.helper(
+                    self.signatures.construct_receiver,
+                    materialize_live_virtual_object_1 as *const () as usize,
+                    &[self.activation, template, a],
+                )
+            }
             [a, b] => {
                 let a = load(a, self.builder).bits;
                 let b = load(b, self.builder).bits;
-                let helper = match (all_primitive, has_slack) {
-                    (true, false) => materialize_live_virtual_object_2_prim as *const () as usize,
-                    (true, true) => {
-                        materialize_live_virtual_object_2_prim_slack as *const () as usize
+                let exact_any_2 = !all_primitive
+                    && !has_slack
+                    && template_ref
+                        .inline_alloc
+                        .as_ref()
+                        .is_some_and(crate::object::JitInlineTemplate::matches_exact_slots::<2>)
+                    && template_shape.as_ref().is_some_and(|s| {
+                        use crate::object::shape::shared_shape::SlotRep;
+                        let observed = s.owning_slots() | s.non_object_slots();
+                        (observed & 0b11) == 0b11
+                            && s.slot_rep(0) == SlotRep::Any
+                            && s.slot_rep(1) == SlotRep::Any
+                    });
+                let helper = if exact_any_2 {
+                    materialize_live_virtual_object_2_any as *const () as usize
+                } else {
+                    match (all_primitive, has_slack) {
+                        (true, false) => {
+                            materialize_live_virtual_object_2_prim as *const () as usize
+                        }
+                        (true, true) => {
+                            materialize_live_virtual_object_2_prim_slack as *const () as usize
+                        }
+                        (false, false) => materialize_live_virtual_object_2 as *const () as usize,
+                        (false, true) => {
+                            materialize_live_virtual_object_2_slack as *const () as usize
+                        }
                     }
-                    (false, false) => materialize_live_virtual_object_2 as *const () as usize,
-                    (false, true) => materialize_live_virtual_object_2_slack as *const () as usize,
                 };
                 self.helper(
                     self.signatures.read,
