@@ -1141,7 +1141,14 @@ impl Emitter<'_, '_> {
             |operand: crate::vm::opcode::RegisterOperand| frame.reg_type(op_index, operand);
         match primitive {
             Primitive::Constant(dst, bits) => {
-                reg(dst).set_const(self.builder, bits);
+                let op = &frame.function.plan.operations[op_index];
+                if op.target.is_some()
+                    || u32::from(dst) >= 64
+                    || (frame.function.plan.live_registers(op.next) & (1_u64 << u32::from(dst)))
+                        != 0
+                {
+                    reg(dst).set_const(self.builder, bits);
+                }
             }
             Primitive::Move(dst, src) => {
                 if let RegSlot::F64(var) = reg(dst)

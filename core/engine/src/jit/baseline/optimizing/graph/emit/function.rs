@@ -1670,6 +1670,26 @@ impl Emitter<'_, '_> {
             } else {
                 None
             };
+            let indexed_arith_fusion = if init_count < 2
+                && leaf_object_literal_fusion.is_none()
+                && deferred_object_literal_fusion.is_none()
+                && literal_slot_fusion.is_none()
+                && direct_method_fusion.is_none()
+                && ternary_load_fusion.is_none()
+                && equal_branch_fusion.is_none()
+                && !for_loop_peels.contains_key(&op_index)
+            {
+                self.find_indexed_arith_fusion(
+                    &frame,
+                    op_index,
+                    &pred_count,
+                    &backward_targets,
+                    &opaque,
+                    &loop_sites,
+                )
+            } else {
+                None
+            };
             let mut equal_branch_const_refinement: Option<(EqKey, bool)> = None;
             let mut peel_body_known_arrays: Option<FxHashMap<u32, KnownArray>> = None;
             let (end_index, end_op, jumped_target, fell_through) = if init_count >= 2 {
@@ -1771,6 +1791,18 @@ impl Emitter<'_, '_> {
                     equal_branch_const_refinement = Some((key, jump_on_neq));
                 }
                 (branch_idx, &ops[branch_idx], Some(target_pc), true)
+            } else if let Some(fusion) = indexed_arith_fusion {
+                let end_idx = fusion.idx_op_index;
+                skip_until = end_idx + 1;
+                let fell = self.emit_indexed_arith_fusion(
+                    &frame,
+                    op_index,
+                    &fusion,
+                    callers,
+                    check_preemption,
+                    loop_site,
+                );
+                (end_idx, &ops[end_idx], None, fell)
             } else if let Some(&peel) = for_loop_peels.get(&op_index) {
                 let pre_peel_roots = (self.object_roots_emitted, self.owned_roots_emitted);
                 let pre_peel_vk = self.value_knowledge.clone();

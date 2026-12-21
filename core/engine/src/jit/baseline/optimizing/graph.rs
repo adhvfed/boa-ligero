@@ -3462,17 +3462,27 @@ impl ValueTypes {
                     used_by_update = true;
                 }
                 if op.writes & bit != 0 {
-                    let written =
-                        self.written_register_type(op_idx, op, &self.entries[op_idx], input_types);
-                    written_ty = written_ty.join(written);
-                    if written.is_float() {
-                        has_float_write = true;
-                    } else if !(matches!(
-                        op.step,
-                        Step::Primitive(Primitive::Constant(_, _) | Primitive::Move(_, _))
-                    ) && written.as_const_i32().is_some())
-                    {
-                        all_float_or_direct_const_i32 = false;
+                    let dead_const_write =
+                        matches!(op.step, Step::Primitive(Primitive::Constant(..)))
+                            && op.target.is_none()
+                            && (plan.live_registers(op.next) & bit) == 0;
+                    if !dead_const_write {
+                        let written = self.written_register_type(
+                            op_idx,
+                            op,
+                            &self.entries[op_idx],
+                            input_types,
+                        );
+                        written_ty = written_ty.join(written);
+                        if written.is_float() {
+                            has_float_write = true;
+                        } else if !(matches!(
+                            op.step,
+                            Step::Primitive(Primitive::Constant(_, _) | Primitive::Move(_, _))
+                        ) && written.as_const_i32().is_some())
+                        {
+                            all_float_or_direct_const_i32 = false;
+                        }
                     }
                 }
             }

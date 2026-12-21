@@ -78,14 +78,27 @@ impl Emitter<'_, '_> {
             dst.set_pair(self.builder, value);
             return;
         }
-        if force_f64 || (lhs_ty.is_number() && rhs_ty.is_number()) {
+        if force_f64
+            || ((lhs_ty.is_number() || self.is_known_i32(lhs_slot, lhs_ty))
+                && (rhs_ty.is_number() || self.is_known_i32(rhs_slot, rhs_ty)))
+        {
+            let left_ty = if !lhs_ty.is_int32() && self.is_known_i32(lhs_slot, lhs_ty) {
+                KnownType::Int32
+            } else {
+                lhs_ty
+            };
+            let right_ty = if !rhs_ty.is_int32() && self.is_known_i32(rhs_slot, rhs_ty) {
+                KnownType::Int32
+            } else {
+                rhs_ty
+            };
             self.arithmetic_typed(
                 Binary::Add,
                 dst,
                 lhs_slot,
-                lhs_ty,
+                left_ty,
                 rhs_slot,
-                rhs_ty,
+                right_ty,
                 force_f64,
                 miss,
             );
@@ -335,7 +348,7 @@ impl Emitter<'_, '_> {
         unordered: bool,
         miss: Block,
     ) -> Value {
-        if lhs_ty.is_int32() && rhs_ty.is_int32() {
+        if self.is_known_i32(lhs_slot, lhs_ty) && self.is_known_i32(rhs_slot, rhs_ty) {
             let left = self.read_i32(lhs_slot, lhs_ty, miss);
             let right = self.read_i32(rhs_slot, rhs_ty, miss);
             return self.builder.ins().icmp(condition, left, right);
@@ -384,7 +397,7 @@ impl Emitter<'_, '_> {
         else_block: Block,
         miss: Block,
     ) {
-        if lhs_ty.is_int32() && rhs_ty.is_int32() {
+        if self.is_known_i32(lhs_slot, lhs_ty) && self.is_known_i32(rhs_slot, rhs_ty) {
             let left = self.read_i32(lhs_slot, lhs_ty, miss);
             let right = self.read_i32(rhs_slot, rhs_ty, miss);
             let cmp = self.builder.ins().icmp(condition, left, right);

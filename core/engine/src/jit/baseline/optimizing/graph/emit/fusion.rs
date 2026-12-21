@@ -10,6 +10,13 @@ pub(super) struct BoolBranchFusion {
     pub(super) fallthrough_const: Option<bool>,
 }
 
+pub(super) struct IndexedArithFusion {
+    pub(super) idx_op_index: usize,
+    pub(super) lhs: super::super::RegisterOperand,
+    pub(super) rhs: super::super::RegisterOperand,
+    pub(super) arith: Binary,
+}
+
 impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn find_leaf_object_literal_fusion(
@@ -1826,5 +1833,273 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(fallthrough_dest, &[]);
         }
         const_key
+    }
+
+    /// Detects `Binary(tmp, lhs, rhs, Add|Sub)` immediately followed by
+    /// `LoadIndexed(dst, obj, tmp, ic)` or `StoreIndexed(obj, tmp, src, ic)`
+    /// where `tmp` is dead after the indexed operation (e.g. `arr[k + 5]`).
+    ///
+    /// Fusing the pair computes the unboxed `i32` index directly via checked
+    /// `sadd_overflow` / `ssub_overflow`, eliminating intermediate boxing,
+    /// redundant `read_exact_index` unboxing, and cold float/string fallbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn find_indexed_arith_fusion(
+        &self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        pred_count: &[u32],
+        backward_targets: &FxHashSet<u32>,
+        opaque: &FxHashSet<u32>,
+        loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
+    ) -> Option<IndexedArithFusion> {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        if !frame.can_return[op_index] || op.target.is_some() {
+            return None;
+        }
+        let Step::Primitive(Primitive::Binary(tmp, lhs, rhs, arith @ (Binary::Add | Binary::Sub))) =
+            op.step
+        else {
+            return None;
+        };
+        if u32::from(tmp) >= 64 {
+            return None;
+        }
+        let lhs_ty = frame.reg_type(op_index, lhs);
+        let rhs_ty = frame.reg_type(op_index, rhs);
+        if lhs_ty.is_float()
+            || rhs_ty.is_float()
+            || matches!(lhs_ty.kind(), KnownType::String | KnownType::TypeName)
+            || matches!(rhs_ty.kind(), KnownType::String | KnownType::TypeName)
+        {
+            return None;
+        }
+        let idx_op_index = op_index + 1;
+        if idx_op_index >= ops.len() || !frame.can_return[idx_op_index] {
+            return None;
+        }
+        let idx_op = &ops[idx_op_index];
+        if idx_op.target.is_some()
+            || op.next != idx_op.pc
+            || pred_count[idx_op_index] != 1
+            || backward_targets.contains(&idx_op.pc)
+            || opaque.contains(&idx_op.pc)
+            || loop_sites.contains_key(&idx_op.pc)
+            || frame.virtual_edges.contains_key(&(op_index, idx_op.pc))
+            || frame.merge_resets.contains_key(&idx_op.pc)
+            || !frame.blocks.contains_key(&idx_op.next)
+        {
+            return None;
+        }
+        if !self.allow_speculate_ic
+            || self
+                .ic_fallback_sites
+                .contains(&(frame.function.code().debug_id, idx_op.pc))
+        {
+            return None;
+        }
+        let tmp_bit = 1_u64 << u32::from(tmp);
+        let live_after = frame.function.plan.live_registers(idx_op.next);
+        match idx_op.step {
+            Step::LoadIndexed(dst, object, index, _) => {
+                if u32::from(index) != u32::from(tmp) || u32::from(object) == u32::from(tmp) {
+                    return None;
+                }
+                if u32::from(dst) != u32::from(tmp) && (live_after & tmp_bit) != 0 {
+                    return None;
+                }
+                let obj_class = frame.classes.register(idx_op_index, object);
+                if frame.virtual_args_of(obj_class).is_some() {
+                    return None;
+                }
+            }
+            Step::StoreIndexed(object, index, src, _) => {
+                if u32::from(index) != u32::from(tmp)
+                    || u32::from(object) == u32::from(tmp)
+                    || u32::from(src) == u32::from(tmp)
+                {
+                    return None;
+                }
+                if (live_after & tmp_bit) != 0 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(IndexedArithFusion {
+            idx_op_index,
+            lhs,
+            rhs,
+            arith,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_indexed_arith_fusion(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        fusion: &IndexedArithFusion,
+        callers: &[&Snapshot],
+        check_preemption: bool,
+        loop_site: Option<&runtime::loops::Site>,
+    ) -> bool {
+        let ops = &frame.function.plan.operations;
+        let op = &ops[op_index];
+        let idx_op = &ops[fusion.idx_op_index];
+        // Deopt before `Binary` (at `op.pc`) so the interpreter replays both
+        // `tmp = lhs +- rhs` and the indexed access without a missing `tmp`.
+        let add_miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
+        if check_preemption {
+            self.emit_preemption_check(add_miss);
+        }
+        if let Some(site) = loop_site {
+            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+            self.clobber();
+            self.emit_loop_site(frame, site, callers);
+        }
+
+        let arith_miss = self.builder.create_block();
+        self.builder.set_cold_block(arith_miss);
+        let lhs_slot = frame.registers[usize::from(fusion.lhs)];
+        let rhs_slot = frame.registers[usize::from(fusion.rhs)];
+        let lhs_ty = frame.reg_type(op_index, fusion.lhs);
+        let rhs_ty = frame.reg_type(op_index, fusion.rhs);
+        let left = self.read_i32_deopt(lhs_slot, lhs_ty, arith_miss);
+        let right = self.read_i32_deopt(rhs_slot, rhs_ty, arith_miss);
+        let (index, overflow) = match fusion.arith {
+            Binary::Add => self.builder.ins().sadd_overflow(left, right),
+            Binary::Sub => self.builder.ins().ssub_overflow(left, right),
+            _ => unreachable!("indexed arith fusion only matches Add/Sub"),
+        };
+        self.check(overflow, arith_miss);
+
+        let array_shape_inline = frame
+            .function
+            .realm
+            .intrinsics()
+            .templates()
+            .array()
+            .shape()
+            .jit_raw_shape(true);
+
+        match idx_op.step {
+            Step::LoadIndexed(dst, object, _, ic_index) => {
+                let obj_class = frame.classes.register(fusion.idx_op_index, object);
+                let obj_alias = self.alias_for_class(frame, obj_class);
+                let obj_ty = frame.reg_type(fusion.idx_op_index, object);
+                let known_inline_array = obj_ty.as_object_shape() == Some(array_shape_inline);
+                let known_array = (obj_alias != 0)
+                    .then(|| self.known_arrays.get(&obj_alias).copied())
+                    .flatten()
+                    .or(known_inline_array.then_some(KnownArray::Static));
+                let record_var = (obj_alias != 0 && known_array.is_none())
+                    .then(|| self.builder.declare_var(types::I8));
+                let obj_pair = frame.registers[usize::from(object)].get_pair(self.builder);
+                let transient = frame.function.plan.transient_loads.contains(&idx_op.pc)
+                    || frame.transient_shared_loads.contains(&idx_op.pc)
+                    || (frame.staged_init.is_none()
+                        && frame.virtuals.is_empty()
+                        && frame
+                            .function
+                            .plan
+                            .store_transient_loads
+                            .contains(&idx_op.pc));
+                let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&idx_op.pc);
+                let observed_kind = frame
+                    .function
+                    .code()
+                    .element_ic
+                    .get(ic_index)
+                    .and_then(crate::vm::ElementIC::indexed_kind);
+                let value = self.load_indexed(
+                    frame.function,
+                    idx_op.pc,
+                    obj_pair,
+                    obj_ty.is_object(),
+                    known_array,
+                    record_var,
+                    index,
+                    transient,
+                    no_gc_object,
+                    observed_kind,
+                    add_miss,
+                );
+                if let Some(var) = record_var {
+                    self.known_arrays
+                        .insert(obj_alias, KnownArray::Guarded(var));
+                } else if known_inline_array && obj_alias != 0 {
+                    self.known_arrays
+                        .entry(obj_alias)
+                        .or_insert(KnownArray::Static);
+                }
+                frame.registers[usize::from(dst)].set_pair(self.builder, value);
+            }
+            Step::StoreIndexed(object, _, src, ic_index) => {
+                let obj_class = frame.classes.register(fusion.idx_op_index, object);
+                let obj_alias = self.alias_for_class(frame, obj_class);
+                let obj_ty = frame.reg_type(fusion.idx_op_index, object);
+                let known_inline_array = obj_ty.as_object_shape() == Some(array_shape_inline);
+                let known_array = (obj_alias != 0)
+                    .then(|| self.known_arrays.get(&obj_alias).copied())
+                    .flatten()
+                    .or(known_inline_array.then_some(KnownArray::Static));
+                let record_var = (obj_alias != 0 && known_array.is_none())
+                    .then(|| self.builder.declare_var(types::I8));
+                let src_ty = frame.reg_type(fusion.idx_op_index, src);
+                let obj_pair = frame.registers[usize::from(object)].get_pair(self.builder);
+                let observed_kind = frame
+                    .function
+                    .code()
+                    .element_ic
+                    .get(ic_index)
+                    .and_then(crate::vm::ElementIC::indexed_kind);
+                self.store_indexed(
+                    &frame.function.realm,
+                    obj_pair,
+                    obj_ty.is_object(),
+                    known_array,
+                    record_var,
+                    index,
+                    frame.registers[usize::from(src)],
+                    src_ty,
+                    observed_kind,
+                    add_miss,
+                );
+                if let Some(var) = record_var {
+                    self.known_arrays
+                        .insert(obj_alias, KnownArray::Guarded(var));
+                } else if known_inline_array && obj_alias != 0 {
+                    self.known_arrays
+                        .entry(obj_alias)
+                        .or_insert(KnownArray::Static);
+                }
+                self.slot_cache_mutated.record_index_or_length();
+                self.slot_cache_allocated = true;
+                self.downgrade_hoisted_dense_arrays();
+                self.slot_cache.retain(|_, entry| {
+                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                });
+            }
+            _ => unreachable!("indexed arith fusion ends with LoadIndexed or StoreIndexed"),
+        }
+
+        self.forget(frame.result_resets.get(&op.pc));
+        self.forget(frame.result_resets.get(&idx_op.pc));
+        let next = frame.blocks[&idx_op.next];
+        let next_miss = frame
+            .construct_miss
+            .unwrap_or_else(|| frame.misses[&idx_op.next]);
+        self.emit_edge_actions(frame, fusion.idx_op_index, idx_op.next, next_miss);
+        if frame.construct_miss.is_none() {
+            self.flush_field_rep_dirty(frame.misses[&idx_op.next]);
+        }
+        self.builder.ins().jump(next, &[]);
+
+        // Cold deopt block if either operand was non-i32 or `lhs +- rhs` overflowed:
+        // mark `idx_op.pc` as IC fallback so recompilation will not re-fuse this site.
+        self.builder.switch_to_block(arith_miss);
+        self.emit_ic_deopt(frame.function, idx_op.pc, true, add_miss);
+        true
     }
 }

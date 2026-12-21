@@ -10493,3 +10493,131 @@ fn slot_rep_bool_and_stable_slot_shape_soundness() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn indexed_arith_fusion_dead_const_unboxing_and_exact_index_soundness() {
+    let source = r#"
+        const out = [];
+
+        // 1. Dead var-hoisted loop counter unboxing + live-undefined control
+        function varHoistedSum(arr) {
+            var i;
+            var s = 0;
+            for (i = 0; i < arr.length; i++) {
+                s += arr[i];
+            }
+            return s + i;
+        }
+        function liveUndefinedVar(flag) {
+            var x;
+            if (flag) {
+                x = 7;
+            }
+            return x === undefined ? -1 : x;
+        }
+        const a1 = [1, 2, 3, 4, 5, 6];
+        for (let t = 0; t < 40; t++) {
+            varHoistedSum(a1);
+            liveUndefinedVar(t % 2 === 0);
+        }
+        out.push(varHoistedSum(a1), liveUndefinedVar(true), liveUndefinedVar(false));
+
+        // 2. exact_index must reject -0.0 so value_knowledge.int32 never conflates -0.0 with +0
+        function indexThenNegZeroCheck(arr, idx) {
+            var v = arr[idx];
+            var inv = 1 / idx;
+            var isNegZero = Object.is(idx, -0);
+            var plus = idx + 1;
+            var lt = idx < 1 ? 10 : 20;
+            return v + ":" + inv + ":" + isNegZero + ":" + plus + ":" + lt;
+        }
+        const a2 = [100, 200, 300];
+        for (let t = 0; t < 40; t++) {
+            indexThenNegZeroCheck(a2, t % 3);
+        }
+        out.push(
+            indexThenNegZeroCheck(a2, 0),
+            indexThenNegZeroCheck(a2, -0.0),
+            indexThenNegZeroCheck(a2, 1.0),
+            indexThenNegZeroCheck(a2, 2),
+        );
+
+        // 3. Fused arr[a + b] / arr[a - b] load & store: normal, float sum, string concat, i32 overflow
+        function fusedLoadAdd(arr, a, b) {
+            return arr[a + b];
+        }
+        function fusedLoadSub(arr, a, b) {
+            return arr[a - b];
+        }
+        function fusedStoreAdd(arr, a, b, v) {
+            arr[a + b] = v;
+            return arr[a + b];
+        }
+        function fusedLoop(arr) {
+            var k;
+            var acc = 0;
+            for (k = 0; k < arr.length - 5; k++) {
+                var v = arr[k + 5];
+                arr[k + 5] = v + 1;
+                acc += arr[k + 5] - arr[k];
+            }
+            return acc;
+        }
+        const a3 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        a3[2147483648] = 9999;
+        for (let t = 0; t < 40; t++) {
+            fusedLoadAdd(a3, 1, 2);
+            fusedLoadSub(a3, 5, 2);
+            fusedStoreAdd(a3, 1, 1, t);
+            fusedLoop([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        }
+        out.push(
+            fusedLoadAdd(a3, 1, 2),
+            fusedLoadAdd(a3, 1.5, 0.5),
+            fusedLoadAdd(a3, "1", 2),
+            fusedLoadAdd(a3, 2147483647, 1),
+            fusedLoadSub(a3, 10, 3),
+            fusedLoadSub(a3, 3.5, 0.5),
+            fusedLoadSub(a3, -2147483648, 1),
+            fusedStoreAdd(a3, 1, 2, 42),
+            fusedStoreAdd(a3, 1.5, 0.5, 77),
+            fusedStoreAdd(a3, "1", 2, 88),
+            a3[2],
+            a3[12],
+            fusedLoop([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        );
+
+        // Repeat overflow call to ensure IC fallback prevents deopt loops
+        let overflowAcc = 0;
+        for (let t = 0; t < 20; t++) {
+            overflowAcc += fusedLoadAdd(a3, 2147483647, 1);
+        }
+        out.push(overflowAcc);
+
+        // 4. Sparse / getter transition on fused load target
+        const sparse = [10, 20, 30, 40, 50, 60];
+        for (let t = 0; t < 40; t++) {
+            fusedLoadAdd(sparse, 0, 5);
+        }
+        Object.defineProperty(sparse, 5, { get() { return 555; } });
+        out.push(fusedLoadAdd(sparse, 0, 5));
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

@@ -103,6 +103,20 @@ impl Emitter<'_, '_> {
         val
     }
 
+    /// Returns whether `slot` is guaranteed to hold an exact `i32` either
+    /// statically (`ty.is_int32()` / `RegSlot::I32`) or dynamically via
+    /// `self.value_knowledge.int32` along the current path.
+    pub(super) fn is_known_i32(&mut self, slot: RegSlot, ty: KnownType) -> bool {
+        if ty.is_int32() || matches!(slot, RegSlot::I32(_)) {
+            return true;
+        }
+        if let RegSlot::Boxed(boxed) = slot {
+            let pair = boxed.get(self.builder);
+            return self.value_knowledge.int32.contains_key(&pair.bits);
+        }
+        false
+    }
+
     pub(super) fn read_exact_index(&mut self, slot: RegSlot, ty: KnownType, miss: Block) -> Value {
         if let Some(value) = ty.as_const_i32() {
             return self.builder.ins().iconst(types::I32, i64::from(value));
@@ -117,7 +131,9 @@ impl Emitter<'_, '_> {
         if let Some(&i32_val) = self.value_knowledge.int32.get(&pair.bits) {
             return i32_val;
         }
-        self.exact_index(pair, miss)
+        let val = self.exact_index(pair, miss);
+        self.value_knowledge.int32.insert(pair.bits, val);
+        val
     }
 
     pub(super) fn read_numeric_int32(
@@ -322,6 +338,13 @@ impl Emitter<'_, '_> {
             jit_tag(JsValue::JIT_INT32_TAG),
         );
         self.check(non_number, miss);
+        // Reject `-0.0` so any value surviving `exact_index` is indistinguishable
+        // from its exact `i32` representation for dominated `value_knowledge.int32` uses.
+        let neg_zero =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, value.bits, (-0.0_f64).to_bits() as i64);
+        self.check(neg_zero, miss);
         let number = self
             .builder
             .ins()
