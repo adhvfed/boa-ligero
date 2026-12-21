@@ -60,7 +60,32 @@ pub use trailing::{RawTrailingStorage, TrailingStorage};
 pub mod jit {
     use std::{cell::Cell, ptr::NonNull};
 
-    use crate::{BoaGc, GcBox, Trace, arena, trailing};
+    use crate::{BoaGc, GcBox, Trace, arena, cell, trailing};
+
+    pub use cell::{JitBorrowScope, SuspendedJitBorrowScope};
+
+    /// Returns `true` if any `GcRefCell` borrow is currently active on this thread.
+    #[must_use]
+    #[inline]
+    pub fn has_active_borrows() -> bool {
+        cell::has_active_borrows()
+    }
+
+    /// Marks the start of an optimizing JIT execution scope that assumes zero active
+    /// `GcRefCell` borrows on this thread.
+    #[must_use]
+    #[inline]
+    pub fn enter_borrow_scope() -> JitBorrowScope {
+        JitBorrowScope::enter()
+    }
+
+    /// Suspends active optimizing-JIT borrow tracking across a call-out boundary into
+    /// arbitrary Rust/JS code.
+    #[must_use]
+    #[inline]
+    pub fn suspend_borrow_scope() -> SuspendedJitBorrowScope {
+        SuspendedJitBorrowScope::suspend()
+    }
 
     pub const BOX_ALIGNMENT: usize = arena::BOX_ALIGNMENT;
 
@@ -1798,8 +1823,17 @@ impl Collector {
     }
 
     /// Collect the young generation or the full heap.
-    #[allow(clippy::too_many_lines)]
     fn collect(gc: &mut BoaGc, young_only: bool, tight_trim: bool) {
+        let borrows_before = cell::active_borrow_count();
+        Self::collect_inner(gc, young_only, tight_trim);
+        assert!(
+            !(cell::in_active_jit_frame() && borrows_before == 0 && cell::has_active_borrows()),
+            "GC finalizer or destructor leaked an active GcRefCell borrow during JIT execution"
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn collect_inner(gc: &mut BoaGc, young_only: bool, tight_trim: bool) {
         gc.runtime.collections += 1;
         GC_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
         let young_count_before = gc.strongs.len() + gc.uncounted_young.len();

@@ -684,8 +684,6 @@ impl JsObject {
         Self::JIT_CELL_OFFSET + GcRefCell::<ErasedObject>::TAG_OFFSET
     };
     pub(crate) const JIT_VTABLE_TAG_OFFSET: usize = Self::JIT_TAG_BORROW_OFFSET;
-    pub(crate) const JIT_BORROW_OFFSET: usize =
-        Self::JIT_CELL_OFFSET + GcRefCell::<ErasedObject>::BORROW_OFFSET;
     pub(crate) const JIT_PROPERTIES_OFFSET: usize = Self::JIT_CELL_OFFSET
         + GcRefCell::<ErasedObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedObject, properties);

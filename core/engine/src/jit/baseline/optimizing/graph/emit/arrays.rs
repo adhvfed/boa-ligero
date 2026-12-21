@@ -315,18 +315,6 @@ impl Emitter<'_, '_> {
 
         for proto_addr in [array_proto_ptr, object_proto_ptr] {
             let proto = self.word(proto_addr);
-            let p_borrow = self.builder.ins().load(
-                types::I32,
-                MemFlags::trusted(),
-                proto,
-                JsObject::JIT_BORROW_OFFSET as i32,
-            );
-            let p_borrowed = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                p_borrow,
-                i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
-            );
-            self.check(p_borrowed, fallback);
             let p_raw = self
                 .builder
                 .ins()

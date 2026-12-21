@@ -2,7 +2,7 @@
 
 use std::mem::offset_of;
 
-use boa_gc::{Gc, GcRefCell};
+use boa_gc::Gc;
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, Value, condcodes::IntCC, types,
 };
@@ -12,7 +12,7 @@ use cranelift_module::Module;
 use crate::{
     JsObject, JsValue,
     object::{
-        ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
+        IndexedProperties, ObjectStorage, PropertyMap,
         internal_methods::{
             VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
             VTABLE_TAG_ORDINARY,
@@ -577,7 +577,6 @@ impl ReadReceiver {
             slot_ptr,
             offset_of!(NativeInheritedCachedSlot, holder_object),
         );
-        emitter.require_unborrowed(holder);
         // `expected_shape` is a live `SharedShape` or `UniqueShape` `GcBox`
         // pointer retained by `cache`. Both variants store their pointer at
         // `Shape::JIT_SHARED_POINTER_OFFSET` and live allocations are disjoint,
@@ -948,7 +947,6 @@ fn verified_holder_storage(
         emitter.guard(valid);
     }
     let holder = emitter.builder.ins().iconst(types::I64, object as i64);
-    emitter.require_unborrowed(holder);
     // `field.shape` is kept alive by the artifact's dependencies. Because
     // `SharedShape` and `UniqueShape` place their `Gc` pointer at
     // `Shape::JIT_SHARED_POINTER_OFFSET` and live allocations of the two types
@@ -1085,9 +1083,12 @@ impl Emitter<'_, '_> {
         self.require(tag, Shape::JIT_SHARED_TAG);
     }
 
+    /// Unbox an object without checking `vtable_tag` or `borrow`.
+    ///
+    /// Only valid inside optimizing JIT code guarded by `!boa_gc::jit::has_active_borrows()`
+    /// where the caller immediately verifies a `SharedShape` that implies an ordinary vtable.
     fn object_checked(&mut self, boxed: Value, known_object: bool, check_tag: bool) -> Value {
         let object = self.unbox_object(boxed, known_object);
-        self.require_unborrowed(object);
         if check_tag {
             self.require_shared_tag(object);
         }
@@ -1129,11 +1130,6 @@ impl Emitter<'_, '_> {
             self.require_shared_tag(object);
         }
         (object, tag_borrow)
-    }
-
-    fn require_unborrowed(&mut self, object: Value) {
-        let borrow = self.load(types::I32, object, JsObject::JIT_BORROW_OFFSET);
-        self.require(borrow, i64::from(GcRefCell::<ErasedObject>::UNBORROWED));
     }
 
     fn shape_identity(&mut self, object: Value) -> Value {

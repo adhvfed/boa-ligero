@@ -116,18 +116,6 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .band_imm(rhs.bits, JsValue::JIT_POINTER_MASK as i64);
-        let rhs_borrow = self.builder.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            rhs_obj,
-            JsObject::JIT_BORROW_OFFSET as i32,
-        );
-        let rhs_borrowed = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            rhs_borrow,
-            i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
-        );
-        self.check(rhs_borrowed, fallback);
         // `InstanceOfCache::owner` pins the cached `Shape` (either `SharedShape`
         // or `UniqueShape`, both stored at `Shape::JIT_SHARED_POINTER_OFFSET`),
         // so pointer equality against `cached_rhs_shape` proves both variant

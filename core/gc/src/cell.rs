@@ -14,6 +14,112 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+thread_local! {
+    /// Count of live `GcRef` / `GcRefMut` guards on the current thread.
+    ///
+    /// While this count is zero, every `GcRefCell` reachable on this thread is
+    /// guaranteed to have `BorrowState::Unused`, letting the optimizing JIT omit
+    /// per-access `borrow == 0` checks once entry and native call boundaries are guarded.
+    static ACTIVE_BORROWS: Cell<usize> = const { Cell::new(0) };
+
+    /// Nesting depth of active optimizing-JIT frames that rely on `ACTIVE_BORROWS == 0`.
+    static ACTIVE_JIT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cold]
+#[inline(never)]
+fn active_borrow_overflow() -> ! {
+    panic!("GcRefCell active borrow counter overflowed")
+}
+
+#[inline]
+fn inc_active_borrows() {
+    ACTIVE_BORROWS.with(|count| {
+        let current = count.get();
+        if current == usize::MAX {
+            active_borrow_overflow();
+        }
+        count.set(current + 1);
+    });
+}
+
+#[inline]
+fn dec_active_borrows() {
+    ACTIVE_BORROWS.with(|count| {
+        let current = count.get();
+        debug_assert!(current > 0, "ACTIVE_BORROWS underflow");
+        count.set(current - 1);
+    });
+}
+
+/// Returns the number of currently active `GcRefCell` borrows on this thread.
+#[inline]
+pub(crate) fn active_borrow_count() -> usize {
+    ACTIVE_BORROWS.with(Cell::get)
+}
+
+/// Returns `true` if any `GcRefCell` borrow is currently active on this thread.
+#[inline]
+pub(crate) fn has_active_borrows() -> bool {
+    active_borrow_count() != 0
+}
+
+/// Returns `true` if an optimizing JIT frame relying on `ACTIVE_BORROWS == 0` is active.
+#[inline]
+pub(crate) fn in_active_jit_frame() -> bool {
+    ACTIVE_JIT_DEPTH.with(|depth| depth.get() != 0)
+}
+
+/// RAII scope marking an active optimizing-JIT invocation that assumes no `GcRefCell`
+/// borrows are active on this thread.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct JitBorrowScope {
+    _private: (),
+}
+
+impl JitBorrowScope {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        ACTIVE_JIT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self { _private: () }
+    }
+}
+
+impl Drop for JitBorrowScope {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_JIT_DEPTH.with(|depth| {
+            let current = depth.get();
+            debug_assert!(current > 0, "ACTIVE_JIT_DEPTH underflow");
+            depth.set(current - 1);
+        });
+    }
+}
+
+/// RAII scope suspending `ACTIVE_JIT_DEPTH` across a call-out boundary from optimizing JIT
+/// into arbitrary Rust/JS code (which validates `has_active_borrows()` before resuming JIT).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SuspendedJitBorrowScope {
+    saved_depth: usize,
+}
+
+impl SuspendedJitBorrowScope {
+    #[inline]
+    pub(crate) fn suspend() -> Self {
+        let saved_depth = ACTIVE_JIT_DEPTH.with(|depth| depth.replace(0));
+        Self { saved_depth }
+    }
+}
+
+impl Drop for SuspendedJitBorrowScope {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_JIT_DEPTH.with(|depth| depth.set(self.saved_depth));
+    }
+}
+
 /// `BorrowFlag` represent the internal state of a `GcCell` and
 /// keeps track of the number of current borrows.
 #[derive(Copy, Clone)]
@@ -248,6 +354,7 @@ impl<T: ?Sized> GcRefCell<T> {
             return Err(BorrowError);
         }
         self.borrow.set(BorrowFlag(borrow.0 + 1));
+        inc_active_borrows();
 
         // SAFETY: calling value on a rooted value may cause Undefined Behavior
         unsafe {
@@ -310,6 +417,7 @@ impl<T: ?Sized> GcRefCell<T> {
             return Err(BorrowMutError);
         }
         self.borrow.set(borrow.set_writing());
+        inc_active_borrows();
 
         // SAFETY: This is safe as the value is rooted if it was not previously rooted,
         // so it cannot be dropped.
@@ -389,6 +497,7 @@ impl Drop for BorrowGcRef<'_> {
     #[inline]
     fn drop(&mut self) {
         self.borrow.set(self.borrow.get().sub_reading());
+        dec_active_borrows();
     }
 }
 
@@ -396,6 +505,7 @@ impl Clone for BorrowGcRef<'_> {
     #[inline]
     fn clone(&self) -> Self {
         self.borrow.set(self.borrow.get().add_reading());
+        inc_active_borrows();
         BorrowGcRef {
             borrow: self.borrow,
         }
@@ -543,6 +653,7 @@ impl Drop for BorrowGcRefMut<'_> {
     fn drop(&mut self) {
         debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Writing);
         self.borrow.set(BorrowFlag(UNUSED));
+        dec_active_borrows();
     }
 }
 

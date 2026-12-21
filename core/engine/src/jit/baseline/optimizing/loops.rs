@@ -4595,6 +4595,7 @@ pub(super) extern "C" fn enter_optimized_loop(
     let (context, tier_ptr) = unsafe { (&mut *(*activation_ptr).context, (*activation_ptr).tier) };
     if context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
+        || boa_gc::jit::has_active_borrows()
     {
         if site.countdown.get() == 0 {
             site.delay();
@@ -4831,6 +4832,7 @@ extern "C" fn enter(context: *mut Context, site: *const Site) -> u32 {
     let (context, site) = unsafe { (&mut *context, &*site) };
     if context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
+        || boa_gc::jit::has_active_borrows()
     {
         if site.countdown.get() == 0 {
             site.delay();
@@ -4843,10 +4845,12 @@ extern "C" fn enter(context: *mut Context, site: *const Site) -> u32 {
         let _ = context.jit_handle_preemption(error, site.header);
         return site.preempt_resume_point();
     }
+    let jit_scope = boa_gc::jit::enter_borrow_scope();
     let entered = with_native_backend(context, |context, backend| {
         site.enter(context, backend.optimizing.as_deref_mut()?)
     })
     .flatten();
+    drop(jit_scope);
     match entered {
         Some(LoopEnterOutcome::Resume(point)) => point,
         Some(LoopEnterOutcome::Deopt) => site.baseline_deopt_resume_point(),

@@ -2492,7 +2492,7 @@ extern "C" fn call_native_vm_frame(
     depth: usize,
     result: *mut Value,
 ) -> u8 {
-    if entry == 0 {
+    if entry == 0 || boa_gc::jit::has_active_borrows() {
         return 2;
     }
     // SAFETY: caller spilled `inputs[0..argc+2]` and kept `activation` and `result` live.
@@ -2853,11 +2853,14 @@ fn try_fast_call(
         }
         // SAFETY: `activation` stays live for the duration of `call_boundary`.
         unsafe { (&*activation).bump_const_gen() };
-        let status = if ctx.vm.frames.len() > depth {
-            ctx.jit_finish_call(depth, pc)
-        } else {
-            let exec_result = ctx.run_interpreter_until_frame_depth(depth);
-            ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result)
+        let status = {
+            let _suspend = boa_gc::jit::suspend_borrow_scope();
+            if ctx.vm.frames.len() > depth {
+                ctx.jit_finish_call(depth, pc)
+            } else {
+                let exec_result = ctx.run_interpreter_until_frame_depth(depth);
+                ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result)
+            }
         };
         unsafe { (&*activation).bump_const_gen() };
         if status > u64::from(u32::MAX) {
@@ -2871,6 +2874,7 @@ fn try_fast_call(
             || current.recursion_limit() != limits.recursion_limit()
             || current.host_frame_cost() != limits.host_frame_cost()
             || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+            || boa_gc::jit::has_active_borrows()
         {
             boundary.outcome = Some(Outcome::Exit);
             return Some(BoundaryStatus::Resume);
@@ -3094,14 +3098,17 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         callee_bits
     );
     let limits = ctx.runtime_limits();
-    let status = if CONSTRUCT {
-        ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
-    } else {
-        let code = unsafe { &*frame.function }.code();
-        let (_, next) = code.bytecode.next_instruction(pc as usize);
-        try_call(ctx, argc, pc, next as u32).unwrap_or_else(|| {
+    let status = {
+        let _suspend = boa_gc::jit::suspend_borrow_scope();
+        if CONSTRUCT {
             ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
-        })
+        } else {
+            let code = unsafe { &*frame.function }.code();
+            let (_, next) = code.bytecode.next_instruction(pc as usize);
+            try_call(ctx, argc, pc, next as u32).unwrap_or_else(|| {
+                ctx.jit_execute_operation::<false>(pc, opcode, OPCODE_HANDLERS[opcode as usize])
+            })
+        }
     };
     if status > u64::from(u32::MAX) {
         boundary.outcome = Some(Outcome::Status(status));
@@ -3114,6 +3121,7 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         || current.recursion_limit() != limits.recursion_limit()
         || current.host_frame_cost() != limits.host_frame_cost()
         || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+        || boa_gc::jit::has_active_borrows()
     {
         boundary.outcome = Some(Outcome::Exit);
         return BoundaryStatus::Resume;
@@ -5806,6 +5814,10 @@ impl PreparedEntry {
             let value = slot.write(ManuallyDrop::new(unsafe { ptr::read(value) }));
             *input = Value::borrowed(value);
         }
+        if boa_gc::jit::has_active_borrows() {
+            return None;
+        }
+        let jit_scope = boa_gc::jit::enter_borrow_scope();
         let returned_bits = with_roots(objects, || {
             (artifact.entry)(
                 ptr::from_mut(activation),
@@ -5816,6 +5828,7 @@ impl PreparedEntry {
                 1,
             )
         });
+        drop(jit_scope);
         let finish = |execution: Execution, activation: &Activation| RunResult {
             execution,
             loop_entries: activation.loop_entries.get(),
@@ -6115,6 +6128,7 @@ pub(in crate::jit) fn try_prepared_call(
     let tier = backend.optimizing.as_mut()?;
     if ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
+        || boa_gc::jit::has_active_borrows()
     {
         return None;
     }
@@ -6194,6 +6208,7 @@ fn try_function_prototype_call(
     if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr
         || ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
+        || boa_gc::jit::has_active_borrows()
     {
         return None;
     }
@@ -6344,6 +6359,7 @@ fn try_ordinary_call(
     if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr
         || ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
+        || boa_gc::jit::has_active_borrows()
     {
         return None;
     }

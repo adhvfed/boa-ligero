@@ -9193,3 +9193,256 @@ fn lean_self_entry_and_packed_const_mask_cache_invalidation_and_deopt() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 4 && stats.entries >= 100, "{stats:?}");
 }
+
+#[test]
+fn active_borrow_gates_optimizing_jit_entry_and_reentry() {
+    use crate::object::builtins::JsFunction;
+
+    fn setup() -> (Context, crate::JsObject, JsFunction, JsFunction, JsFunction) {
+        let mut ctx = Context::builder().jit(true).build().expect("jit context");
+        let tier = Tier::new(8, true).expect("host optimizer");
+        ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+            .expect("baseline");
+        ctx.set_jit_thresholds(JitThresholds {
+            function_entries: 1,
+            loop_backedges: 1,
+        });
+        ctx.eval(Source::from_bytes(
+            r#"
+            var target = { x: 10, y: 20 };
+            function readTarget(o) { return o.x + o.y; }
+            function writeTarget(o, v) { o.x = v; return o.x; }
+            function loopRead(o) {
+                let s = 0;
+                for (let i = 0; i < 64; i++) s += o.x;
+                return s;
+            }
+            for (let i = 0; i < 64; i++) {
+                readTarget(target);
+                writeTarget(target, 10);
+                loopRead(target);
+            }
+            "#,
+        ))
+        .expect("warmup");
+        let target = ctx
+            .global_object()
+            .get(js_string!("target"), &mut ctx)
+            .expect("target")
+            .as_object()
+            .expect("object");
+        let read_fn = JsFunction::from_object(
+            ctx.global_object()
+                .get(js_string!("readTarget"), &mut ctx)
+                .expect("readTarget")
+                .as_object()
+                .expect("fn"),
+        )
+        .expect("JsFunction");
+        let write_fn = JsFunction::from_object(
+            ctx.global_object()
+                .get(js_string!("writeTarget"), &mut ctx)
+                .expect("writeTarget")
+                .as_object()
+                .expect("fn"),
+        )
+        .expect("JsFunction");
+        let loop_fn = JsFunction::from_object(
+            ctx.global_object()
+                .get(js_string!("loopRead"), &mut ctx)
+                .expect("loopRead")
+                .as_object()
+                .expect("fn"),
+        )
+        .expect("JsFunction");
+        (ctx, target, read_fn, write_fn, loop_fn)
+    }
+
+    // 1. Holding a shared borrow prevents JIT entry, allows interpreter reads safely,
+    //    and re-enables optimizing JIT once the borrow drops.
+    {
+        let (mut ctx, target, read_fn, write_fn, loop_fn) = setup();
+        {
+            let _shared = target.borrow();
+            assert!(boa_gc::jit::has_active_borrows());
+            let val = read_fn
+                .call(&JsValue::undefined(), &[target.clone().into()], &mut ctx)
+                .expect("shared read");
+            assert_eq!(val.as_i32(), Some(30));
+            let loop_val = loop_fn
+                .call(&JsValue::undefined(), &[target.clone().into()], &mut ctx)
+                .expect("shared loop read");
+            assert_eq!(loop_val.as_i32(), Some(640));
+        }
+        assert!(!boa_gc::jit::has_active_borrows());
+
+        let after = write_fn
+            .call(
+                &JsValue::undefined(),
+                &[target.clone().into(), JsValue::from(42)],
+                &mut ctx,
+            )
+            .expect("write after drop");
+        assert_eq!(after.as_i32(), Some(42));
+    }
+
+    // 2. Writing to an actively shared-borrowed object panics cleanly via GcRefCell.
+    {
+        let (mut ctx, target, _, write_fn, _) = setup();
+        let _shared = target.borrow();
+        let write_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(write_fn.call(
+                &JsValue::undefined(),
+                &[target.clone().into(), JsValue::from(99)],
+                &mut ctx,
+            ));
+        }));
+        assert!(
+            write_panic.is_err(),
+            "writing to an actively borrowed object must panic via GcRefCell, not bypass borrow checks in JIT"
+        );
+    }
+    assert!(!boa_gc::jit::has_active_borrows());
+
+    // 3. Reading a mutably borrowed object panics cleanly via GcRefCell.
+    {
+        let (mut ctx, target, read_fn, _, _) = setup();
+        let _mut_guard = target.borrow_mut();
+        let read_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(read_fn.call(&JsValue::undefined(), &[target.clone().into()], &mut ctx));
+        }));
+        assert!(
+            read_panic.is_err(),
+            "reading a mutably borrowed object must panic via GcRefCell, not bypass borrow checks in JIT"
+        );
+    }
+    assert!(!boa_gc::jit::has_active_borrows());
+}
+
+#[test]
+fn leaked_borrow_in_native_call_forces_boundary_deopt() {
+    // Run on a dedicated thread because this test intentionally leaks a `GcRef`
+    // via `std::mem::forget` to verify that `call_boundary` detects `has_active_borrows()`
+    // and deopts cleanly to the interpreter instead of resuming optimized JIT code.
+    let handle = std::thread::spawn(|| {
+        use crate::NativeFunction;
+
+        let mut ctx = Context::builder().jit(true).build().expect("jit context");
+        let tier = Tier::new(8, true).expect("host optimizer");
+        ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+            .expect("baseline");
+        ctx.set_jit_thresholds(JitThresholds {
+            function_entries: 16,
+            loop_backedges: 16,
+        });
+        let leak_fn = NativeFunction::from_fn_ptr(|_this, args, _ctx| {
+            let obj = args[0].as_object().expect("obj");
+            if args[1].as_boolean().unwrap_or(false) {
+                std::mem::forget(obj.borrow());
+            }
+            Ok(JsValue::from(1))
+        });
+        ctx.register_global_builtin_callable(js_string!("maybeLeakBorrow"), 2, leak_fn)
+            .expect("register");
+
+        ctx.eval(Source::from_bytes(
+            r#"
+            var box = { v: 7 };
+            function stepRead(o, leak) {
+                const a = o.v;
+                maybeLeakBorrow(o, leak);
+                return a + o.v;
+            }
+            function drive(o, leak) {
+                try { return stepRead(o, leak); } finally {}
+            }
+            for (let i = 0; i < 64; i++) {
+                if (drive(box, false) !== 14) throw new Error("warmup mismatch");
+            }
+            "#,
+        ))
+        .expect("warmup");
+        let stats_before = ctx.jit_stats().expect("stats").optimizing;
+        assert!(
+            stats_before.compiled > 0 && stats_before.materialized_calls > 0,
+            "stepRead must execute in optimizing JIT with call_boundary before leak check: {stats_before:?}"
+        );
+
+        // 1. Leaking a shared borrow inside `maybeLeakBorrow` must force `call_boundary` to
+        //    deopt cleanly (`BoundaryStatus::Resume`), incrementing `exits` while still
+        //    returning the right value from the interpreter continuation.
+        let val = ctx
+            .eval(Source::from_bytes("drive(box, true)"))
+            .expect("shared borrow deopt read");
+        assert_eq!(val.as_i32(), Some(14));
+        assert!(boa_gc::jit::has_active_borrows());
+        let stats_after = ctx.jit_stats().expect("stats").optimizing;
+        assert_eq!(
+            stats_after.entries,
+            stats_before.entries + 1,
+            "drive(box, true) must enter optimizing JIT: before={stats_before:?} after={stats_after:?}"
+        );
+        assert_eq!(
+            stats_after.own_layout_loads,
+            stats_before.own_layout_loads + 1,
+            "only the pre-call `o.v` load may execute in optimizing JIT; post-call `o.v` must run in the interpreter after call_boundary deopt: before={stats_before:?} after={stats_after:?}"
+        );
+        assert_eq!(
+            stats_after.materialized_calls, stats_before.materialized_calls,
+            "call_boundary must take the BoundaryStatus::Resume early deopt when a native call leaks an active borrow: before={stats_before:?} after={stats_after:?}"
+        );
+
+        // 2. Subsequent write to `box` must run in the interpreter (gated by
+        //    `has_active_borrows()`) and panic cleanly via GcRefCell.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(ctx.eval(Source::from_bytes("box.v = 99")));
+        }));
+        assert!(
+            panic_res.is_err(),
+            "writing to an object with a leaked shared borrow must panic via GcRefCell"
+        );
+    });
+    handle.join().expect("dedicated thread");
+}
+
+#[test]
+fn finalize_leaking_borrow_during_jit_gc_panics_cleanly() {
+    // Run on a dedicated thread because this test intentionally leaks a `GcRef` inside
+    // `Finalize::finalize` during a GC triggered inside an active JIT borrow scope.
+    let handle = std::thread::spawn(|| {
+        use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+
+        thread_local! {
+            static TARGET_CELL: std::cell::RefCell<Option<Gc<GcRefCell<u32>>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        #[derive(Trace)]
+        struct EvilFinalizer;
+
+        impl Finalize for EvilFinalizer {
+            fn finalize(&self) {
+                TARGET_CELL.with(|slot| {
+                    if let Some(cell) = slot.borrow().as_ref() {
+                        std::mem::forget(cell.borrow());
+                    }
+                });
+            }
+        }
+
+        let live = Gc::new(GcRefCell::new(123_u32));
+        TARGET_CELL.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = boa_gc::jit::enter_borrow_scope();
+            let _garbage = Gc::new(EvilFinalizer);
+            drop(_garbage);
+            boa_gc::force_collect();
+        }));
+        assert!(
+            res.is_err(),
+            "GC finalizer leaking a GcRefCell borrow while inside an active JIT borrow scope must panic cleanly"
+        );
+    });
+    handle.join().expect("dedicated thread");
+}

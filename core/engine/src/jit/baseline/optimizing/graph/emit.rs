@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 
-use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+use boa_gc::{Finalize, Gc, Trace};
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData,
     StackSlotKind, Type, Value,
@@ -25,7 +25,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Context, JsObject, JsString, JsValue,
     object::{
-        ErasedObject, IndexedProperties, ObjectStorage, PROTOTYPE, PropertyMap,
+        IndexedProperties, ObjectStorage, PROTOTYPE, PropertyMap,
         internal_methods::{
             VTABLE_FLAG_HTML_DDA, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO,
             VTABLE_MASK_BORROW_OR_NOT_READS_ALL, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,

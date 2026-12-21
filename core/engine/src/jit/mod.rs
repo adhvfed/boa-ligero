@@ -3678,6 +3678,9 @@ impl JitBackend {
         code: &CodeBlock,
         context: &mut Context,
     ) -> Option<u64> {
+        if boa_gc::jit::has_active_borrows() {
+            return None;
+        }
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         if let Some(status) = baseline::try_prepared_call(self, context) {
             return Some(status);
@@ -3713,7 +3716,7 @@ impl JitBackend {
     /// Enter a compiled function from its fresh callee frame. Cold, metered,
     /// or already-started frames still go through the ordinary scheduler.
     pub(crate) fn invoke_ready_callee(&mut self, context: &mut Context) -> Option<u64> {
-        if self.health != JitBackendHealth::Active {
+        if self.health != JitBackendHealth::Active || boa_gc::jit::has_active_borrows() {
             return None;
         }
 
@@ -3778,6 +3781,7 @@ impl JitBackend {
             || frame.jit_entry_attempted()
             || context.requires_exact_instruction_budget()
             || context.runtime_limits().loop_iteration_limit() != u64::MAX
+            || boa_gc::jit::has_active_borrows()
             || !self.enter_direct_native_call()
         {
             return false;

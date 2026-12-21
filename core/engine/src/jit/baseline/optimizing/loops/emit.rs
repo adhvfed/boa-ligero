@@ -3,7 +3,7 @@
 use std::{mem::offset_of, ptr};
 
 use arrayvec::ArrayVec;
-use boa_gc::{Gc, GcRefCell};
+use boa_gc::Gc;
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
     Value,
@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Context, JsObject, JsValue,
     object::{
-        ErasedObject, IndexedProperties, ObjectStorage, PropertyMap,
+        IndexedProperties, ObjectStorage, PropertyMap,
         internal_methods::{
             VTABLE_MASK_BORROW_OR_NOT_READS_NAMED, VTABLE_TAG_ARRAY, VTABLE_TAG_ORDINARY,
         },
@@ -6062,18 +6062,6 @@ impl<'a> Emitter<'a, '_> {
             return data;
         }
         let holder = self.builder.ins().iconst(types::I64, object as i64);
-        let borrow = self.builder.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            holder,
-            JsObject::JIT_BORROW_OFFSET as i32,
-        );
-        let borrowed = self.builder.ins().icmp_imm(
-            IntCC::NotEqual,
-            borrow,
-            i64::from(GcRefCell::<ErasedObject>::UNBORROWED),
-        );
-        self.guard_fast(borrowed, miss);
         let (_tag, identity) = shape_id;
         let shape_offset = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
         let raw_shape = self.builder.ins().load(
