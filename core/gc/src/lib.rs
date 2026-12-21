@@ -4284,65 +4284,116 @@ impl Collector {
                 }
 
                 // Page has at least one survivor: single linear scan to promote live boxes to
-                // `uncounted_old`, drop dead non-trivial boxes, and build `page.free` directly.
-                let mut free_head: Option<arena::Slot> = None;
-                let mut free_count = 0u32;
-                let mut live_or_leased = 0u32;
-                let mut slot = first_slot;
-                for _ in 0..allocated {
-                    // SAFETY: `slot` is an initialized nursery box on `page`.
-                    let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
-                    let node_ref = unsafe { node.as_ref() };
-                    debug_assert!(node_ref.header.in_uncounted_list());
-                    debug_assert!(!node_ref.vtable.can_resurrect());
-                    debug_assert_eq!(node_ref.vtable.size(), head_size);
-                    if node_ref.is_marked_with(mark_bit) {
-                        debug_assert_eq!(node_ref.header.non_root_count(), 0);
-                        node_ref.header.promote_to_old_barrier();
-                        uncounted_old.push(node);
-                        freed_bytes -= head_size;
-                        uncounted_promoted += 1;
-                        live_or_leased += 1;
-                    } else if node_ref.header.is_trivial_drop() {
-                        // SAFETY: Dead trivial-drop slot belongs to `page`.
-                        let s = unsafe { NonNull::new_unchecked(slot) };
-                        unsafe { arena::set_next_free(s, free_head) };
-                        free_head = Some(s);
-                        free_count += 1;
-                    } else {
-                        let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
-                        // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
-                        let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                        debug_assert_ne!(storage, DropStorage::Boxed);
-                        if storage == DropStorage::Leased {
-                            arena.defer_box_release();
+                // `uncounted_old`, drop dead non-trivial boxes, and record free slots directly.
+                if class >= arena::BITMAP_MIN_CLASS {
+                    let mut free_bits = [0u64; 4];
+                    let mut free_count = 0u32;
+                    let mut live_or_leased = 0u32;
+                    let mut slot = first_slot;
+                    for idx in 0..allocated {
+                        // SAFETY: `slot` is an initialized nursery box on `page`.
+                        let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                        let node_ref = unsafe { node.as_ref() };
+                        debug_assert!(node_ref.header.in_uncounted_list());
+                        debug_assert!(!node_ref.vtable.can_resurrect());
+                        debug_assert_eq!(node_ref.vtable.size(), head_size);
+                        if node_ref.is_marked_with(mark_bit) {
+                            debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                            node_ref.header.promote_to_old_barrier();
+                            uncounted_old.push(node);
+                            freed_bytes -= head_size;
+                            uncounted_promoted += 1;
                             live_or_leased += 1;
+                        } else if node_ref.header.is_trivial_drop() {
+                            free_bits[idx >> 6] |= 1u64 << (idx & 63);
+                            free_count += 1;
                         } else {
-                            // SAFETY: Dead dropped slot belongs to `page`.
+                            let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                            // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
+                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                            debug_assert_ne!(storage, DropStorage::Boxed);
+                            if storage == DropStorage::Leased {
+                                arena.defer_box_release();
+                                live_or_leased += 1;
+                            } else {
+                                free_bits[idx >> 6] |= 1u64 << (idx & 63);
+                                free_count += 1;
+                            }
+                        }
+                        slot = unsafe { slot.add(stride) };
+                    }
+                    if live_or_leased == 0 {
+                        // SAFETY: No survivors or leases on `page`.
+                        unsafe { arena.retire_nursery_page(page) };
+                    } else {
+                        for idx in allocated..capacity {
+                            free_bits[idx >> 6] |= 1u64 << (idx & 63);
+                            free_count += 1;
+                        }
+                        debug_assert_eq!(free_count as usize + live_or_leased as usize, capacity);
+                        // SAFETY: `free_bits` marks exactly `free_count` free slots of `page`.
+                        unsafe { arena.adopt_nursery_page_bitmap(page, free_bits, free_count) };
+                    }
+                } else {
+                    let mut free_head: Option<arena::Slot> = None;
+                    let mut free_count = 0u32;
+                    let mut live_or_leased = 0u32;
+                    let mut slot = first_slot;
+                    for _ in 0..allocated {
+                        // SAFETY: `slot` is an initialized nursery box on `page`.
+                        let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                        let node_ref = unsafe { node.as_ref() };
+                        debug_assert!(node_ref.header.in_uncounted_list());
+                        debug_assert!(!node_ref.vtable.can_resurrect());
+                        debug_assert_eq!(node_ref.vtable.size(), head_size);
+                        if node_ref.is_marked_with(mark_bit) {
+                            debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                            node_ref.header.promote_to_old_barrier();
+                            uncounted_old.push(node);
+                            freed_bytes -= head_size;
+                            uncounted_promoted += 1;
+                            live_or_leased += 1;
+                        } else if node_ref.header.is_trivial_drop() {
+                            // SAFETY: Dead trivial-drop slot belongs to `page`.
                             let s = unsafe { NonNull::new_unchecked(slot) };
                             unsafe { arena::set_next_free(s, free_head) };
                             free_head = Some(s);
                             free_count += 1;
+                        } else {
+                            let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                            // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
+                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                            debug_assert_ne!(storage, DropStorage::Boxed);
+                            if storage == DropStorage::Leased {
+                                arena.defer_box_release();
+                                live_or_leased += 1;
+                            } else {
+                                // SAFETY: Dead dropped slot belongs to `page`.
+                                let s = unsafe { NonNull::new_unchecked(slot) };
+                                unsafe { arena::set_next_free(s, free_head) };
+                                free_head = Some(s);
+                                free_count += 1;
+                            }
                         }
-                    }
-                    slot = unsafe { slot.add(stride) };
-                }
-                if live_or_leased == 0 {
-                    // SAFETY: No survivors or leases on `page`.
-                    unsafe { arena.retire_nursery_page(page) };
-                } else {
-                    // Link unallocated tail slots so `released + live_or_leased == capacity` (A2/A3).
-                    for _ in allocated..capacity {
-                        // SAFETY: Unallocated tail slot lies within `page`.
-                        let s = unsafe { NonNull::new_unchecked(slot) };
-                        unsafe { arena::set_next_free(s, free_head) };
-                        free_head = Some(s);
-                        free_count += 1;
                         slot = unsafe { slot.add(stride) };
                     }
-                    debug_assert_eq!(free_count as usize + live_or_leased as usize, capacity);
-                    // SAFETY: `free_head` links exactly `free_count` free slots of `page`.
-                    unsafe { arena.adopt_nursery_page(page, free_head, free_count) };
+                    if live_or_leased == 0 {
+                        // SAFETY: No survivors or leases on `page`.
+                        unsafe { arena.retire_nursery_page(page) };
+                    } else {
+                        // Link unallocated tail slots so `released + live_or_leased == capacity` (A2/A3).
+                        for _ in allocated..capacity {
+                            // SAFETY: Unallocated tail slot lies within `page`.
+                            let s = unsafe { NonNull::new_unchecked(slot) };
+                            unsafe { arena::set_next_free(s, free_head) };
+                            free_head = Some(s);
+                            free_count += 1;
+                            slot = unsafe { slot.add(stride) };
+                        }
+                        debug_assert_eq!(free_count as usize + live_or_leased as usize, capacity);
+                        // SAFETY: `free_head` links exactly `free_count` free slots of `page`.
+                        unsafe { arena.adopt_nursery_page(page, free_head, free_count) };
+                    }
                 }
             }
 

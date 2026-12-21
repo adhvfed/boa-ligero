@@ -289,11 +289,44 @@ enum PageState {
     Empty,
 }
 
+/// Minimum box size class that tracks recycled slots in a per-page 256-bit
+/// bitmap (`Page::free_bits`) instead of an intrusive free list.
+///
+/// Every class `>= BITMAP_MIN_CLASS` holds at most `(16 KiB - 128) / 64 = 254 <= 256`
+/// slots per page, eliminating both serial pointer-chasing on allocation and
+/// dead-slot writes during sweep.
+pub(crate) const BITMAP_MIN_CLASS: usize = 8;
+const SLOT_RECIP_SHIFT: u32 = 20;
+#[allow(clippy::cast_possible_truncation)]
+const SLOT_RECIP: [u32; CLASSES] = {
+    let mut table = [0u32; CLASSES];
+    let mut class = BITMAP_MIN_CLASS;
+    while class < CLASSES {
+        let stride = (class * BOX_ALIGNMENT) as u64;
+        let recip = (1u64 << SLOT_RECIP_SHIFT).div_ceil(stride);
+        assert!(recip <= u32::MAX as u64);
+        let cap = (PAGE_SIZE - Page::FIRST_SLOT) / (class * BOX_ALIGNMENT);
+        assert!(cap <= 256);
+        let mut i = 0;
+        while i < cap {
+            let off = (i * class * BOX_ALIGNMENT) as u64;
+            assert!(((off * recip) >> SLOT_RECIP_SHIFT) as usize == i);
+            i += 1;
+        }
+        table[class] = recip as u32;
+        class += 1;
+    }
+    table
+};
+
 #[derive(Debug)]
 pub(crate) struct Page {
-    /// Slots released since the class last took this page's free list.
+    /// Slots released since the class last took this page's free list (used for
+    /// `raw` pages and box classes `< BITMAP_MIN_CLASS`).
     free: Cell<Option<Slot>>,
-    /// The number of slots in `free`.
+    /// 256-bit free-slot bitmap for recycled box pages with `class >= BITMAP_MIN_CLASS`.
+    free_bits: [Cell<u64>; 4],
+    /// The number of slots in `free` or `free_bits`.
     released: Cell<u32>,
     /// The number of slots in the page.
     capacity: Cell<u32>,
@@ -334,6 +367,7 @@ impl Page {
         unsafe {
             page.write(Self {
                 free: Cell::new(None),
+                free_bits: [const { Cell::new(0) }; 4],
                 released: Cell::new(0),
                 capacity: Cell::new(0),
                 nursery_allocated: Cell::new(0),
@@ -349,6 +383,54 @@ impl Page {
         };
     }
 
+    #[inline]
+    fn clear_free_bits(&self) {
+        for w in &self.free_bits {
+            w.set(0);
+        }
+    }
+
+    /// Takes the next non-empty 64-slot bitmap word from `self`, returning
+    /// `(first_slot, block_base, remaining_bits)`.
+    #[inline]
+    unsafe fn take_bitmap_word(page: NonNull<Self>, class: usize) -> Option<(Slot, *mut u8, u64)> {
+        let page_ref = unsafe { page.as_ref() };
+        let stride = class * BOX_ALIGNMENT;
+        for (w, cell) in page_ref.free_bits.iter().enumerate() {
+            let bits = cell.get();
+            if bits != 0 {
+                cell.set(0);
+                page_ref
+                    .released
+                    .set(page_ref.released.get() - bits.count_ones());
+                let bit = bits.trailing_zeros() as usize;
+                let rest = bits & (bits - 1);
+                let base = page.cast::<u8>().as_ptr();
+                // SAFETY: `FIRST_SLOT + (w * 64 + bit) * stride < PAGE_SIZE`.
+                let block_base = unsafe { base.add(Self::FIRST_SLOT + w * 64 * stride) };
+                let first = unsafe { NonNull::new_unchecked(block_base.add(bit * stride)) };
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    let mut pf_bits = rest;
+                    for _ in 0..4 {
+                        if pf_bits == 0 {
+                            break;
+                        }
+                        let pb = pf_bits.trailing_zeros() as usize;
+                        pf_bits &= pf_bits - 1;
+                        let pf = unsafe { block_base.add(pb * stride) };
+                        crate::prefetch_write(pf);
+                        if class > 8 {
+                            crate::prefetch_write(pf.wrapping_add(64));
+                        }
+                    }
+                }
+                return Some((first, block_base, rest));
+            }
+        }
+        None
+    }
+
     /// The page that holds a slot.
     #[inline]
     fn of(slot: Slot) -> NonNull<Self> {
@@ -361,7 +443,7 @@ impl Page {
     }
 }
 
-const _: () = assert!(size_of::<Page>() <= Page::SLOT_START_ALIGN);
+const _: () = assert!(size_of::<Page>() <= Page::FIRST_SLOT);
 const _: () = assert!(CLASSES <= u128::BITS as usize);
 
 /// A set of the pages of a chunk, one bit for each page index.
@@ -494,17 +576,23 @@ pub(crate) enum RawBatch {
 pub(crate) struct FastAlloc {
     pub(crate) ptr: *mut u8,
     pub(crate) end: *mut u8,
+    pub(crate) bits: u64,
 }
 
 impl FastAlloc {
     const EMPTY: Self = Self {
         ptr: std::ptr::null_mut(),
         end: std::ptr::null_mut(),
+        bits: 0,
     };
 
     #[inline]
     const fn bump(start: *mut u8, end: *mut u8) -> Self {
-        Self { ptr: start, end }
+        Self {
+            ptr: start,
+            end,
+            bits: 0,
+        }
     }
 
     #[inline]
@@ -515,6 +603,16 @@ impl FastAlloc {
                 None => std::ptr::null_mut(),
             },
             end: std::ptr::null_mut(),
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    const fn bitmap(block_base: *mut u8, bits: u64) -> Self {
+        Self {
+            ptr: block_base,
+            end: std::ptr::null_mut(),
+            bits,
         }
     }
 }
@@ -794,7 +892,11 @@ impl Arena {
         debug_assert!(self.nursery_current[class].is_none());
         if self.free_pages == 0
             && (self.box_pages[class].partial_sparse.is_some()
-                || (!self.box_alloc[class].ptr.is_null() && self.box_alloc[class].end.is_null()))
+                || if class >= BITMAP_MIN_CLASS {
+                    self.box_alloc[class].bits != 0
+                } else {
+                    !self.box_alloc[class].ptr.is_null() && self.box_alloc[class].end.is_null()
+                })
         {
             self.nursery_alloc[class] = NurseryAlloc::DELEGATED;
             self.nursery_delegated_classes |= 1u128 << class;
@@ -985,9 +1087,53 @@ impl Arena {
         }
     }
 
+    /// Transitions a swept bitmap-class nursery page with surviving boxes or active trailing leases
+    /// into `box_pages[class]`, recording its free slots in `Page::free_bits` without touching dead
+    /// slot memory.
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a detached `PageState::Nursery` page with `class >= BITMAP_MIN_CLASS` owned
+    /// by this arena, and `free_bits` must have exactly `free_count` bits set corresponding to
+    /// every free slot on `page`.
+    pub(crate) unsafe fn adopt_nursery_page_bitmap(
+        &mut self,
+        page: NonNull<Page>,
+        free_bits: [u64; 4],
+        free_count: u32,
+    ) {
+        // SAFETY: Caller guarantees `page` is an arena-owned detached nursery page.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert_eq!(page_ref.state.get(), PageState::Nursery);
+        debug_assert!((page_ref.class.get() as usize) >= BITMAP_MIN_CLASS);
+        debug_assert!(!page_ref.raw.get());
+        let capacity = page_ref.capacity.get();
+        debug_assert!(free_count < capacity);
+        debug_assert_eq!(
+            free_bits.iter().map(|w| w.count_ones()).sum::<u32>(),
+            free_count
+        );
+        page_ref.free.set(None);
+        for (dst, bits) in page_ref.free_bits.iter().zip(free_bits) {
+            dst.set(bits);
+        }
+        page_ref.released.set(free_count);
+        if free_count == 0 {
+            page_ref.state.set(PageState::Full);
+        } else {
+            let target = if Self::is_sparse_partial(free_count, capacity) {
+                PageState::PartialSparse
+            } else {
+                PageState::PartialDense
+            };
+            self.link(page, target);
+        }
+    }
+
     /// Cold fallback for a 100%-dead nursery page where at least one dropped box still has a live
     /// trailing-storage lease (`DropStorage::Leased`). Links every non-leased slot into
-    /// `page.free` and adopts the page into `box_pages[class]`.
+    /// `page.free` (or `page.free_bits` for `class >= BITMAP_MIN_CLASS`) and adopts the page into
+    /// `box_pages[class]`.
     ///
     /// # Safety
     ///
@@ -1003,6 +1149,27 @@ impl Arena {
         capacity: usize,
         leased_slots: &[*mut u8],
     ) {
+        let is_bitmap = (unsafe { page.as_ref() }.class.get() as usize) >= BITMAP_MIN_CLASS;
+        if is_bitmap {
+            let mut free_bits = [0u64; 4];
+            let mut free_count = 0u32;
+            let mut leased_idx = 0usize;
+            let mut slot = first_slot;
+            for idx in 0..capacity {
+                if leased_idx < leased_slots.len() && leased_slots[leased_idx] == slot {
+                    leased_idx += 1;
+                } else {
+                    free_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    free_count += 1;
+                }
+                // SAFETY: Stays within `page`'s slot region.
+                slot = unsafe { slot.add(stride) };
+            }
+            debug_assert_eq!(leased_idx, leased_slots.len());
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { self.adopt_nursery_page_bitmap(page, free_bits, free_count) };
+            return;
+        }
         let mut free_head: Option<Slot> = None;
         let mut free_count = 0u32;
         let mut leased_idx = 0usize;
@@ -1025,9 +1192,10 @@ impl Arena {
         unsafe { self.adopt_nursery_page(page, free_head, free_count) };
     }
 
-    /// Takes a slot from the current page's bump region or free list, without refilling or
-    /// mapping pages.
-    #[inline]
+    /// Takes a slot from the current page's bump region, bitmap, or free list, without refilling
+    /// or mapping pages.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn try_reserve_box_class(&mut self, class: usize) -> Option<Slot> {
         debug_assert!(class > 0 && class < CLASSES);
         // SAFETY: Callers only pass valid box size classes `1..CLASSES`.
@@ -1039,19 +1207,33 @@ impl Arena {
             alloc.ptr = unsafe { ptr.add(class * BOX_ALIGNMENT) };
             return Some(unsafe { NonNull::new_unchecked(ptr) });
         }
+        if class >= BITMAP_MIN_CLASS {
+            let bits = alloc.bits;
+            if bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                alloc.bits = bits & (bits - 1);
+                let stride = class * BOX_ALIGNMENT;
+                // SAFETY: `bit` is a valid free slot index within the current 64-slot block.
+                let slot = unsafe { NonNull::new_unchecked(ptr.add(bit * stride)) };
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    let pf = slot.as_ptr().wrapping_add(4 * stride);
+                    crate::prefetch_write(pf);
+                    if class > 8 {
+                        crate::prefetch_write(pf.wrapping_add(64));
+                    }
+                }
+                return Some(slot);
+            }
+            return None;
+        }
         if alloc.end.is_null() {
             let slot = NonNull::new(ptr)?;
             // SAFETY: The slot is the first of the class's free list (A2).
             alloc.ptr = unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
-            // Fetch the next free slot while initializing this box. Objects
-            // larger than one cache line span two lines, so fetch both. At the
-            // end of the list the non-faulting hints receive a null-based address.
             #[cfg(target_arch = "x86_64")]
             {
                 crate::prefetch_write(alloc.ptr);
-                if class > 8 {
-                    crate::prefetch_write(alloc.ptr.wrapping_add(64));
-                }
             }
             return Some(slot);
         }
@@ -1184,11 +1366,20 @@ impl Arena {
     #[cold]
     #[inline(never)]
     fn refill(&mut self, class: usize, raw: bool) -> Slot {
+        let use_bitmap = !raw && class >= BITMAP_MIN_CLASS;
         if let Some(current) = self.page_table(raw)[class].current {
             // SAFETY: The arena owns the current page of each class.
             let page = unsafe { current.as_ref() };
-            // Slots released by the last sweep come first, from the page the class already uses.
-            if let Some(first) = page.free.take() {
+            if use_bitmap {
+                if page.released.get() > 0
+                    && let Some((first, block_base, rest)) =
+                        unsafe { Page::take_bitmap_word(current, class) }
+                {
+                    self.alloc_table(false)[class] = FastAlloc::bitmap(block_base, rest);
+                    return first;
+                }
+            } else if let Some(first) = page.free.take() {
+                // Slots released by the last sweep come first, from the page the class already uses.
                 page.released.set(0);
                 // SAFETY: `first` is the head of `page.free` (A2).
                 let next = unsafe { next_free(first) };
@@ -1208,13 +1399,19 @@ impl Arena {
             self.unlink(partial);
             // SAFETY: The arena owns the pages in the lists of its classes.
             let page_ref = unsafe { partial.as_ref() };
+            page_ref.state.set(PageState::Current);
+            self.page_table(raw)[class].current = Some(partial);
+            if use_bitmap {
+                let (first, block_base, rest) = unsafe { Page::take_bitmap_word(partial, class) }
+                    .expect("a partial bitmap page has a free slot");
+                self.alloc_table(false)[class] = FastAlloc::bitmap(block_base, rest);
+                return first;
+            }
             let first = page_ref
                 .free
                 .take()
                 .expect("a partial page has a free slot");
             page_ref.released.set(0);
-            page_ref.state.set(PageState::Current);
-            self.page_table(raw)[class].current = Some(partial);
             // SAFETY: `first` is the head of `partial.free` (A2).
             let next = unsafe { next_free(first) };
             self.alloc_table(raw)[class] = FastAlloc::freelist(next);
@@ -1247,6 +1444,7 @@ impl Arena {
             .set(u8::try_from(class).expect("there are fewer than 256 classes"));
         page_ref.raw.set(raw);
         page_ref.free.set(None);
+        page_ref.clear_free_bits();
         page_ref.released.set(0);
 
         let base = page.cast::<u8>().as_ptr();
@@ -1333,6 +1531,68 @@ impl Arena {
                     // SAFETY: The caller ensures no live box uses `tail`.
                     unsafe { set_next_free(tail, page_ref.free.get()) };
                     page_ref.free.set(Some(head));
+                    page_ref.released.set(released);
+                }
+            }
+            PageState::Nursery => {
+                unreachable!("a box was released via ReleaseBatch into a nursery page")
+            }
+            PageState::Empty => unreachable!("a box was released into a free page"),
+        }
+    }
+
+    /// Commits `count` bitmap-released slots that were already marked in `page.free_bits`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_batch_bitmap(&mut self, page: NonNull<Page>, count: u32) {
+        // SAFETY: The arena owns `page`.
+        let page_ref = unsafe { page.as_ref() };
+        debug_assert!(!page_ref.raw.get() && (page_ref.class.get() as usize) >= BITMAP_MIN_CLASS);
+        let released = page_ref.released.get() + count;
+
+        match page_ref.state.get() {
+            // A3: the class may still hold slots of its current page.
+            PageState::Current => {
+                page_ref.released.set(released);
+            }
+            PageState::Full => {
+                let capacity = page_ref.capacity.get();
+                if released == capacity {
+                    page_ref.clear_free_bits();
+                    page_ref.released.set(0);
+                    self.retire(page);
+                } else {
+                    page_ref.released.set(released);
+                    let target = if Self::is_sparse_partial(released, capacity) {
+                        PageState::PartialSparse
+                    } else {
+                        PageState::PartialDense
+                    };
+                    self.link(page, target);
+                }
+            }
+            PageState::PartialDense => {
+                let capacity = page_ref.capacity.get();
+                if released == capacity {
+                    page_ref.clear_free_bits();
+                    page_ref.released.set(0);
+                    self.unlink(page);
+                    self.retire(page);
+                } else {
+                    page_ref.released.set(released);
+                    if Self::is_sparse_partial(released, capacity) {
+                        self.unlink(page);
+                        self.link(page, PageState::PartialSparse);
+                    }
+                }
+            }
+            PageState::PartialSparse => {
+                if released == page_ref.capacity.get() {
+                    page_ref.clear_free_bits();
+                    page_ref.released.set(0);
+                    self.unlink(page);
+                    self.retire(page);
+                } else {
                     page_ref.released.set(released);
                 }
             }
@@ -1792,6 +2052,8 @@ struct ReleaseSlot {
     head: *mut u8,
     tail: *mut u8,
     count: u32,
+    /// Non-zero reciprocal multiplier when `page` uses `Page::free_bits`.
+    recip: u32,
 }
 
 impl ReleaseSlot {
@@ -1800,6 +2062,7 @@ impl ReleaseSlot {
         head: std::ptr::null_mut(),
         tail: std::ptr::null_mut(),
         count: 0,
+        recip: 0,
     };
 }
 
@@ -1841,6 +2104,19 @@ impl ReleaseBatch {
         unsafe { self.push_slot(arena, slot) };
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    unsafe fn mark_bitmap_slot(page: NonNull<Page>, slot: Slot, recip: u32) {
+        let off = slot.addr().get() - page.addr().get() - Page::FIRST_SLOT;
+        let bit_idx = ((off as u64 * u64::from(recip)) >> SLOT_RECIP_SHIFT) as usize;
+        // SAFETY: `page` is valid and `bit_idx < 256` for all bitmap classes.
+        let word_cell = unsafe { page.as_ref().free_bits.get_unchecked(bit_idx >> 6) };
+        let mask = 1u64 << (bit_idx & 63);
+        let prev = word_cell.get();
+        debug_assert_eq!(prev & mask, 0, "double release of bitmap slot");
+        word_cell.set(prev | mask);
+    }
+
     /// Attempts to batch-release a box slot into its direct-mapped page entry without touching
     /// `Arena`; returns `false` on a slot miss so the caller can load `Arena` only on the cold path.
     ///
@@ -1857,13 +2133,17 @@ impl ReleaseBatch {
         let idx = Self::slot_index(page);
         let entry = &mut self.slots[idx];
         let entry_page = entry.page;
-        let entry_head = entry.head;
         if entry_page == page.as_ptr() {
-            // SAFETY: Non-null matching `entry_page` guarantees `entry_head` is a valid `Slot`.
-            let head = unsafe { NonNull::new_unchecked(entry_head) };
-            // SAFETY: The caller ensures that no live box uses the slot.
-            unsafe { set_next_free(slot, Some(head)) };
-            entry.head = slot.as_ptr();
+            if entry.recip != 0 {
+                // SAFETY: `entry.recip` matches `page`'s bitmap class.
+                unsafe { Self::mark_bitmap_slot(page, slot, entry.recip) };
+            } else {
+                // SAFETY: Non-null matching `entry_page` guarantees `entry.head` is a valid `Slot`.
+                let head = unsafe { NonNull::new_unchecked(entry.head) };
+                // SAFETY: The caller ensures that no live box uses the slot.
+                unsafe { set_next_free(slot, Some(head)) };
+                entry.head = slot.as_ptr();
+            }
             entry.count += 1;
             return true;
         }
@@ -1924,22 +2204,47 @@ impl ReleaseBatch {
         slot: Slot,
     ) {
         let prev = *entry;
-        *entry = ReleaseSlot {
-            page: page.as_ptr(),
-            head: slot.as_ptr(),
-            tail: slot.as_ptr(),
-            count: 1,
+        // SAFETY: `page` belongs to `arena`.
+        let page_ref = unsafe { page.as_ref() };
+        let recip = if page_ref.raw.get() {
+            0
+        } else {
+            SLOT_RECIP[page_ref.class.get() as usize]
         };
+        if recip != 0 {
+            // SAFETY: `recip` matches `page`'s bitmap class.
+            unsafe { Self::mark_bitmap_slot(page, slot, recip) };
+            *entry = ReleaseSlot {
+                page: page.as_ptr(),
+                head: std::ptr::null_mut(),
+                tail: std::ptr::null_mut(),
+                count: 1,
+                recip,
+            };
+        } else {
+            *entry = ReleaseSlot {
+                page: page.as_ptr(),
+                head: slot.as_ptr(),
+                tail: slot.as_ptr(),
+                count: 1,
+                recip: 0,
+            };
+        }
         if let Some(prev_page) = NonNull::new(prev.page) {
-            // SAFETY: Non-null `prev.page` guarantees `prev.head` and `prev.tail` are non-null
-            // slots linked from `head` to `tail` belonging to `prev_page`.
-            unsafe {
-                arena.release_batch(
-                    prev_page,
-                    NonNull::new_unchecked(prev.head),
-                    NonNull::new_unchecked(prev.tail),
-                    prev.count,
-                );
+            if prev.recip != 0 {
+                // SAFETY: `prev.count` slots were already marked in `prev_page.free_bits`.
+                unsafe { arena.release_batch_bitmap(prev_page, prev.count) };
+            } else {
+                // SAFETY: Non-null `prev.page` guarantees `prev.head` and `prev.tail` are non-null
+                // slots linked from `head` to `tail` belonging to `prev_page`.
+                unsafe {
+                    arena.release_batch(
+                        prev_page,
+                        NonNull::new_unchecked(prev.head),
+                        NonNull::new_unchecked(prev.tail),
+                        prev.count,
+                    );
+                }
             }
         }
     }
@@ -1951,13 +2256,17 @@ impl ReleaseBatch {
         let idx = Self::slot_index(page);
         let entry = &mut self.slots[idx];
         let entry_page = entry.page;
-        let entry_head = entry.head;
         if entry_page == page.as_ptr() {
-            // SAFETY: Non-null matching `entry_page` guarantees `entry_head` is a valid `Slot`.
-            let head = unsafe { NonNull::new_unchecked(entry_head) };
-            // SAFETY: The caller ensures that no live box uses the slot.
-            unsafe { set_next_free(slot, Some(head)) };
-            entry.head = slot.as_ptr();
+            if entry.recip != 0 {
+                // SAFETY: `entry.recip` matches `page`'s bitmap class.
+                unsafe { Self::mark_bitmap_slot(page, slot, entry.recip) };
+            } else {
+                // SAFETY: Non-null matching `entry_page` guarantees `entry.head` is a valid `Slot`.
+                let head = unsafe { NonNull::new_unchecked(entry.head) };
+                // SAFETY: The caller ensures that no live box uses the slot.
+                unsafe { set_next_free(slot, Some(head)) };
+                entry.head = slot.as_ptr();
+            }
             entry.count += 1;
             return;
         }
@@ -1984,15 +2293,21 @@ impl ReleaseBatch {
             let head = entry.head;
             let tail = entry.tail;
             let count = entry.count;
+            let recip = entry.recip;
             entry.page = std::ptr::null_mut();
-            // SAFETY: Non-null `prev_page` guarantees `head` and `tail` are valid linked slots.
-            unsafe {
-                arena.release_batch(
-                    prev_page,
-                    NonNull::new_unchecked(head),
-                    NonNull::new_unchecked(tail),
-                    count,
-                );
+            if recip != 0 {
+                // SAFETY: `count` slots were already marked in `prev_page.free_bits`.
+                unsafe { arena.release_batch_bitmap(prev_page, count) };
+            } else {
+                // SAFETY: Non-null `prev_page` guarantees `head` and `tail` are valid linked slots.
+                unsafe {
+                    arena.release_batch(
+                        prev_page,
+                        NonNull::new_unchecked(head),
+                        NonNull::new_unchecked(tail),
+                        count,
+                    );
+                }
             }
         }
     }
