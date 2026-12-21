@@ -256,7 +256,12 @@ impl<T: Trace + ?Sized> Gc<T> {
     #[inline]
     pub fn clear_trivial_drop(this: &Self) {
         // SAFETY: `this` is a live `Gc<T>`, so its header is valid.
-        unsafe { this.inner_ptr.as_ref().header.clear_trivial_drop() };
+        let header = unsafe { &this.inner_ptr.as_ref().header };
+        header.clear_trivial_drop();
+        if header.in_uncounted_list() {
+            // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
+            unsafe { crate::arena::Arena::mark_nursery_non_trivial(this.inner_ptr.cast()) };
+        }
     }
 
     /// Clears both `TRIVIAL_DROP_BIT` and `NO_COUNTED_EDGES_BIT` on this `Gc<T>` box, recording
@@ -266,12 +271,12 @@ impl<T: Trace + ?Sized> Gc<T> {
     pub fn clear_trivial_and_no_counted(this: &Self) {
         // SAFETY: `this` is a live `Gc<T>`, so its header is valid and `inner_ptr` carries full
         // `GcBox` provenance.
-        let need_record = unsafe {
-            this.inner_ptr
-                .as_ref()
-                .header
-                .clear_trivial_and_no_counted()
-        };
+        let header = unsafe { &this.inner_ptr.as_ref().header };
+        let need_record = header.clear_trivial_and_no_counted();
+        if header.in_uncounted_list() {
+            // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
+            unsafe { crate::arena::Arena::mark_nursery_non_trivial(this.inner_ptr.cast()) };
+        }
         if need_record {
             // SAFETY: `this.inner_ptr` points to a live `IN_UNCOUNTED_LIST_BIT` box.
             unsafe { crate::record_extra_counted_cold(this.inner_ptr.as_ptr().cast::<u8>()) };

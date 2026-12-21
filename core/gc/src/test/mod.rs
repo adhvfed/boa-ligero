@@ -28,7 +28,9 @@ impl Harness {
         let (is_empty, bytes_allocated) = BOA_GC.with(|current| {
             let gc = current.borrow();
             (
-                gc.strongs.is_empty() && gc.uncounted_young.is_empty(),
+                gc.strongs.is_empty()
+                    && gc.uncounted_young.is_empty()
+                    && !gc.arena.has_nursery_pages(),
                 gc.runtime.bytes_allocated,
             )
         });

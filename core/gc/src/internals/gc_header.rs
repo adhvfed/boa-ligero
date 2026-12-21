@@ -163,6 +163,15 @@ impl GcHeader {
         self.ref_count.get() & IN_UNCOUNTED_LIST_BIT != 0
     }
 
+    /// Returns whether this box is a young pure-tracing box (`IN_UNCOUNTED_LIST_BIT == 1` and
+    /// `NEEDS_BARRIER_BIT == 0`), used by `Tracer` to flag nursery pages with survivors.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn is_young_uncounted(&self) -> bool {
+        (self.ref_count.get() & (IN_UNCOUNTED_LIST_BIT | NEEDS_BARRIER_BIT))
+            == IN_UNCOUNTED_LIST_BIT
+    }
+
     /// Returns whether this `IN_UNCOUNTED_LIST_BIT` box is currently recorded in `RC_CANDIDATES`
     /// or `gc.rc_candidates`.
     #[inline]

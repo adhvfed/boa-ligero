@@ -9237,9 +9237,9 @@ extern "C" fn new_object_literal_2(
             meta_ref.observe_bits_2_cold(shape, a, b);
         }
         unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
-                retain_fast_str(a);
-                retain_fast_str(b);
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64)
+                && (retain_fast_str(a) | retain_fast_str(b))
+            {
                 mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let dst = payload.cast::<u64>();
@@ -9332,6 +9332,9 @@ unsafe fn try_alloc_array_fast_raw(
                 .add(JsObject::JIT_REF_COUNT_OFFSET)
                 .cast::<u32>()
                 .write(flags);
+            if !is_empty_dense {
+                boa_gc::clear_trivial_drop_raw(slot);
+            }
             boa_gc::record_rc_candidate_cold(slot.as_ptr());
         } else if !is_empty_dense {
             boa_gc::clear_trivial_drop_raw(slot);
@@ -9451,6 +9454,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
                                     | JsObject::JIT_NO_COUNTED_EDGES_BIT
                                     | 1,
                             );
+                        boa_gc::clear_trivial_drop_raw(outer_slot);
                         boa_gc::record_rc_candidate_cold(outer_slot.as_ptr());
                         let outer = JsObject::from_raw(outer_slot.cast());
                         let array = func
@@ -13129,7 +13133,7 @@ fn retain_rc_overflow() -> ! {
 /// stored as uncounted GC-graph edges inside `ObjectStorage`) are no-ops.
 #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
 #[inline(always)]
-unsafe fn retain_fast_str(bits: u64) {
+unsafe fn retain_fast_str(bits: u64) -> bool {
     if (bits as i64) >= (JsValue::JIT_STRING_TAG as i64) {
         // SAFETY: `bits` is a live String tag; StringHeader sits at offset 0.
         let ptr = bits.wrapping_sub(JsValue::JIT_STRING_TAG) as *mut u8;
@@ -13141,9 +13145,11 @@ unsafe fn retain_fast_str(bits: u64) {
                     retain_rc_overflow();
                 };
                 *rc = next;
+                return true;
             }
         }
     }
+    false
 }
 
 #[cold]
@@ -13209,10 +13215,13 @@ pub(super) extern "C" fn materialize_live_virtual_object(
         }
         unsafe {
             if max_word >= (JsValue::JIT_STRING_TAG as i64) {
+                let mut owned = false;
                 for &w in words {
-                    retain_fast_str(w);
+                    owned |= retain_fast_str(w);
                 }
-                mark_object_storage_non_gc_owned(slot.as_ptr());
+                if owned {
+                    mark_object_storage_non_gc_owned(slot.as_ptr());
+                }
             }
             ptr::copy_nonoverlapping(words.as_ptr(), payload.cast::<u64>(), count);
             let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
@@ -13277,9 +13286,9 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
             tpl_ref.observe_bits_2_cold(a, b);
         }
         unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
-                retain_fast_str(a);
-                retain_fast_str(b);
+            if max_ab >= (JsValue::JIT_STRING_TAG as i64)
+                && (retain_fast_str(a) | retain_fast_str(b))
+            {
                 mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let dst = payload.cast::<u64>();
@@ -13402,10 +13411,9 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
             tpl_ref.observe_bits_3_cold(a, b, c);
         }
         unsafe {
-            if max_abc >= (JsValue::JIT_STRING_TAG as i64) {
-                retain_fast_str(a);
-                retain_fast_str(b);
-                retain_fast_str(c);
+            if max_abc >= (JsValue::JIT_STRING_TAG as i64)
+                && (retain_fast_str(a) | retain_fast_str(b) | retain_fast_str(c))
+            {
                 mark_object_storage_non_gc_owned(slot.as_ptr());
             }
             let dst = payload.cast::<u64>();

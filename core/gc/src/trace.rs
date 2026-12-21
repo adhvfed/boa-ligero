@@ -20,6 +20,15 @@ use crate::GcErasedPointer;
 
 const PREFETCH_DISTANCE: usize = 16;
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn on_marked_node(node: GcErasedPointer, header: &crate::internals::GcHeader) {
+    if header.is_young_uncounted() {
+        // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
+        unsafe { crate::arena::Arena::mark_nursery_survivor(node.cast()) };
+    }
+}
+
 /// A stack used to trace [`crate::Gc<T>`] non-recursively.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
@@ -106,6 +115,7 @@ impl MarkCursor<'_> {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
+            on_marked_node(node, &node_ref.header);
             // SAFETY: Caller guarantees `self.cur < self.tracer.end`.
             unsafe {
                 debug_assert!(self.cur < self.tracer.end);
@@ -271,6 +281,7 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
+            on_marked_node(node, &node_ref.header);
             debug_assert!(self.cur < self.end);
             // SAFETY: Caller guarantees `self.cur < self.end`.
             unsafe {
@@ -286,6 +297,7 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
+            on_marked_node(node, &node_ref.header);
             if self.cur < self.end {
                 // SAFETY: `self.cur < self.end`, so the slot is within the allocated buffer.
                 unsafe {
@@ -310,6 +322,7 @@ impl Tracer {
         // SAFETY: Caller guarantees `node` is a valid, unmarked GC box.
         let node_ref = unsafe { node.as_ref() };
         node_ref.header.mark_and_reset_with(self.mark_bit);
+        on_marked_node(node, &node_ref.header);
         self.marked_count += 1;
         let before = self.marked_count;
         let trace_fn = node_ref.trace_fn();

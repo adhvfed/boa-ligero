@@ -331,3 +331,403 @@ fn mixed_resurrecting_and_non_resurrecting_boxes_sweep_cleanly() {
         assert_eq!(deferred_boxes(), 0);
     });
 }
+
+mod nursery_tests {
+    use std::{
+        cell::{Cell, RefCell},
+        ptr::NonNull,
+    };
+
+    use super::{Harness, deferred_boxes, run_test, without_stress};
+    use crate::{
+        BOA_GC, Finalize, GcBox, RawTrailingStorage, Trace, Tracer, clear_trivial_drop_raw,
+        force_collect, force_collect_young, jit, release_free_memory, trailing, with_roots,
+    };
+
+    thread_local! {
+        static NURSERY_DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Finalize)]
+    struct TrivialNode {
+        _id: u64,
+    }
+
+    // SAFETY: `TrivialNode` holds no GC references.
+    unsafe impl Trace for TrivialNode {
+        unsafe fn trace(&self, _tracer: &mut Tracer) {}
+        unsafe fn trace_non_roots(&self) {}
+        fn run_finalizer(&self) {}
+    }
+
+    #[derive(Finalize)]
+    struct DropNode {
+        id: u64,
+        counted: bool,
+        lease: Option<RawTrailingStorage>,
+    }
+
+    impl Drop for DropNode {
+        fn drop(&mut self) {
+            if self.counted {
+                NURSERY_DROPS.with(|c| c.set(c.get() + 1));
+            }
+            drop(self.lease.take());
+        }
+    }
+
+    // SAFETY: `DropNode` holds no GC references.
+    unsafe impl Trace for DropNode {
+        unsafe fn trace(&self, _tracer: &mut Tracer) {}
+        unsafe fn trace_non_roots(&self) {}
+        fn run_finalizer(&self) {}
+    }
+
+    #[derive(Finalize)]
+    struct WideHeadNode {
+        _words: [u64; 4],
+    }
+
+    // SAFETY: `WideHeadNode` holds no GC references.
+    unsafe impl Trace for WideHeadNode {
+        unsafe fn trace(&self, _tracer: &mut Tracer) {}
+        unsafe fn trace_non_roots(&self) {}
+        fn run_finalizer(&self) {}
+    }
+
+    struct RawRoots(RefCell<Vec<crate::GcErasedPointer>>);
+
+    impl Finalize for RawRoots {}
+
+    // SAFETY: Every pointer in `self.0` is a live `GcBox` for the duration of `with_roots`.
+    unsafe impl Trace for RawRoots {
+        unsafe fn trace(&self, tracer: &mut Tracer) {
+            for &node in self.0.borrow().iter() {
+                tracer.enqueue(node);
+            }
+        }
+        unsafe fn trace_non_roots(&self) {}
+        fn run_finalizer(&self) {}
+    }
+
+    /// Allocates an unrooted pure-tracing extended box via `jit::try_alloc_fast_slot`, matching
+    /// the JIT inline-object allocation contract.
+    unsafe fn alloc_nursery_with<T: Trace + 'static>(
+        layout: &jit::ExtendedBoxLayout<T>,
+        make_value: impl FnOnce(NonNull<u8>) -> T,
+        trivial_drop: bool,
+    ) -> NonNull<u8> {
+        let gc_ptr = jit::fast_gc_ptr();
+        assert!(!gc_ptr.is_null(), "fast_gc_ptr must be available in test");
+        let slot = loop {
+            // SAFETY: `gc_ptr` is this thread's unborrowed `BoaGc`.
+            if let Some(slot) = unsafe { jit::try_alloc_fast_slot(gc_ptr, layout) } {
+                break slot;
+            }
+            force_collect_young();
+        };
+        // SAFETY: `slot` has `layout` bytes aligned to `BOX_ALIGNMENT`.
+        unsafe {
+            let value_ptr = jit::write_extended_prototype_header_canonical_unrooted::<T, T>(
+                slot,
+                true,
+                trivial_drop,
+                true,
+            );
+            value_ptr.write(make_value(slot));
+            if !trivial_drop {
+                clear_trivial_drop_raw(slot);
+            }
+        }
+        slot
+    }
+
+    unsafe fn alloc_nursery<T: Trace + 'static>(
+        layout: &jit::ExtendedBoxLayout<T>,
+        value: T,
+        trivial_drop: bool,
+    ) -> NonNull<u8> {
+        // SAFETY: Forwarded to `alloc_nursery_with`.
+        unsafe { alloc_nursery_with(layout, |_| value, trivial_drop) }
+    }
+
+    #[test]
+    fn nursery_trivial_dead_pages_reset_in_o1_and_reuse_chunks() {
+        run_test(|| {
+            without_stress();
+            let layout = jit::extended_box_layout::<TrivialNode>(16).unwrap();
+            let count = 600usize;
+            for i in 0..count {
+                // SAFETY: `TrivialNode` has trivial drop and no GC edges.
+                let _ = unsafe { alloc_nursery(&layout, TrivialNode { _id: i as u64 }, true) };
+            }
+            Harness::assert_exact_bytes_allocated(count * size_of::<GcBox<TrivialNode>>());
+            let chunks_before = BOA_GC.with(|gc| gc.borrow().arena.chunk_count());
+            assert!(chunks_before >= 1);
+
+            force_collect_young();
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
+
+            // Re-allocating the same count must reuse the reset nursery pages without new chunks.
+            for i in 0..count {
+                // SAFETY: Same as above.
+                let _ = unsafe { alloc_nursery(&layout, TrivialNode { _id: i as u64 }, true) };
+            }
+            assert_eq!(
+                BOA_GC.with(|gc| gc.borrow().arena.chunk_count()),
+                chunks_before
+            );
+            force_collect_young();
+            Harness::assert_empty_gc();
+        });
+    }
+
+    #[test]
+    fn nursery_non_trivial_dead_pages_drop_every_box_once_and_reset() {
+        run_test(|| {
+            without_stress();
+            NURSERY_DROPS.with(|c| c.set(0));
+            let layout = jit::extended_box_layout::<DropNode>(16).unwrap();
+            let payload_off = trailing::payload_offset::<DropNode>();
+            let count = 400usize;
+            for i in 0..count {
+                let counted = i % 2 == 0;
+                // SAFETY: Non-trivial boxes clear `TRIVIAL_DROP_BIT` via `clear_trivial_drop_raw`,
+                // and own their trailing lease so dropping releases both head and tail together.
+                let _ = unsafe {
+                    alloc_nursery_with(
+                        &layout,
+                        |slot| DropNode {
+                            id: i as u64,
+                            counted,
+                            lease: counted
+                                .then(|| RawTrailingStorage::from_raw(slot.byte_add(payload_off))),
+                        },
+                        !counted,
+                    )
+                };
+            }
+            Harness::assert_exact_bytes_allocated(count * size_of::<GcBox<DropNode>>());
+            force_collect_young();
+            assert_eq!(NURSERY_DROPS.with(Cell::get), count / 2);
+            assert_eq!(deferred_boxes(), 0);
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
+        });
+    }
+
+    #[test]
+    fn nursery_partial_survivors_promote_adopt_and_collect_cleanly() {
+        run_test(|| {
+            without_stress();
+            NURSERY_DROPS.with(|c| c.set(0));
+            let layout = jit::extended_box_layout::<DropNode>(16).unwrap();
+            let payload_off = trailing::payload_offset::<DropNode>();
+            let roots = RawRoots(RefCell::new(Vec::new()));
+            let total = 500usize;
+            let mut expected_live = 0usize;
+            let mut expected_dead_drops = 0usize;
+
+            with_roots(&roots, || {
+                for i in 0..total {
+                    let keep = i % 10 == 0;
+                    let counted = i % 3 == 0;
+                    // SAFETY: `keep` boxes are immediately pushed to `roots` before any GC.
+                    let slot = unsafe {
+                        alloc_nursery_with(
+                            &layout,
+                            |slot| DropNode {
+                                id: i as u64,
+                                counted,
+                                lease: counted.then(|| {
+                                    RawTrailingStorage::from_raw(slot.byte_add(payload_off))
+                                }),
+                            },
+                            !counted,
+                        )
+                    };
+                    if keep {
+                        roots.0.borrow_mut().push(slot.cast());
+                        expected_live += 1;
+                    } else if counted {
+                        expected_dead_drops += 1;
+                    }
+                }
+                force_collect_young();
+                assert_eq!(NURSERY_DROPS.with(Cell::get), expected_dead_drops);
+                assert_eq!(deferred_boxes(), 0);
+                Harness::assert_exact_bytes_allocated(expected_live * size_of::<GcBox<DropNode>>());
+                // Survivors stay intact across a second minor GC and a full GC while rooted.
+                force_collect_young();
+                force_collect();
+                for (idx, &node) in roots.0.borrow().iter().enumerate() {
+                    // SAFETY: Rooted `DropNode` boxes remain live.
+                    let val = unsafe { node.cast::<GcBox<DropNode>>().as_ref().value() };
+                    assert_eq!(val.id, (idx * 10) as u64);
+                }
+            });
+
+            // Unroot and collect all surviving old boxes.
+            force_collect();
+            let total_counted = (0..total).filter(|i| i % 3 == 0).count();
+            assert_eq!(NURSERY_DROPS.with(Cell::get), total_counted);
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
+        });
+    }
+
+    #[test]
+    fn nursery_leased_dead_box_keeps_page_adopted_until_lease_ends() {
+        run_test(|| {
+            without_stress();
+            NURSERY_DROPS.with(|c| c.set(0));
+            let layout = jit::extended_box_layout::<DropNode>(32).unwrap();
+            let payload_off = trailing::payload_offset::<DropNode>();
+
+            // Case 1: 100%-dead nursery page containing one box whose trailing lease outlives it.
+            // SAFETY: Allocate box and reconstruct its `RawTrailingStorage` lease (which owns
+            // `owner_word` written by `write_extended_prototype_header_canonical_unrooted`).
+            let slot = unsafe {
+                alloc_nursery(
+                    &layout,
+                    DropNode {
+                        id: 77,
+                        counted: true,
+                        lease: None,
+                    },
+                    false,
+                )
+            };
+            // SAFETY: `payload_off` points to the 32-byte trailing storage of `slot`.
+            let payload = unsafe { slot.byte_add(payload_off) };
+            unsafe { payload.cast::<[u64; 4]>().as_ptr().write([0xCAFE; 4]) };
+            // SAFETY: `write_extended_prototype_header_canonical_unrooted` initialized the owner
+            // word; reconstructing the lease transfers exclusive lease ownership to `lease`.
+            let lease = unsafe { RawTrailingStorage::from_raw(payload) };
+
+            // Allocate additional trivial dead neighbors on the same nursery page.
+            for i in 0..20u64 {
+                // SAFETY: Same layout; these boxes have no external lease.
+                let _ = unsafe {
+                    alloc_nursery(
+                        &layout,
+                        DropNode {
+                            id: i,
+                            counted: false,
+                            lease: None,
+                        },
+                        true,
+                    )
+                };
+            }
+
+            force_collect_young();
+            assert_eq!(NURSERY_DROPS.with(Cell::get), 1);
+            assert_eq!(deferred_boxes(), 1);
+            // SAFETY: `lease` keeps the trailing bytes alive and unoverwritten.
+            assert_eq!(unsafe { *payload.cast::<[u64; 4]>().as_ptr() }, [0xCAFE; 4]);
+
+            // Allocating more boxes must not overwrite the leased trailing storage.
+            for i in 0..200u64 {
+                // SAFETY: Valid nursery allocation.
+                let _ = unsafe {
+                    alloc_nursery(
+                        &layout,
+                        DropNode {
+                            id: i,
+                            counted: false,
+                            lease: None,
+                        },
+                        true,
+                    )
+                };
+            }
+            assert_eq!(unsafe { *payload.cast::<[u64; 4]>().as_ptr() }, [0xCAFE; 4]);
+
+            drop(lease);
+            force_collect();
+            release_free_memory();
+            assert_eq!(deferred_boxes(), 0);
+            Harness::assert_empty_gc();
+        });
+    }
+
+    #[test]
+    fn nursery_mixed_head_sizes_in_same_class_preserve_exact_bytes() {
+        run_test(|| {
+            without_stress();
+            let head_small = size_of::<GcBox<TrivialNode>>();
+            let head_wide = size_of::<GcBox<WideHeadNode>>();
+            assert!(head_wide > head_small);
+            let diff = head_wide - head_small;
+            let layout_small = jit::extended_box_layout::<TrivialNode>(diff + 16).unwrap();
+            let layout_wide = jit::extended_box_layout::<WideHeadNode>(16).unwrap();
+            assert_eq!(layout_small.class(), layout_wide.class());
+
+            let roots = RawRoots(RefCell::new(Vec::new()));
+            with_roots(&roots, || {
+                // Interleave both head sizes in the exact same size class.
+                for i in 0..30u64 {
+                    // SAFETY: Valid nursery allocations.
+                    let s = unsafe { alloc_nursery(&layout_small, TrivialNode { _id: i }, true) };
+                    let w = unsafe {
+                        alloc_nursery(&layout_wide, WideHeadNode { _words: [i; 4] }, true)
+                    };
+                    if i % 5 == 0 {
+                        roots.0.borrow_mut().push(s.cast());
+                        roots.0.borrow_mut().push(w.cast());
+                    }
+                }
+                Harness::assert_exact_bytes_allocated(30 * (head_small + head_wide));
+                force_collect_young();
+                Harness::assert_exact_bytes_allocated(6 * (head_small + head_wide));
+            });
+
+            force_collect();
+            Harness::assert_empty_gc();
+        });
+    }
+
+    #[test]
+    fn nursery_fragmentation_reuses_sparse_partial_pages_without_unbounded_chunks() {
+        run_test(|| {
+            without_stress();
+            let layout = jit::extended_box_layout::<TrivialNode>(16).unwrap();
+            let roots = RawRoots(RefCell::new(Vec::new()));
+
+            with_roots(&roots, || {
+                // 30 rounds allocating ~2 pages per round and keeping only 1 survivor per round.
+                // Once `free_pages == 0`, `DELEGATED` partial reuse must recycle sparse partial
+                // pages instead of mapping unbounded new chunks.
+                for round in 0..30u64 {
+                    for i in 0..350u64 {
+                        // SAFETY: Valid nursery allocation.
+                        let slot = unsafe {
+                            alloc_nursery(
+                                &layout,
+                                TrivialNode {
+                                    _id: round * 1000 + i,
+                                },
+                                true,
+                            )
+                        };
+                        if i == 0 {
+                            roots.0.borrow_mut().push(slot.cast());
+                        }
+                    }
+                    force_collect_young();
+                }
+                let chunks = BOA_GC.with(|gc| gc.borrow().arena.chunk_count());
+                assert!(
+                    chunks <= 4,
+                    "sparse partial pages should be recycled instead of mapping {chunks} chunks"
+                );
+            });
+
+            force_collect();
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
+        });
+    }
+}

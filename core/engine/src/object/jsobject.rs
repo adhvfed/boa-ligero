@@ -891,6 +891,8 @@ impl<T: NativeObject> JitInlineTemplate<T> {
                 base,
                 JsObject::JIT_PAYLOAD_OFFSET,
             );
+            #[cfg(feature = "trace")]
+            boa_gc::clear_trivial_drop_raw(slot);
             let payload = base.add(JsObject::JIT_PAYLOAD_OFFSET).cast::<JsValue>();
             base.add(JsObject::JIT_STORAGE_DATA_OFFSET)
                 .cast::<*mut JsValue>()

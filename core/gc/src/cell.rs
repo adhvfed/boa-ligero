@@ -22,6 +22,14 @@ thread_local! {
     /// per-access `borrow == 0` checks once entry and native call boundaries are guarded.
     static ACTIVE_BORROWS: Cell<usize> = const { Cell::new(0) };
 
+    /// Count of live `GcRefMut` (`BorrowState::Writing`) guards on the current thread.
+    ///
+    /// Automatic garbage collections (`Allocator::manage_state`) are deferred while this count
+    /// is non-zero because `GcRefCell::trace` cannot inspect a mutably borrowed cell without
+    /// violating Rust aliasing, which would leave uncounted GC edges inside `ObjectStorage` or
+    /// `DenseElementVec` unmarked.
+    static ACTIVE_MUT_BORROWS: Cell<usize> = const { Cell::new(0) };
+
     /// Nesting depth of active optimizing-JIT frames that rely on `ACTIVE_BORROWS == 0`.
     static ACTIVE_JIT_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
@@ -50,6 +58,33 @@ fn dec_active_borrows() {
         debug_assert!(current > 0, "ACTIVE_BORROWS underflow");
         count.set(current - 1);
     });
+}
+
+#[inline]
+fn inc_active_mut_borrows() {
+    ACTIVE_MUT_BORROWS.with(|count| {
+        let current = count.get();
+        if current == usize::MAX {
+            active_borrow_overflow();
+        }
+        count.set(current + 1);
+    });
+}
+
+#[inline]
+fn dec_active_mut_borrows() {
+    ACTIVE_MUT_BORROWS.with(|count| {
+        let current = count.get();
+        debug_assert!(current > 0, "ACTIVE_MUT_BORROWS underflow");
+        count.set(current - 1);
+    });
+}
+
+/// Returns `true` if any `GcRefCell` mutable borrow (`BorrowState::Writing`) is currently active
+/// on this thread.
+#[inline]
+pub(crate) fn has_active_mut_borrows() -> bool {
+    ACTIVE_MUT_BORROWS.with(Cell::get) != 0
 }
 
 /// Returns the number of currently active `GcRefCell` borrows on this thread.
@@ -418,6 +453,7 @@ impl<T: ?Sized> GcRefCell<T> {
         }
         self.borrow.set(borrow.set_writing());
         inc_active_borrows();
+        inc_active_mut_borrows();
 
         // SAFETY: This is safe as the value is rooted if it was not previously rooted,
         // so it cannot be dropped.
@@ -653,6 +689,7 @@ impl Drop for BorrowGcRefMut<'_> {
     fn drop(&mut self) {
         debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Writing);
         self.borrow.set(BorrowFlag(UNUSED));
+        dec_active_mut_borrows();
         dec_active_borrows();
     }
 }

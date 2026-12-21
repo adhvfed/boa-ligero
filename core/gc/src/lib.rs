@@ -134,6 +134,14 @@ pub mod jit {
         class: usize,
         element_size: usize,
     ) -> NonNull<u8> {
+        if let Some(slot) = gc.arena.refill_nursery_class(class, element_size) {
+            let _ = slot.as_ptr().expose_provenance();
+            gc.runtime.bytes_allocated += element_size;
+            return slot;
+        }
+        // Fallback when no free page exists in existing chunks and `class` has recyclable
+        // sparse partial pages: reuse them via `box_alloc` + `uncounted_young` so memory
+        // stays strictly bounded without mapping a new chunk.
         let slot = gc.arena.reserve_box_class(class);
         let _ = slot.as_ptr().expose_provenance();
         gc.uncounted_young.push(slot.cast());
@@ -142,17 +150,20 @@ pub mod jit {
     }
 
     /// Reserve a slot for a non-resurrecting extended pure-tracing box (`IN_UNCOUNTED_LIST_BIT`).
-    /// Like the ordinary allocator, charge only the head to the collector's allocation budget.
     ///
-    /// Returns `None` only when `bytes_allocated > threshold` (so a collection is due); arena page
-    /// refills and `uncounted_young` capacity growth happen inline without triggering GC.
+    /// Allocates directly from the class's bump-only nursery page without pushing to
+    /// `uncounted_young`. Like the ordinary allocator, charges `size_of::<GcBox<T>>()` to the
+    /// collector's allocation budget. Returns `None` only when `bytes_allocated > threshold` (so
+    /// a collection is due); nursery page refills happen inline without triggering GC.
     ///
     /// # Safety
     ///
     /// `gc_ptr` must be a non-null pointer returned by [`fast_gc_ptr`] on the current thread,
-    /// and the thread-local `BOA_GC` must not be borrowed. On success the
-    /// caller must initialize the matching box (with `NO_PRE_SWEEP_BIT | IN_UNCOUNTED_LIST_BIT`)
-    /// and root it before any operation that can unwind or trigger collection.
+    /// and the thread-local `BOA_GC` must not be borrowed. On success the caller must initialize
+    /// the matching box (with `NO_PRE_SWEEP_BIT | IN_UNCOUNTED_LIST_BIT`) and root it before any
+    /// operation that can unwind or trigger collection. If the initialized box does not carry
+    /// `TRIVIAL_DROP_BIT`, the caller must invoke [`crate::clear_trivial_drop_raw`] on the slot
+    /// before any collection.
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
     #[inline(always)]
     #[must_use]
@@ -162,28 +173,34 @@ pub mod jit {
     ) -> Option<NonNull<u8>> {
         // SAFETY: Caller guarantees `gc_ptr` points to this thread's unborrowed `BoaGc`.
         let gc = unsafe { &mut *gc_ptr.cast::<BoaGc>() };
-        if gc.runtime.bytes_allocated > gc.config.threshold {
+        let bytes = gc.runtime.bytes_allocated;
+        if bytes > gc.config.threshold {
             return None;
         }
-        let cur = gc.uncounted_young.cur;
-        let end = gc.uncounted_young.end;
-        if cur != end
-            && let Some(slot) = gc.arena.try_reserve_box_class(layout.class())
-        {
+        let class = layout.class();
+        let head_size = size_of::<GcBox<T>>();
+        if let Some(slot) = gc.arena.try_reserve_nursery_class(class, head_size) {
             let _ = slot.as_ptr().expose_provenance();
-            // SAFETY: `cur < end` was verified above.
-            unsafe {
-                cur.write(slot.cast());
-                gc.uncounted_young.cur = cur.add(1);
-            }
-            gc.runtime.bytes_allocated += size_of::<GcBox<T>>();
+            gc.runtime.bytes_allocated = bytes + head_size;
             return Some(slot);
         }
-        Some(alloc_fast_slot_refill_no_gc(
-            gc,
-            layout.class(),
-            size_of::<GcBox<T>>(),
-        ))
+        if gc.arena.nursery_class_is_delegated(class) {
+            let cur = gc.uncounted_young.cur;
+            let end = gc.uncounted_young.end;
+            if cur != end
+                && let Some(slot) = gc.arena.try_reserve_box_class(class)
+            {
+                let _ = slot.as_ptr().expose_provenance();
+                // SAFETY: `cur < end` was verified above.
+                unsafe {
+                    cur.write(slot.cast());
+                    gc.uncounted_young.cur = cur.add(1);
+                }
+                gc.runtime.bytes_allocated = bytes + head_size;
+                return Some(slot);
+            }
+        }
+        Some(alloc_fast_slot_refill_no_gc(gc, class, head_size))
     }
 
     /// Writes the canonical unrooted extended `GcBox<T>` header, vtable, and trailing `owner_word`
@@ -1090,7 +1107,12 @@ pub(crate) unsafe fn record_extra_counted_cold(owner: *mut u8) {
 pub unsafe fn clear_trivial_drop_raw(owner: NonNull<u8>) {
     let node: GcErasedPointer = owner.cast();
     // SAFETY: Caller guarantees `owner` points to a live `GcBox`.
-    unsafe { GcHeader::from_erased(&node) }.clear_trivial_drop();
+    let header = unsafe { GcHeader::from_erased(&node) };
+    header.clear_trivial_drop();
+    if header.in_uncounted_list() {
+        // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
+        unsafe { Arena::mark_nursery_non_trivial(owner) };
+    }
 }
 
 #[inline]
@@ -1711,13 +1733,15 @@ impl Allocator {
     fn manage_state(gc: &mut BoaGc) {
         #[cfg(feature = "gc-stress")]
         if let Some(stress) = &mut gc.stress {
-            if let Some(young_only) = stress.on_allocation() {
+            if !cell::has_active_mut_borrows()
+                && let Some(young_only) = stress.on_allocation()
+            {
                 Collector::collect(gc, young_only, false);
             }
             return;
         }
 
-        if gc.runtime.bytes_allocated > gc.config.threshold {
+        if gc.runtime.bytes_allocated > gc.config.threshold && !cell::has_active_mut_borrows() {
             Self::trigger_collect(gc);
         }
     }
@@ -1836,7 +1860,8 @@ impl Collector {
     fn collect_inner(gc: &mut BoaGc, young_only: bool, tight_trim: bool) {
         gc.runtime.collections += 1;
         GC_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
-        let young_count_before = gc.strongs.len() + gc.uncounted_young.len();
+        let nursery_count = gc.arena.seal_nursery();
+        let young_count_before = gc.strongs.len() + gc.uncounted_young.len() + nursery_count;
         drain_rc_candidates(&mut gc.rc_candidates);
         drain_extra_counted(&mut gc.extra_counted);
         if !young_only {
@@ -2157,8 +2182,9 @@ impl Collector {
         } else {
             gc.old_strongs.is_empty()
         };
-        let uncounted_active_empty =
-            gc.uncounted_young.is_empty() && (young_only || gc.uncounted_old.is_empty());
+        let uncounted_active_empty = gc.uncounted_young.is_empty()
+            && !gc.arena.has_nursery_pages()
+            && (young_only || gc.uncounted_old.is_empty());
         if ephemerons_empty
             && gc.strongs.is_empty()
             && old_remaining_empty
@@ -3780,8 +3806,9 @@ impl Collector {
         let young_promoted;
         let mut uncounted_promoted = 0usize;
 
-        let need_sweep_uncounted =
-            !uncounted_young.is_empty() || (!young_only && !uncounted_old.is_empty());
+        let need_sweep_uncounted = !uncounted_young.is_empty()
+            || arena.has_nursery_pages()
+            || (!young_only && !uncounted_old.is_empty());
 
         if has_strong_dead || need_sweep_uncounted {
             let mut batch = ReleaseBatch::new();
@@ -4074,8 +4101,158 @@ impl Collector {
                         drop_non_resurrecting_dead!(node, node_ref);
                     }
                 });
-                uncounted_promoted = uncounted_old.len() - u_old_before;
+                uncounted_promoted += uncounted_old.len() - u_old_before;
                 uncounted_young.clear();
+            }
+
+            // Sweep dedicated bump-allocated nursery pages (`PageState::Nursery`).
+            // Every box on a given page carries `NO_PRE_SWEEP_BIT | IN_UNCOUNTED_LIST_BIT`,
+            // `!can_resurrect()`, and uniform head size `head_size == vtable.size()`.
+            let mut nursery_page = arena.take_nursery_pages();
+            while let Some(page) = nursery_page {
+                // SAFETY: `page` is a sealed `PageState::Nursery` page owned by `arena`.
+                let (
+                    next,
+                    class,
+                    capacity,
+                    allocated,
+                    head_size,
+                    has_survivors,
+                    has_non_trivial_drop,
+                    first_slot,
+                ) = unsafe { Arena::nursery_page_meta(page) };
+                nursery_page = next;
+                let stride = class * arena::BOX_ALIGNMENT;
+                freed_bytes += allocated * head_size;
+
+                if !has_survivors {
+                    if !has_non_trivial_drop {
+                        #[cfg(debug_assertions)]
+                        {
+                            let mut slot = first_slot;
+                            for _ in 0..allocated {
+                                // SAFETY: `slot` is an initialized nursery box on `page`.
+                                let node: GcErasedPointer =
+                                    unsafe { NonNull::new_unchecked(slot) }.cast();
+                                let node_ref = unsafe { node.as_ref() };
+                                debug_assert_eq!(node_ref.vtable.size(), head_size);
+                                debug_assert!(
+                                    !node_ref.is_marked_with(mark_bit),
+                                    "nursery page marked !has_survivors held a live box"
+                                );
+                                debug_assert!(
+                                    node_ref.header.is_trivial_drop(),
+                                    "nursery page marked !has_non_trivial_drop held a non-trivial box"
+                                );
+                                slot = unsafe { slot.add(stride) };
+                            }
+                        }
+                        // O(1) whole-page reset: zero dead objects touched, zero free-list writes.
+                        // SAFETY: No live boxes and no non-trivial drops (hence no trailing leases).
+                        unsafe { arena.retire_nursery_page(page) };
+                        continue;
+                    }
+
+                    // 100%-dead page with non-trivial drops: sequential stride with zero mark
+                    // checks and zero free-list writes unless a dead box has a live trailing lease.
+                    let mut slot = first_slot;
+                    let mut leased_slots: Option<Vec<*mut u8>> = None;
+                    for _ in 0..allocated {
+                        // SAFETY: `slot` is an initialized unmarked nursery box on `page`.
+                        let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                        let node_ref = unsafe { node.as_ref() };
+                        debug_assert_eq!(node_ref.vtable.size(), head_size);
+                        debug_assert!(
+                            !node_ref.is_marked_with(mark_bit),
+                            "nursery page marked !has_survivors held a live box"
+                        );
+                        if !node_ref.header.is_trivial_drop() {
+                            let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                            // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
+                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                            debug_assert_ne!(storage, DropStorage::Boxed);
+                            if storage == DropStorage::Leased {
+                                arena.defer_box_release();
+                                leased_slots.get_or_insert_with(Vec::new).push(slot);
+                            }
+                        }
+                        slot = unsafe { slot.add(stride) };
+                    }
+                    if let Some(leased) = leased_slots {
+                        // SAFETY: `leased` lists every leased slot on `page` in ascending order.
+                        unsafe {
+                            arena.adopt_nursery_page_with_leased(
+                                page, first_slot, stride, capacity, &leased,
+                            );
+                        }
+                    } else {
+                        // SAFETY: Every box on `page` was dropped and none holds a live lease.
+                        unsafe { arena.retire_nursery_page(page) };
+                    }
+                    continue;
+                }
+
+                // Page has at least one survivor: single linear scan to promote live boxes to
+                // `uncounted_old`, drop dead non-trivial boxes, and build `page.free` directly.
+                let mut free_head: Option<arena::Slot> = None;
+                let mut free_count = 0u32;
+                let mut live_or_leased = 0u32;
+                let mut slot = first_slot;
+                for _ in 0..allocated {
+                    // SAFETY: `slot` is an initialized nursery box on `page`.
+                    let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                    let node_ref = unsafe { node.as_ref() };
+                    debug_assert!(node_ref.header.in_uncounted_list());
+                    debug_assert!(!node_ref.vtable.can_resurrect());
+                    debug_assert_eq!(node_ref.vtable.size(), head_size);
+                    if node_ref.is_marked_with(mark_bit) {
+                        debug_assert_eq!(node_ref.header.non_root_count(), 0);
+                        node_ref.header.promote_to_old_barrier();
+                        uncounted_old.push(node);
+                        freed_bytes -= head_size;
+                        uncounted_promoted += 1;
+                        live_or_leased += 1;
+                    } else if node_ref.header.is_trivial_drop() {
+                        // SAFETY: Dead trivial-drop slot belongs to `page`.
+                        let s = unsafe { NonNull::new_unchecked(slot) };
+                        unsafe { arena::set_next_free(s, free_head) };
+                        free_head = Some(s);
+                        free_count += 1;
+                    } else {
+                        let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                        // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
+                        let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                        debug_assert_ne!(storage, DropStorage::Boxed);
+                        if storage == DropStorage::Leased {
+                            arena.defer_box_release();
+                            live_or_leased += 1;
+                        } else {
+                            // SAFETY: Dead dropped slot belongs to `page`.
+                            let s = unsafe { NonNull::new_unchecked(slot) };
+                            unsafe { arena::set_next_free(s, free_head) };
+                            free_head = Some(s);
+                            free_count += 1;
+                        }
+                    }
+                    slot = unsafe { slot.add(stride) };
+                }
+                if live_or_leased == 0 {
+                    // SAFETY: No survivors or leases on `page`.
+                    unsafe { arena.retire_nursery_page(page) };
+                } else {
+                    // Link unallocated tail slots so `released + live_or_leased == capacity` (A2/A3).
+                    for _ in allocated..capacity {
+                        // SAFETY: Unallocated tail slot lies within `page`.
+                        let s = unsafe { NonNull::new_unchecked(slot) };
+                        unsafe { arena::set_next_free(s, free_head) };
+                        free_head = Some(s);
+                        free_count += 1;
+                        slot = unsafe { slot.add(stride) };
+                    }
+                    debug_assert_eq!(free_count as usize + live_or_leased as usize, capacity);
+                    // SAFETY: `free_head` links exactly `free_count` free slots of `page`.
+                    unsafe { arena.adopt_nursery_page(page, free_head, free_count) };
+                }
             }
 
             // SAFETY: All buffered slots belong to `arena`.
@@ -4448,6 +4625,43 @@ impl Collector {
         // Not initializing a dropguard since this should only be invoked when BOA_GC is being dropped.
         let _guard = DropGuard::new();
         gc.arena.begin_shutdown();
+        let _ = gc.arena.seal_nursery();
+
+        let mut nursery_page = gc.arena.take_nursery_pages();
+        while let Some(page) = nursery_page {
+            // SAFETY: `page` is a sealed nursery page owned by `gc.arena`.
+            let (
+                next,
+                class,
+                _capacity,
+                allocated,
+                _head_size,
+                _has_survivors,
+                has_non_trivial_drop,
+                first_slot,
+            ) = unsafe { Arena::nursery_page_meta(page) };
+            nursery_page = next;
+            if !has_non_trivial_drop {
+                continue;
+            }
+            let stride = class * arena::BOX_ALIGNMENT;
+            let mut slot = first_slot;
+            for _ in 0..allocated {
+                // SAFETY: `slot` is an initialized nursery box and the heap is shutting down.
+                let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                let node_ref = unsafe { node.as_ref() };
+                if !node_ref.header.is_trivial_drop() {
+                    let vtable = node_ref.vtable;
+                    // SAFETY: `node`'s value is dropped once while `!finalizer_safe()`.
+                    let storage = unsafe { (vtable.drop_value_fn())(node) };
+                    debug_assert_ne!(storage, DropStorage::Boxed);
+                    if storage == DropStorage::Leased {
+                        gc.arena.defer_box_release();
+                    }
+                }
+                slot = unsafe { slot.add(stride) };
+            }
+        }
 
         for node in mem::take(&mut gc.old_strongs)
             .into_iter()
