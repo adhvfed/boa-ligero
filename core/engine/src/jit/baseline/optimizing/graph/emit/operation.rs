@@ -1545,10 +1545,11 @@ impl Emitter<'_, '_> {
                 }
             }
             S::LoopIteration => {
-                let count = frame.loop_iterations.expect("loop count variable");
-                let previous = self.builder.use_var(count);
-                let incremented = self.builder.ins().iadd_imm(previous, 1);
-                self.builder.def_var(count, incremented);
+                if let Some(count) = frame.loop_iterations {
+                    let previous = self.builder.use_var(count);
+                    let incremented = self.builder.ins().iadd_imm(previous, 1);
+                    self.builder.def_var(count, incremented);
+                }
             }
             S::Jump => {
                 let target = op.target.expect("jump target");

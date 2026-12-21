@@ -81,12 +81,13 @@ impl Emitter<'_, '_> {
             .map(|_| Slot::new(self.builder, undefined))
             .collect();
         let accumulator = Slot::new(self.builder, undefined);
-        let loop_iterations = function.plan.has_loop_count.then(|| {
-            let count = self.builder.declare_var(WORD);
-            let zero = self.word(0);
-            self.builder.def_var(count, zero);
-            count
-        });
+        let loop_iterations = (function.plan.has_loop_count && !selected.boundary_calls.is_empty())
+            .then(|| {
+                let count = self.builder.declare_var(WORD);
+                let zero = self.word(0);
+                self.builder.def_var(count, zero);
+                count
+            });
         let self_tail_call_pcs: FxHashSet<u32> = if callers.is_empty()
             && construct_miss.is_none()
             && !is_construct

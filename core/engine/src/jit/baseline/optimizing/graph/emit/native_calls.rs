@@ -85,7 +85,8 @@ impl Emitter<'_, '_> {
                     .ins()
                     .store(MemFlags::trusted(), value, record, offset as i32);
             }
-            if let Some(iterations) = snapshot.loop_iterations {
+            if snapshot.has_loop_count {
+                let iterations = snapshot.loop_iterations.unwrap_or_else(|| self.word(0));
                 self.builder.ins().store(
                     MemFlags::trusted(),
                     iterations,

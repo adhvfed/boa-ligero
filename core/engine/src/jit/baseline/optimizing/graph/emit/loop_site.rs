@@ -265,6 +265,7 @@ impl Emitter<'_, '_> {
                 ),
                 pc: site.header,
                 operands: 0,
+                has_loop_count: frame.function.plan.has_loop_count,
                 loop_iterations: frame
                     .loop_iterations
                     .map(|count| self.builder.use_var(count)),

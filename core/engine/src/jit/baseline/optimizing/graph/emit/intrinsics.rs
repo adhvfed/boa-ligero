@@ -460,7 +460,7 @@ impl Emitter<'_, '_> {
                         || self.reclaims_roots
                         || target.recursive.get()
                         || !target.is_active()
-                        || saved.loop_iterations.is_some()
+                        || saved.has_loop_count
                         || function.plan.has_loop_count);
                 self.emit_native_call(
                     Some(callee_entry),

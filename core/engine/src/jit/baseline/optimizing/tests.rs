@@ -9591,3 +9591,112 @@ fn slot_rep_object_or_null_refinement_and_widening() {
         "expected optimizing JIT execution: {stats:?}"
     );
 }
+
+#[test]
+fn preemption_invalidates_previously_compiled_non_preempting_artifacts() {
+    let mut ctx = Context::builder().jit(true).build().expect("JIT context");
+    let tier = Tier::new(4, true).expect("host optimizer");
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    ctx.eval(Source::from_bytes(
+        r#"
+        function step(x) { return (x + 1) | 0; }
+        function work(n) {
+            let s = 0;
+            for (let i = 0; i < n; ++i) {
+                s = (s + step(i)) | 0;
+            }
+            return s;
+        }
+        function drive(n) {
+            return work(n);
+        }
+        let acc = 0;
+        for (let t = 0; t < 64; ++t) {
+            acc = (acc + drive(32)) | 0;
+        }
+        acc;
+        "#,
+    ))
+    .expect("warm non-preempting run");
+
+    let before = ctx.jit_stats().expect("stats").optimizing;
+    assert!(before.compiled >= 1 && before.entries >= 16, "{before:?}");
+
+    // Installing an interrupt handle after compilation must invalidate
+    // non-preempting artifacts and recompile with preemption checks.
+    let interrupt = ctx.interrupt_handle();
+    interrupt.interrupt();
+    ctx.preemption_countdown = 16;
+    let err = ctx
+        .eval(Source::from_bytes("drive(1000000)"))
+        .expect_err("interrupted loop must preempt");
+    assert!(err.to_string().contains("Interrupt"), "{err}");
+    let after = ctx.jit_stats().expect("stats").optimizing;
+    assert!(
+        after.compiled > before.compiled,
+        "expected recompilation with preemption checks: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn host_callback_installing_interrupt_exits_non_preempting_boundary_caller() {
+    use crate::native_function::NativeFunction;
+    use crate::property::Attribute;
+
+    let mut ctx = Context::builder().jit(true).build().expect("JIT context");
+    let tier = Tier::new(4, true).expect("host optimizer");
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let arm_fn = NativeFunction::from_fn_ptr(|_, args, context| {
+        if args.first().is_some_and(JsValue::to_boolean) {
+            let handle = context.interrupt_handle();
+            handle.interrupt();
+        }
+        Ok(JsValue::undefined())
+    });
+    ctx.register_global_property(
+        js_string!("armInterrupt"),
+        arm_fn.to_js_function(ctx.realm()),
+        Attribute::all(),
+    )
+    .expect("register armInterrupt");
+
+    ctx.eval(Source::from_bytes(
+        r#"
+        function run(arm, limit) {
+            armInterrupt(arm);
+            let s = 0;
+            for (let i = 0; i < limit; ++i) {
+                s = (s + i) | 0;
+            }
+            return s;
+        }
+        let warm = 0;
+        for (let t = 0; t < 128; ++t) {
+            warm = (warm + run(false, 16)) | 0;
+        }
+        warm;
+        "#,
+    ))
+    .expect("warm boundary caller");
+
+    let before = ctx.jit_stats().expect("stats").optimizing;
+    assert!(
+        before.compiled >= 1 && before.entries >= 16 && before.materialized_calls >= 16,
+        "{before:?}"
+    );
+
+    let err = ctx
+        .eval(Source::from_bytes("run(true, 100000000)"))
+        .expect_err("mid-execution interrupt from host callback must preempt");
+    assert!(err.to_string().contains("Interrupt"), "{err}");
+}

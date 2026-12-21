@@ -123,6 +123,10 @@ struct LoopDeopt {
 /// chain. Keeping `ObjectRoots` out-of-line in the caller's stack frame lets
 /// `OptimizingTier::run` register it once with `boa_gc::with_roots` without
 /// aliasing `&mut Activation` in helper or loop-deopt paths.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime flags for the active JIT invocation"
+)]
 struct Activation {
     objects: *const ObjectRoots,
     context: *mut Context,
@@ -144,6 +148,7 @@ struct Activation {
     loop_iterations: Cell<u64>,
     loop_exits: Cell<u64>,
     preempted: bool,
+    preemption_checks: bool,
     tail_call_bounced: bool,
     #[cfg(test)]
     collect: bool,
@@ -1357,6 +1362,7 @@ struct Artifact {
     return_type: graph::KnownType,
     reclaims_roots: bool,
     retains_frame: bool,
+    preemption_checks: bool,
     #[unsafe_ignore_trace]
     enabled: Cell<u8>,
     #[unsafe_ignore_trace]
@@ -2887,6 +2893,7 @@ fn try_fast_call(
             || current.recursion_limit() != limits.recursion_limit()
             || current.host_frame_cost() != limits.host_frame_cost()
             || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+            || (!unsafe { (*activation).preemption_checks } && ctx.has_execution_deadline())
             || boa_gc::jit::has_active_borrows()
         {
             boundary.outcome = Some(Outcome::Exit);
@@ -3134,6 +3141,7 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         || current.recursion_limit() != limits.recursion_limit()
         || current.host_frame_cost() != limits.host_frame_cost()
         || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+        || (!activation.preemption_checks && ctx.has_execution_deadline())
         || boa_gc::jit::has_active_borrows()
     {
         boundary.outcome = Some(Outcome::Exit);
@@ -3514,6 +3522,7 @@ pub(in crate::jit) struct Tier {
     code_bytes: usize,
     serial: usize,
     threshold: u32,
+    preemption_checks: bool,
     profile: Option<Box<Profile>>,
     /// The strings that `typeof` gives, in the order of `graph::TYPE_NAMES`.
     type_names: Box<[JsValue; graph::TYPE_NAMES.len()]>,
@@ -3622,6 +3631,7 @@ impl Tier {
             code_bytes: 0,
             serial: 0,
             threshold,
+            preemption_checks: false,
             profile: profile.then(Box::default),
             type_names: Box::new(graph::TYPE_NAMES.map(|name| JsValue::from(JsString::from(name)))),
             stats: OptimizingStats::default(),
@@ -4588,6 +4598,26 @@ impl Tier {
         true
     }
 
+    /// Transitions this tier into preemption-checked mode the first time a
+    /// context runs with an execution deadline or interrupt handle, disabling
+    /// any existing artifacts compiled without per-entry/backedge checks.
+    fn ensure_preemption_mode(&mut self, ctx: &Context) {
+        if ctx.has_execution_deadline() && !self.preemption_checks {
+            self.preemption_checks = true;
+            for candidate in self.functions.values_mut().flatten() {
+                if let Some(artifact) = &candidate.artifact
+                    && artifact.enabled.get() != 0
+                    && !artifact.preemption_checks
+                {
+                    artifact.disable();
+                    candidate.versions = candidate.versions.saturating_sub(1);
+                    candidate.next_compile = candidate.calls;
+                    candidate.loop_refresh = true;
+                }
+            }
+        }
+    }
+
     fn entry(
         &mut self,
         ctx: &Context,
@@ -4597,6 +4627,7 @@ impl Tier {
         at_native_depth_cap: bool,
         viable: &mut bool,
     ) -> Option<(Key, Gc<Artifact>)> {
+        self.ensure_preemption_mode(ctx);
         let caller = ctx.vm.frame();
         let caller_code = caller.code_block().debug_id;
         if let Some(entry) = self.functions.get(&key) {
@@ -4748,6 +4779,7 @@ impl Tier {
         at_native_depth_cap: bool,
         viable: &mut bool,
     ) -> Option<PreparedEntry> {
+        self.ensure_preemption_mode(ctx);
         let fn_call_val = ctx.vm.stack.calling_convention_get_function(raw_argc);
         let caller = ctx.vm.frame();
         let caller_code = caller.code_block().debug_id;
@@ -5325,6 +5357,7 @@ impl Tier {
     }
 
     fn invoke_prepared(&mut self, ctx: &mut Context) -> Option<Execution> {
+        self.ensure_preemption_mode(ctx);
         let frame = ctx.vm.frame();
         if frame.pc != 0 || frame.construct() || !self.has_hot_loop(frame.code_block().debug_id) {
             return None;
@@ -5775,6 +5808,11 @@ impl PreparedEntry {
             (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
             (&raw mut (*ptr).loop_exits).write(Cell::new(0));
             (&raw mut (*ptr).preempted).write(false);
+            debug_assert!(
+                !ctx.has_execution_deadline() || self.artifact.preemption_checks,
+                "cannot run non-preempting artifact while execution deadline/interrupt is active"
+            );
+            (&raw mut (*ptr).preemption_checks).write(self.artifact.preemption_checks);
             (&raw mut (*ptr).tail_call_bounced).write(false);
             #[cfg(test)]
             (&raw mut (*ptr).collect).write(self.collect);

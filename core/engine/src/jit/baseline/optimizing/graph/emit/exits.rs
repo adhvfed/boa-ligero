@@ -390,6 +390,7 @@ impl Emitter<'_, '_> {
                 },
                 pc: saved.pc,
                 operands: saved.operands,
+                has_loop_count: saved.has_loop_count,
                 loop_iterations: saved.loop_iterations,
                 live_registers: saved.live_registers,
                 state,
@@ -713,7 +714,8 @@ impl Emitter<'_, '_> {
             record,
             offset_of!(SavedFrame, live_registers) as i32,
         );
-        if let Some(iterations) = snapshot.loop_iterations {
+        if snapshot.has_loop_count {
+            let iterations = snapshot.loop_iterations.unwrap_or_else(|| self.word(0));
             self.builder.ins().store(
                 MemFlags::trusted(),
                 iterations,

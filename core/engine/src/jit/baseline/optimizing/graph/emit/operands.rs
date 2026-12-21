@@ -47,6 +47,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn emit_preemption_check(&mut self, miss: Block) {
+        if !self.preemption_checks {
+            return;
+        }
         let countdown_offset = offset_of!(Context, preemption_countdown) as i32;
         let remaining = self.builder.ins().load(
             types::I32,

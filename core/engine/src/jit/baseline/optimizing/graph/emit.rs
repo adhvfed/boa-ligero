@@ -603,6 +603,7 @@ pub(in super::super) fn compile(
         potential_field_rep_shapes: Vec::new(),
         field_rep_dirty: FieldRepDirty::None,
         profiling: tier.profile.is_some(),
+        preemption_checks: tier.preemption_checks,
         // A loop that runs longer than the root areas have room for would
         // otherwise leave optimized code in its first call.
         reclaims_roots: true,
@@ -999,6 +1000,7 @@ pub(in super::super) fn compile(
         return_type: self_return_type,
         reclaims_roots,
         retains_frame: selected.retains_frame(&function.plan),
+        preemption_checks: tier.preemption_checks,
         enabled: Cell::new(1),
         retry: Cell::new(false),
         ir_work: work,
@@ -1323,6 +1325,7 @@ struct Emitter<'a, 'b> {
     staged_init_types: Vec<KnownType>,
     dependencies: Dependencies,
     profiling: bool,
+    preemption_checks: bool,
     reclaims_roots: bool,
     self_recursive: bool,
     self_materializes: bool,
