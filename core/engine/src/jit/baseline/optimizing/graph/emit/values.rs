@@ -244,6 +244,12 @@ impl Emitter<'_, '_> {
             let is_dda = self.object_is_html_dda(pair.bits);
             return self.builder.ins().icmp_imm(IntCC::Equal, is_dda, 0);
         }
+        if !cfg!(feature = "annex-b") && ty.is_object_or_null() {
+            // `VALUE_NULL` has bit 0 = 1, while every aligned `JsObject` has bit 0 = 0.
+            let pair = slot.get_pair(self.builder);
+            let is_null = self.builder.ins().band_imm(pair.bits, 1);
+            return self.builder.ins().icmp_imm(IntCC::Equal, is_null, 0);
+        }
         match slot {
             RegSlot::Bool(var) => self.builder.use_var(var),
             RegSlot::I32(var) => {
@@ -564,6 +570,15 @@ impl Emitter<'_, '_> {
             } else {
                 dda
             };
+        }
+        if !cfg!(feature = "annex-b") && ty.is_object_or_null() {
+            let cc = if invert {
+                IntCC::Equal
+            } else {
+                IntCC::NotEqual
+            };
+            let is_null = self.builder.ins().band_imm(pair.bits, 1);
+            return self.builder.ins().icmp_imm(cc, is_null, 0);
         }
         let tag = self.tag(pair.bits);
         let nullish_cc = if invert {

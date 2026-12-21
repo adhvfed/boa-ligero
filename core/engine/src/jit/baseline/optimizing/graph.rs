@@ -3056,6 +3056,8 @@ pub(super) enum KnownType {
     NonOwning,
     /// Guaranteed `JsValue::JIT_FIRST_POINTER_TAG`.
     Object,
+    /// Guaranteed `null` or `JsValue::JIT_FIRST_POINTER_TAG` (`{ null } ∪ Objects`).
+    ObjectOrNull,
     /// Guaranteed `JsValue::JIT_STRING_TAG`.
     String,
     /// Guaranteed canonical `TYPE_NAMES[0..8]` string from `Tier::type_names`.
@@ -3075,7 +3077,7 @@ impl KnownType {
                     Self::Float
                 } else if tag == JsValue::from(false).jit_bits() {
                     Self::Bool
-                } else if tag == JsValue::null().jit_bits() {
+                } else if tag == JsValue::JIT_NULLISH_TAG {
                     Self::Nullish
                 } else {
                     Self::Any
@@ -3089,12 +3091,21 @@ impl KnownType {
         match (self, other) {
             (Self::Bottom, x) | (x, Self::Bottom) => x,
             (a, b) if a == b => a,
+            (a, b)
+                if (a.is_null_const() && b.is_object_or_null())
+                    || (b.is_null_const() && a.is_object_or_null()) =>
+            {
+                Self::ObjectOrNull
+            }
             (a, b) => match (a.kind(), b.kind()) {
                 (Self::Int32, Self::Int32) => Self::Int32,
                 (Self::Float, Self::Float) => Self::Float,
                 (Self::Bool, Self::Bool) => Self::Bool,
                 (Self::Nullish, Self::Nullish) => Self::Nullish,
                 (Self::Object, Self::Object) => Self::Object,
+                (Self::Object | Self::ObjectOrNull, Self::Object | Self::ObjectOrNull) => {
+                    Self::ObjectOrNull
+                }
                 (Self::TypeName, Self::TypeName) => Self::TypeName,
                 (Self::String | Self::TypeName, Self::String | Self::TypeName) => Self::String,
                 (
@@ -3140,12 +3151,23 @@ impl KnownType {
         matches!(self.kind(), Self::Nullish)
     }
 
+    pub(super) fn is_null_const(self) -> bool {
+        matches!(self, Self::Const(bits) if bits == JsValue::null().jit_bits())
+    }
+
     pub(super) fn is_object(self) -> bool {
         matches!(self.kind(), Self::Object)
     }
 
+    pub(super) fn is_object_or_null(self) -> bool {
+        matches!(self.kind(), Self::Object | Self::ObjectOrNull) || self.is_null_const()
+    }
+
     pub(super) fn is_word_eq(self) -> bool {
-        matches!(self.kind(), Self::Bool | Self::Nullish | Self::Object)
+        matches!(
+            self.kind(),
+            Self::Bool | Self::Nullish | Self::Object | Self::ObjectOrNull
+        )
     }
 
     pub(super) fn is_non_owning(self) -> bool {
@@ -3196,7 +3218,7 @@ impl KnownType {
 
     fn refine_object(self) -> Self {
         match self {
-            Self::Any | Self::Bottom => Self::Object,
+            Self::Any | Self::Bottom | Self::ObjectOrNull => Self::Object,
             other => other,
         }
     }
@@ -3673,6 +3695,12 @@ impl Plan {
         }
         let empty_opaque = FxHashSet::default();
         let strict = function.code().strict();
+        let mut jump_targets: FxHashSet<u32> = opaque.iter().copied().collect();
+        for op in &self.operations {
+            if let Some(target) = op.target {
+                jump_targets.insert(target);
+            }
+        }
         while let Some(index) = pending.pop() {
             queued[index] = false;
             let op = &self.operations[index];
@@ -3794,6 +3822,9 @@ impl Plan {
                                     }
                                     crate::object::shape::shared_shape::SlotRep::Object => {
                                         KnownType::Object
+                                    }
+                                    crate::object::shape::shared_shape::SlotRep::ObjectOrNull => {
+                                        KnownType::ObjectOrNull
                                     }
                                     crate::object::shape::shared_shape::SlotRep::Any => {
                                         KnownType::Any
@@ -4455,6 +4486,158 @@ impl Plan {
                 }
             }
             let fallthrough = op.step.falls_through().then_some(op.next);
+            let mut refine_edge: Option<(u32, usize, Option<usize>)> = None;
+            match op.step {
+                Step::Primitive(Primitive::BooleanBranch(src, sense)) => {
+                    let truthy_pc = if sense { op.target } else { fallthrough };
+                    let falsy_pc = if sense { fallthrough } else { op.target };
+                    let mut test_reg = reg(src);
+                    let mut want_truthy = true;
+                    if state[test_reg].is_object_or_null() && !state[test_reg].is_object() {
+                        if let Some(pc) = truthy_pc {
+                            refine_edge = Some((pc, test_reg, None));
+                        }
+                    } else {
+                        let mut cur = index;
+                        let mut steps = 0usize;
+                        let mut written_between: u64 = 0;
+                        while cur > 0
+                            && steps < 6
+                            && !jump_targets.contains(&self.operations[cur].pc)
+                        {
+                            let prev_idx = cur - 1;
+                            let prev = &self.operations[prev_idx];
+                            if !prev.step.falls_through() {
+                                break;
+                            }
+                            steps += 1;
+                            match prev.step {
+                                Step::Not(r) if reg(r) == test_reg => {
+                                    // Check `Move(r, orig); Not(r); BooleanBranch(r, sense)`:
+                                    if prev_idx > 0
+                                        && !jump_targets.contains(&prev.pc)
+                                        && let Step::Primitive(Primitive::Move(mdst, morig)) =
+                                            self.operations[prev_idx - 1].step
+                                        && reg(mdst) == test_reg
+                                    {
+                                        let orig = reg(morig);
+                                        if orig < MAX_REGISTERS
+                                            && (written_between & (1u64 << orig)) == 0
+                                            && state[orig].is_object_or_null()
+                                            && !state[orig].is_object()
+                                        {
+                                            let edge_pc =
+                                                if want_truthy { falsy_pc } else { truthy_pc };
+                                            if let Some(pc) = edge_pc {
+                                                refine_edge = Some((pc, orig, None));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    want_truthy = !want_truthy;
+                                    written_between |= prev.writes;
+                                    cur = prev_idx;
+                                }
+                                Step::Primitive(Primitive::Move(mdst, morig))
+                                    if reg(mdst) == test_reg =>
+                                {
+                                    let orig = reg(morig);
+                                    if orig < MAX_REGISTERS
+                                        && (written_between & (1u64 << orig)) == 0
+                                    {
+                                        if state[orig].is_object_or_null()
+                                            && !state[orig].is_object()
+                                        {
+                                            let edge_pc =
+                                                if want_truthy { truthy_pc } else { falsy_pc };
+                                            if let Some(pc) = edge_pc {
+                                                refine_edge = Some((pc, orig, Some(test_reg)));
+                                            }
+                                            break;
+                                        }
+                                        test_reg = orig;
+                                        written_between |= prev.writes;
+                                        cur = prev_idx;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Step::Equal(edst, lhs, rhs, mode, negated)
+                                    if reg(edst) == test_reg =>
+                                {
+                                    let l = reg(lhs);
+                                    let r = reg(rhs);
+                                    let lt = entries[prev_idx][l];
+                                    let rt = entries[prev_idx][r];
+                                    let is_null_side = |t: KnownType| match mode {
+                                        Equality::Strict => t.is_null_const(),
+                                        Equality::Loose => t.is_nullish(),
+                                        Equality::Value => false,
+                                    };
+                                    let target_reg = if is_null_side(rt)
+                                        && lt.is_object_or_null()
+                                        && !lt.is_object()
+                                    {
+                                        Some(l)
+                                    } else if is_null_side(lt)
+                                        && rt.is_object_or_null()
+                                        && !rt.is_object()
+                                    {
+                                        Some(r)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(treg) = target_reg
+                                        && treg < MAX_REGISTERS
+                                        && (written_between & (1u64 << treg)) == 0
+                                        && (prev.writes & (1u64 << treg)) == 0
+                                    {
+                                        let edge_pc = if want_truthy == negated {
+                                            truthy_pc
+                                        } else {
+                                            falsy_pc
+                                        };
+                                        if let Some(pc) = edge_pc {
+                                            let alias_orig = if prev_idx > 0
+                                                && !jump_targets.contains(&prev.pc)
+                                                && let Step::Primitive(Primitive::Move(mdst, morig)) =
+                                                    self.operations[prev_idx - 1].step
+                                                && reg(mdst) == treg
+                                                && reg(morig) < MAX_REGISTERS
+                                                && (written_between & (1u64 << reg(morig))) == 0
+                                                && (prev.writes & (1u64 << reg(morig))) == 0
+                                            {
+                                                Some(reg(morig))
+                                            } else {
+                                                None
+                                            };
+                                            refine_edge = Some((pc, treg, alias_orig));
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    if test_reg < 64 && (prev.writes & (1u64 << test_reg)) != 0 {
+                                        break;
+                                    }
+                                    written_between |= prev.writes;
+                                    cur = prev_idx;
+                                }
+                            }
+                        }
+                    }
+                }
+                Step::Primitive(Primitive::NullishBranch(src, true)) => {
+                    let sreg = reg(src);
+                    if let Some(pc) = fallthrough
+                        && state[sreg].is_object_or_null()
+                        && !state[sreg].is_object()
+                    {
+                        refine_edge = Some((pc, sreg, None));
+                    }
+                }
+                _ => {}
+            }
             for successor_pc in op.target.into_iter().chain(fallthrough) {
                 if let Some(ref mut vc) = vctx
                     && let Some(copies) = vc.copy_edges.get(&(index, successor_pc))
@@ -4492,14 +4675,41 @@ impl Plan {
                     }
                 }
                 if let Some(successor) = index_of(successor_pc) {
-                    enter(
-                        &mut entries,
-                        &mut pending,
-                        &mut queued,
-                        &mut reached,
-                        successor,
-                        &state,
-                    );
+                    if let Some((rpc, r1, r2)) = refine_edge
+                        && rpc == successor_pc
+                    {
+                        let mut refined = state;
+                        let apply = |ty: KnownType| {
+                            if ty.is_null_const() {
+                                KnownType::Bottom
+                            } else if ty == KnownType::ObjectOrNull {
+                                KnownType::Object
+                            } else {
+                                ty
+                            }
+                        };
+                        refined[r1] = apply(refined[r1]);
+                        if let Some(r2) = r2 {
+                            refined[r2] = apply(refined[r2]);
+                        }
+                        enter(
+                            &mut entries,
+                            &mut pending,
+                            &mut queued,
+                            &mut reached,
+                            successor,
+                            &refined,
+                        );
+                    } else {
+                        enter(
+                            &mut entries,
+                            &mut pending,
+                            &mut queued,
+                            &mut reached,
+                            successor,
+                            &state,
+                        );
+                    }
                 }
             }
         }
@@ -8628,43 +8838,40 @@ extern "C" fn new_empty_object(
     unsafe { (&*activation).push_object(object) }
 }
 
-/// Returns the intersection `[min, min + span]` of modular unsigned bounds
-/// accepted by every slot `0..count` of `shape` without widening its
-/// [`SlotRep`]. Returns the impossible bound `(JIT_SYMBOL_TAG, 0)` when any
-/// slot is unobserved or the per-slot intervals are disjoint.
-fn shape_rep_bounds(shape: &Shape, count: usize) -> (u64, u64) {
-    let n = count.min(64);
-    if n == 0 {
+/// Returns the per-slot modular unsigned bounds `(min, span)` accepted by
+/// slot `slot` of `shape` without widening its [`SlotRep`]. Returns the
+/// impossible bound `(JIT_SYMBOL_TAG, 0)` when the slot is unobserved.
+fn slot_rep_bounds_at(shape: &Shape, slot: usize) -> (u64, u64) {
+    if slot >= 64 {
         return (i64::MIN.cast_unsigned(), u64::MAX);
     }
     shape
         .with_shared(|s| {
             let observed = s.owning_slots() | s.non_object_slots();
-            let mut lo = i64::MIN;
-            let mut hi = i64::MAX;
-            for i in 0..n {
-                if (observed & (1u64 << i)) == 0 {
-                    return (JsValue::JIT_SYMBOL_TAG, 0);
-                }
-                let (s_lo, s_hi) = s.slot_rep(i as u32).jit_signed_bounds();
-                lo = lo.max(s_lo);
-                hi = hi.min(s_hi);
-            }
-            if lo > hi {
+            if (observed & (1u64 << slot)) == 0 {
                 return (JsValue::JIT_SYMBOL_TAG, 0);
             }
+            let (lo, hi) = s.slot_rep(slot as u32).jit_signed_bounds();
             let min_u = lo.cast_unsigned();
             (min_u, hi.cast_unsigned().wrapping_sub(min_u))
         })
         .unwrap_or((i64::MIN.cast_unsigned(), u64::MAX))
 }
 
+fn shape_slot_bounds<const N: usize>(shape: &Shape, count: usize) -> [(u64, u64); N] {
+    let mut out = [(i64::MIN.cast_unsigned(), u64::MAX); N];
+    let limit = count.min(N);
+    for (i, entry) in out.iter_mut().enumerate().take(limit) {
+        *entry = slot_rep_bounds_at(shape, i);
+    }
+    out
+}
+
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
-    rep_min: Cell<u64>,
-    rep_span: Cell<u64>,
+    slot_bounds: Cell<[(u64, u64); 2]>,
     array_index: usize,
     array_slot: u8,
 }
@@ -8686,8 +8893,7 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
-            rep_min: Cell::new(JsValue::JIT_SYMBOL_TAG),
-            rep_span: Cell::new(0),
+            slot_bounds: Cell::new([(JsValue::JIT_SYMBOL_TAG, 0); 2]),
             array_index: 0,
             array_slot: 0,
         }
@@ -8701,8 +8907,7 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             cached: OnceCell::new(),
-            rep_min: Cell::new(JsValue::JIT_SYMBOL_TAG),
-            rep_span: Cell::new(0),
+            slot_bounds: Cell::new([(JsValue::JIT_SYMBOL_TAG, 0); 2]),
             array_index,
             array_slot,
         }
@@ -8712,9 +8917,7 @@ impl ObjectLiteralMeta {
     #[inline(never)]
     fn observe_bits_2_cold(&self, shape: &Shape, a: u64, b: u64) {
         shape.with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
-        let (min_u, span_u) = shape_rep_bounds(shape, 2);
-        self.rep_min.set(min_u);
-        self.rep_span.set(span_u);
+        self.slot_bounds.set(shape_slot_bounds::<2>(shape, 2));
     }
 
     /// Observes the constant `(Object, String)` field pair of
@@ -8725,8 +8928,8 @@ impl ObjectLiteralMeta {
     #[inline(never)]
     fn observe_fixed_pair_once_cold(&self, shape: &Shape, b0: u64, b1: u64) {
         shape.with_shared(|s| s.observe_slot_bits_slice(&[b0, b1]));
-        self.rep_min.set(i64::MIN.cast_unsigned());
-        self.rep_span.set(u64::MAX);
+        self.slot_bounds
+            .set([(i64::MIN.cast_unsigned(), u64::MAX); 2]);
     }
 
     #[inline]
@@ -9029,8 +9232,8 @@ extern "C" fn new_object_literal_2(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        let rep_min = meta_ref.rep_min.get();
-        if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > meta_ref.rep_span.get() {
+        let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
+        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
             meta_ref.observe_bits_2_cold(shape, a, b);
         }
         unsafe {
@@ -9206,7 +9409,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
                     let arr_bits = (arr_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
                     let str_val = JsValue::from(string);
                     let str_bits = str_val.jit_bits();
-                    if meta.rep_span.get() != u64::MAX {
+                    if meta.slot_bounds.get()[0].1 != u64::MAX {
                         let (b0, b1) = if meta.array_slot == 0 {
                             (arr_bits, str_bits)
                         } else {
@@ -9261,7 +9464,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
                         } else {
                             (JsValue::from(string), JsValue::from(array))
                         };
-                        if meta.rep_span.get() != u64::MAX {
+                        if meta.slot_bounds.get()[0].1 != u64::MAX {
                             meta.observe_fixed_pair_once_cold(shape, v0.jit_bits(), v1.jit_bits());
                         }
                         {
@@ -9281,7 +9484,7 @@ extern "C" fn new_object_literal_i32_array_concat3(
     } else {
         (JsValue::from(string), JsValue::from(array))
     };
-    if meta.rep_span.get() != u64::MAX {
+    if meta.slot_bounds.get()[0].1 != u64::MAX {
         meta.observe_fixed_pair_once_cold(shape, v0.jit_bits(), v1.jit_bits());
     }
     // SAFETY: Root capacity was checked before building the fields. Only
@@ -12359,9 +12562,7 @@ pub(super) struct MaterializeTemplate {
     #[unsafe_ignore_trace]
     pub(super) inline_alloc: Option<JitInlineTemplate<OrdinaryObject>>,
     #[unsafe_ignore_trace]
-    rep_min: Cell<u64>,
-    #[unsafe_ignore_trace]
-    rep_span: Cell<u64>,
+    slot_bounds: Cell<[(u64, u64); 8]>,
 }
 
 impl MaterializeTemplate {
@@ -12370,9 +12571,8 @@ impl MaterializeTemplate {
     fn observe_bits_2_cold(&self, a: u64, b: u64) {
         self.final_shape
             .with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
-        let (min_u, span_u) = shape_rep_bounds(&self.final_shape, 2);
-        self.rep_min.set(min_u);
-        self.rep_span.set(span_u);
+        self.slot_bounds
+            .set(shape_slot_bounds::<8>(&self.final_shape, 2));
     }
 
     #[cold]
@@ -12380,9 +12580,17 @@ impl MaterializeTemplate {
     fn observe_bits_3_cold(&self, a: u64, b: u64, c: u64) {
         self.final_shape
             .with_shared(|s| s.observe_slot_bits_slice(&[a, b, c]));
-        let (min_u, span_u) = shape_rep_bounds(&self.final_shape, 3);
-        self.rep_min.set(min_u);
-        self.rep_span.set(span_u);
+        self.slot_bounds
+            .set(shape_slot_bounds::<8>(&self.final_shape, 3));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn observe_bits_slice_cold(&self, words: &[u64]) {
+        self.final_shape
+            .with_shared(|s| s.observe_slot_bits_slice(words));
+        self.slot_bounds
+            .set(shape_slot_bounds::<8>(&self.final_shape, words.len()));
     }
 }
 
@@ -12547,15 +12755,14 @@ impl VirtualConstructMeta {
         let ctor_obj_ptr = (ctor_bits & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
-        let (rep_min, rep_span) = shape_rep_bounds(&final_shape, keys.len());
+        let slot_bounds = shape_slot_bounds::<8>(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
                 inline_alloc,
-                rep_min: Cell::new(rep_min),
-                rep_span: Cell::new(rep_span),
+                slot_bounds: Cell::new(slot_bounds),
             },
             base_shape,
             base_shape_addr,
@@ -12702,15 +12909,14 @@ impl VirtualConstructMeta {
             & JsValue::JIT_POINTER_MASK) as usize;
         let inline_alloc =
             JsObject::jit_inline_ordinary_template_for_constructor(&final_shape, keys.len());
-        let (rep_min, rep_span) = shape_rep_bounds(&final_shape, keys.len());
+        let slot_bounds = shape_slot_bounds::<8>(&final_shape, keys.len());
         Some(Self {
             template: MaterializeTemplate {
                 final_shape,
                 final_shape_addr,
                 keys: Rc::from(keys),
                 inline_alloc,
-                rep_min: Cell::new(rep_min),
-                rep_span: Cell::new(rep_span),
+                slot_bounds: Cell::new(slot_bounds),
             },
             base_shape,
             base_shape_addr,
@@ -12986,9 +13192,21 @@ pub(super) extern "C" fn materialize_live_virtual_object(
         && let Some(tpl) = tpl_ref.inline_alloc.as_ref()
         && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
-        tpl_ref
-            .final_shape
-            .with_shared(|s| s.observe_slot_bits_slice(words));
+        if count <= 8 {
+            let bounds = tpl_ref.slot_bounds.get();
+            let mut widen = false;
+            for (i, &w) in words.iter().enumerate() {
+                let (min, span) = bounds[i];
+                widen |= w.wrapping_sub(min) > span;
+            }
+            if widen {
+                tpl_ref.observe_bits_slice_cold(words);
+            }
+        } else {
+            tpl_ref
+                .final_shape
+                .with_shared(|s| s.observe_slot_bits_slice(words));
+        }
         unsafe {
             if max_word >= (JsValue::JIT_STRING_TAG as i64) {
                 for &w in words {
@@ -13054,8 +13272,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_2(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        let rep_min = tpl_ref.rep_min.get();
-        if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > tpl_ref.rep_span.get() {
+        let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
             tpl_ref.observe_bits_2_cold(a, b);
         }
         unsafe {
@@ -13116,8 +13334,8 @@ pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
     {
-        let rep_min = tpl_ref.rep_min.get();
-        if a.wrapping_sub(rep_min).max(b.wrapping_sub(rep_min)) > tpl_ref.rep_span.get() {
+        let [(min0, span0), (min1, span1), ..] = tpl_ref.slot_bounds.get();
+        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
             tpl_ref.observe_bits_2_cold(a, b);
         }
         unsafe {
@@ -13176,11 +13394,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
-        let rep_min = tpl_ref.rep_min.get();
-        if a.wrapping_sub(rep_min)
-            .max(b.wrapping_sub(rep_min))
-            .max(c.wrapping_sub(rep_min))
-            > tpl_ref.rep_span.get()
+        let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+        if (a.wrapping_sub(min0) > span0)
+            | (b.wrapping_sub(min1) > span1)
+            | (c.wrapping_sub(min2) > span2)
         {
             tpl_ref.observe_bits_3_cold(a, b, c);
         }
@@ -13247,11 +13464,10 @@ pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
         && let Some((slot, payload)) =
             unsafe { tpl.try_allocate_exact::<3>(activation_ref.fast_gc) }
     {
-        let rep_min = tpl_ref.rep_min.get();
-        if a.wrapping_sub(rep_min)
-            .max(b.wrapping_sub(rep_min))
-            .max(c.wrapping_sub(rep_min))
-            > tpl_ref.rep_span.get()
+        let [(min0, span0), (min1, span1), (min2, span2), ..] = tpl_ref.slot_bounds.get();
+        if (a.wrapping_sub(min0) > span0)
+            | (b.wrapping_sub(min1) > span1)
+            | (c.wrapping_sub(min2) > span2)
         {
             tpl_ref.observe_bits_3_cold(a, b, c);
         }

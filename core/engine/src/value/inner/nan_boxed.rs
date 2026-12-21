@@ -66,8 +66,8 @@
 //! | `Integer32`       | `7FF9:0000:IIII:IIII`    | 32-bits integer. |
 //! | `False`           | `7FFA:0000:0000:0000`    | |
 //! | `True`            | `7FFA:0000:0000:0001`    | |
-//! | `Null`            | `7FFB:0000:0000:0000`    | |
-//! | `Undefined`       | `7FFB:0000:0000:0001`    | |
+//! | `Undefined`       | `7FFB:0000:0000:0000`    | |
+//! | `Null`            | `7FFB:FFFF:FFFF:FFFF`    | |
 //! | `Object`          | `7FFC:PPPP:PPPP:PPPP`    | 48-bits pointer. Assumes non-null pointer. |
 //! | `String`          | `7FFD:PPPP:PPPP:PPPP`    | 48-bits pointer. Assumes non-null pointer. |
 //! | `Symbol`          | `7FFE:PPPP:PPPP:PPPP`    | 48-bits pointer. Assumes non-null pointer. |
@@ -93,8 +93,8 @@
 //! Integer32  0111 1111 1111 1001 0000 0000 0000 0000 IIII .. IIII
 //! False      0111 1111 1111 1010 0000 0000 0000 0000 0000 .. 0000
 //! True       0111 1111 1111 1010 0000 0000 0000 0000 0000 .. 0001
-//! Null       0111 1111 1111 1011 0000 0000 0000 0000 0000 .. 0000
-//! Undefined  0111 1111 1111 1011 0000 0000 0000 0000 0000 .. 0001
+//! Undefined  0111 1111 1111 1011 0000 0000 0000 0000 0000 .. 0000
+//! Null       0111 1111 1111 1011 1111 1111 1111 1111 1111 .. 1111
 //! Object     0111 1111 1111 1100 PPPP PPPP PPPP PPPP PPPP .. PPPP
 //! String     0111 1111 1111 1101 PPPP PPPP PPPP PPPP PPPP .. PPPP
 //! Symbol     0111 1111 1111 1110 PPPP PPPP PPPP PPPP PPPP .. PPPP
@@ -192,11 +192,15 @@ mod bits {
         assert!(MASK_BIGINT + MASK_POINTER_VALUE == i64::MAX as u64);
     };
 
-    /// The constant null value.
-    pub(super) const VALUE_NULL: u64 = MASK_OTHER;
-
     /// The constant undefined value.
-    pub(super) const VALUE_UNDEFINED: u64 = MASK_OTHER | 1;
+    pub(super) const VALUE_UNDEFINED: u64 = MASK_OTHER;
+
+    /// The constant null value. Placed at `MASK_OBJECT - 1` so:
+    /// - `[VALUE_NULL, MASK_STRING - 1]` is a gap-free signed `i64` interval for `{ null } ∪ Objects`
+    /// - `((bits + 1) >> 48) == (MASK_OBJECT >> 48)` tests `ObjectOrNull` with no 64-bit immediates
+    ///   (object pointers are at least 4-byte aligned, so `bits + 1` never carries out of `MASK_OBJECT`)
+    /// - bit 0 distinguishes `null` (`1`) from every aligned `JsObject` (`0`).
+    pub(super) const VALUE_NULL: u64 = MASK_OTHER | MASK_POINTER_VALUE;
 
     /// The constant false value.
     pub(super) const VALUE_FALSE: u64 = MASK_BOOLEAN;
@@ -329,6 +333,9 @@ mod bits {
 // Verify that all const values and masks are nan.
 const_assert!(f64::from_bits(bits::VALUE_UNDEFINED).is_nan());
 const_assert!(f64::from_bits(bits::VALUE_NULL).is_nan());
+const_assert!(bits::VALUE_NULL + 1 == bits::MASK_OBJECT);
+const_assert!(bits::VALUE_NULL & 1 == 1);
+const_assert!(align_of::<GcBox<ErasedVTableObject>>() >= 4);
 const_assert!(f64::from_bits(bits::VALUE_FALSE).is_nan());
 const_assert!(f64::from_bits(bits::VALUE_TRUE).is_nan());
 const_assert!(f64::from_bits(bits::MASK_INT32).is_nan());
@@ -518,6 +525,9 @@ impl NanBoxedValue {
     pub(crate) const JIT_BOOLEAN_TAG: u64 = bits::MASK_BOOLEAN;
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) const JIT_NULLISH_TAG: u64 = bits::MASK_OTHER;
+
+    #[cfg(all(feature = "jit", target_pointer_width = "64"))]
+    pub(crate) const JIT_NULL_BITS: u64 = bits::VALUE_NULL;
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = bits::MASK_OBJECT;
     #[cfg(all(feature = "jit", target_pointer_width = "64"))]

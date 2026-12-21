@@ -7,6 +7,7 @@ pub(super) enum PrevSlotKind {
     Any,
     NonOwning,
     Object,
+    ObjectOrNull,
 }
 
 impl Emitter<'_, '_> {
@@ -581,6 +582,17 @@ impl Emitter<'_, '_> {
             && own
                 .iter()
                 .all(|e| e.slot_rep() == crate::object::shape::shared_shape::SlotRep::Object);
+        let all_own_object_or_null = speculate_ic
+            && inherited.is_empty()
+            && !own.is_empty()
+            && !has_string_proto
+            && own.iter().all(|e| {
+                matches!(
+                    e.slot_rep(),
+                    crate::object::shape::shared_shape::SlotRep::Object
+                        | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                )
+            });
         if all_own_non_owning {
             for entry in &own {
                 self.record_field_rep(
@@ -589,7 +601,7 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::NonOwning,
                 );
             }
-        } else if all_own_object {
+        } else if all_own_object && !transient {
             for entry in &own {
                 self.record_field_rep(
                     entry.shared_shape(),
@@ -597,9 +609,17 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::Object,
                 );
             }
+        } else if all_own_object_or_null && !transient && (self.no_gc || no_gc_object) {
+            for entry in &own {
+                self.record_field_rep(
+                    entry.shared_shape(),
+                    entry.index,
+                    crate::object::shape::shared_shape::SlotRep::ObjectOrNull,
+                );
+            }
         }
-        let skip_retain_on_load =
-            all_own_non_owning || (all_own_object && (self.no_gc || no_gc_object));
+        let skip_retain_on_load = all_own_non_owning
+            || ((all_own_object || all_own_object_or_null) && (self.no_gc || no_gc_object));
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
         } else if let Some(object) = inline_object {
@@ -1309,6 +1329,13 @@ impl Emitter<'_, '_> {
             self.emit_object_write_barrier(owner, None, done);
             return;
         }
+        if src_kind == WriteSrcKind::ObjectOrNull {
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), src.bits, base, offset);
+            self.emit_object_write_barrier(owner, Some(src.bits), done);
+            return;
+        }
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
         let fast_block = self.create_block();
@@ -1351,7 +1378,10 @@ impl Emitter<'_, '_> {
         prev_kind: PrevSlotKind,
         done: Block,
     ) {
-        if matches!(prev_kind, PrevSlotKind::NonOwning | PrevSlotKind::Object) {
+        if matches!(
+            prev_kind,
+            PrevSlotKind::NonOwning | PrevSlotKind::Object | PrevSlotKind::ObjectOrNull
+        ) {
             if matches!(src_kind, WriteSrcKind::NonOwning | WriteSrcKind::Nullish) {
                 self.builder
                     .ins()
@@ -1364,6 +1394,13 @@ impl Emitter<'_, '_> {
                     .ins()
                     .store(MemFlags::trusted(), src.bits, base, offset);
                 self.emit_object_write_barrier(owner, None, done);
+                return;
+            }
+            if src_kind == WriteSrcKind::ObjectOrNull {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), src.bits, base, offset);
+                self.emit_object_write_barrier(owner, Some(src.bits), done);
                 return;
             }
             let fallback = self.builder.create_block();
@@ -1423,7 +1460,7 @@ impl Emitter<'_, '_> {
             WriteSrcKind::Object => {
                 self.emit_object_write_barrier(owner, None, done);
             }
-            WriteSrcKind::Any => {
+            WriteSrcKind::ObjectOrNull | WriteSrcKind::Any => {
                 self.emit_object_write_barrier(owner, Some(src.bits), done);
             }
         }
@@ -1520,8 +1557,10 @@ impl Emitter<'_, '_> {
         // Signed ordering places primitives below objects and other owning
         // values above them. Inspect only the words whose types are unknown.
         let largest = match (src_kind, previous) {
-            (WriteSrcKind::Any, Some(old)) => Some(self.builder.ins().smax(src.bits, old)),
-            (WriteSrcKind::Any, None) => Some(src.bits),
+            (WriteSrcKind::Any | WriteSrcKind::ObjectOrNull, Some(old)) => {
+                Some(self.builder.ins().smax(src.bits, old))
+            }
+            (WriteSrcKind::Any | WriteSrcKind::ObjectOrNull, None) => Some(src.bits),
             (WriteSrcKind::NonOwning | WriteSrcKind::Nullish, None) => {
                 self.builder
                     .ins()
@@ -1561,7 +1600,10 @@ impl Emitter<'_, '_> {
         // At least one word is an object, and neither needs the general
         // clone/drop path. With a primitive source the old word must be an
         // object, so go directly to its release without testing it again.
-        let may_retain = matches!(src_kind, WriteSrcKind::Any | WriteSrcKind::Object);
+        let may_retain = matches!(
+            src_kind,
+            WriteSrcKind::Any | WriteSrcKind::Object | WriteSrcKind::ObjectOrNull
+        );
         let release = previous.filter(|_| may_retain).map(|_| {
             let block = self.create_block();
             if cold_rc {
@@ -1569,7 +1611,7 @@ impl Emitter<'_, '_> {
             }
             block
         });
-        if src_kind == WriteSrcKind::Any
+        if matches!(src_kind, WriteSrcKind::Any | WriteSrcKind::ObjectOrNull)
             && let Some(release) = release
         {
             let owns = is_owning(self.builder, src.bits);
@@ -1680,6 +1722,22 @@ impl Emitter<'_, '_> {
                 );
                 self.check(not_obj, fail);
             }
+            SlotRep::ObjectOrNull => {
+                if src_ty.is_object_or_null() {
+                    return;
+                }
+                // `VALUE_NULL == MASK_OBJECT - 1` and object pointers are >= 4-byte aligned,
+                // so `((bits + 1) >> 48) == (MASK_OBJECT >> 48)` holds iff `bits` is `null`
+                // or a `JsObject` — 3 instructions with zero 64-bit immediates.
+                let shifted = self.builder.ins().iadd_imm(src_bits, 1);
+                let tag = self.tag(shifted);
+                let bad = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                );
+                self.check(bad, fail);
+            }
         }
     }
 
@@ -1738,10 +1796,21 @@ impl Emitter<'_, '_> {
             && own
                 .iter()
                 .all(|e| e.slot_rep() == crate::object::shape::shared_shape::SlotRep::Object);
+        let all_own_object_or_null = speculate_ic
+            && !own.is_empty()
+            && own.iter().all(|e| {
+                matches!(
+                    e.slot_rep(),
+                    crate::object::shape::shared_shape::SlotRep::Object
+                        | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                )
+            });
         let own_prev_kind = if prev_non_owning || all_own_non_owning {
             PrevSlotKind::NonOwning
         } else if all_own_object {
             PrevSlotKind::Object
+        } else if all_own_object_or_null {
+            PrevSlotKind::ObjectOrNull
         } else {
             PrevSlotKind::Any
         };
@@ -1749,6 +1818,8 @@ impl Emitter<'_, '_> {
             WriteSrcKind::NonOwning
         } else if all_own_object {
             WriteSrcKind::Object
+        } else if all_own_object_or_null && src_kind == WriteSrcKind::Any {
+            WriteSrcKind::ObjectOrNull
         } else {
             src_kind
         };
@@ -1969,6 +2040,10 @@ impl Emitter<'_, '_> {
                     WriteSrcKind::NonOwning
                 } else if after_rep == crate::object::shape::shared_shape::SlotRep::Object {
                     WriteSrcKind::Object
+                } else if after_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                    && src_kind == WriteSrcKind::Any
+                {
+                    WriteSrcKind::ObjectOrNull
                 } else {
                     src_kind
                 };

@@ -227,7 +227,12 @@ impl Emitter<'_, '_> {
             ],
         );
         self.require_nonzero(bits, miss);
-        self.mark_field_rep_dirty_shape(lit_shape);
+        let pair_tys = if fusion.array_slot == 0 {
+            [KnownType::Object, KnownType::String]
+        } else {
+            [KnownType::String, KnownType::Object]
+        };
+        self.mark_field_rep_dirty_shape_if_widening(lit_shape, &pair_tys);
         self.invalidate_slot_cache_gc();
         let value = Pair { bits };
         frame.registers[usize::from(fusion.obj_reg)].set_pair(self.builder, value);
@@ -496,7 +501,14 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(def1_miss);
         self.require_nonzero(bits, def1_miss);
         cold_misses.push((def1_miss, frame.misses[&def1_op.pc], true));
-        self.mark_field_rep_dirty_shape(lit_shape);
+        let t0 = frame.types.register(fusion.def0_index, fusion.src0);
+        let t1 = frame.types.register(fusion.def1_index, fusion.src1);
+        let pair_tys = if fusion.slot0 == 0 {
+            [t0, t1]
+        } else {
+            [t1, t0]
+        };
+        self.mark_field_rep_dirty_shape_if_widening(lit_shape, &pair_tys);
 
         self.invalidate_slot_cache_gc();
         obj_slot.set_pair(self.builder, Pair { bits });

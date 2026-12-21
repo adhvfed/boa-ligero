@@ -458,6 +458,10 @@ impl Emitter<'_, '_> {
             let staged_field_slots: Vec<FieldSlot> =
                 staged_slots.iter().copied().map(FieldSlot::Boxed).collect();
             let prev_staged_prim = std::mem::replace(&mut self.staged_init_all_primitive, true);
+            let prev_staged_types = std::mem::replace(
+                &mut self.staged_init_types,
+                vec![KnownType::Bottom; staged_slots.len()],
+            );
             self.function(
                 ctor_fn,
                 ctor_selected,
@@ -486,6 +490,7 @@ impl Emitter<'_, '_> {
             );
             let staged_all_primitive =
                 std::mem::replace(&mut self.staged_init_all_primitive, prev_staged_prim);
+            let staged_types = std::mem::replace(&mut self.staged_init_types, prev_staged_types);
             let ctor_mutated = std::mem::take(&mut self.slot_cache_mutated);
             saved_mutated.merge(&ctor_mutated);
             self.slot_cache_mutated = saved_mutated;
@@ -533,6 +538,7 @@ impl Emitter<'_, '_> {
                         template_ptr,
                         &staged_slots,
                         staged_all_primitive,
+                        Some(&staged_types),
                         miss,
                         Slot::get,
                     )

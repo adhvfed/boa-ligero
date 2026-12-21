@@ -8678,9 +8678,15 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
 
     for (label, value, exact_rep) in cases.iter().chain(std::iter::once(&bigint_case)) {
         let bits = value.jit_bits();
-        let (own, ni, nn, no) = JsValue::slot_rep_violations_bits(bits);
+        let (own, ni, nn, no, non_obj_null) = JsValue::slot_rep_violations_bits(bits);
         let derived = if own {
-            if !no { SlotRep::Object } else { SlotRep::Any }
+            if !no {
+                SlotRep::Object
+            } else if !non_obj_null {
+                SlotRep::ObjectOrNull
+            } else {
+                SlotRep::Any
+            }
         } else if nn {
             SlotRep::NonOwning
         } else if ni {
@@ -8689,16 +8695,30 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
             SlotRep::Int32
         };
         assert_eq!(derived, *exact_rep, "slot_rep_violations_bits for {label}");
-        assert_eq!(value.slot_rep_violations(), (own, ni, nn, no), "{label}");
+        assert_eq!(
+            value.slot_rep_violations(),
+            (own, ni, nn, no, non_obj_null),
+            "{label}"
+        );
+        assert_eq!(
+            !non_obj_null,
+            value.is_object() || value.is_null(),
+            "non_obj_or_null for {label}"
+        );
 
         for rep in [
             SlotRep::Int32,
             SlotRep::Number,
             SlotRep::NonOwning,
             SlotRep::Object,
+            SlotRep::ObjectOrNull,
             SlotRep::Any,
         ] {
-            let expected_accept = rep.join(*exact_rep) == rep;
+            let expected_accept = if rep == SlotRep::ObjectOrNull {
+                value.is_object() || value.is_null()
+            } else {
+                rep.join(*exact_rep) == rep
+            };
             let (min_s, max_s) = rep.jit_signed_bounds();
             let signed_ok = (bits as i64) >= min_s && (bits as i64) <= max_s;
             let min_u = min_s.cast_unsigned();
@@ -9445,4 +9465,129 @@ fn finalize_leaking_borrow_during_jit_gc_panics_cleanly() {
         );
     });
     handle.join().expect("dedicated thread");
+}
+
+#[test]
+fn slot_rep_object_or_null_refinement_and_widening() {
+    const SOURCE: &str = r#"
+        function Cell(val, next) {
+            this.val = val;
+            this.next = next;
+        }
+
+        function sumStrictNotNull(head) {
+            var s = 0;
+            var cur = head;
+            while (cur !== null) {
+                s += cur.val;
+                cur = cur.next;
+            }
+            return s;
+        }
+
+        function sumLooseAndTruthy(head) {
+            var s = 0;
+            var cur = head;
+            while (cur != null) {
+                if (cur) {
+                    s += cur.val;
+                }
+                if (!cur.next) {
+                    s += 100;
+                }
+                var alt = cur.next ?? head;
+                s += (alt === cur.next) ? 1 : 2;
+                cur = cur.next;
+            }
+            return s;
+        }
+
+        function swapNext(node, replacement) {
+            var prev = node.next;
+            node.next = replacement;
+            return prev === null ? 0 : (prev === replacement ? 1 : 2);
+        }
+
+        function inspectWidened(node) {
+            var n = node.next;
+            var r = 0;
+            if (n) r += 1;
+            if (!n) r += 2;
+            if (n === null) r += 4;
+            if (n !== null) r += 8;
+            if (n == null) r += 16;
+            if (n != null) r += 32;
+            var c = n ?? "fallback";
+            if (c === "fallback") r += 64;
+            return r;
+        }
+
+        // Warm up with ObjectOrNull next slots and mixed Any val slots (tests per-slot bounds).
+        var tail = new Cell(1, null);
+        var mid = new Cell(2, tail);
+        var head = new Cell(3, mid);
+        var mixed = new Cell("str", tail);
+
+        var acc = 0;
+        for (var i = 0; i < 80; i++) {
+            acc += sumStrictNotNull(head);
+            acc += sumLooseAndTruthy(head);
+            acc += swapNext(mid, tail);
+            acc += swapNext(tail, null);
+            acc += inspectWidened(head);
+            acc += inspectWidened(tail);
+            if (mixed.next !== null) acc += mixed.next.val;
+        }
+
+        // 1. Widen `Cell.next` from ObjectOrNull -> Any via `undefined` in constructor.
+        var undefCell = new Cell(4, undefined);
+        acc += inspectWidened(undefCell);
+        acc += inspectWidened(tail);
+        acc += inspectWidened(head);
+
+        // 2. Store string, integer, and boolean into widened `next` slot.
+        swapNext(mid, "abc");
+        acc += inspectWidened(mid);
+        swapNext(mid, "");
+        acc += inspectWidened(mid);
+        swapNext(mid, 0);
+        acc += inspectWidened(mid);
+        swapNext(mid, 7);
+        acc += inspectWidened(mid);
+        swapNext(mid, false);
+        acc += inspectWidened(mid);
+        swapNext(mid, tail);
+        acc += sumStrictNotNull(head);
+        acc += sumLooseAndTruthy(head);
+
+        // 3. Object literal with mixed (Any, ObjectOrNull) slots widening on slot 1.
+        function makePair(a, b) {
+            return { car: a, cdr: b };
+        }
+        var pAcc = 0;
+        for (var j = 0; j < 80; j++) {
+            var p = makePair(j & 1 ? "k" : j, j & 1 ? tail : null);
+            pAcc += p.cdr ? p.cdr.val : 5;
+        }
+        var dotted = makePair(1, "atom");
+        pAcc += dotted.cdr === "atom" ? 1000 : 0;
+        var dottedUndef = makePair(2, undefined);
+        pAcc += (dottedUndef.cdr === null ? 1 : 0) + (dottedUndef.cdr == null ? 10 : 0);
+
+        String(acc + pAcc);
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interpreter eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(
+        stats.compiled > 0 && stats.entries > 0,
+        "expected optimizing JIT execution: {stats:?}"
+    );
 }

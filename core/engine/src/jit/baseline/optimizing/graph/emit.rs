@@ -180,6 +180,8 @@ pub(in super::super) struct FieldRepDep {
     pub(in super::super) req_number: u64,
     #[unsafe_ignore_trace]
     pub(in super::super) req_object: u64,
+    #[unsafe_ignore_trace]
+    pub(in super::super) req_obj_or_null: u64,
 }
 
 impl FieldRepDep {
@@ -189,6 +191,7 @@ impl FieldRepDep {
             && (self.shape.non_int32_slots() & self.req_int32) == 0
             && (self.shape.non_number_slots() & self.req_number) == 0
             && (self.shape.non_object_slots() & self.req_object) == 0
+            && (self.shape.non_obj_or_null_slots() & self.req_obj_or_null) == 0
     }
 }
 
@@ -203,11 +206,12 @@ pub(super) fn record_field_rep_dep(
         return;
     }
     let bit = 1u64 << index;
-    let (req_own, req_i32, req_num, req_obj) = match rep {
-        SlotRep::Int32 => (bit, bit, bit, 0),
-        SlotRep::Number => (bit, 0, bit, 0),
-        SlotRep::NonOwning => (bit, 0, 0, 0),
-        SlotRep::Object => (0, 0, 0, bit),
+    let (req_own, req_i32, req_num, req_obj, req_obj_null) = match rep {
+        SlotRep::Int32 => (bit, bit, bit, 0, 0),
+        SlotRep::Number => (bit, 0, bit, 0, 0),
+        SlotRep::NonOwning => (bit, 0, 0, 0, 0),
+        SlotRep::Object => (0, 0, 0, bit, bit),
+        SlotRep::ObjectOrNull => (0, 0, 0, 0, bit),
         SlotRep::Any => return,
     };
     let addr = shape.to_addr_usize();
@@ -216,6 +220,7 @@ pub(super) fn record_field_rep_dep(
         existing.req_int32 |= req_i32;
         existing.req_number |= req_num;
         existing.req_object |= req_obj;
+        existing.req_obj_or_null |= req_obj_null;
     } else {
         deps.push(FieldRepDep {
             shape: shape.clone(),
@@ -223,6 +228,7 @@ pub(super) fn record_field_rep_dep(
             req_int32: req_i32,
             req_number: req_num,
             req_object: req_obj,
+            req_obj_or_null: req_obj_null,
         });
     }
 }
@@ -592,6 +598,7 @@ pub(in super::super) fn compile(
         spec_written_global_slots: Vec::new(),
         cold: false,
         staged_init_all_primitive: true,
+        staged_init_types: Vec::new(),
         dependencies,
         potential_field_rep_shapes: Vec::new(),
         field_rep_dirty: FieldRepDirty::None,
@@ -1313,6 +1320,7 @@ struct Emitter<'a, 'b> {
     /// Tracks whether every store into the current `staged_init` constructor has a
     /// statically non-owning source type, enabling primitive-only materialization.
     staged_init_all_primitive: bool,
+    staged_init_types: Vec<KnownType>,
     dependencies: Dependencies,
     profiling: bool,
     reclaims_roots: bool,
@@ -1533,6 +1541,44 @@ impl Emitter<'_, '_> {
 
     pub(super) fn mark_field_rep_dirty_any(&mut self) {
         self.field_rep_dirty = FieldRepDirty::Any;
+    }
+
+    pub(super) fn mark_field_rep_dirty_shape_if_widening(
+        &mut self,
+        shape: Option<SharedShape>,
+        field_types: &[KnownType],
+    ) {
+        let Some(shape) = shape else {
+            return;
+        };
+        if Self::shape_may_widen_from_types(&shape, field_types) {
+            self.mark_field_rep_dirty_shape(Some(shape));
+        }
+    }
+
+    pub(super) fn shape_may_widen_from_types(
+        shape: &SharedShape,
+        field_types: &[KnownType],
+    ) -> bool {
+        use crate::object::shape::shared_shape::SlotRep;
+        let observed = shape.owning_slots() | shape.non_object_slots();
+        for (i, &ty) in field_types.iter().take(64).enumerate() {
+            if (observed & (1u64 << i)) == 0 {
+                return true;
+            }
+            let ok = match shape.slot_rep(i as u32) {
+                SlotRep::Any => true,
+                SlotRep::Int32 => ty.is_int32(),
+                SlotRep::Number => ty.is_number(),
+                SlotRep::NonOwning => ty.is_non_owning(),
+                SlotRep::Object => ty.is_object(),
+                SlotRep::ObjectOrNull => ty.is_object_or_null(),
+            };
+            if !ok {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn mark_field_rep_dirty_shape(&mut self, shape: Option<SharedShape>) {

@@ -43,6 +43,8 @@ pub(crate) enum SlotRep {
     NonOwning,
     /// Every live object with this shape holds a [`JsObject`] in the slot.
     Object,
+    /// Every live object with this shape holds either a [`JsObject`] or `null` in the slot.
+    ObjectOrNull,
     /// Arbitrary `JsValue`, accessor slot, or slot index `>= 64`.
     Any,
 }
@@ -60,12 +62,16 @@ impl SlotRep {
     }
 
     /// Least upper bound in the monotone lattice where `Int32 < Number < NonOwning < Any`
-    /// and `Object < Any`.
+    /// and `Object < ObjectOrNull < Any`.
     #[inline]
     pub(crate) const fn join(self, other: Self) -> Self {
         match (self, other) {
             (Self::Object, Self::Object) => Self::Object,
-            (Self::Any | Self::Object, _) | (_, Self::Any | Self::Object) => Self::Any,
+            (Self::Object | Self::ObjectOrNull, Self::Object | Self::ObjectOrNull) => {
+                Self::ObjectOrNull
+            }
+            (Self::Any | Self::Object | Self::ObjectOrNull, _)
+            | (_, Self::Any | Self::Object | Self::ObjectOrNull) => Self::Any,
             (Self::NonOwning, _) | (_, Self::NonOwning) => Self::NonOwning,
             (Self::Number, _) | (_, Self::Number) => Self::Number,
             (Self::Int32, Self::Int32) => Self::Int32,
@@ -85,6 +91,10 @@ impl SlotRep {
             Self::NonOwning => (i64::MIN, JsValue::JIT_FIRST_POINTER_TAG.cast_signed() - 1),
             Self::Object => (
                 JsValue::JIT_FIRST_POINTER_TAG.cast_signed(),
+                JsValue::JIT_STRING_TAG.cast_signed() - 1,
+            ),
+            Self::ObjectOrNull => (
+                JsValue::JIT_NULL_BITS.cast_signed(),
                 JsValue::JIT_STRING_TAG.cast_signed() - 1,
             ),
             Self::Any => (i64::MIN, i64::MAX),
@@ -228,6 +238,12 @@ struct Inner {
     // SAFETY: Plain integer bitmask, needs no tracing.
     #[unsafe_ignore_trace]
     non_object_slots: Cell<u64>,
+
+    /// Monotone bitmask for slots `0..64` that have ever observed a value outside
+    /// `{ null } ∪ Objects` or an accessor descriptor.
+    // SAFETY: Plain integer bitmask, needs no tracing.
+    #[unsafe_ignore_trace]
+    non_obj_or_null_slots: Cell<u64>,
 }
 
 impl Inner {
@@ -274,6 +290,8 @@ impl SharedShape {
         if self.inner.owning_slots.get() & bit != 0 {
             if self.inner.non_object_slots.get() & bit == 0 {
                 SlotRep::Object
+            } else if self.inner.non_obj_or_null_slots.get() & bit == 0 {
+                SlotRep::ObjectOrNull
             } else {
                 SlotRep::Any
             }
@@ -326,6 +344,16 @@ impl SharedShape {
         self.inner.non_object_slots.get()
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn non_obj_or_null_slots(&self) -> u64 {
+        self.inner.non_obj_or_null_slots.get()
+    }
+
     #[cold]
     #[inline(never)]
     fn widen_slots_cold(
@@ -334,6 +362,7 @@ impl SharedShape {
         add_non_int32: u64,
         add_non_num: u64,
         add_non_obj: u64,
+        add_non_obj_or_null: u64,
     ) {
         let mut changed = false;
         let mut stack = vec![self.inner.clone()];
@@ -342,14 +371,17 @@ impl SharedShape {
             let old_non_int32 = node.non_int32_slots.get();
             let old_non_num = node.non_number_slots.get();
             let old_non_obj = node.non_object_slots.get();
+            let old_non_obj_or_null = node.non_obj_or_null_slots.get();
             let new_owning = old_owning | add_owning;
             let new_non_int32 = old_non_int32 | add_non_int32;
             let new_non_num = old_non_num | add_non_num;
             let new_non_obj = old_non_obj | add_non_obj;
+            let new_non_obj_or_null = old_non_obj_or_null | add_non_obj_or_null;
             if new_owning == old_owning
                 && new_non_int32 == old_non_int32
                 && new_non_num == old_non_num
                 && new_non_obj == old_non_obj
+                && new_non_obj_or_null == old_non_obj_or_null
             {
                 continue;
             }
@@ -357,6 +389,7 @@ impl SharedShape {
             node.non_int32_slots.set(new_non_int32);
             node.non_number_slots.set(new_non_num);
             node.non_object_slots.set(new_non_obj);
+            node.non_obj_or_null_slots.set(new_non_obj_or_null);
             changed = true;
             node.forward_transitions.live_all_targets(&mut stack);
         }
@@ -373,21 +406,30 @@ impl SharedShape {
             return;
         }
         let bit = 1u64 << index;
-        if (self.inner.owning_slots.get() & self.inner.non_object_slots.get() & bit) != 0 {
+        if (self.inner.owning_slots.get() & self.inner.non_obj_or_null_slots.get() & bit) != 0 {
             return;
         }
-        let (owning, non_int32, non_number, non_object) = value.slot_rep_violations();
+        let (owning, non_int32, non_number, non_object, non_obj_or_null) =
+            value.slot_rep_violations();
         let add_owning = if owning { bit } else { 0 };
         let add_non_int32 = if non_int32 { bit } else { 0 };
         let add_non_num = if non_number { bit } else { 0 };
         let add_non_obj = if non_object { bit } else { 0 };
+        let add_non_obj_or_null = if non_obj_or_null { bit } else { 0 };
         if ((add_owning & !self.inner.owning_slots.get())
             | (add_non_int32 & !self.inner.non_int32_slots.get())
             | (add_non_num & !self.inner.non_number_slots.get())
-            | (add_non_obj & !self.inner.non_object_slots.get()))
+            | (add_non_obj & !self.inner.non_object_slots.get())
+            | (add_non_obj_or_null & !self.inner.non_obj_or_null_slots.get()))
             != 0
         {
-            self.widen_slots_cold(add_owning, add_non_int32, add_non_num, add_non_obj);
+            self.widen_slots_cold(
+                add_owning,
+                add_non_int32,
+                add_non_num,
+                add_non_obj,
+                add_non_obj_or_null,
+            );
         }
     }
 
@@ -399,7 +441,7 @@ impl SharedShape {
             return;
         }
         let all_bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        if ((self.inner.owning_slots.get() & self.inner.non_object_slots.get()) & all_bits)
+        if ((self.inner.owning_slots.get() & self.inner.non_obj_or_null_slots.get()) & all_bits)
             == all_bits
         {
             return;
@@ -408,9 +450,11 @@ impl SharedShape {
         let mut add_non_int32 = 0u64;
         let mut add_non_num = 0u64;
         let mut add_non_obj = 0u64;
+        let mut add_non_obj_or_null = 0u64;
         for (i, value) in values.iter().take(n).enumerate() {
             let bit = 1u64 << i;
-            let (owning, non_int32, non_number, non_object) = value.slot_rep_violations();
+            let (owning, non_int32, non_number, non_object, non_obj_or_null) =
+                value.slot_rep_violations();
             if owning {
                 add_owning |= bit;
             }
@@ -423,14 +467,24 @@ impl SharedShape {
             if non_object {
                 add_non_obj |= bit;
             }
+            if non_obj_or_null {
+                add_non_obj_or_null |= bit;
+            }
         }
         if ((add_owning & !self.inner.owning_slots.get())
             | (add_non_int32 & !self.inner.non_int32_slots.get())
             | (add_non_num & !self.inner.non_number_slots.get())
-            | (add_non_obj & !self.inner.non_object_slots.get()))
+            | (add_non_obj & !self.inner.non_object_slots.get())
+            | (add_non_obj_or_null & !self.inner.non_obj_or_null_slots.get()))
             != 0
         {
-            self.widen_slots_cold(add_owning, add_non_int32, add_non_num, add_non_obj);
+            self.widen_slots_cold(
+                add_owning,
+                add_non_int32,
+                add_non_num,
+                add_non_obj,
+                add_non_obj_or_null,
+            );
         }
     }
 
@@ -447,7 +501,7 @@ impl SharedShape {
             return;
         }
         let all_bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-        if ((self.inner.owning_slots.get() & self.inner.non_object_slots.get()) & all_bits)
+        if ((self.inner.owning_slots.get() & self.inner.non_obj_or_null_slots.get()) & all_bits)
             == all_bits
         {
             return;
@@ -456,9 +510,10 @@ impl SharedShape {
         let mut add_non_int32 = 0u64;
         let mut add_non_num = 0u64;
         let mut add_non_obj = 0u64;
+        let mut add_non_obj_or_null = 0u64;
         for (i, &bits) in values.iter().take(n).enumerate() {
             let bit = 1u64 << i;
-            let (owning, non_int32, non_number, non_object) =
+            let (owning, non_int32, non_number, non_object, non_obj_or_null) =
                 JsValue::slot_rep_violations_bits(bits);
             if owning {
                 add_owning |= bit;
@@ -472,14 +527,24 @@ impl SharedShape {
             if non_object {
                 add_non_obj |= bit;
             }
+            if non_obj_or_null {
+                add_non_obj_or_null |= bit;
+            }
         }
         if ((add_owning & !self.inner.owning_slots.get())
             | (add_non_int32 & !self.inner.non_int32_slots.get())
             | (add_non_num & !self.inner.non_number_slots.get())
-            | (add_non_obj & !self.inner.non_object_slots.get()))
+            | (add_non_obj & !self.inner.non_object_slots.get())
+            | (add_non_obj_or_null & !self.inner.non_obj_or_null_slots.get()))
             != 0
         {
-            self.widen_slots_cold(add_owning, add_non_int32, add_non_num, add_non_obj);
+            self.widen_slots_cold(
+                add_owning,
+                add_non_int32,
+                add_non_num,
+                add_non_obj,
+                add_non_obj_or_null,
+            );
         }
     }
 
@@ -490,8 +555,8 @@ impl SharedShape {
             return;
         }
         let bit = 1u64 << index;
-        if (self.inner.owning_slots.get() & self.inner.non_object_slots.get() & bit) == 0 {
-            self.widen_slots_cold(bit, bit, bit, bit);
+        if (self.inner.owning_slots.get() & self.inner.non_obj_or_null_slots.get() & bit) == 0 {
+            self.widen_slots_cold(bit, bit, bit, bit, bit);
         }
     }
 
@@ -507,8 +572,13 @@ impl SharedShape {
             return;
         }
         let bit = 1u64 << index;
-        if (self.inner.non_int32_slots.get() & self.inner.non_object_slots.get() & bit) == 0 {
-            self.widen_slots_cold(0, bit, 0, bit);
+        if (self.inner.non_int32_slots.get()
+            & self.inner.non_object_slots.get()
+            & self.inner.non_obj_or_null_slots.get()
+            & bit)
+            == 0
+        {
+            self.widen_slots_cold(0, bit, 0, bit, bit);
         }
     }
 
@@ -661,6 +731,7 @@ impl SharedShape {
             non_int32_slots: Cell::new(0),
             non_number_slots: Cell::new(0),
             non_object_slots: Cell::new(0),
+            non_obj_or_null_slots: Cell::new(0),
         })
     }
 
@@ -703,6 +774,7 @@ impl SharedShape {
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
             non_number_slots: Cell::new(self.inner.non_number_slots.get()),
             non_object_slots: Cell::new(self.inner.non_object_slots.get()),
+            non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -779,6 +851,9 @@ impl SharedShape {
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get() | accessor_bits),
             non_number_slots: Cell::new(self.inner.non_number_slots.get() | accessor_bits),
             non_object_slots: Cell::new(self.inner.non_object_slots.get() | accessor_bits),
+            non_obj_or_null_slots: Cell::new(
+                self.inner.non_obj_or_null_slots.get() | accessor_bits,
+            ),
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -837,6 +912,7 @@ impl SharedShape {
                 non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
                 non_number_slots: Cell::new(self.inner.non_number_slots.get()),
                 non_object_slots: Cell::new(self.inner.non_object_slots.get()),
+                non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
             };
             let shape = Self::new(inner_shape);
 
@@ -908,6 +984,7 @@ impl SharedShape {
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
             non_number_slots: Cell::new(self.inner.non_number_slots.get()),
             non_object_slots: Cell::new(self.inner.non_object_slots.get()),
+            non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
         });
         self.forward_transitions()
             .insert_integrity(level, &shape.inner);
@@ -967,6 +1044,7 @@ impl SharedShape {
             non_int32_slots: Cell::new(self.inner.non_int32_slots.get()),
             non_number_slots: Cell::new(self.inner.non_number_slots.get()),
             non_object_slots: Cell::new(self.inner.non_object_slots.get()),
+            non_obj_or_null_slots: Cell::new(self.inner.non_obj_or_null_slots.get()),
         })
     }
 

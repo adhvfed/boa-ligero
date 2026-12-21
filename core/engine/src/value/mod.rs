@@ -139,6 +139,7 @@ impl JsValue {
     pub(crate) const JIT_INT32_TAG: u64 = inner::InnerValue::JIT_INT32_TAG;
     pub(crate) const JIT_BOOLEAN_TAG: u64 = inner::InnerValue::JIT_BOOLEAN_TAG;
     pub(crate) const JIT_NULLISH_TAG: u64 = inner::InnerValue::JIT_NULLISH_TAG;
+    pub(crate) const JIT_NULL_BITS: u64 = inner::InnerValue::JIT_NULL_BITS;
     pub(crate) const JIT_FIRST_POINTER_TAG: u64 = inner::InnerValue::JIT_FIRST_POINTER_TAG;
     pub(crate) const JIT_STRING_TAG: u64 = inner::InnerValue::JIT_STRING_TAG;
     pub(crate) const JIT_SYMBOL_TAG: u64 = inner::InnerValue::JIT_SYMBOL_TAG;
@@ -159,21 +160,23 @@ impl JsValue {
     /// Classifies raw NaN-boxed bits into `(owning, non_int32, non_number, non_object)` for
     /// [`SharedShape`](crate::object::shape::SharedShape) slot-representation tracking.
     #[inline]
-    pub(crate) const fn slot_rep_violations_bits(bits: u64) -> (bool, bool, bool, bool) {
+    pub(crate) const fn slot_rep_violations_bits(bits: u64) -> (bool, bool, bool, bool, bool) {
         let signed = bits.cast_signed();
         let owning = signed >= Self::JIT_FIRST_POINTER_TAG.cast_signed();
         let non_number = signed >= Self::JIT_BOOLEAN_TAG.cast_signed();
         let non_int32 = (bits & Self::JIT_KIND_MASK) != Self::JIT_INT32_TAG;
         let non_object = (bits & Self::JIT_KIND_MASK) != Self::JIT_FIRST_POINTER_TAG;
-        (owning, non_int32, non_number, non_object)
+        let non_obj_or_null =
+            (bits.wrapping_add(1) & Self::JIT_KIND_MASK) != Self::JIT_FIRST_POINTER_TAG;
+        (owning, non_int32, non_number, non_object, non_obj_or_null)
     }
 }
 
 impl JsValue {
-    /// Classifies this value into `(owning, non_int32, non_number, non_object)` for
+    /// Classifies this value into `(owning, non_int32, non_number, non_object, non_obj_or_null)` for
     /// [`SharedShape`](crate::object::shape::SharedShape) slot-representation tracking.
     #[inline]
-    pub(crate) fn slot_rep_violations(&self) -> (bool, bool, bool, bool) {
+    pub(crate) fn slot_rep_violations(&self) -> (bool, bool, bool, bool, bool) {
         #[cfg(all(
             feature = "jit",
             target_pointer_width = "64",
@@ -189,15 +192,17 @@ impl JsValue {
         )))]
         {
             if self.as_i32().is_some() {
-                (false, false, false, true)
+                (false, false, false, true, true)
             } else if self.is_number() {
-                (false, true, false, true)
-            } else if self.is_boolean() || self.is_null_or_undefined() {
-                (false, true, true, true)
+                (false, true, false, true, true)
+            } else if self.is_null() {
+                (false, true, true, true, false)
+            } else if self.is_boolean() || self.is_undefined() {
+                (false, true, true, true, true)
             } else if self.is_object() {
-                (true, true, true, false)
+                (true, true, true, false, false)
             } else {
-                (true, true, true, true)
+                (true, true, true, true, true)
             }
         }
     }

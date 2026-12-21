@@ -433,7 +433,7 @@ impl Primitive {
                     emitter.builder.ins().icmp_imm(
                         IntCC::Equal,
                         kind,
-                        JsValue::null().jit_bits() as i64,
+                        JsValue::JIT_NULLISH_TAG as i64,
                     )
                 } else {
                     emitter.builder.ins().icmp_imm(

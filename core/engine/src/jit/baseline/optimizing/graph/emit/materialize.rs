@@ -226,7 +226,7 @@ impl Emitter<'_, '_> {
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
-        self.materialize_fields_inner(template, fields, false, miss, load)
+        self.materialize_fields_inner(template, fields, false, None, miss, load)
     }
 
     /// Materialize a fixed shape whose fields are known to be non-owning primitives when
@@ -236,10 +236,11 @@ impl Emitter<'_, '_> {
         template: usize,
         fields: &[T],
         all_primitive: bool,
+        field_types: Option<&[KnownType]>,
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
-        self.materialize_fields_inner(template, fields, all_primitive, miss, load)
+        self.materialize_fields_inner(template, fields, all_primitive, field_types, miss, load)
     }
 
     fn materialize_fields_inner<T: Copy>(
@@ -247,6 +248,7 @@ impl Emitter<'_, '_> {
         template_addr: usize,
         fields: &[T],
         all_primitive: bool,
+        field_types: Option<&[KnownType]>,
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
@@ -297,7 +299,11 @@ impl Emitter<'_, '_> {
             }
         };
         self.require_nonzero(bits, miss);
-        self.mark_field_rep_dirty_shape(template_shape);
+        if let Some(tys) = field_types {
+            self.mark_field_rep_dirty_shape_if_widening(template_shape, tys);
+        } else {
+            self.mark_field_rep_dirty_shape(template_shape);
+        }
         Pair { bits }
     }
 
@@ -326,6 +332,7 @@ impl Emitter<'_, '_> {
                 vobj.template_ptr,
                 &vfields,
                 all_primitive,
+                None,
                 miss,
                 FieldSlot::get_pair,
             )

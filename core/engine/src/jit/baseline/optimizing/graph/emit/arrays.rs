@@ -435,7 +435,7 @@ impl Emitter<'_, '_> {
             .brif(is_el, dense_el, &[], check_i32, &[]);
 
         self.builder.switch_to_block(dense_el);
-        if !arg_ty.is_non_owning() && !arg_ty.is_object() {
+        if !arg_ty.is_non_owning() && !arg_ty.is_object_or_null() {
             // Non-GC-owned values (`JsString`/`JsSymbol`/`JsBigInt`) fall back to `dense_grow`
             // so `HAS_NON_GC_OWNED_BIT` is set and their refcount is cloned.
             let fast = self.primitive_or_object(argument.bits);
@@ -1477,7 +1477,7 @@ impl Emitter<'_, '_> {
             WriteSrcKind::Object => {
                 self.emit_object_write_barrier(owner, None, done);
             }
-            WriteSrcKind::Any => {
+            WriteSrcKind::ObjectOrNull | WriteSrcKind::Any => {
                 self.emit_object_write_barrier(owner, Some(src.bits), done);
             }
         }

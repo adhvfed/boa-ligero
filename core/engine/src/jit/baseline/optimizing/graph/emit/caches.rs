@@ -371,6 +371,7 @@ pub(super) enum WriteSrcKind {
     NonOwning,
     Nullish,
     Object,
+    ObjectOrNull,
 }
 
 impl WriteSrcKind {
@@ -381,6 +382,8 @@ impl WriteSrcKind {
             Self::NonOwning
         } else if ty.is_object() {
             Self::Object
+        } else if ty.is_object_or_null() {
+            Self::ObjectOrNull
         } else {
             Self::Any
         }

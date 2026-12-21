@@ -505,16 +505,26 @@ impl Emitter<'_, '_> {
                     {
                         // Deferred child was staged directly into `def.fields` with `active = 1`.
                         self.staged_init_all_primitive = false;
+                        if let Some(slot_ty) = self.staged_init_types.get_mut(ctor_slot) {
+                            *slot_ty = slot_ty.join(KnownType::Object);
+                        }
                     } else {
                         match slots[ctor_slot] {
                             FieldSlot::Boxed(slot) => {
-                                if !reg_ty(src).is_non_owning() {
+                                let ty = reg_ty(src);
+                                if !ty.is_non_owning() {
                                     self.staged_init_all_primitive = false;
+                                }
+                                if let Some(slot_ty) = self.staged_init_types.get_mut(ctor_slot) {
+                                    *slot_ty = slot_ty.join(ty);
                                 }
                                 let pair = reg(src).get_pair(self.builder);
                                 slot.set(self.builder, pair);
                             }
                             FieldSlot::F64(var) => {
+                                if let Some(slot_ty) = self.staged_init_types.get_mut(ctor_slot) {
+                                    *slot_ty = slot_ty.join(KnownType::Float);
+                                }
                                 let value = self.read_f64(reg(src), reg_ty(src), miss);
                                 self.builder.def_var(var, value);
                             }

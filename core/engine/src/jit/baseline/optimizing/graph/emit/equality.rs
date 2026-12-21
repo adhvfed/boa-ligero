@@ -191,6 +191,23 @@ impl Emitter<'_, '_> {
         if matches!(mode, Equality::Strict | Equality::Value)
             && (left_ty.is_word_eq() || right_ty.is_word_eq())
         {
+            if (left_ty.is_null_const() && right_ty.is_object_or_null())
+                || (right_ty.is_null_const() && left_ty.is_object_or_null())
+            {
+                let obj = if left_ty.is_null_const() {
+                    right_slot
+                } else {
+                    left_slot
+                }
+                .get_pair(self.builder);
+                let is_null = self.builder.ins().band_imm(obj.bits, 1);
+                let cc = if invert {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                return self.builder.ins().icmp_imm(cc, is_null, 0);
+            }
             let left = left_slot.get_pair(self.builder);
             let right = right_slot.get_pair(self.builder);
             return self.builder.ins().icmp(int_cc, left.bits, right.bits);
@@ -202,7 +219,11 @@ impl Emitter<'_, '_> {
             if right_ty.is_nullish() {
                 return self.loose_eq_nullish(left_slot, left_ty, invert);
             }
-            if left_ty.is_object() && right_ty.is_object() {
+            if (left_ty.is_object() && right_ty.is_object())
+                || (!cfg!(feature = "annex-b")
+                    && left_ty.is_object_or_null()
+                    && right_ty.is_object_or_null())
+            {
                 let left = left_slot.get_pair(self.builder);
                 let right = right_slot.get_pair(self.builder);
                 return self.builder.ins().icmp(int_cc, left.bits, right.bits);
@@ -399,12 +420,12 @@ impl Emitter<'_, '_> {
                 .brif(fast, fast_block, &[], check_float, &[]);
 
             self.builder.switch_to_block(fast_block);
-            // Inside `fast_block`, `other` is Int32, Null (low32 == 0), or
-            // Undefined (low32 == 1). Any other const i32 can compare low 32
-            // bits directly without loading a 64-bit NaN-boxed immediate.
+            // Inside `fast_block`, `other` is Int32, Undefined (low32 == 0), or
+            // Null (low32 == -1). Any other const i32 can compare low 32 bits
+            // directly without loading a 64-bit NaN-boxed immediate.
             let same_word = if let Some(value) = known_ty.as_const_i32()
-                && value != 0
-                && value != 1
+                && value != (JsValue::undefined().jit_bits() as i32)
+                && value != (JsValue::JIT_NULL_BITS as i32)
             {
                 let low = self.builder.ins().ireduce(types::I32, other.bits);
                 self.builder
@@ -630,8 +651,8 @@ impl Emitter<'_, '_> {
                     .brif(fast, fast_block, &[], check_float, &[]);
                 self.builder.switch_to_block(fast_block);
                 let result = if let Some(value) = known_ty.as_const_i32()
-                    && value != 0
-                    && value != 1
+                    && value != (JsValue::undefined().jit_bits() as i32)
+                    && value != (JsValue::JIT_NULL_BITS as i32)
                 {
                     let low = self.builder.ins().ireduce(types::I32, other.bits);
                     self.builder.ins().icmp_imm(int_cc, low, i64::from(value))
@@ -1211,6 +1232,16 @@ impl Emitter<'_, '_> {
                         self.builder
                             .ins()
                             .iconst(types::I8, i64::from(!include_null)),
+                        true,
+                    ));
+                } else if ty.is_object_or_null() {
+                    if !include_null {
+                        return Some((self.builder.ins().iconst(types::I8, 1), true));
+                    }
+                    let value = reg(src).get_pair(self.builder);
+                    let is_null = self.builder.ins().band_imm(value.bits, 1);
+                    return Some((
+                        self.builder.ins().icmp_imm(IntCC::NotEqual, is_null, 0),
                         true,
                     ));
                 }
