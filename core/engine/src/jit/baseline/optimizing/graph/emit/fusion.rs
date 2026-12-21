@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(super) struct BoolBranchFusion {
+    pub(super) branch_idx: usize,
+    pub(super) target_pc: u32,
+    pub(super) jump_on_neq: bool,
+    pub(super) target_const: Option<bool>,
+    pub(super) fallthrough_const: Option<bool>,
+}
+
 impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn find_leaf_object_literal_fusion(
@@ -1060,19 +1068,81 @@ impl Emitter<'_, '_> {
         backward_targets: &FxHashSet<u32>,
         opaque: &FxHashSet<u32>,
         loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
-    ) -> Option<(u32, bool, Option<bool>, Option<bool>)> {
+    ) -> Option<BoolBranchFusion> {
         let ops = &frame.function.plan.operations;
         let op = &ops[op_index];
         if !frame.can_return[op_index] || op.target.is_some() {
             return None;
         }
         let Step::Equal(dst, _, _, _, invert) = op.step else {
-            return None;
+            let Step::InstanceOf(dst, _, _) = op.step else {
+                return None;
+            };
+            if u32::from(dst) >= 64 {
+                return None;
+            }
+            return Self::find_bool_branch_fusion_for(
+                frame,
+                op_index,
+                dst,
+                false,
+                pred_count,
+                backward_targets,
+                opaque,
+                loop_sites,
+            );
         };
         if u32::from(dst) >= 64 {
             return None;
         }
-        let branch_idx = op_index + 1;
+        Self::find_bool_branch_fusion_for(
+            frame,
+            op_index,
+            dst,
+            invert,
+            pred_count,
+            backward_targets,
+            opaque,
+            loop_sites,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_bool_branch_fusion_for(
+        frame: &Frame<'_>,
+        op_index: usize,
+        dst: super::super::RegisterOperand,
+        mut invert: bool,
+        pred_count: &[u32],
+        backward_targets: &FxHashSet<u32>,
+        opaque: &FxHashSet<u32>,
+        loop_sites: &FxHashMap<u32, &runtime::loops::Site>,
+    ) -> Option<BoolBranchFusion> {
+        let ops = &frame.function.plan.operations;
+        let mut prev_idx = op_index;
+        let mut branch_idx = op_index + 1;
+        // Fold an optional intervening `Step::Not(dst)` (e.g. `if (!(x instanceof C))`
+        // or `if (!(a === b))`) into the fused branch sense.
+        if branch_idx < ops.len()
+            && frame.can_return[branch_idx]
+            && let Step::Not(not_reg) = ops[branch_idx].step
+            && u32::from(not_reg) == u32::from(dst)
+        {
+            let not_op = &ops[branch_idx];
+            if not_op.target.is_none()
+                && ops[prev_idx].next == not_op.pc
+                && pred_count[branch_idx] == 1
+                && !backward_targets.contains(&not_op.pc)
+                && !opaque.contains(&not_op.pc)
+                && !loop_sites.contains_key(&not_op.pc)
+                && !frame.virtual_edges.contains_key(&(prev_idx, not_op.pc))
+                && !frame.merge_resets.contains_key(&not_op.pc)
+            {
+                invert = !invert;
+                prev_idx = branch_idx;
+                branch_idx += 1;
+            }
+        }
         if branch_idx >= ops.len() || !frame.can_return[branch_idx] {
             return None;
         }
@@ -1081,12 +1151,12 @@ impl Emitter<'_, '_> {
             return None;
         };
         if u32::from(src) != u32::from(dst)
-            || op.next != branch_op.pc
+            || ops[prev_idx].next != branch_op.pc
             || pred_count[branch_idx] != 1
             || backward_targets.contains(&branch_op.pc)
             || opaque.contains(&branch_op.pc)
             || loop_sites.contains_key(&branch_op.pc)
-            || frame.virtual_edges.contains_key(&(op_index, branch_op.pc))
+            || frame.virtual_edges.contains_key(&(prev_idx, branch_op.pc))
             || frame.merge_resets.contains_key(&branch_op.pc)
         {
             return None;
@@ -1138,12 +1208,13 @@ impl Emitter<'_, '_> {
                 resolved_target_const = None;
             }
         }
-        Some((
-            resolved_target,
-            invert ^ !sense,
-            resolved_target_const,
-            live_next.then_some(!sense),
-        ))
+        Some(BoolBranchFusion {
+            branch_idx,
+            target_pc: resolved_target,
+            jump_on_neq: invert ^ !sense,
+            target_const: resolved_target_const,
+            fallthrough_const: live_next.then_some(!sense),
+        })
     }
 
     /// Detect a pure branchless-eligible ternary diamond selecting between two
@@ -1633,6 +1704,7 @@ impl Emitter<'_, '_> {
         &mut self,
         frame: &Frame<'_>,
         op_index: usize,
+        branch_idx: usize,
         target_pc: u32,
         jump_on_neq: bool,
         target_const: Option<bool>,
@@ -1643,7 +1715,7 @@ impl Emitter<'_, '_> {
     ) -> Option<EqKey> {
         let ops = &frame.function.plan.operations;
         let op = &ops[op_index];
-        let branch_op = &ops[op_index + 1];
+        let branch_op = &ops[branch_idx];
         let miss = frame.construct_miss.unwrap_or_else(|| frame.misses[&op.pc]);
         if check_preemption {
             self.emit_preemption_check(miss);
@@ -1653,9 +1725,6 @@ impl Emitter<'_, '_> {
             self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
-        let Step::Equal(dst, left, right, mode, _) = op.step else {
-            unreachable!("equal branch fusion starts with Step::Equal");
-        };
         let target_dest = frame.blocks[&target_pc];
         let fallthrough_dest = frame.blocks[&branch_op.next];
         let target_block = if target_const.is_some() {
@@ -1673,22 +1742,61 @@ impl Emitter<'_, '_> {
         } else {
             (target_block, fallthrough_block)
         };
-        self.forget(frame.result_resets.get(&op.pc));
-        self.forget(frame.result_resets.get(&branch_op.pc));
-        let left_alias = self.alias_for_class(frame, frame.classes.register(op_index, left));
-        let right_alias = self.alias_for_class(frame, frame.classes.register(op_index, right));
-        let const_key = self.branch_equality_typed(
-            frame.registers[usize::from(left)],
-            frame.reg_type(op_index, left),
-            left_alias,
-            frame.registers[usize::from(right)],
-            frame.reg_type(op_index, right),
-            right_alias,
-            mode,
-            eq_block,
-            neq_block,
-            miss,
-        );
+        let (dst, const_key) = match op.step {
+            Step::Equal(dst, left, right, mode, _) => {
+                for fused in &ops[op_index..=branch_idx] {
+                    self.forget(frame.result_resets.get(&fused.pc));
+                }
+                let left_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, left));
+                let right_alias =
+                    self.alias_for_class(frame, frame.classes.register(op_index, right));
+                let key = self.branch_equality_typed(
+                    frame.registers[usize::from(left)],
+                    frame.reg_type(op_index, left),
+                    left_alias,
+                    frame.registers[usize::from(right)],
+                    frame.reg_type(op_index, right),
+                    right_alias,
+                    mode,
+                    eq_block,
+                    neq_block,
+                    miss,
+                );
+                (dst, key)
+            }
+            Step::InstanceOf(dst, left, right) => {
+                let lhs_facts = frame.receivers.get(&op.pc).copied();
+                let lhs_known_object = frame.reg_type(op_index, left).is_object();
+                let rhs_class = frame.classes.register(op_index, right);
+                let rhs_const_bits = (rhs_class != 0)
+                    .then(|| {
+                        frame
+                            .const_objects
+                            .borrow()
+                            .get(&rhs_class)
+                            .map(|obj| JsValue::from(obj.clone()).jit_bits())
+                    })
+                    .flatten();
+                let left_pair = frame.registers[usize::from(left)].get_pair(self.builder);
+                let right_pair = frame.registers[usize::from(right)].get_pair(self.builder);
+                for fused in &ops[op_index..=branch_idx] {
+                    self.forget(frame.result_resets.get(&fused.pc));
+                }
+                self.emit_instance_of_branch(
+                    left_pair,
+                    lhs_known_object,
+                    right_pair,
+                    rhs_const_bits,
+                    lhs_facts,
+                    eq_block,
+                    neq_block,
+                    miss,
+                );
+                (dst, None)
+            }
+            _ => unreachable!("branch fusion starts with Step::Equal or Step::InstanceOf"),
+        };
         if let Some(value) = target_const {
             self.builder.switch_to_block(target_block);
             let constant = self.builder.ins().iconst(types::I8, i64::from(value));

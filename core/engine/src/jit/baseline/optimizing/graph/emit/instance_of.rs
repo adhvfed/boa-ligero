@@ -12,6 +12,42 @@ impl Emitter<'_, '_> {
         lhs_facts: Option<ReceiverFacts>,
         miss: Block,
     ) -> Value {
+        let true_block = self.builder.create_block();
+        let false_block = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, types::I8);
+        self.emit_instance_of_branch(
+            lhs,
+            lhs_known_object,
+            rhs,
+            rhs_const_bits,
+            lhs_facts,
+            true_block,
+            false_block,
+            miss,
+        );
+        self.builder.switch_to_block(true_block);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder.ins().jump(done, &[one.into()]);
+        self.builder.switch_to_block(false_block);
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().jump(done, &[zero.into()]);
+        self.builder.switch_to_block(done);
+        self.builder.block_params(done)[0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_instance_of_branch(
+        &mut self,
+        lhs: Pair,
+        lhs_known_object: bool,
+        rhs: Pair,
+        rhs_const_bits: Option<u64>,
+        lhs_facts: Option<ReceiverFacts>,
+        true_block: Block,
+        false_block: Block,
+        miss: Block,
+    ) {
         const SHAPE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
         const STORAGE_OFFSET: i32 =
@@ -42,8 +78,6 @@ impl Emitter<'_, '_> {
 
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
-        let done = self.builder.create_block();
-        self.builder.append_block_param(done, types::I8);
 
         let slot_addr = self.word(slot_ptr);
         let const_rhs_guarded = rhs_const_bits.is_some() && bit_entry.is_some();
@@ -87,14 +121,9 @@ impl Emitter<'_, '_> {
                     lhs_tag_fast,
                     jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
                 );
-                let zero_fast = self.builder.ins().iconst(types::I8, 0);
-                self.builder.ins().brif(
-                    lhs_is_obj_fast,
-                    after_rhs_proto,
-                    &[],
-                    done,
-                    &[zero_fast.into()],
-                );
+                self.builder
+                    .ins()
+                    .brif(lhs_is_obj_fast, after_rhs_proto, &[], false_block, &[]);
             }
             self.builder.switch_to_block(verify_rhs);
             if const_rhs_guarded {
@@ -186,10 +215,9 @@ impl Emitter<'_, '_> {
             if bit_entry.is_some() {
                 self.builder.set_cold_block(check_proto);
             }
-            let zero = self.builder.ins().iconst(types::I8, 0);
             self.builder
                 .ins()
-                .brif(lhs_is_obj, check_proto, &[], done, &[zero.into()]);
+                .brif(lhs_is_obj, check_proto, &[], false_block, &[]);
             self.builder.switch_to_block(check_proto);
         }
 
@@ -266,115 +294,65 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(loop_head);
         self.builder.append_block_param(loop_head, WORD);
 
-        let have_lhs_shape = self.builder.create_block();
-        self.builder.append_block_param(have_lhs_shape, WORD);
-
-        // Every vtable that sets `facts.shape` (`property_reads != READS_NONE`)
-        // uses `ordinary_get_prototype_of`, so a known shared shape skips all
-        // receiver borrow/vtable/shape checks.
-        if let Some(shape) = lhs_facts.map(|facts| facts.shape) {
-            let known = self.builder.use_var(shape);
-            let verify_lhs = self.builder.create_block();
+        // Load `lhs`'s raw shape pointer directly without loading its vtable
+        // word: `cached_hit_shape` and `cached_miss_shape` are only populated
+        // for `SharedShape`s with `ShapeFlags::ORDINARY_NAMED_READS` (which
+        // permanently excludes `Proxy`, `ModuleNamespace`, and `UniqueShape`,
+        // proves `ordinary_get_prototype_of`, and satisfies `facts.shape`).
+        // Any other receiver misses both cached shapes and checks its vtable
+        // and shape tag in cold `slow_walk`.
+        let lhs_raw_shape = if let Some(facts) = lhs_facts {
+            let known = self.builder.use_var(facts.shape);
+            let have_lhs_shape = self.builder.create_block();
+            self.builder.append_block_param(have_lhs_shape, WORD);
+            let load_lhs_shape = self.builder.create_block();
             self.builder
                 .ins()
-                .brif(known, have_lhs_shape, &[known.into()], verify_lhs, &[]);
-            self.builder.switch_to_block(verify_lhs);
-        }
+                .brif(known, have_lhs_shape, &[known.into()], load_lhs_shape, &[]);
+            self.builder.switch_to_block(load_lhs_shape);
+            let loaded = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                lhs_obj,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            );
+            self.builder.ins().jump(have_lhs_shape, &[loaded.into()]);
+            self.builder.switch_to_block(have_lhs_shape);
+            self.builder.block_params(have_lhs_shape)[0]
+        } else {
+            self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                lhs_obj,
+                SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+            )
+        };
 
-        let lhs_tb = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            lhs_obj,
-            JsObject::JIT_TAG_BORROW_OFFSET as i32,
-        );
-        // Every vtable with `property_reads != 0` uses `ordinary_get_prototype_of`
-        // (only `Proxy` and `ModuleNamespace` override `__get_prototype_of__`,
-        // and both have `property_reads == READS_NONE == 0`) and satisfies
-        // `ReadReceiver`'s `facts.shape` invariant.
-        let lhs_not_fast = self
-            .builder
-            .ins()
-            .band_imm(lhs_tb, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
-        let check_lhs_shape_ordinary = self.builder.create_block();
-        let non_ordinary_vtable = self.builder.create_block();
-        self.builder.set_cold_block(non_ordinary_vtable);
-        self.builder.ins().brif(
-            lhs_not_fast,
-            non_ordinary_vtable,
-            &[],
-            check_lhs_shape_ordinary,
-            &[],
-        );
-
-        self.builder.switch_to_block(non_ordinary_vtable);
-        let lhs_bad_proto_or_borrowed = self
-            .builder
-            .ins()
-            .band_imm(lhs_tb, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO);
-        self.check(lhs_bad_proto_or_borrowed, fallback);
-        let check_lhs_shape_other = self.builder.create_block();
-        self.builder.set_cold_block(check_lhs_shape_other);
-        self.builder.ins().jump(check_lhs_shape_other, &[]);
-
-        self.builder.switch_to_block(check_lhs_shape_other);
-        let lhs_shape_other = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            lhs_obj,
-            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
-        );
-        self.builder
-            .ins()
-            .jump(have_lhs_shape, &[lhs_shape_other.into()]);
-
-        self.builder.switch_to_block(check_lhs_shape_ordinary);
-        // Load the shape pointer directly without checking `JIT_SHARED_TAG`:
-        // `cached_hit_shape` and `cached_miss_shape` are pinned `SharedShape`
-        // pointers, so a `UniqueShape` pointer is disjoint and always misses
-        // into `slow_walk` where `JIT_SHARED_TAG` is verified and `lhs_facts`
-        // is cleared before fallback.
-        let lhs_shape = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            lhs_obj,
-            SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
-        );
-        if let Some(facts) = lhs_facts {
-            self.nonzero.push(lhs_shape);
-            self.builder.def_var(facts.shape, lhs_shape);
-            if let Some(write_shape) = facts.write_shape {
-                let is_ordinary_vtable = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    lhs_tb,
-                    i64::from(VTABLE_TAG_ORDINARY),
-                );
-                let zero = self.word(0);
-                let ws = self
-                    .builder
-                    .ins()
-                    .select(is_ordinary_vtable, lhs_shape, zero);
-                self.builder.def_var(write_shape, ws);
-            }
-        }
-        self.builder.ins().jump(have_lhs_shape, &[lhs_shape.into()]);
-
-        self.builder.switch_to_block(have_lhs_shape);
-        let lhs_raw_shape = self.builder.block_params(have_lhs_shape)[0];
         let cached_hit_shape = self.builder.ins().load(
             WORD,
             MemFlags::trusted(),
             slot_addr,
             offset_of!(InstanceOfSlot, lhs_hit_shape) as i32,
         );
-        let one = self.builder.ins().iconst(types::I8, 1);
         let hit_1hop = self
             .builder
             .ins()
             .icmp(IntCC::Equal, lhs_raw_shape, cached_hit_shape);
         let check_miss = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(hit_1hop, done, &[one.into()], check_miss, &[]);
+        if let Some(facts) = lhs_facts {
+            let hit_record = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(hit_1hop, hit_record, &[], check_miss, &[]);
+            self.builder.switch_to_block(hit_record);
+            self.nonzero.push(lhs_raw_shape);
+            self.builder.def_var(facts.shape, lhs_raw_shape);
+            self.builder.ins().jump(true_block, &[]);
+        } else {
+            self.builder
+                .ins()
+                .brif(hit_1hop, true_block, &[], check_miss, &[]);
+        }
 
         self.builder.switch_to_block(check_miss);
         let cached_miss_shape = self.builder.ins().load(
@@ -390,10 +368,20 @@ impl Emitter<'_, '_> {
         let slow_walk = self.builder.create_block();
         self.builder.set_cold_block(slow_walk);
         if bit_entry.is_some() {
-            let zero_miss = self.builder.ins().iconst(types::I8, 0);
-            self.builder
-                .ins()
-                .brif(hit_miss_shape, done, &[zero_miss.into()], slow_walk, &[]);
+            if let Some(facts) = lhs_facts {
+                let miss_record = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(hit_miss_shape, miss_record, &[], slow_walk, &[]);
+                self.builder.switch_to_block(miss_record);
+                self.nonzero.push(lhs_raw_shape);
+                self.builder.def_var(facts.shape, lhs_raw_shape);
+                self.builder.ins().jump(false_block, &[]);
+            } else {
+                self.builder
+                    .ins()
+                    .brif(hit_miss_shape, false_block, &[], slow_walk, &[]);
+            }
         } else {
             let check_miss_chain = self.builder.create_block();
             self.builder
@@ -411,13 +399,34 @@ impl Emitter<'_, '_> {
                 self.builder
                     .ins()
                     .load(types::I8, MemFlags::trusted(), miss_chain_ptr, 0);
-            let zero_miss = self.builder.ins().iconst(types::I8, 0);
-            self.builder
-                .ins()
-                .brif(miss_chain_valid, done, &[zero_miss.into()], fallback, &[]);
+            if let Some(facts) = lhs_facts {
+                let miss_record = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(miss_chain_valid, miss_record, &[], fallback, &[]);
+                self.builder.switch_to_block(miss_record);
+                self.nonzero.push(lhs_raw_shape);
+                self.builder.def_var(facts.shape, lhs_raw_shape);
+                self.builder.ins().jump(false_block, &[]);
+            } else {
+                self.builder
+                    .ins()
+                    .brif(miss_chain_valid, false_block, &[], fallback, &[]);
+            }
         }
 
         self.builder.switch_to_block(slow_walk);
+        let lhs_tb = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            lhs_obj,
+            JsObject::JIT_TAG_BORROW_OFFSET as i32,
+        );
+        let lhs_bad_proto_or_borrowed = self
+            .builder
+            .ins()
+            .band_imm(lhs_tb, VTABLE_MASK_BORROW_OR_NON_ORDINARY_PROTO);
+        self.check(lhs_bad_proto_or_borrowed, fallback);
         let lhs_shape = self
             .builder
             .ins()
@@ -427,24 +436,18 @@ impl Emitter<'_, '_> {
             self.builder
                 .ins()
                 .icmp_imm(IntCC::NotEqual, slow_lhs_tag, Shape::JIT_SHARED_TAG);
+        self.check(slow_not_shared, fallback);
         if let Some(facts) = lhs_facts {
-            let unique_fallback = self.builder.create_block();
-            self.builder.set_cold_block(unique_fallback);
-            let slow_shared = self.builder.create_block();
-            self.builder
+            let not_reads_named = self
+                .builder
                 .ins()
-                .brif(slow_not_shared, unique_fallback, &[], slow_shared, &[]);
-            self.builder.switch_to_block(unique_fallback);
-            let zero = self.word(0);
-            self.builder.def_var(facts.shape, zero);
-            self.builder.def_var(facts.data, zero);
-            if let Some(ws) = facts.write_shape {
-                self.builder.def_var(ws, zero);
-            }
-            self.builder.ins().jump(fallback, &[]);
-            self.builder.switch_to_block(slow_shared);
-        } else {
-            self.check(slow_not_shared, fallback);
+                .band_imm(lhs_tb, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED);
+            let prev_shape = self.builder.use_var(facts.shape);
+            let next_shape = self
+                .builder
+                .ins()
+                .select(not_reads_named, prev_shape, lhs_raw_shape);
+            self.builder.def_var(facts.shape, next_shape);
         }
         let slow_expected_proto_bits = self.builder.ins().load(
             WORD,
@@ -481,15 +484,14 @@ impl Emitter<'_, '_> {
             .icmp_imm(IntCC::Equal, cached_hit_shape, 0);
         self.builder
             .ins()
-            .brif(uncached_lhs, fallback, &[], done, &[one.into()]);
+            .brif(uncached_lhs, fallback, &[], true_block, &[]);
 
         self.builder.switch_to_block(walk_next);
         let first_null = self.builder.ins().icmp_imm(IntCC::Equal, first_parent, 0);
-        let zero2 = self.builder.ins().iconst(types::I8, 0);
         let check_populate_miss = self.builder.create_block();
         self.builder
             .ins()
-            .brif(first_null, done, &[zero2.into()], check_populate_miss, &[]);
+            .brif(first_null, false_block, &[], check_populate_miss, &[]);
 
         self.builder.switch_to_block(check_populate_miss);
         let uncached_miss = self
@@ -556,21 +558,15 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .icmp(IntCC::Equal, parent, expected_proto_loop);
-        let one_loop = self.builder.ins().iconst(types::I8, 1);
         let not_matched = self.builder.create_block();
         self.builder
             .ins()
-            .brif(matched, done, &[one_loop.into()], not_matched, &[]);
+            .brif(matched, true_block, &[], not_matched, &[]);
         self.builder.switch_to_block(not_matched);
         let is_null = self.builder.ins().icmp_imm(IntCC::Equal, parent, 0);
-        let zero_loop = self.builder.ins().iconst(types::I8, 0);
-        self.builder.ins().brif(
-            is_null,
-            done,
-            &[zero_loop.into()],
-            loop_head,
-            &[parent.into()],
-        );
+        self.builder
+            .ins()
+            .brif(is_null, false_block, &[], loop_head, &[parent.into()]);
 
         self.builder.switch_to_block(fallback);
         let cache_word = self.word(cache_ptr);
@@ -592,9 +588,8 @@ impl Emitter<'_, '_> {
             let cleared = self.builder.ins().band_imm(cur_mask, (!bit_mask) as i64);
             self.builder.def_var(mask_var, cleared);
         }
-        self.builder.ins().jump(done, &[status.into()]);
-
-        self.builder.switch_to_block(done);
-        self.builder.block_params(done)[0]
+        self.builder
+            .ins()
+            .brif(status, true_block, &[], false_block, &[]);
     }
 }

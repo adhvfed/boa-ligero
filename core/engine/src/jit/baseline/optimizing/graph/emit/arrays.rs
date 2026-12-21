@@ -932,6 +932,100 @@ impl Emitter<'_, '_> {
         (obj_ptr, tag, hdr, idx64)
     }
 
+    /// Check an indexed read specialized to a single observed dense kind with
+    /// one tag comparison before loading the vector length.
+    #[allow(clippy::too_many_arguments)]
+    fn dense_index_kind(
+        &mut self,
+        object: Value,
+        known_object: bool,
+        known_array: Option<KnownArray>,
+        record_var: Option<Variable>,
+        index: Value,
+        kind: crate::vm::IndexedKind,
+        fallback: Block,
+    ) -> (Value, Value, Value) {
+        use crate::vm::IndexedKind;
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+        const {
+            assert!(IndexedProperties::JIT_TAG_MASK == 7);
+            assert!(IndexedProperties::JIT_DENSE_ELEMENT_TAG == 2);
+            assert!(IndexedProperties::JIT_DENSE_READONLY_ELEMENT_TAG == 3);
+        }
+
+        let obj_ptr = self.guard_array_access::<true>(
+            object,
+            known_object,
+            known_array,
+            record_var,
+            fallback,
+        );
+        let raw = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+        let wrong_tag = match kind {
+            IndexedKind::DenseElement => {
+                // Tags 2 (`DenseElement`) and 3 (`DenseReadOnlyElement`) are
+                // the only tags with `(raw & 6) == 2`.
+                let masked = self
+                    .builder
+                    .ins()
+                    .band_imm(raw, IndexedProperties::JIT_TAG_MASK & !1);
+                self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    masked,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                )
+            }
+            IndexedKind::DenseI32 => {
+                let tag = self
+                    .builder
+                    .ins()
+                    .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+                self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_I32_TAG,
+                )
+            }
+            IndexedKind::DenseF64 => {
+                let tag = self
+                    .builder
+                    .ins()
+                    .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
+                self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    IndexedProperties::JIT_DENSE_F64_TAG,
+                )
+            }
+            IndexedKind::SparseData => unreachable!("SparseData is never specialized"),
+        };
+        self.check(wrong_tag, fallback);
+        let hdr = self
+            .builder
+            .ins()
+            .band_imm(raw, IndexedProperties::JIT_PTR_MASK);
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            hdr,
+            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+        );
+        // A negative i32 sign-extends above every valid ThinVec length,
+        // so the unsigned comparison rejects both ends of the range.
+        let idx64 = self.builder.ins().sextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, fallback);
+
+        (obj_ptr, hdr, idx64)
+    }
+
     /// Hoists the dense backing `(data_ptr, len)` of a known array at a
     /// dominating loop preheader where the loop cannot mutate indexed storage
     /// or `length`. If the receiver is not an unborrowed dense array of `kind`,
@@ -975,30 +1069,32 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
-        let tag = self
-            .builder
-            .ins()
-            .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
         let tag_ok = match kind {
             IndexedKind::DenseElement => {
-                let ge = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    tag,
+                let masked = self
+                    .builder
+                    .ins()
+                    .band_imm(raw, IndexedProperties::JIT_TAG_MASK & !1);
+                self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    masked,
                     IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-                );
-                let le = self.builder.ins().icmp_imm(
-                    IntCC::UnsignedLessThanOrEqual,
-                    tag,
-                    IndexedProperties::JIT_DENSE_READONLY_ELEMENT_TAG,
-                );
-                self.builder.ins().band(ge, le)
+                )
             }
             IndexedKind::DenseI32 => {
+                let tag = self
+                    .builder
+                    .ins()
+                    .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
                 self.builder
                     .ins()
                     .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG)
             }
             IndexedKind::DenseF64 => {
+                let tag = self
+                    .builder
+                    .ins()
+                    .band_imm(raw, IndexedProperties::JIT_TAG_MASK);
                 self.builder
                     .ins()
                     .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_F64_TAG)
@@ -1134,41 +1230,20 @@ impl Emitter<'_, '_> {
             return Pair::block_params(self.builder, joined);
         }
 
-        let (_obj_ptr, tag, hdr, idx64) = self.dense_index::<true>(
-            object.bits,
-            known_object,
-            known_array,
-            record_var,
-            index,
-            fallback,
-        );
-
         if speculate_ic
             && let Some(
                 kind @ (IndexedKind::DenseElement | IndexedKind::DenseI32 | IndexedKind::DenseF64),
             ) = observed_kind
         {
-            let matched = match kind {
-                IndexedKind::DenseElement => self.builder.ins().icmp_imm(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    tag,
-                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-                ),
-                IndexedKind::DenseI32 => self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    tag,
-                    IndexedProperties::JIT_DENSE_I32_TAG,
-                ),
-                IndexedKind::DenseF64 => self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    tag,
-                    IndexedProperties::JIT_DENSE_F64_TAG,
-                ),
-                IndexedKind::SparseData => unreachable!(),
-            };
-            let fast = self.builder.create_block();
-            self.builder.ins().brif(matched, fast, &[], fallback, &[]);
-            self.builder.switch_to_block(fast);
+            let (_obj_ptr, hdr, idx64) = self.dense_index_kind(
+                object.bits,
+                known_object,
+                known_array,
+                record_var,
+                index,
+                kind,
+                fallback,
+            );
             match kind {
                 IndexedKind::DenseElement => {
                     let offset = self.builder.ins().ishl_imm(idx64, 3);
@@ -1215,6 +1290,15 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(joined);
             return Pair::block_params(self.builder, joined);
         }
+
+        let (_obj_ptr, tag, hdr, idx64) = self.dense_index::<true>(
+            object.bits,
+            known_object,
+            known_array,
+            record_var,
+            index,
+            fallback,
+        );
 
         let dense_i32 = self.builder.create_block();
         let dense_el = self.builder.create_block();

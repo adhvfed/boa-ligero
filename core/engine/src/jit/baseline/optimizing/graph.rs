@@ -4526,7 +4526,7 @@ impl Plan {
                 }
             }
             let fallthrough = op.step.falls_through().then_some(op.next);
-            let mut refine_edge: Option<(u32, usize, Option<usize>)> = None;
+            let mut refine_edge: Option<(u32, usize, Option<usize>, bool)> = None;
             match op.step {
                 Step::Primitive(Primitive::BooleanBranch(src, sense)) => {
                     let truthy_pc = if sense { op.target } else { fallthrough };
@@ -4535,7 +4535,7 @@ impl Plan {
                     let mut want_truthy = true;
                     if state[test_reg].is_object_or_null() && !state[test_reg].is_object() {
                         if let Some(pc) = truthy_pc {
-                            refine_edge = Some((pc, test_reg, None));
+                            refine_edge = Some((pc, test_reg, None, false));
                         }
                     } else {
                         let mut cur = index;
@@ -4569,7 +4569,7 @@ impl Plan {
                                             let edge_pc =
                                                 if want_truthy { falsy_pc } else { truthy_pc };
                                             if let Some(pc) = edge_pc {
-                                                refine_edge = Some((pc, orig, None));
+                                                refine_edge = Some((pc, orig, None, false));
                                             }
                                             break;
                                         }
@@ -4591,7 +4591,8 @@ impl Plan {
                                             let edge_pc =
                                                 if want_truthy { truthy_pc } else { falsy_pc };
                                             if let Some(pc) = edge_pc {
-                                                refine_edge = Some((pc, orig, Some(test_reg)));
+                                                refine_edge =
+                                                    Some((pc, orig, Some(test_reg), false));
                                             }
                                             break;
                                         }
@@ -4651,7 +4652,37 @@ impl Plan {
                                             } else {
                                                 None
                                             };
-                                            refine_edge = Some((pc, treg, alias_orig));
+                                            refine_edge = Some((pc, treg, alias_orig, false));
+                                        }
+                                    }
+                                    break;
+                                }
+                                Step::InstanceOf(idst, lhs, _) if reg(idst) == test_reg => {
+                                    // Non-deopting `instanceof` returns `true` only when `lhs`
+                                    // is an object (custom `@@hasInstance` always deopts).
+                                    let treg = reg(lhs);
+                                    if treg < MAX_REGISTERS
+                                        && (written_between & (1u64 << treg)) == 0
+                                        && (prev.writes & (1u64 << treg)) == 0
+                                        && !entries[prev_idx][treg].is_object()
+                                    {
+                                        let edge_pc =
+                                            if want_truthy { truthy_pc } else { falsy_pc };
+                                        if let Some(pc) = edge_pc {
+                                            let alias_orig = if prev_idx > 0
+                                                && !jump_targets.contains(&prev.pc)
+                                                && let Step::Primitive(Primitive::Move(mdst, morig)) =
+                                                    self.operations[prev_idx - 1].step
+                                                && reg(mdst) == treg
+                                                && reg(morig) < MAX_REGISTERS
+                                                && (written_between & (1u64 << reg(morig))) == 0
+                                                && (prev.writes & (1u64 << reg(morig))) == 0
+                                            {
+                                                Some(reg(morig))
+                                            } else {
+                                                None
+                                            };
+                                            refine_edge = Some((pc, treg, alias_orig, true));
                                         }
                                     }
                                     break;
@@ -4673,7 +4704,7 @@ impl Plan {
                         && state[sreg].is_object_or_null()
                         && !state[sreg].is_object()
                     {
-                        refine_edge = Some((pc, sreg, None));
+                        refine_edge = Some((pc, sreg, None, false));
                     }
                 }
                 _ => {}
@@ -4715,12 +4746,22 @@ impl Plan {
                     }
                 }
                 if let Some(successor) = index_of(successor_pc) {
-                    if let Some((rpc, r1, r2)) = refine_edge
+                    if let Some((rpc, r1, r2, force_object)) = refine_edge
                         && rpc == successor_pc
                     {
                         let mut refined = state;
                         let apply = |ty: KnownType| {
-                            if ty.is_null_const() {
+                            if force_object {
+                                if ty == KnownType::Bottom {
+                                    KnownType::Bottom
+                                } else if matches!(ty, KnownType::Any | KnownType::ObjectOrNull) {
+                                    KnownType::Object
+                                } else if ty.is_object() {
+                                    ty
+                                } else {
+                                    KnownType::Bottom
+                                }
+                            } else if ty.is_null_const() {
                                 KnownType::Bottom
                             } else if ty == KnownType::ObjectOrNull {
                                 KnownType::Object
@@ -10699,6 +10740,7 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
         && lhs_ordinary_proto
         && let Ok(lhs_borrow) = lhs_obj.try_borrow()
         && let Some(lhs_shared) = lhs_borrow.shape().to_shared()
+        && lhs_shared.is_ordinary_named_reads()
         && lhs_shared.prototype().as_ref() == Some(&expected)
     {
         let mut lhs_shape_id = lhs_shared.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
@@ -10722,7 +10764,9 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
                     let inline = borrow.shape().has_inline_storage();
                     borrow.shape().to_shared().map(|s| (s, inline))
                 });
-                if let Some((lhs_shared, lhs_inline)) = miss_shared {
+                if let Some((lhs_shared, lhs_inline)) = miss_shared
+                    && lhs_shared.is_ordinary_named_reads()
+                {
                     let chain = match lhs_shared.prototype() {
                         Some(first) => {
                             let mut chain_len = 0usize;

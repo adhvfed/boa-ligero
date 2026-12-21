@@ -1742,11 +1742,16 @@ impl Emitter<'_, '_> {
                     loop_site,
                 );
                 (fusion.b_load_idx, &ops[fusion.b_load_idx], None, true)
-            } else if let Some((target_pc, jump_on_neq, target_const, fallthrough_const)) =
-                equal_branch_fusion
+            } else if let Some(fusion::BoolBranchFusion {
+                branch_idx,
+                target_pc,
+                jump_on_neq,
+                target_const,
+                fallthrough_const,
+            }) = equal_branch_fusion
             {
-                skip_until = op_index + 2;
-                if Some(target_pc) != ops[op_index + 1].target
+                skip_until = branch_idx + 1;
+                if Some(target_pc) != ops[branch_idx].target
                     && let Ok(final_idx) = ops.binary_search_by_key(&target_pc, |o| o.pc)
                 {
                     pred_count[final_idx] = pred_count[final_idx].saturating_add(1);
@@ -1754,6 +1759,7 @@ impl Emitter<'_, '_> {
                 if let Some(key) = self.emit_equal_branch_fusion(
                     &frame,
                     op_index,
+                    branch_idx,
                     target_pc,
                     jump_on_neq,
                     target_const,
@@ -1764,7 +1770,7 @@ impl Emitter<'_, '_> {
                 ) {
                     equal_branch_const_refinement = Some((key, jump_on_neq));
                 }
-                (op_index + 1, &ops[op_index + 1], Some(target_pc), true)
+                (branch_idx, &ops[branch_idx], Some(target_pc), true)
             } else if let Some(&peel) = for_loop_peels.get(&op_index) {
                 let pre_peel_roots = (self.object_roots_emitted, self.owned_roots_emitted);
                 let pre_peel_vk = self.value_knowledge.clone();

@@ -10132,3 +10132,146 @@ fn slack_capacity_virtual_ctor_and_inline_array_push_pop() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn instanceof_branch_fusion_refinement_and_speculative_dense_index() {
+    let source = r#"
+        function Pair(car, cdr) {
+            this.car = car;
+            this.cdr = cdr;
+        }
+        function Other(v) {
+            this.v = v;
+        }
+
+        function walkNegated(x) {
+            let acc = 0;
+            let cur = x;
+            while (true) {
+                if (!(cur instanceof Pair)) {
+                    break;
+                }
+                acc += cur.car;
+                cur = cur.cdr;
+            }
+            return acc;
+        }
+
+        function checkShortCircuit(x) {
+            const flag = (x instanceof Pair) && (x.car > 0);
+            const neg = !(x instanceof Pair) ? -1 : x.car * 2;
+            return (flag ? 10 : 0) + neg;
+        }
+
+        function checkCustomHasInstance(x, ctor) {
+            if (!(x instanceof ctor)) {
+                return -7;
+            }
+            return typeof x === "number" ? x + 100 : x.car;
+        }
+
+        function sumElem(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const v = arr[i];
+                acc += typeof v === "object" && v !== null ? v.car : (v === undefined ? 0 : 1);
+            }
+            return acc;
+        }
+        function sumI32(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += arr[i];
+            }
+            return acc;
+        }
+        function sumF64(arr, n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                acc += arr[i];
+            }
+            return acc;
+        }
+
+        let chain = null;
+        for (let i = 1; i <= 10; i++) {
+            chain = new Pair(i, chain);
+        }
+        const other = new Other(3);
+        const uniquePair = new Pair(9, null);
+        uniquePair.tmp = 1;
+        delete uniquePair.tmp;
+
+        let trapCount = 0;
+        const proxyHit = new Proxy(new Pair(11, null), {
+            getPrototypeOf(target) {
+                trapCount++;
+                return Object.getPrototypeOf(target);
+            },
+        });
+        const proxyMiss = new Proxy({ car: 99 }, {
+            getPrototypeOf() {
+                trapCount++;
+                return Other.prototype;
+            },
+        });
+
+        let total = 0;
+        for (let i = 0; i < 40; i++) {
+            total += walkNegated(chain);
+            total += walkNegated(other);
+            total += walkNegated(null);
+            total += walkNegated(42);
+            total += checkShortCircuit(chain);
+            total += checkShortCircuit(other);
+            total += checkShortCircuit("str");
+            total += checkShortCircuit(uniquePair);
+        }
+        total += walkNegated(proxyHit);
+        total += walkNegated(proxyMiss);
+        total += checkShortCircuit(proxyHit);
+        total += checkShortCircuit(proxyMiss);
+
+        // Warm custom @@hasInstance check on Pair, then pass a constructor that
+        // returns true for a primitive receiver.
+        const customCtor = { [Symbol.hasInstance](v) { return typeof v === "number"; } };
+        for (let i = 0; i < 20; i++) {
+            total += checkCustomHasInstance(chain, Pair);
+            total += checkCustomHasInstance(other, Pair);
+        }
+        total += checkCustomHasInstance(5, customCtor);
+        total += checkCustomHasInstance(other, customCtor);
+
+        // Exercise DenseElement, DenseReadOnlyElement, DenseI32, DenseF64, and holey fallback.
+        const elemArr = [new Pair(1, null), new Pair(2, null), "x", null];
+        const roElemArr = Object.freeze([new Pair(3, null), new Pair(4, null), "y"]);
+        const i32Arr = [10, 20, 30, 40];
+        const f64Arr = [1.5, 2.5, 3.5, 4.5];
+        const holeyArr = [new Pair(5, null), , new Pair(6, null)];
+        for (let i = 0; i < 40; i++) {
+            total += sumElem(elemArr, elemArr.length);
+            total += sumElem(roElemArr, roElemArr.length);
+            total += sumI32(i32Arr, i32Arr.length);
+            total += sumF64(f64Arr, f64Arr.length);
+        }
+        total += sumElem(holeyArr, holeyArr.length);
+
+        total + ":" + trapCount;
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}
