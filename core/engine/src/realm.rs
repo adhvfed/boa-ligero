@@ -121,6 +121,18 @@ struct Inner {
 
     host_defined: GcRefCell<HostDefined>,
 
+    /// Monotonic `ENV_LAYOUT_GEN` captured when this realm was created.
+    /// While the thread's `env_layout_gen()` still equals this value, no
+    /// environment in this realm has been poisoned, pushed under `with`,
+    /// resized, or had a binding deleted.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[unsafe_ignore_trace]
+    clean_env_gen: u64,
+
     /// Whether at least one script has already undergone global declaration instantiation in this realm.
     #[unsafe_ignore_trace]
     has_evaluated_script: std::cell::Cell<bool>,
@@ -170,6 +182,12 @@ impl Realm {
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
                 host_defined: GcRefCell::default(),
+                #[cfg(all(
+                    feature = "jit",
+                    target_pointer_width = "64",
+                    not(feature = "jsvalue-enum")
+                ))]
+                clean_env_gen: crate::environments::env_layout_gen(),
                 has_evaluated_script: std::cell::Cell::new(false),
                 has_late_global_lex: std::cell::Cell::new(false),
                 #[cfg(feature = "jit")]
@@ -212,6 +230,12 @@ impl Realm {
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
                 host_defined: GcRefCell::default(),
+                #[cfg(all(
+                    feature = "jit",
+                    target_pointer_width = "64",
+                    not(feature = "jsvalue-enum")
+                ))]
+                clean_env_gen: crate::environments::env_layout_gen(),
                 has_evaluated_script: std::cell::Cell::new(false),
                 has_late_global_lex: std::cell::Cell::new(false),
                 #[cfg(feature = "jit")]
@@ -254,6 +278,18 @@ impl Realm {
         not(feature = "jsvalue-enum")
     ))]
     pub(crate) const JIT_INNER_OFFSET: usize = std::mem::offset_of!(Self, inner);
+
+    /// Returns the `ENV_LAYOUT_GEN` value captured when this realm was created.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn clean_env_gen(&self) -> u64 {
+        self.inner.clean_env_gen
+    }
 
     /// Returns a stable pointer identity for this realm allocation.
     #[cfg(all(

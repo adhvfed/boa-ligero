@@ -140,6 +140,12 @@ bitflags! {
         /// a [`SharedShape`] with this flag is guaranteed to use
         /// [`ORDINARY_INTERNAL_METHODS`](crate::object::internal_methods::ORDINARY_INTERNAL_METHODS).
         const ORDINARY_VTABLE = 0b0000_0100;
+        /// Set on shapes rooted at either the ordinary-vtable root or the
+        /// permanent ordinary-named-reads root (`Array`, `Function`, etc.).
+        /// Any object carrying a [`SharedShape`] with this flag is permanently
+        /// guaranteed to use ordinary named property reads (no `READS_NONE` or
+        /// `legacy.override_builtins`).
+        const ORDINARY_NAMED_READS = 0b0000_1000;
     }
 }
 
@@ -630,6 +636,17 @@ impl SharedShape {
     pub(crate) fn is_ordinary_vtable(&self) -> bool {
         self.inner.flags.contains(ShapeFlags::ORDINARY_VTABLE)
     }
+    /// Returns `true` if every object carrying this [`SharedShape`] is permanently
+    /// guaranteed to use ordinary named property reads.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn is_ordinary_named_reads(&self) -> bool {
+        self.inner.flags.contains(ShapeFlags::ORDINARY_NAMED_READS)
+    }
     /// Getter for the [`ForwardTransition`] field.
     fn forward_transitions(&self) -> &ForwardTransition {
         &self.inner.forward_transitions
@@ -706,10 +723,18 @@ impl SharedShape {
     /// Create an ordinary-vtable root [`SharedShape`].
     #[must_use]
     pub(crate) fn root() -> Self {
-        Self::root_with_flags(ShapeFlags::ORDINARY_VTABLE)
+        Self::root_with_flags(ShapeFlags::ORDINARY_VTABLE | ShapeFlags::ORDINARY_NAMED_READS)
     }
 
-    /// Create a non-ordinary-vtable root [`SharedShape`] for exotic and callable objects.
+    /// Create a root [`SharedShape`] for non-ordinary objects (`Array`, `Function`,
+    /// etc.) whose vtable permanently uses ordinary named property reads.
+    #[must_use]
+    pub(crate) fn ordinary_named_reads_root() -> Self {
+        Self::root_with_flags(ShapeFlags::ORDINARY_NAMED_READS)
+    }
+
+    /// Create a non-ordinary-vtable root [`SharedShape`] for exotic objects with
+    /// custom or switchable named property reads.
     #[must_use]
     pub(crate) fn exotic_root() -> Self {
         Self::root_with_flags(ShapeFlags::empty())

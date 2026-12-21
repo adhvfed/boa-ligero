@@ -107,6 +107,7 @@ mod frames;
 mod function;
 mod fusion;
 mod globals;
+use globals::BindingEnvGuard;
 mod instance_of;
 mod intrinsics;
 mod loop_site;
@@ -563,6 +564,9 @@ pub(in super::super) fn compile(
         offset_of!(Activation, objects) as i32,
     );
     let realm_global_poison_addr = function.realm.environment().jit_poison_flag() as usize;
+    let realm_clean_env_gen = (crate::environments::env_layout_gen()
+        == function.realm.clean_env_gen())
+    .then(|| function.realm.clean_env_gen());
     let root_global_poison_addr = if !selected.materializes
         && !has_calling_loop_site_recursive(function, selected)
         && needs_binding_env_guard_recursive(function, selected)
@@ -624,6 +628,7 @@ pub(in super::super) fn compile(
         captured_slots: Vec::new(),
         captured_batch_vars: Vec::new(),
         realm_global_poison_addr,
+        realm_clean_env_gen,
         root_global_poison_addr,
         holders: FxHashMap::default(),
         primary_holder: None,
@@ -939,6 +944,7 @@ pub(in super::super) fn compile(
                 self_inline_stack,
                 self_inline_depth,
                 root_poison_addr,
+                realm_clean_env_gen.filter(|_| root_poison_addr == realm_global_poison_addr),
                 const_gen_addr,
                 const_mask_cache_addr,
                 &valid_mask_cacheables,
@@ -1020,6 +1026,7 @@ fn compile_lean_external_entry(
     inline_stack: usize,
     inline_depth: usize,
     root_poison_addr: usize,
+    clean_env_gen: Option<u64>,
     const_gen_addr: usize,
     const_mask_cache_addr: usize,
     valid_mask_cacheables: &[u64],
@@ -1063,8 +1070,20 @@ fn compile_lean_external_entry(
     builder.ins().brif(wrong_callee, miss, &[], b1, &[]);
     builder.switch_to_block(b1);
 
-    // 2. Verify realm global poison flag is clear (if needed).
-    if root_poison_addr != 0 {
+    // 2. Verify realm global poison flag / clean env generation (if needed).
+    if let Some(expected) = clean_env_gen {
+        let gen_ptr = builder.ins().iconst(
+            WORD,
+            crate::environments::env_layout_gen_ptr() as usize as i64,
+        );
+        let cur_gen = builder.ins().load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        let changed = builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, cur_gen, expected as i64);
+        let b_next = builder.create_block();
+        builder.ins().brif(changed, miss, &[], b_next, &[]);
+        builder.switch_to_block(b_next);
+    } else if root_poison_addr != 0 {
         let flag = builder.ins().iconst(WORD, root_poison_addr as i64);
         let poisoned = builder.ins().load(types::I8, MemFlags::trusted(), flag, 0);
         let b_next = builder.create_block();
@@ -1359,6 +1378,9 @@ struct Emitter<'a, 'b> {
     /// compiling function's realm so non-materializing callees and loops can
     /// deduplicate binding-environment poison checks via `KnownValidMasks`).
     realm_global_poison_addr: usize,
+    /// Snapshot of `Realm::clean_env_gen()` when the realm still had zero
+    /// poisoned/`with`/resized/deleted environments at compile time.
+    realm_clean_env_gen: Option<u64>,
     /// Root realm global poison flag address already checked in the prologue
     /// (nonzero only when `!self_materializes` and at least one frame needs a
     /// binding-environment guard).

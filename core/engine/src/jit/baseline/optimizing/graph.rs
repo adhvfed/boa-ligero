@@ -10927,7 +10927,7 @@ fn fill_captured_slots_from(
 }
 
 extern "C" fn fetch_captured_slots_batch_cached(
-    activation: *mut Activation,
+    _activation: *mut Activation,
     function: *const Function,
     callee_bits: u64,
     cache_ptr: *const CapturedSlotsCache,
@@ -11000,7 +11000,7 @@ extern "C" fn fetch_captured_slots_batch_cached(
     {
         out_slots[count] = poison_flag.cast::<JsValue>();
     }
-    let generation = unsafe { *(*activation).const_gen };
+    let generation = crate::environments::env_layout_gen();
     let gc_epoch = boa_gc::jit::collection_epoch();
     if use_local {
         if cache.promote_immediately || cache.last_miss_callee.get() == callee_bits {

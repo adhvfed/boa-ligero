@@ -296,7 +296,7 @@ pub(super) struct Frame<'a> {
     pub(super) root_bases: Option<RootBases>,
     pub(super) loop_max_pc: FxHashMap<u32, u32>,
     pub(super) header_roots_emitted: std::cell::RefCell<FxHashMap<u32, (u32, u32)>>,
-    pub(super) poison_flag: Option<Value>,
+    pub(super) poison_flag: Option<BindingEnvGuard>,
     pub(super) depth: Value,
     pub(super) returns: Block,
     pub(super) construct_miss: Option<Block>,

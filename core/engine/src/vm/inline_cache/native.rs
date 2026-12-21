@@ -96,6 +96,10 @@ impl NativeInheritedSlot {
         self.receiver.is_ordinary_vtable()
     }
 
+    pub(crate) fn is_ordinary_named_reads(&self) -> bool {
+        self.receiver.is_ordinary_named_reads()
+    }
+
     pub(crate) fn is_inline_storage(&self) -> bool {
         self.inline_mode.is_inline_only()
     }
@@ -141,6 +145,10 @@ impl NativeOwnSnapshot {
 
     pub(crate) fn is_ordinary_vtable(&self) -> bool {
         self.owner.is_ordinary_vtable()
+    }
+
+    pub(crate) fn is_ordinary_named_reads(&self) -> bool {
+        self.owner.is_ordinary_named_reads()
     }
 
     pub(crate) fn is_inline_storage(&self) -> bool {

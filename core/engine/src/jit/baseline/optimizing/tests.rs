@@ -1305,6 +1305,59 @@ fn ordinary_and_exotic_shapes_stay_disjoint_under_proven_by_shape_guards() {
 }
 
 #[test]
+fn ordinary_named_reads_shapes_and_clean_env_gen_invalidation_match_interpreter() {
+    let stats = differential(
+        r#"
+        function readThenTruncate(a, n) {
+            const before = a.length;
+            a.length = n;
+            return before * 10 + a.length;
+        }
+        function callFnMethod(f) { return f.tag + f.length; }
+        function f1(a, b) { return a + b; }
+        function f2(a, b) { return a - b; }
+        f1.tag = 10;
+        f2.tag = 20;
+        let acc = 0;
+        for (let i = 0; i < 80; ++i) {
+            const arr = [1, 2, 3];
+            acc += readThenTruncate(arr, 1) + arr.length + (arr[2] === undefined ? 1 : 0);
+            acc += callFnMethod(i & 1 ? f1 : f2);
+        }
+        const strObj = new String("abcd");
+        const strRes = readThenTruncate(strObj, 1);
+
+        var g = 5;
+        function makeReader(k) {
+            return function () { return g + k; };
+        }
+        let envSum = 0;
+        for (let i = 0; i < 80; ++i) {
+            const r = makeReader(i & 3);
+            envSum += r();
+        }
+        let withRes = 0;
+        with ({ g: 100 }) {
+            const wr = function () { return g + 7; };
+            withRes = wr();
+        }
+        function evalShadow(flag) {
+            var local = 1;
+            const read = () => g + local;
+            let s = 0;
+            for (let i = 0; i < 80; ++i) s += read();
+            if (flag) eval("var g = 50;");
+            return s + read();
+        }
+        const evRes = evalShadow(true);
+        [acc, strRes, envSum, withRes, evRes].join("|");
+        "#,
+        "4000|44|520|107|531",
+    );
+    assert!(stats.entries > 80, "{stats:?}");
+}
+
+#[test]
 fn fused_equality_branches_and_staged_primitive_constructors_match_interpreter() {
     let stats = differential(
         r#"

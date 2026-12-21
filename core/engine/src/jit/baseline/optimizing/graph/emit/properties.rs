@@ -358,6 +358,14 @@ impl Emitter<'_, '_> {
             && inherited
                 .iter()
                 .all(NativeInheritedSlot::is_ordinary_vtable);
+        let proven_reads_by_shape = !proven_ordinary_by_shape
+            && speculate_ic
+            && !has_string_proto
+            && (!own.is_empty() || !inherited.is_empty())
+            && own.iter().all(NativeOwnSnapshot::is_ordinary_named_reads)
+            && inherited
+                .iter()
+                .all(NativeInheritedSlot::is_ordinary_named_reads);
         let ordinary_writes = proven_ordinary_by_shape
             || (speculate_ic
                 && !has_string_proto
@@ -366,6 +374,8 @@ impl Emitter<'_, '_> {
                         && (!own.is_empty() || !inherited.is_empty()))));
         let receiver_vtable = if proven_ordinary_by_shape {
             ReceiverVtable::ProvenByShape
+        } else if proven_reads_by_shape && !facts.is_some_and(|f| f.require_ordinary_writes) {
+            ReceiverVtable::ProvenReadsByShape
         } else if ordinary_writes {
             ReceiverVtable::OrdinaryWrites
         } else {

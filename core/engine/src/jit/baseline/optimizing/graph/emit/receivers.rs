@@ -11,6 +11,10 @@ pub(super) enum ReceiverVtable {
     /// Caller immediately guards `shape` against ordinary-vtable-only `SharedShape`s
     /// and deopts on miss, so matching the shape proves `&ORDINARY_INTERNAL_METHODS`.
     ProvenByShape,
+    /// Caller immediately guards `shape` against permanent ordinary-named-reads
+    /// `SharedShape`s (`Array`, `Function`, etc.) and deopts on miss; skips the
+    /// vtable check on reads without populating `facts.write_shape`.
+    ProvenReadsByShape,
 }
 
 impl Emitter<'_, '_> {
@@ -107,7 +111,10 @@ impl Emitter<'_, '_> {
     ) -> ReadReceiver {
         let emit_fresh = |builder: &mut FunctionBuilder<'_>| {
             if let Some(unique_miss) = unique_miss {
-                debug_assert_ne!(vtable, ReceiverVtable::ProvenByShape);
+                debug_assert!(!matches!(
+                    vtable,
+                    ReceiverVtable::ProvenByShape | ReceiverVtable::ProvenReadsByShape
+                ));
                 ReadReceiver::emit_checked_or_unique(
                     builder,
                     miss,
@@ -128,7 +135,7 @@ impl Emitter<'_, '_> {
                         known_object,
                         check_tag,
                     ),
-                    ReceiverVtable::ProvenByShape => {
+                    ReceiverVtable::ProvenByShape | ReceiverVtable::ProvenReadsByShape => {
                         ReadReceiver::emit_no_vtable(builder, miss, bits, known_object, check_tag)
                     }
                 }
@@ -137,8 +144,10 @@ impl Emitter<'_, '_> {
         let Some(facts) = facts else {
             return emit_fresh(self.builder);
         };
-        if vtable != ReceiverVtable::Checked
-            && let Some(write_shape) = facts.write_shape
+        if matches!(
+            vtable,
+            ReceiverVtable::OrdinaryWrites | ReceiverVtable::ProvenByShape
+        ) && let Some(write_shape) = facts.write_shape
         {
             let known = if vtable == ReceiverVtable::ProvenByShape {
                 self.builder.use_var(facts.shape)
@@ -270,17 +279,21 @@ impl Emitter<'_, '_> {
                     known_object,
                     check_tag,
                 ),
-                ReceiverVtable::ProvenByShape => ReadReceiver::emit_shape_only_no_vtable(
-                    self.builder,
-                    miss,
-                    bits,
-                    known_object,
-                    check_tag,
-                ),
+                ReceiverVtable::ProvenByShape | ReceiverVtable::ProvenReadsByShape => {
+                    ReadReceiver::emit_shape_only_no_vtable(
+                        self.builder,
+                        miss,
+                        bits,
+                        known_object,
+                        check_tag,
+                    )
+                }
             };
         };
-        if vtable != ReceiverVtable::Checked
-            && let Some(write_shape) = facts.write_shape
+        if matches!(
+            vtable,
+            ReceiverVtable::OrdinaryWrites | ReceiverVtable::ProvenByShape
+        ) && let Some(write_shape) = facts.write_shape
         {
             let known = if vtable == ReceiverVtable::ProvenByShape {
                 self.builder.use_var(facts.shape)
@@ -331,13 +344,15 @@ impl Emitter<'_, '_> {
             .brif(known, ready, &[known.into()], verify, &[]);
         self.builder.switch_to_block(verify);
         let shape = match vtable {
-            ReceiverVtable::ProvenByShape => ReadReceiver::emit_shape_only_no_vtable(
-                self.builder,
-                miss,
-                bits,
-                known_object,
-                check_tag,
-            ),
+            ReceiverVtable::ProvenByShape | ReceiverVtable::ProvenReadsByShape => {
+                ReadReceiver::emit_shape_only_no_vtable(
+                    self.builder,
+                    miss,
+                    bits,
+                    known_object,
+                    check_tag,
+                )
+            }
             ReceiverVtable::OrdinaryWrites => ReadReceiver::emit_shape_only_ordinary_writes(
                 self.builder,
                 miss,

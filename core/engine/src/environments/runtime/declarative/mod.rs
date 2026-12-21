@@ -443,6 +443,7 @@ impl CompactBindings {
     #[inline(never)]
     #[track_caller]
     pub(crate) fn clear_slot(&self, index: usize) {
+        super::bump_env_layout_gen();
         let old = {
             // SAFETY: Single-threaded VM; we release the `&mut` before dropping `old`.
             let inner = unsafe { &mut *self.inner.get() };
@@ -470,6 +471,7 @@ impl CompactBindings {
     #[cold]
     #[inline(never)]
     pub(crate) fn resize_to(&self, new_len: usize) {
+        super::bump_env_layout_gen();
         // SAFETY: Single-threaded VM; no concurrent access.
         let inner = unsafe { &mut *self.inner.get() };
         if inner.is_inline() {
@@ -1112,6 +1114,9 @@ impl DeclarativeEnvironment {
         poisoned: bool,
         with: bool,
     ) -> Self {
+        if poisoned || with {
+            super::bump_env_layout_gen();
+        }
         Self {
             kind,
             parent,
@@ -1270,6 +1275,7 @@ impl DeclarativeEnvironment {
     /// Poisons this environment for future binding searches.
     #[inline]
     pub(crate) fn poison(&self) {
+        super::bump_env_layout_gen();
         self.poisoned.set(true);
     }
 

@@ -1,6 +1,50 @@
+use std::cell::Cell;
+
 use crate::{Context, JsNativeError, JsResult, JsString, JsSymbol, JsValue, object::JsObject};
 use boa_ast::scope::{BindingLocator, BindingLocatorScope, Scope};
 use boa_gc::{Finalize, Gc, MarkCursor, Trace, Tracer};
+
+thread_local! {
+    /// Monotonic per-thread counter incremented whenever any environment is
+    /// poisoned (`eval`), an object (`with`) environment is created, or a
+    /// declarative binding buffer is resized or cleared.
+    ///
+    /// Used by JIT `CapturedSlotsCache` and clean-realm binding guards so
+    /// ordinary property mutations and VM-to-JIT entries never invalidate
+    /// closure binding slot caches or force `binding_env_poison_flag` calls.
+    static ENV_LAYOUT_GEN: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Returns the current thread's monotonic environment layout/poison generation.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[inline]
+pub(crate) fn env_layout_gen() -> u64 {
+    ENV_LAYOUT_GEN.with(Cell::get)
+}
+
+/// Returns a stable pointer to the current thread's environment layout generation.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[inline]
+pub(crate) fn env_layout_gen_ptr() -> *const u64 {
+    ENV_LAYOUT_GEN.with(|cell| cell.as_ptr().cast_const())
+}
+
+/// Advances the current thread's environment layout/poison generation.
+#[inline]
+pub(crate) fn bump_env_layout_gen() {
+    ENV_LAYOUT_GEN.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        cell.set(if next == 0 { 1 } else { next });
+    });
+}
 
 mod declarative;
 mod private;
@@ -815,6 +859,7 @@ impl EnvironmentStack {
 
     /// Push a new object environment on the environments stack.
     pub(crate) fn push_object(&mut self, object: JsObject) {
+        bump_env_layout_gen();
         let env = Environment::Object(object);
         let mut private_tip = None;
         // SAFETY: `ObjectEnvironmentNode` holds only `Gc`/`JsObject` handles and cannot resurrect;

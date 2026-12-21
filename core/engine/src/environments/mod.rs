@@ -31,6 +31,12 @@ pub(crate) use runtime::{
     PrivateNameCache, PrivateNameKind, ResolvedPrivateName, SavedEnvironments, ThisBindingStatus,
     missing_binding_error, uninitialized_binding_message,
 };
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) use runtime::{env_layout_gen, env_layout_gen_ptr};
 
 #[cfg(test)]
 mod tests;

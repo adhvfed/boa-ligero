@@ -770,12 +770,7 @@ impl Emitter<'_, '_> {
                 }
             } else {
                 if root_poison_addr != 0 {
-                    let flag = self.word(root_poison_addr);
-                    let poisoned = self
-                        .builder
-                        .ins()
-                        .load(types::I8, MemFlags::trusted(), flag, 0);
-                    self.check(poisoned, misses[&0]);
+                    self.check_realm_env_clean(root_poison_addr, misses[&0]);
                     self.known_valid_masks.realm_poison_clear = true;
                 }
                 let inline_stack = max_inline_stack(function, selected);
@@ -1256,12 +1251,7 @@ impl Emitter<'_, '_> {
             && needs_binding_env_guard_recursive(function, selected)
         {
             if !self.known_valid_masks.realm_poison_clear {
-                let flag = self.word(self.realm_global_poison_addr);
-                let poisoned = self
-                    .builder
-                    .ins()
-                    .load(types::I8, MemFlags::trusted(), flag, 0);
-                self.check(poisoned, frame.misses[&0]);
+                self.check_realm_env_clean(self.realm_global_poison_addr, frame.misses[&0]);
                 self.known_valid_masks.realm_poison_clear = true;
             }
             true

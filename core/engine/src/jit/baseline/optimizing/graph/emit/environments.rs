@@ -456,7 +456,7 @@ impl Emitter<'_, '_> {
             cache_ptr,
             offset_of!(CapturedSlotsCache, gc_epoch) as i32,
         );
-        let gen_ptr = self.word(self.const_gen_addr);
+        let gen_ptr = self.word(crate::environments::env_layout_gen_ptr() as usize);
         let cur_gen = self
             .builder
             .ins()

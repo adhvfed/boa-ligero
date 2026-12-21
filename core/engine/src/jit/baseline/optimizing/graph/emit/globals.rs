@@ -2,7 +2,37 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum BindingEnvGuard {
+    FlagPtr(Value),
+    CleanEnvGen(u64),
+}
+
 impl Emitter<'_, '_> {
+    pub(super) fn check_realm_env_clean(&mut self, poison_addr: usize, miss: Block) {
+        if let Some(expected) = self.realm_clean_env_gen
+            && poison_addr == self.realm_global_poison_addr
+        {
+            let gen_ptr = self.word(crate::environments::env_layout_gen_ptr() as usize);
+            let cur_gen = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+            let changed = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, cur_gen, expected as i64);
+            self.check(changed, miss);
+        } else {
+            let flag = self.word(poison_addr);
+            let poisoned = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), flag, 0);
+            self.check(poisoned, miss);
+        }
+    }
+
     pub(super) fn resolve_binding_env_guard(
         &mut self,
         function: &Gc<Function>,
@@ -10,9 +40,30 @@ impl Emitter<'_, '_> {
         callee: Pair,
         captured_batch: Option<&CapturedBatch>,
         miss: Block,
-    ) -> Option<Value> {
+    ) -> Option<BindingEnvGuard> {
         let check_once = self.root_global_poison_addr != 0
             || (!selected.materializes && !has_calling_loop_site_recursive(function, selected));
+        let clean_env_gen = self.realm_clean_env_gen.filter(|_| {
+            function.realm.environment().jit_poison_flag() as usize == self.realm_global_poison_addr
+        });
+        if let Some(expected) = clean_env_gen {
+            if check_once {
+                if self.root_global_poison_addr == 0 && !self.known_valid_masks.realm_poison_clear {
+                    let gen_ptr = self.word(crate::environments::env_layout_gen_ptr() as usize);
+                    let cur_gen = self
+                        .builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+                    let changed =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, cur_gen, expected as i64);
+                    self.check(changed, miss);
+                }
+                return None;
+            }
+            return Some(BindingEnvGuard::CleanEnvGen(expected));
+        }
         if check_once {
             if function.code().has_function_scope() && !function.plan.lazy_vm_env {
                 let func_ptr = self.word(std::ptr::from_ref::<Function>(&**function) as usize);
@@ -149,15 +200,31 @@ impl Emitter<'_, '_> {
                 &[func_ptr, callee.bits],
             )
         };
-        Some(flag)
+        Some(BindingEnvGuard::FlagPtr(flag))
     }
 
-    pub(super) fn guard_binding_env(&mut self, poison_flag: Value, miss: Block) {
-        let poisoned = self
-            .builder
-            .ins()
-            .load(types::I8, MemFlags::trusted(), poison_flag, 0);
-        self.check(poisoned, miss);
+    pub(super) fn guard_binding_env(&mut self, guard: BindingEnvGuard, miss: Block) {
+        match guard {
+            BindingEnvGuard::FlagPtr(poison_flag) => {
+                let poisoned =
+                    self.builder
+                        .ins()
+                        .load(types::I8, MemFlags::trusted(), poison_flag, 0);
+                self.check(poisoned, miss);
+            }
+            BindingEnvGuard::CleanEnvGen(expected) => {
+                let gen_ptr = self.word(crate::environments::env_layout_gen_ptr() as usize);
+                let cur_gen = self
+                    .builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+                let changed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, cur_gen, expected as i64);
+                self.check(changed, miss);
+            }
+        }
     }
 
     fn global_lexical_slot(&mut self, function: &Function, index: u32) -> Value {
@@ -610,7 +677,7 @@ impl Emitter<'_, '_> {
         &mut self,
         function: &Gc<Function>,
         pc: u32,
-        poison_flag: Option<Value>,
+        poison_flag: Option<BindingEnvGuard>,
         binding: usize,
         cache: Option<usize>,
         src: Pair,

@@ -1596,12 +1596,13 @@ pub(crate) struct ObjectTemplates {
 impl ObjectTemplates {
     pub(crate) fn new(root_shape: &RootShape, constructors: &StandardConstructors) -> Self {
         let exotic_root = root_shape.exotic_shape();
+        let named_reads_root = root_shape.ordinary_named_reads_shape();
         let root_shape = root_shape.shape();
 
         // pre-initialize used shapes.
         let ordinary_object =
             ObjectTemplate::with_prototype(root_shape, constructors.object().prototype());
-        let mut array = ObjectTemplate::new(exotic_root);
+        let mut array = ObjectTemplate::new(named_reads_root);
         let length_property_key: PropertyKey = js_string!("length").into();
         array.property(
             length_property_key.clone(),
@@ -1633,7 +1634,7 @@ impl ObjectTemplates {
         regexp.set_prototype(constructors.regexp().prototype());
 
         let name_property_key: PropertyKey = js_string!("name").into();
-        let mut function = ObjectTemplate::new(exotic_root);
+        let mut function = ObjectTemplate::new(named_reads_root);
         function.property(
             length_property_key.clone(),
             Attribute::READONLY | Attribute::CONFIGURABLE | Attribute::NON_ENUMERABLE,
