@@ -533,18 +533,18 @@ mod tests {
     }
 
     impl ModuleLoader for MapModuleLoader {
-        async fn load_imported_module(
+        fn load_imported_module(
             self: Rc<Self>,
             _referrer: Referrer,
             request: ModuleRequest,
             _context: &RefCell<&mut Context>,
-        ) -> JsResult<Module> {
+        ) -> impl Future<Output = JsResult<Module>> {
             let key = request.specifier().to_std_string_escaped();
-            self.modules.borrow().get(&key).cloned().ok_or_else(|| {
+            std::future::ready(self.modules.borrow().get(&key).cloned().ok_or_else(|| {
                 crate::JsNativeError::typ()
                     .with_message(format!("missing module {key}"))
                     .into()
-            })
+            }))
         }
     }
 

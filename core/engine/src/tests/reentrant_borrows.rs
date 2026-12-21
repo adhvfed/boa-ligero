@@ -216,15 +216,15 @@ fn import_meta_loader_hook_reentrant_access_does_not_panic() {
     struct ReentrantMetaLoader;
 
     impl ModuleLoader for ReentrantMetaLoader {
-        async fn load_imported_module(
+        fn load_imported_module(
             self: Rc<Self>,
             _referrer: Referrer,
             _request: ModuleRequest,
             _context: &RefCell<&mut Context>,
-        ) -> JsResult<Module> {
-            Err(crate::JsNativeError::typ()
+        ) -> impl Future<Output = JsResult<Module>> {
+            std::future::ready(Err(crate::JsNativeError::typ()
                 .with_message("unexpected import")
-                .into())
+                .into()))
         }
 
         fn init_import_meta(
