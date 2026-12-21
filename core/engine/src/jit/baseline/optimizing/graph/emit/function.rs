@@ -142,11 +142,16 @@ impl Emitter<'_, '_> {
                 .iter()
                 .map(|&pair| Slot::new(self.builder, pair))
                 .collect();
-            let input_buf = self.stack(inputs.len() * size_of::<NativeValue>());
-            let buf_addr = self.builder.ins().stack_addr(WORD, input_buf, 0);
-            for (index, &pair) in inputs.iter().enumerate() {
-                pair.store(self.builder, buf_addr, index);
-            }
+            let (tco_input_ptr, input_buf) = if self.lean_self_entry {
+                (None, None)
+            } else {
+                let input_buf = self.stack(inputs.len() * size_of::<NativeValue>());
+                let buf_addr = self.builder.ins().stack_addr(WORD, input_buf, 0);
+                for (index, &pair) in inputs.iter().enumerate() {
+                    pair.store(self.builder, buf_addr, index);
+                }
+                (Some(buf_addr), Some(input_buf))
+            };
             let depth_var = self.builder.declare_var(WORD);
             self.builder.def_var(depth_var, depth);
             let entry_root_bases = self
@@ -163,7 +168,7 @@ impl Emitter<'_, '_> {
                 RootBases::Dynamic(obj_var, own_var)
             });
             (
-                Some(buf_addr),
+                tco_input_ptr,
                 Some(SelfTailCallState {
                     pcs: self_tail_call_pcs,
                     input_slots,
@@ -755,47 +760,56 @@ impl Emitter<'_, '_> {
             } else {
                 0
             };
-            if root_poison_addr != 0 {
-                let flag = self.word(root_poison_addr);
-                let poisoned = self
-                    .builder
-                    .ins()
-                    .load(types::I8, MemFlags::trusted(), flag, 0);
-                self.check(poisoned, misses[&0]);
-                self.known_valid_masks.realm_poison_clear = true;
-            }
-            let inline_stack = max_inline_stack(function, selected);
-            let remaining_stack = self.builder.ins().load(
-                WORD,
-                MemFlags::trusted(),
-                self.activation,
-                offset_of!(Activation, remaining_stack) as i32,
-            );
-            let stack_overflow = self.builder.ins().icmp_imm(
-                IntCC::UnsignedLessThan,
-                remaining_stack,
-                inline_stack as i64,
-            );
-            self.check(stack_overflow, misses[&0]);
-            let inline_depth = max_inline_depth(selected);
-            if inline_depth > 1 {
-                let deepest = self
-                    .builder
-                    .ins()
-                    .iadd_imm(depth, (inline_depth - 1) as i64);
-                let max_depth = self.builder.ins().load(
+            if self.lean_self_entry {
+                // External entry already validated root_poison, remaining_stack,
+                // inline_depth, and FIELD_REP_GEN; direct self-calls validate
+                // remaining_stack, inline_depth, and dirty field reps before calling.
+                if root_poison_addr != 0 {
+                    self.known_valid_masks.realm_poison_clear = true;
+                }
+            } else {
+                if root_poison_addr != 0 {
+                    let flag = self.word(root_poison_addr);
+                    let poisoned = self
+                        .builder
+                        .ins()
+                        .load(types::I8, MemFlags::trusted(), flag, 0);
+                    self.check(poisoned, misses[&0]);
+                    self.known_valid_masks.realm_poison_clear = true;
+                }
+                let inline_stack = max_inline_stack(function, selected);
+                let remaining_stack = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
                     self.activation,
-                    offset_of!(Activation, max_depth) as i32,
+                    offset_of!(Activation, remaining_stack) as i32,
                 );
-                let overflow =
-                    self.builder
+                let stack_overflow = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThan,
+                    remaining_stack,
+                    inline_stack as i64,
+                );
+                self.check(stack_overflow, misses[&0]);
+                let inline_depth = max_inline_depth(selected);
+                if inline_depth > 1 {
+                    let deepest = self
+                        .builder
                         .ins()
-                        .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
-                self.check(overflow, misses[&0]);
+                        .iadd_imm(depth, (inline_depth - 1) as i64);
+                    let max_depth = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        self.activation,
+                        offset_of!(Activation, max_depth) as i32,
+                    );
+                    let overflow =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
+                    self.check(overflow, misses[&0]);
+                }
+                self.emit_field_rep_check_point(misses[&0], &FieldRepDirty::Any);
             }
-            self.emit_field_rep_check_point(misses[&0], &FieldRepDirty::Any);
         }
         let mut backward_targets: FxHashSet<u32> = function
             .plan
@@ -903,7 +917,9 @@ impl Emitter<'_, '_> {
                 indices,
             });
         }
-        let poison_flag = if function.plan.needs_binding_env_guard() {
+        let poison_flag = if function.plan.needs_binding_env_guard()
+            && !(self.lean_self_entry && callers.is_empty() && construct_miss.is_none())
+        {
             let entry_miss = construct_miss.unwrap_or_else(|| misses[&0]);
             self.resolve_binding_env_guard(
                 function,

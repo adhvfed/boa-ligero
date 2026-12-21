@@ -27,7 +27,7 @@ impl Emitter<'_, '_> {
             let slot_ptr = cache.slot_ptr() as usize;
             self.dependencies.instanceof_caches.push(cache);
             let bit_entry = self.instanceof_valid_mask.and_then(|mask_var| {
-                (self.next_instanceof_bit < 64).then(|| {
+                (self.next_instanceof_bit < self.instanceof_bit_limit).then(|| {
                     let bit = self.next_instanceof_bit;
                     self.next_instanceof_bit += 1;
                     (mask_var, 1u64 << bit)

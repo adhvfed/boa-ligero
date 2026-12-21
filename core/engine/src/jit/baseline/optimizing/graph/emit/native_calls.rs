@@ -193,21 +193,73 @@ impl Emitter<'_, '_> {
         caller_exit: Option<&CallerExit>,
         miss: Block,
     ) {
-        let input_ptr = self.spill_call_inputs(inputs, miss);
+        let is_lean_self = indirect_entry.is_none() && self.lean_self_entry;
+        let caller_stack = callers
+            .iter()
+            .map(|s| unsafe { (*s.function).frame_stack() })
+            .sum::<usize>()
+            + unsafe { (*saved.function).frame_stack() };
+        let (entry_ctx_arg, second_arg, saved_remaining) = if is_lean_self {
+            debug_assert!(!push_active_frame);
+            debug_assert_eq!(inputs.len(), self.self_arguments + 2);
+            self.check_stack_floor(miss);
+            self.flush_field_rep_dirty(miss);
+            let saved_rem = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, remaining_stack) as i32,
+            );
+            let required = caller_stack.saturating_add(self.self_inline_stack);
+            let stack_overflow =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, saved_rem, required as i64);
+            self.check(stack_overflow, miss);
+            let reduced = self
+                .builder
+                .ins()
+                .iadd_imm(saved_rem, -(caller_stack as i64));
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                reduced,
+                self.activation,
+                offset_of!(Activation, remaining_stack) as i32,
+            );
+            let valid_mask_arg = if let Some(slot) = self.valid_mask_slots.first().copied() {
+                self.builder.use_var(slot.var)
+            } else {
+                self.word(0)
+            };
+            let second_or_holder = if self.self_arguments >= 2 {
+                inputs[3].bits
+            } else if let Some((_, holder_var)) = self.primary_holder {
+                self.builder.use_var(holder_var)
+            } else {
+                self.word(JsValue::undefined().jit_bits() as usize)
+            };
+            (valid_mask_arg, second_or_holder, Some(saved_rem))
+        } else {
+            let input_ptr = self.spill_call_inputs(inputs, miss);
+            let undefined = self.word(JsValue::undefined().jit_bits() as usize);
+            let second = inputs.get(3).map_or(undefined, |value| value.bits);
+            (input_ptr, second, None)
+        };
         let prev_active =
             push_active_frame.then(|| self.push_active_frames(callers, saved, caller_depth, false));
         let root_bases =
             reclaim_roots.then(|| (self.root_count::<true>(), self.root_count::<false>()));
-        let undefined = self.word(JsValue::undefined().jit_bits() as usize);
-        let first = inputs.get(2).map_or(undefined, |value| value.bits);
-        let second = inputs.get(3).map_or(undefined, |value| value.bits);
+        let first = inputs.get(2).map_or_else(
+            || self.word(JsValue::undefined().jit_bits() as usize),
+            |value| value.bits,
+        );
         self.event(1);
         let args = [
             self.activation,
-            input_ptr,
+            entry_ctx_arg,
             inputs[0].bits,
             first,
-            second,
+            second_arg,
             depth,
         ];
         let pre_call_gen = (matches!(clobber, CallClobber::Full)
@@ -220,12 +272,8 @@ impl Emitter<'_, '_> {
                 .ins()
                 .load(WORD, MemFlags::trusted(), gen_ptr, 0)
         });
-        let caller_stack = callers
-            .iter()
-            .map(|s| unsafe { (*s.function).frame_stack() })
-            .sum::<usize>()
-            + unsafe { (*saved.function).frame_stack() };
-        let saved_remaining = self.subtract_remaining_stack(caller_stack);
+        let saved_remaining =
+            saved_remaining.unwrap_or_else(|| self.subtract_remaining_stack(caller_stack));
         self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
         self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
         let call = if let Some(address) = indirect_entry {

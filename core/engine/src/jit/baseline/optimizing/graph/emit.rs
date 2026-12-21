@@ -145,19 +145,25 @@ const WORD: Type = types::I64;
 /// entire native invocation. Cranelift may sink or eliminate unused loads.
 const IMMUTABLE_WORD: MemFlags = MemFlags::trusted().with_readonly().with_can_move();
 
-/// Per-artifact cache of verified constant-global, inherited-prototype, and
-/// `instanceof` and constructor guards, plus a mutable global holder address.
+/// Per-artifact cache of verified constant-global, inherited-prototype,
+/// `instanceof`, and constructor guards (packed into up to 4 64-bit bitmasks,
+/// almost always 1), plus a mutable global holder address.
 /// Each successful guard can update its entry immediately. Only entries from
 /// the current `Tier::const_gen` can be read by generated code.
 #[repr(C)]
 #[derive(Default)]
 struct ConstMaskCache {
     generation: u64,
-    const_global_mask: u64,
-    inherited_mask: u64,
-    instanceof_mask: u64,
-    vconstruct_mask: u64,
+    masks: [u64; 4],
     primary_holder_data: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ValidMaskSlot {
+    var: Variable,
+    used_bits: u32,
+    all_bits: u64,
+    cacheable_mask: u64,
 }
 
 /// A compiled artifact's assumption about the per-slot representations of one
@@ -498,13 +504,30 @@ pub(in super::super) fn compile(
         .params
         .extend([AbiParam::new(WORD); 6]);
     context.func.signature.returns.push(AbiParam::new(WORD));
+    let self_inline_stack = max_inline_stack(function, selected);
+    let self_inline_depth = max_inline_depth(selected);
+    let lean_self_entry = selected.has_self_recursion
+        && !selected.materializes
+        && selected.preserves_shapes
+        && function.key.arguments <= 2
+        && !function.plan.has_virtual_arguments
+        && !function.plan.lazy_vm_env
+        && !function.code().has_function_scope()
+        && function.primary_callee_bits.is_some()
+        && !has_calling_loop_site_recursive(function, selected)
+        && function
+            .plan
+            .operations
+            .first()
+            .is_some_and(|op| op.pc == 0 && op.depth == 0);
     let (predeclared_id, self_func) = if selected.has_self_recursion {
+        let name = if lean_self_entry {
+            format!("optimized_{serial}_self")
+        } else {
+            format!("optimized_{serial}")
+        };
         let id = module
-            .declare_function(
-                &format!("optimized_{serial}"),
-                Linkage::Local,
-                &context.func.signature,
-            )
+            .declare_function(&name, Linkage::Local, &context.func.signature)
             .ok()?;
         let func_ref = module.declare_func_in_func(id, &mut context.func);
         (Some(id), Some(func_ref))
@@ -555,11 +578,13 @@ pub(in super::super) fn compile(
         context: context_ptr,
         objects: objects_ptr,
         self_func,
+        lean_self_entry,
+        self_arguments: function.key.arguments,
+        self_inline_stack,
+        self_inline_depth,
         const_gen_addr,
         const_mask_cache_addr: 0,
-        const_global_cacheable_mask: 0,
-        inherited_cacheable_mask: 0,
-        vconstruct_cacheable_mask: 0,
+        valid_mask_slots: Vec::new(),
         const_shared_shapes: FxHashSet::default(),
         spec_written_shapes: Vec::new(),
         const_global_slots: FxHashSet::default(),
@@ -595,11 +620,13 @@ pub(in super::super) fn compile(
         primary_holder: None,
         global_values: FxHashMap::default(),
         const_global_valid_mask: None,
+        const_global_all_bits: 0,
         const_global_bits: FxHashMap::default(),
         const_global_shared_mask: 0,
         const_global_shared_by_slot: FxHashMap::default(),
         const_global_by_object_slot: FxHashMap::default(),
         inherited_valid_mask: None,
+        inherited_all_bits: 0,
         inherited_values: FxHashMap::default(),
         inherited_shared_mask: 0,
         inherited_shared_by_slot: FxHashMap::default(),
@@ -607,9 +634,12 @@ pub(in super::super) fn compile(
         inherited_by_name: FxHashMap::default(),
         array_proto_clean: None,
         instanceof_valid_mask: None,
+        instanceof_all_bits: 0,
         next_instanceof_bit: 0,
+        instanceof_bit_limit: 0,
         const_instanceof_caches: FxHashMap::default(),
         vconstruct_valid_mask: None,
+        vconstruct_all_bits: 0,
         vconstruct_guards: FxHashMap::default(),
         vconstruct_shared_mask: 0,
         vconstruct_shared_by_slot: FxHashMap::default(),
@@ -768,9 +798,10 @@ pub(in super::super) fn compile(
             }
         }
     }
-    emitter.const_global_cacheable_mask = const_global_cacheable_mask;
-    emitter.inherited_cacheable_mask = inherited_cacheable_mask;
-    emitter.vconstruct_cacheable_mask = vconstruct_cacheable_mask;
+    emitter.mark_valid_mask_cacheable(emitter.const_global_valid_mask, const_global_cacheable_mask);
+    emitter.mark_valid_mask_cacheable(emitter.inherited_valid_mask, inherited_cacheable_mask);
+    emitter.mark_valid_mask_cacheable(emitter.instanceof_valid_mask, emitter.instanceof_all_bits);
+    emitter.mark_valid_mask_cacheable(emitter.vconstruct_valid_mask, vconstruct_cacheable_mask);
     let mut const_shared_shapes = tier.const_shared_shapes.clone();
     const_shared_shapes.extend(new_const_shared_shapes.iter().copied());
     emitter.const_shared_shapes = const_shared_shapes;
@@ -778,19 +809,45 @@ pub(in super::super) fn compile(
     const_global_slots.extend(new_const_global_slots.iter().copied());
     emitter.const_global_slots = const_global_slots;
 
-    emitter.init_const_mask_cache();
+    if lean_self_entry {
+        let holder_param = (function.key.arguments <= 1).then_some(second);
+        emitter.init_const_mask_cache_lean(input_ptr, holder_param);
+    } else {
+        emitter.init_const_mask_cache();
+    }
 
-    let inputs = emitter.inputs(
-        input_ptr,
-        &[receiver, first, second],
-        function.key.arguments,
-    );
+    let (entry_input_ptr, inputs) = if lean_self_entry {
+        let primary_callee = emitter.immediate(
+            function
+                .primary_callee_bits
+                .expect("lean self entry requires primary_callee_bits"),
+        );
+        let mut inputs = Vec::with_capacity(function.key.arguments + 2);
+        inputs.push(Pair { bits: receiver });
+        inputs.push(primary_callee);
+        if function.key.arguments >= 1 {
+            inputs.push(Pair { bits: first });
+        }
+        if function.key.arguments >= 2 {
+            inputs.push(Pair { bits: second });
+        }
+        (None, inputs)
+    } else {
+        (
+            Some(input_ptr),
+            emitter.inputs(
+                input_ptr,
+                &[receiver, first, second],
+                function.key.arguments,
+            ),
+        )
+    };
     emitter.function(
         function,
         selected,
         FrameEntry {
             loop_batch: None,
-            input_ptr: Some(input_ptr),
+            input_ptr: entry_input_ptr,
             inputs: &inputs,
             depth,
             returns,
@@ -812,6 +869,15 @@ pub(in super::super) fn compile(
         },
     );
     emitter.builder.switch_to_block(returns);
+    let const_mask_cache_addr = emitter.const_mask_cache_addr;
+    let valid_mask_cacheables: Vec<u64> = emitter
+        .valid_mask_slots
+        .iter()
+        .map(|s| s.cacheable_mask)
+        .collect();
+    let has_primary_holder = emitter.primary_holder.is_some();
+    let check_field_reps =
+        emitter.allow_speculate_ic && !emitter.potential_field_rep_shapes.is_empty();
     let dependencies = emitter.dependencies;
     let nonzero = emitter.nonzero;
     let spec_written_shapes = emitter.spec_written_shapes;
@@ -847,9 +913,37 @@ pub(in super::super) fn compile(
                 .ok()?,
         };
         module.define_function(id, &mut context).ok()?;
-        let code_bytes = context.compiled_code()?.code_buffer().len();
+        let mut code_bytes = context.compiled_code()?.code_buffer().len();
+        let entry_id = if lean_self_entry {
+            let root_poison_addr = if root_global_poison_addr != 0 {
+                root_global_poison_addr
+            } else if needs_binding_env_guard_recursive(function, selected) {
+                realm_global_poison_addr
+            } else {
+                0
+            };
+            let (wrapper_id, wrapper_bytes) = compile_lean_external_entry(
+                module,
+                serial,
+                id,
+                function,
+                self_inline_stack,
+                self_inline_depth,
+                root_poison_addr,
+                const_gen_addr,
+                const_mask_cache_addr,
+                &valid_mask_cacheables,
+                has_primary_holder,
+                check_field_reps && !dependencies.field_reps.is_empty(),
+                &dependencies,
+            )?;
+            code_bytes += wrapper_bytes;
+            wrapper_id
+        } else {
+            id
+        };
         module.finalize_definitions().ok()?;
-        Some((module.get_finalized_function(id), code_bytes))
+        Some((module.get_finalized_function(entry_id), code_bytes))
     })();
     let Some((address, code_bytes)) = result else {
         // Keep already published entries and shut off further definitions.
@@ -907,6 +1001,275 @@ pub(in super::super) fn compile(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compile_lean_external_entry(
+    module: &mut crate::jit::memory::JitModule,
+    serial: usize,
+    inner_id: cranelift_module::FuncId,
+    function: &Gc<Function>,
+    inline_stack: usize,
+    inline_depth: usize,
+    root_poison_addr: usize,
+    const_gen_addr: usize,
+    const_mask_cache_addr: usize,
+    valid_mask_cacheables: &[u64],
+    has_primary_holder: bool,
+    check_field_reps: bool,
+    dependencies: &Dependencies,
+) -> Option<(cranelift_module::FuncId, usize)> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = module.make_signature();
+    ctx.func.signature.params.extend([AbiParam::new(WORD); 6]);
+    ctx.func.signature.returns.push(AbiParam::new(WORD));
+    let inner_ref = module.declare_func_in_func(inner_id, &mut ctx.func);
+    let mut bctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut bctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let &[activation, input_ptr, receiver, first, second, depth] = builder.block_params(entry)
+    else {
+        unreachable!()
+    };
+
+    let miss = builder.create_block();
+    builder.set_cold_block(miss);
+    let zero = builder.ins().iconst(WORD, 0);
+
+    // 1. Verify callee == primary_callee_bits (offset 8 in input_ptr: [this, callee, ...]).
+    let primary_bits = function
+        .primary_callee_bits
+        .expect("lean external entry requires primary_callee_bits");
+    let callee = builder.ins().load(
+        WORD,
+        IMMUTABLE_WORD,
+        input_ptr,
+        size_of::<NativeValue>() as i32,
+    );
+    let wrong_callee = builder
+        .ins()
+        .icmp_imm(IntCC::NotEqual, callee, primary_bits as i64);
+    let b1 = builder.create_block();
+    builder.ins().brif(wrong_callee, miss, &[], b1, &[]);
+    builder.switch_to_block(b1);
+
+    // 2. Verify realm global poison flag is clear (if needed).
+    if root_poison_addr != 0 {
+        let flag = builder.ins().iconst(WORD, root_poison_addr as i64);
+        let poisoned = builder.ins().load(types::I8, MemFlags::trusted(), flag, 0);
+        let b_next = builder.create_block();
+        builder.ins().brif(poisoned, miss, &[], b_next, &[]);
+        builder.switch_to_block(b_next);
+    }
+
+    // 3. Verify remaining_stack >= inline_stack.
+    let remaining_stack = builder.ins().load(
+        WORD,
+        MemFlags::trusted(),
+        activation,
+        offset_of!(Activation, remaining_stack) as i32,
+    );
+    let stack_overflow = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThan,
+        remaining_stack,
+        inline_stack as i64,
+    );
+    let b2 = builder.create_block();
+    builder.ins().brif(stack_overflow, miss, &[], b2, &[]);
+    builder.switch_to_block(b2);
+
+    // 4. Verify depth + (inline_depth - 1) <= max_depth (if inline_depth > 1).
+    if inline_depth > 1 {
+        let deepest = builder.ins().iadd_imm(depth, (inline_depth - 1) as i64);
+        let max_depth = builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            activation,
+            offset_of!(Activation, max_depth) as i32,
+        );
+        let overflow = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
+        let b_next = builder.create_block();
+        builder.ins().brif(overflow, miss, &[], b_next, &[]);
+        builder.switch_to_block(b_next);
+    }
+
+    // 5. Verify FIELD_REP_GEN (if this artifact relies on field representations).
+    if check_field_reps {
+        let gen_ptr =
+            std::ptr::from_ref(&crate::object::shape::shared_shape::FIELD_REP_GEN) as usize;
+        let cache_ptr = std::ptr::from_ref(&*dependencies.field_rep_verified_gen) as usize;
+        let deps_ptr = std::ptr::from_ref(&*dependencies.field_reps) as usize;
+        let gen_addr = builder.ins().iconst(WORD, gen_ptr as i64);
+        let cur_gen = builder.ins().load(WORD, MemFlags::trusted(), gen_addr, 0);
+        let cache_addr = builder.ins().iconst(WORD, cache_ptr as i64);
+        let verified_gen = builder.ins().load(WORD, MemFlags::trusted(), cache_addr, 0);
+        let changed = builder.ins().icmp(IntCC::NotEqual, cur_gen, verified_gen);
+        let verify_blk = builder.create_block();
+        builder.set_cold_block(verify_blk);
+        let cont_blk = builder.create_block();
+        builder.ins().brif(changed, verify_blk, &[], cont_blk, &[]);
+        builder.switch_to_block(verify_blk);
+        let mut sig = module.make_signature();
+        sig.params
+            .extend([AbiParam::new(WORD), AbiParam::new(WORD)]);
+        sig.returns.push(AbiParam::new(types::I8));
+        let sig_ref = builder.import_signature(sig);
+        let helper = builder
+            .ins()
+            .iconst(WORD, verify_field_reps as *const () as usize as i64);
+        let deps_word = builder.ins().iconst(WORD, deps_ptr as i64);
+        let call = builder
+            .ins()
+            .call_indirect(sig_ref, helper, &[deps_word, cache_addr]);
+        let ok = builder.inst_results(call)[0];
+        builder.ins().brif(ok, cont_blk, &[], miss, &[]);
+        builder.switch_to_block(cont_blk);
+    }
+
+    // 6. Validate ConstMaskCache generation and load valid_mask[0] + primary_holder (if argc <= 1).
+    let (valid_mask_0, second_or_holder) = if const_mask_cache_addr != 0 {
+        let gen_ptr = builder.ins().iconst(WORD, const_gen_addr as i64);
+        let act_gen = builder.ins().load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        let cache = builder.ins().iconst(WORD, const_mask_cache_addr as i64);
+        let cached_gen = builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            cache,
+            offset_of!(ConstMaskCache, generation) as i32,
+        );
+        let same = builder.ins().icmp(IntCC::Equal, act_gen, cached_gen);
+        let reset = builder.create_block();
+        builder.set_cold_block(reset);
+        let ready = builder.create_block();
+        builder.ins().brif(same, ready, &[], reset, &[]);
+
+        builder.switch_to_block(reset);
+        for (idx, &cacheable) in valid_mask_cacheables.iter().enumerate() {
+            if cacheable != 0 {
+                let off = offset_of!(ConstMaskCache, masks) + idx * size_of::<u64>();
+                builder
+                    .ins()
+                    .store(MemFlags::trusted(), zero, cache, off as i32);
+            }
+        }
+        if has_primary_holder {
+            builder.ins().store(
+                MemFlags::trusted(),
+                zero,
+                cache,
+                offset_of!(ConstMaskCache, primary_holder_data) as i32,
+            );
+        }
+        builder.ins().store(
+            MemFlags::trusted(),
+            act_gen,
+            cache,
+            offset_of!(ConstMaskCache, generation) as i32,
+        );
+        builder.ins().jump(ready, &[]);
+
+        builder.switch_to_block(ready);
+        let vm0 = if valid_mask_cacheables.first().copied().unwrap_or(0) != 0 {
+            builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache,
+                offset_of!(ConstMaskCache, masks) as i32,
+            )
+        } else {
+            zero
+        };
+        let second_arg = if function.key.arguments <= 1 && has_primary_holder {
+            builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache,
+                offset_of!(ConstMaskCache, primary_holder_data) as i32,
+            )
+        } else {
+            second
+        };
+        (vm0, second_arg)
+    } else {
+        (zero, second)
+    };
+
+    // 7. Call lean internal self-recursive body and return its result directly.
+    let call = builder.ins().call(
+        inner_ref,
+        &[
+            activation,
+            valid_mask_0,
+            receiver,
+            first,
+            second_or_holder,
+            depth,
+        ],
+    );
+    let ret = builder.inst_results(call)[0];
+    builder.ins().return_(&[ret]);
+
+    // Cold entry miss: capture pc=0 frame from caller's `input_ptr` and return DEOPT_SENTINEL.
+    builder.switch_to_block(miss);
+    let (live_at_zero, _) = function.plan.exit_layout(0);
+    let state_words = live_at_zero.count_ones() as usize + 1;
+    let state_slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (state_words * size_of::<u64>()) as u32,
+        3,
+    ));
+    let state_ptr = builder.ins().stack_addr(WORD, state_slot, 0);
+    let undef = builder
+        .ins()
+        .iconst(WORD, JsValue::undefined().jit_bits() as i64);
+    for idx in 0..state_words {
+        builder.ins().store(
+            MemFlags::trusted(),
+            undef,
+            state_ptr,
+            (idx * size_of::<u64>()) as i32,
+        );
+    }
+    let mut cap_sig = module.make_signature();
+    cap_sig.params.extend([AbiParam::new(WORD); 6]);
+    let cap_sig_ref = builder.import_signature(cap_sig);
+    let cap_fn = builder.ins().iconst(
+        WORD,
+        runtime::capture_exit_frame::<false> as *const () as usize as i64,
+    );
+    let fn_ptr = builder.ins().iconst(
+        WORD,
+        std::ptr::from_ref::<Function>(&**function) as usize as i64,
+    );
+    let site = builder.ins().iconst(
+        WORD,
+        runtime::ExitSite::new(0, 0, false, false).0.cast_signed(),
+    );
+    builder.ins().call_indirect(
+        cap_sig_ref,
+        cap_fn,
+        &[activation, fn_ptr, input_ptr, state_ptr, site, zero],
+    );
+    let sentinel = builder.ins().iconst(WORD, runtime::DEOPT_SENTINEL as i64);
+    builder.ins().return_(&[sentinel]);
+
+    builder.seal_all_blocks();
+    builder.finalize();
+
+    let id = module
+        .declare_function(
+            &format!("optimized_{serial}"),
+            Linkage::Local,
+            &ctx.func.signature,
+        )
+        .ok()?;
+    module.define_function(id, &mut ctx).ok()?;
+    let bytes = ctx.compiled_code()?.code_buffer().len();
+    Some((id, bytes))
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "emitter flags are independent compilation properties"
@@ -918,16 +1281,20 @@ struct Emitter<'a, 'b> {
     context: Value,
     objects: Value,
     self_func: Option<FuncRef>,
+    /// True when direct self-recursive calls enter a lean internal body that skips
+    /// external prologue guards (callee, root poison, stack/depth, field-rep, `const_gen`)
+    /// and receives `valid_mask_slots[0]` (and `primary_holder` when `argc <= 1`) in registers.
+    lean_self_entry: bool,
+    self_arguments: usize,
+    self_inline_stack: usize,
+    self_inline_depth: usize,
     /// Heap-pinned address of `Tier::const_gen` for cross-call cache validation.
     const_gen_addr: usize,
     /// Heap-pinned address of `Dependencies::const_mask_cache`, or `0` if unused.
     const_mask_cache_addr: usize,
-    /// Subset of `const_global_valid_mask` bits safe to persist in `ConstMaskCache`.
-    const_global_cacheable_mask: u64,
-    /// Subset of `inherited_valid_mask` bits safe to persist in `ConstMaskCache`.
-    inherited_cacheable_mask: u64,
-    /// Subset of `vconstruct_valid_mask` bits safe to persist in `ConstMaskCache`.
-    vconstruct_cacheable_mask: u64,
+    /// Packed 64-bit validity mask variables shared across constant-global,
+    /// inherited-prototype, `instanceof`, and `vconstruct` guards (almost always 1 slot).
+    valid_mask_slots: Vec<ValidMaskSlot>,
     /// `SharedShape` pointers read by any `ConstMaskCache` in this tier (including
     /// this artifact); speculative stores to these shapes bump `const_gen`.
     const_shared_shapes: FxHashSet<usize>,
@@ -994,6 +1361,8 @@ struct Emitter<'a, 'b> {
     /// Single 64-bit SSA bitmask tracking verified constant global and constant-object
     /// slots, replacing 3 per-global SSA variables (`valid`, `bits`, `owner`) with 1 bit.
     const_global_valid_mask: Option<Variable>,
+    /// Combined bitmask of all `const_global_bits` in `const_global_valid_mask`.
+    const_global_all_bits: u64,
     /// Maps `(holder_key, slot_index)` to its single-bit mask in `const_global_valid_mask`.
     const_global_bits: FxHashMap<GlobalValueKey, u64>,
     /// Bitmask of all `const_global_bits` entries whose holder uses `Shape::JIT_SHARED_TAG`.
@@ -1005,6 +1374,8 @@ struct Emitter<'a, 'b> {
     /// Single 64-bit SSA bitmask tracking verified inherited prototype slots
     /// (chain + holder shape + slot value match), invalidated on clobber/writes.
     inherited_valid_mask: Option<Variable>,
+    /// Combined bitmask of all `inherited_values` in `inherited_valid_mask`.
+    inherited_all_bits: u64,
     /// Maps `(holder_key, slot_index, expected_bits)` to its single-bit mask in `inherited_valid_mask`.
     inherited_values: FxHashMap<InheritedValueKey, u64>,
     /// Bitmask of all `inherited_values` entries whose holder uses `Shape::JIT_SHARED_TAG`.
@@ -1021,14 +1392,20 @@ struct Emitter<'a, 'b> {
     /// Cached SSA 64-bit validity mask for `InstanceOf` RHS constructor shape,
     /// layout version, and `prototype` slot verification.
     instanceof_valid_mask: Option<Variable>,
-    /// Next bit index (0..64) in `instanceof_valid_mask`.
+    /// Combined bitmask of all `instanceof` bits in `instanceof_valid_mask`.
+    instanceof_all_bits: u64,
+    /// Next bit index in `instanceof_valid_mask`.
     next_instanceof_bit: u8,
+    /// Exclusive upper bit index in `instanceof_valid_mask`.
+    instanceof_bit_limit: u8,
     /// Shared `InstanceOfCache` pointers and `instanceof_valid_mask` bits keyed by compile-time
     /// constant RHS constructor `JsValue` bits.
     const_instanceof_caches: FxHashMap<u64, ConstInstanceOfCacheEntry>,
     /// Single 64-bit SSA bitmask tracking verified `VirtualConstructGuard` checks
     /// (constructor prototype, `initialize` target, `Function.prototype.apply`, and chains).
     vconstruct_valid_mask: Option<Variable>,
+    /// Combined bitmask of all `vconstruct_guards` in `vconstruct_valid_mask`.
+    vconstruct_all_bits: u64,
     /// Maps each unique `VConstructGuardKey` to its single-bit mask in `vconstruct_valid_mask`.
     vconstruct_guards: FxHashMap<VConstructGuardKey, u64>,
     /// Bitmask of all `vconstruct_guards` entries that watch at least one shared-shape slot.

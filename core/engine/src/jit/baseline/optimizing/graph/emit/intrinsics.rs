@@ -350,9 +350,41 @@ impl Emitter<'_, '_> {
         } = entry;
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
         if !matches!(target, Call::Inline(..)) {
+            let lean_self_inline_depth = if matches!(target, Call::SelfRecursive(_))
+                && self.lean_self_entry
+                && self.self_inline_depth > 1
+            {
+                self.self_inline_depth
+            } else {
+                1
+            };
             if is_tail_call {
                 self.emit_tail_call_depth_check(depth, miss);
+                if lean_self_inline_depth > 1 {
+                    let deepest = self
+                        .builder
+                        .ins()
+                        .iadd_imm(depth, (lean_self_inline_depth - 1) as i64);
+                    let max_depth = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        self.activation,
+                        offset_of!(Activation, max_depth) as i32,
+                    );
+                    let overflow =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
+                    self.check(overflow, miss);
+                }
             } else {
+                let check_depth = if lean_self_inline_depth > 1 {
+                    self.builder
+                        .ins()
+                        .iadd_imm(depth, (lean_self_inline_depth - 1) as i64)
+                } else {
+                    depth
+                };
                 let max_depth = self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),
@@ -362,7 +394,7 @@ impl Emitter<'_, '_> {
                 let overflow =
                     self.builder
                         .ins()
-                        .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+                        .icmp(IntCC::UnsignedGreaterThan, check_depth, max_depth);
                 self.check(overflow, miss);
             }
         }

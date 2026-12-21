@@ -12,8 +12,10 @@ pub(super) struct SelfTailCallState {
     pub(super) pcs: FxHashSet<u32>,
     /// Mutable `inputs[0..argc+2]` (`input_slots[1]` stays invariant `callee`).
     pub(super) input_slots: Vec<Slot>,
-    /// Stack buffer `[NativeValue; argc + 2]` kept in sync for `SnapshotInputs::Stack`.
-    pub(super) input_buf: StackSlot,
+    /// Stack buffer `[NativeValue; argc + 2]` kept in sync for `SnapshotInputs::Stack`
+    /// on non-lean tail-recursive functions so wide functions don't keep all inputs live
+    /// across every cold exit block.
+    pub(super) input_buf: Option<StackSlot>,
     /// Mutable recursion depth (initialized from entry `depth`).
     pub(super) depth_var: Variable,
     /// Root counts captured once before `blocks[&0]` for tail-call root compaction.

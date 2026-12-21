@@ -382,12 +382,12 @@ impl Emitter<'_, '_> {
         }
         let zero = self.builder.ins().iconst(WORD, 0);
         if !const_chosen.is_empty() {
-            let mask_var = self.builder.declare_var(WORD);
-            self.builder.def_var(mask_var, zero);
+            let (mask_var, base_bit, all_bits) = self.alloc_valid_mask_range(const_chosen.len());
             self.const_global_valid_mask = Some(mask_var);
+            self.const_global_all_bits = all_bits;
             for (bit_idx, (key, _, _)) in const_chosen.into_iter().enumerate() {
                 let (hkey, slot_index) = key;
-                let bit_mask = 1u64 << bit_idx;
+                let bit_mask = 1u64 << (base_bit + bit_idx as u32);
                 self.const_global_bits.insert(key, bit_mask);
                 if hkey.1 == Shape::JIT_SHARED_TAG {
                     self.const_global_shared_mask |= bit_mask;
@@ -505,12 +505,11 @@ impl Emitter<'_, '_> {
         if chosen.is_empty() {
             return;
         }
-        let zero = self.builder.ins().iconst(WORD, 0);
-        let mask_var = self.builder.declare_var(WORD);
-        self.builder.def_var(mask_var, zero);
+        let (mask_var, base_bit, all_bits) = self.alloc_valid_mask_range(chosen.len());
         self.inherited_valid_mask = Some(mask_var);
+        self.inherited_all_bits = all_bits;
         for (bit_idx, (key, (_, _, name))) in chosen.into_iter().enumerate() {
-            let bit_mask = 1u64 << bit_idx;
+            let bit_mask = 1u64 << (base_bit + bit_idx as u32);
             let (hkey, slot_index, _) = key;
             self.inherited_values.insert(key, bit_mask);
             if hkey.1 == Shape::JIT_SHARED_TAG {
@@ -921,48 +920,112 @@ impl Emitter<'_, '_> {
             .store(MemFlags::trusted(), next_gen, gen_ptr, 0);
     }
 
-    /// Each frame has local facts, only a subset of which can survive a call.
-    /// Keep the shared cache layout and eligibility identical for loads and stores.
-    fn mask_fields(&self) -> [(Option<Variable>, u64, usize); 4] {
-        [
-            (
-                self.const_global_valid_mask,
-                self.const_global_cacheable_mask,
-                offset_of!(ConstMaskCache, const_global_mask),
-            ),
-            (
-                self.inherited_valid_mask,
-                self.inherited_cacheable_mask,
-                offset_of!(ConstMaskCache, inherited_mask),
-            ),
-            (
-                self.instanceof_valid_mask,
-                u64::MAX,
-                offset_of!(ConstMaskCache, instanceof_mask),
-            ),
-            (
-                self.vconstruct_valid_mask,
-                self.vconstruct_cacheable_mask,
-                offset_of!(ConstMaskCache, vconstruct_mask),
-            ),
-        ]
+    /// Allocates a contiguous range of `count` (`1..=64`) bits inside the packed
+    /// `valid_mask_slots` pool, sharing a single 64-bit SSA variable across
+    /// categories whenever their combined bit count fits in 64 bits.
+    pub(super) fn alloc_valid_mask_range(&mut self, count: usize) -> (Variable, u32, u64) {
+        debug_assert!((1..=64).contains(&count));
+        let count_u32 = count as u32;
+        let range_mask = |base: u32| -> u64 {
+            let raw = if count_u32 == 64 {
+                u64::MAX
+            } else {
+                (1u64 << count_u32) - 1
+            };
+            raw << base
+        };
+        // Pack into an existing slot only while all bits stay in `0..31` so
+        // x86-64 `test`/`or`/`and` keep single-instruction signed `imm32` encodings
+        // instead of materializing 64-bit `movabs` masks on hot guard sites.
+        for slot in &mut self.valid_mask_slots {
+            if slot.used_bits + count_u32 <= 31 {
+                let base = slot.used_bits;
+                let bits = range_mask(base);
+                slot.used_bits += count_u32;
+                slot.all_bits |= bits;
+                return (slot.var, base, bits);
+            }
+        }
+        assert!(
+            self.valid_mask_slots.len() < 4,
+            "at most 4 packed validity mask slots"
+        );
+        let zero = self.builder.ins().iconst(WORD, 0);
+        let var = self.builder.declare_var(WORD);
+        self.builder.def_var(var, zero);
+        let bits = range_mask(0);
+        self.valid_mask_slots.push(ValidMaskSlot {
+            var,
+            used_bits: count_u32,
+            all_bits: bits,
+            cacheable_mask: 0,
+        });
+        (var, 0, bits)
     }
 
-    pub(super) fn init_const_mask_cache(&mut self) {
+    pub(super) fn mark_valid_mask_cacheable(&mut self, var: Option<Variable>, bits: u64) {
+        if let Some(var) = var
+            && bits != 0
+            && let Some(slot) = self.valid_mask_slots.iter_mut().find(|s| s.var == var)
+        {
+            slot.cacheable_mask |= bits;
+        }
+    }
+
+    fn alloc_const_mask_cache_if_needed(&mut self) -> bool {
         if self.primary_holder.is_none()
             && !self
-                .mask_fields()
+                .valid_mask_slots
                 .iter()
-                .any(|(var, bits, _)| var.is_some() && *bits != 0)
+                .any(|slot| slot.cacheable_mask != 0)
         {
-            return;
+            return false;
         }
         // The generated code updates this cell through its pinned address,
         // including during recursive calls sharing the same artifact.
         let cache = Box::new(Cell::new(ConstMaskCache::default()));
         self.const_mask_cache_addr = cache.as_ptr() as usize;
         self.dependencies.const_mask_cache = Some(cache);
-        self.load_const_masks_from_cache();
+        true
+    }
+
+    pub(super) fn init_const_mask_cache(&mut self) {
+        if self.alloc_const_mask_cache_if_needed() {
+            self.load_const_masks_from_cache();
+        }
+    }
+
+    /// Initializes validity masks and `primary_holder` inside a lean self-entry body.
+    /// `external_entry` already validated `const_gen` and passed `valid_mask_slots[0]`
+    /// in `valid_mask_in` (and `primary_holder_data` in `holder_in` when `argc <= 1`).
+    pub(super) fn init_const_mask_cache_lean(
+        &mut self,
+        valid_mask_in: Value,
+        holder_in: Option<Value>,
+    ) {
+        self.known_valid_masks = KnownValidMasks::default();
+        self.alloc_const_mask_cache_if_needed();
+        let zero = self.word(0);
+        for (idx, slot) in self.valid_mask_slots.iter().copied().enumerate() {
+            let value = if idx == 0 { valid_mask_in } else { zero };
+            self.builder.def_var(slot.var, value);
+        }
+        if let Some((_, holder_var)) = self.primary_holder {
+            let value = if let Some(h) = holder_in {
+                h
+            } else if self.const_mask_cache_addr != 0 {
+                let cache = self.word(self.const_mask_cache_addr);
+                self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache,
+                    offset_of!(ConstMaskCache, primary_holder_data) as i32,
+                )
+            } else {
+                zero
+            };
+            self.builder.def_var(holder_var, value);
+        }
     }
 
     /// Publish only bits verified by this guard. An intervening recursive
@@ -972,14 +1035,17 @@ impl Emitter<'_, '_> {
         let local = self.builder.use_var(variable);
         let next = self.builder.ins().bor_imm(local, bits as i64);
         self.builder.def_var(variable, next);
-        let (_, cacheable, offset) = self
-            .mask_fields()
-            .into_iter()
-            .find(|&(var, _, _)| var == Some(variable))
+        let (idx, slot) = self
+            .valid_mask_slots
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, s)| s.var == variable)
             .expect("declared validity mask");
-        let shared = bits & cacheable;
+        let shared = bits & slot.cacheable_mask;
         if shared != 0 {
             debug_assert_ne!(self.const_mask_cache_addr, 0);
+            let offset = offset_of!(ConstMaskCache, masks) + idx * size_of::<u64>();
             let cache = self.word(self.const_mask_cache_addr);
             let previous = self
                 .builder
@@ -998,16 +1064,12 @@ impl Emitter<'_, '_> {
     pub(super) fn load_const_masks_from_cache(&mut self) -> Option<Value> {
         self.known_valid_masks = KnownValidMasks::default();
         let zero = self.word(0);
-        let fields = self.mask_fields().into_iter().chain([(
-            self.primary_holder.map(|(_, var)| var),
-            u64::MAX,
-            offset_of!(ConstMaskCache, primary_holder_data),
-        )]);
         if self.const_mask_cache_addr == 0 {
-            for (variable, _, _) in fields {
-                if let Some(var) = variable {
-                    self.builder.def_var(var, zero);
-                }
+            for &slot in &self.valid_mask_slots {
+                self.builder.def_var(slot.var, zero);
+            }
+            if let Some((_, holder_var)) = self.primary_holder {
+                self.builder.def_var(holder_var, zero);
             }
             return None;
         }
@@ -1029,12 +1091,21 @@ impl Emitter<'_, '_> {
         let ready = self.builder.create_block();
         self.builder.ins().brif(same, ready, &[], reset, &[]);
         self.builder.switch_to_block(reset);
-        for (variable, cacheable, offset) in fields.clone() {
-            if variable.is_some() && cacheable != 0 {
+        for (idx, &slot) in self.valid_mask_slots.iter().enumerate() {
+            if slot.cacheable_mask != 0 {
+                let offset = offset_of!(ConstMaskCache, masks) + idx * size_of::<u64>();
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), zero, cache, offset as i32);
             }
+        }
+        if self.primary_holder.is_some() {
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                zero,
+                cache,
+                offset_of!(ConstMaskCache, primary_holder_data) as i32,
+            );
         }
         self.builder.ins().store(
             MemFlags::trusted(),
@@ -1044,16 +1115,25 @@ impl Emitter<'_, '_> {
         );
         self.builder.ins().jump(ready, &[]);
         self.builder.switch_to_block(ready);
-        for (variable, cacheable, offset) in fields {
-            let Some(var) = variable else { continue };
-            let value = if cacheable != 0 {
+        for (idx, &slot) in self.valid_mask_slots.iter().enumerate() {
+            let value = if slot.cacheable_mask != 0 {
+                let offset = offset_of!(ConstMaskCache, masks) + idx * size_of::<u64>();
                 self.builder
                     .ins()
                     .load(WORD, MemFlags::trusted(), cache, offset as i32)
             } else {
                 zero
             };
-            self.builder.def_var(var, value);
+            self.builder.def_var(slot.var, value);
+        }
+        if let Some((_, holder_var)) = self.primary_holder {
+            let value = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                cache,
+                offset_of!(ConstMaskCache, primary_holder_data) as i32,
+            );
+            self.builder.def_var(holder_var, value);
         }
         Some(act_gen)
     }
@@ -1110,46 +1190,41 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn predeclare_instanceof_valid(&mut self, function: &Function, selected: &Selected) {
-        fn has_instanceof(function: &Function, selected: &Selected) -> bool {
-            if function
+        fn count_instanceof(function: &Function, selected: &Selected) -> usize {
+            let mut count = function
                 .plan
                 .operations
                 .iter()
-                .any(|op| matches!(op.step, Step::InstanceOf(..)))
-            {
-                return true;
-            }
+                .filter(|op| matches!(op.step, Step::InstanceOf(..)))
+                .count();
             for site in selected.calls.values() {
                 for call in &site.targets {
-                    if let Call::Inline(callee, callee_selected) = call
-                        && has_instanceof(callee, callee_selected)
-                    {
-                        return true;
+                    if let Call::Inline(callee, callee_selected) = call {
+                        count = count.saturating_add(count_instanceof(callee, callee_selected));
                     }
                 }
             }
             for site in selected.constructs.values() {
                 if let ConstructSite::Ordinary(site) = site
                     && let Call::Inline(callee, callee_selected) = &site.target
-                    && has_instanceof(callee, callee_selected)
                 {
-                    return true;
+                    count = count.saturating_add(count_instanceof(callee, callee_selected));
                 }
             }
             for site in selected.virtual_closures.values() {
-                if has_instanceof(&site.callee, &site.selected) {
-                    return true;
-                }
+                count = count.saturating_add(count_instanceof(&site.callee, &site.selected));
             }
-            false
+            count
         }
-        if !has_instanceof(function, selected) {
+        let count = count_instanceof(function, selected).min(64);
+        if count == 0 {
             return;
         }
-        let zero = self.builder.ins().iconst(WORD, 0);
-        let mask_var = self.builder.declare_var(WORD);
-        self.builder.def_var(mask_var, zero);
+        let (mask_var, base_bit, all_bits) = self.alloc_valid_mask_range(count);
         self.instanceof_valid_mask = Some(mask_var);
+        self.instanceof_all_bits = all_bits;
+        self.next_instanceof_bit = base_bit as u8;
+        self.instanceof_bit_limit = (base_bit + count as u32) as u8;
     }
 
     #[allow(clippy::type_complexity)]
@@ -1219,13 +1294,12 @@ impl Emitter<'_, '_> {
         if chosen.is_empty() {
             return Vec::new();
         }
-        let zero = self.builder.ins().iconst(WORD, 0);
-        let mask_var = self.builder.declare_var(WORD);
-        self.builder.def_var(mask_var, zero);
+        let (mask_var, base_bit, all_bits) = self.alloc_valid_mask_range(chosen.len());
         self.vconstruct_valid_mask = Some(mask_var);
+        self.vconstruct_all_bits = all_bits;
         let mut result = Vec::with_capacity(chosen.len());
         for (bit_idx, (key, (_, _, watches))) in chosen.into_iter().enumerate() {
-            let bit_mask = 1u64 << bit_idx;
+            let bit_mask = 1u64 << (base_bit + bit_idx as u32);
             self.vconstruct_guards.insert(key, bit_mask);
             let mut watched_slots = Vec::with_capacity(watches.len());
             for (hkey, slot_index, name) in watches {
@@ -1326,9 +1400,6 @@ impl Emitter<'_, '_> {
 
     pub(super) fn clobber_local_instanceof_valid(&mut self) {
         self.known_valid_masks.instanceof = 0;
-        if let Some(mask_var) = self.instanceof_valid_mask {
-            let zero = self.builder.ins().iconst(WORD, 0);
-            self.builder.def_var(mask_var, zero);
-        }
+        self.clear_valid_mask_bits(self.instanceof_valid_mask, self.instanceof_all_bits);
     }
 }

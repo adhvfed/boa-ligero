@@ -109,7 +109,7 @@ impl Emitter<'_, '_> {
 
     /// Check stack headroom before any observable effects of the call.
     /// The location of a reused input slot within the frame is arbitrary.
-    pub(super) fn call_input_area(&mut self, count: usize, miss: Block) -> Value {
+    pub(super) fn check_stack_floor(&mut self, miss: Block) {
         // The floor is fixed when the native activation is created.
         let limit = self.builder.ins().load(
             WORD,
@@ -120,6 +120,10 @@ impl Emitter<'_, '_> {
         let sp = self.builder.ins().get_stack_pointer(WORD);
         let overflow = self.builder.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         self.check(overflow, miss);
+    }
+
+    pub(super) fn call_input_area(&mut self, count: usize, miss: Block) -> Value {
+        self.check_stack_floor(miss);
         self.call_inputs.values(self.builder, count)
     }
 

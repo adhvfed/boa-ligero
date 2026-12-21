@@ -9079,3 +9079,117 @@ fn known_number_equality_fast_path_matches_interpreter_across_int32_and_float_ed
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 4 && stats.entries >= 300, "{stats:?}");
 }
+
+#[test]
+fn lean_self_entry_and_packed_const_mask_cache_invalidation_and_deopt() {
+    // Exercises:
+    // 1. Packed ConstMaskCache validity mask combining const_global, inherited,
+    //    instanceof, and vconstruct guards in a single 31-bit-capped slot.
+    // 2. Lean internal self-entry for direct self-recursion with argc = 0, 1, 2
+    //    (including primary_holder in register r8 for argc <= 1 and ConstMaskCache
+    //    load for argc == 2).
+    // 3. External-entry invalidation and deopt paths:
+    //    - const_gen invalidation (inherited method + global mutation)
+    //    - FIELD_REP_GEN widening before entry and mid-recursion
+    //    - alternate closure sharing the same CodeBlock (callee != primary)
+    //    - realm global environment poisoning via indirect eval
+    const SOURCE: &str = r#"
+        function Node(val, next) {
+            this.val = val;
+            this.next = next;
+        }
+        Node.prototype.weight = function () {
+            return this.val;
+        };
+
+        var GLOBAL_ACC = 0;
+        var CONST_FACTOR = 3;
+
+        // argc = 1, lean_self_entry + primary_holder (GLOBAL_ACC) + const_global
+        // + inherited (weight) + instanceof (Node) + vconstruct (new Node).
+        function walk1(n) {
+            if (!(n instanceof Node)) return 0;
+            GLOBAL_ACC += 1;
+            var w = n.weight() * CONST_FACTOR;
+            if (n.next === null) return w;
+            return w + walk1(n.next);
+        }
+
+        // argc = 2, lean_self_entry + primary_holder (GLOBAL_ACC) + const_global + instanceof.
+        function walk2(a, b) {
+            if (!(a instanceof Node) || !(b instanceof Node)) return 0;
+            GLOBAL_ACC += 1;
+            var s = a.val + b.val + CONST_FACTOR;
+            if (a.next === null || b.next === null) return s;
+            return s + walk2(a.next, b.next);
+        }
+
+        // argc = 0, lean_self_entry + primary_holder + self_tail_call.
+        var COUNT0 = 0;
+        function countdown0() {
+            if (COUNT0 <= 0) return GLOBAL_ACC;
+            COUNT0 -= 1;
+            GLOBAL_ACC += 2;
+            return countdown0();
+        }
+
+        // Build a linked list of depth 12.
+        var head = null;
+        for (var i = 1; i <= 12; i++) {
+            head = new Node(i, head);
+        }
+
+        var r1 = 0;
+        var r2 = 0;
+        var r0 = 0;
+        for (var k = 0; k < 80; k++) {
+            r1 += walk1(head);
+            r2 += walk2(head, head);
+            COUNT0 = 6;
+            r0 += countdown0();
+        }
+
+        // 1. Invalidate inherited method in packed ConstMaskCache (const_gen bump).
+        Node.prototype.weight = function () {
+            return this.val * 2;
+        };
+        var afterProto = walk1(head);
+
+        // 2. Widen Node.val from Int32 -> Number (FIELD_REP_GEN bump before external entry).
+        var floatNode = new Node(1.5, head);
+        var afterWiden = walk1(floatNode) + walk2(floatNode, head);
+
+        // 3. Mutate CONST_FACTOR (const_global invalidation).
+        CONST_FACTOR = 5;
+        var afterConstMut = walk1(head) + walk2(head, head);
+
+        // 4. Two distinct closures sharing the same CodeBlock (environments.len() == 0).
+        var fns = [];
+        for (var m = 0; m < 2; m++) {
+            fns.push(function rec(x) {
+                if (x <= 0) return CONST_FACTOR;
+                return x + rec(x - 1);
+            });
+        }
+        var sameCode = 0;
+        for (var m = 0; m < 80; m++) {
+            sameCode += fns[0](8);
+        }
+        sameCode += fns[1](8);
+
+        // 5. Poison realm global environment via eval, then call lean_self_entry again.
+        eval("var INJECTED_GLOBAL = 7;");
+        var afterEval = walk1(head) + walk2(head, head) + INJECTED_GLOBAL;
+
+        [r1, r2, r0, GLOBAL_ACC, afterProto, afterWiden, afterConstMut, sameCode, afterEval].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 4 && stats.entries >= 100, "{stats:?}");
+}

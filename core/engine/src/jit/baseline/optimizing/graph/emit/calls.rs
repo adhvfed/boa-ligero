@@ -1108,13 +1108,15 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(done);
         }
 
-        let buf_addr = self.builder.ins().stack_addr(WORD, tco.input_buf, 0);
-        tco.input_slots[0]
-            .get(self.builder)
-            .store(self.builder, buf_addr, 0);
-        for (idx, slot) in tco.input_slots[2..].iter().enumerate() {
-            slot.get(self.builder)
-                .store(self.builder, buf_addr, idx + 2);
+        if let Some(input_buf) = tco.input_buf {
+            let buf_addr = self.builder.ins().stack_addr(WORD, input_buf, 0);
+            tco.input_slots[0]
+                .get(self.builder)
+                .store(self.builder, buf_addr, 0);
+            for (idx, slot) in tco.input_slots[2..].iter().enumerate() {
+                slot.get(self.builder)
+                    .store(self.builder, buf_addr, idx + 2);
+            }
         }
 
         self.builder.def_var(tco.depth_var, next_depth);

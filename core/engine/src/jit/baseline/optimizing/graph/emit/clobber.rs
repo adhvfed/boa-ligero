@@ -10,12 +10,29 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn clobber_local_inherited_values(&mut self) {
-        self.known_valid_masks.inherited = 0;
-        if let Some(mask_var) = self.inherited_valid_mask {
+    pub(super) fn clear_valid_mask_bits(&mut self, var: Option<Variable>, clear_mask: u64) {
+        let Some(mask_var) = var else { return };
+        if clear_mask == 0 {
+            return;
+        }
+        let clears_all = self
+            .valid_mask_slots
+            .iter()
+            .find(|s| s.var == mask_var)
+            .is_some_and(|s| (s.all_bits & !clear_mask) == 0);
+        if clears_all {
             let zero = self.builder.ins().iconst(WORD, 0);
             self.builder.def_var(mask_var, zero);
+        } else {
+            let cur = self.builder.use_var(mask_var);
+            let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
+            self.builder.def_var(mask_var, cleared);
         }
+    }
+
+    pub(super) fn clobber_local_inherited_values(&mut self) {
+        self.known_valid_masks.inherited = 0;
+        self.clear_valid_mask_bits(self.inherited_valid_mask, self.inherited_all_bits);
     }
 
     pub(super) fn clear_inherited_bits(&mut self, clear_mask: u64) {
@@ -23,11 +40,7 @@ impl Emitter<'_, '_> {
             return;
         }
         self.known_valid_masks.inherited &= !clear_mask;
-        if let Some(mask_var) = self.inherited_valid_mask {
-            let cur = self.builder.use_var(mask_var);
-            let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
-            self.builder.def_var(mask_var, cleared);
-        }
+        self.clear_valid_mask_bits(self.inherited_valid_mask, clear_mask);
     }
 
     pub(super) fn clobber_local_inherited_values_for(&mut self, written: &WrittenProperties) {
@@ -54,10 +67,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn clobber_local_vconstruct_values(&mut self) {
         self.known_valid_masks.vconstruct = 0;
-        if let Some(mask_var) = self.vconstruct_valid_mask {
-            let zero = self.builder.ins().iconst(WORD, 0);
-            self.builder.def_var(mask_var, zero);
-        }
+        self.clear_valid_mask_bits(self.vconstruct_valid_mask, self.vconstruct_all_bits);
     }
 
     pub(super) fn clear_vconstruct_bits(&mut self, clear_mask: u64) {
@@ -65,11 +75,7 @@ impl Emitter<'_, '_> {
             return;
         }
         self.known_valid_masks.vconstruct &= !clear_mask;
-        if let Some(mask_var) = self.vconstruct_valid_mask {
-            let cur = self.builder.use_var(mask_var);
-            let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
-            self.builder.def_var(mask_var, cleared);
-        }
+        self.clear_valid_mask_bits(self.vconstruct_valid_mask, clear_mask);
     }
 
     pub(super) fn clobber_local_vconstruct_for(&mut self, written: &WrittenProperties) {
@@ -105,11 +111,7 @@ impl Emitter<'_, '_> {
             return;
         }
         self.known_valid_masks.const_global &= !clear_mask;
-        if let Some(mask_var) = self.const_global_valid_mask {
-            let cur = self.builder.use_var(mask_var);
-            let cleared = self.builder.ins().band_imm(cur, (!clear_mask) as i64);
-            self.builder.def_var(mask_var, cleared);
-        }
+        self.clear_valid_mask_bits(self.const_global_valid_mask, clear_mask);
     }
 
     pub(super) fn fresh_alias(&mut self) -> u32 {
@@ -345,11 +347,8 @@ impl Emitter<'_, '_> {
             && self.captured_batch_vars.is_empty()
             && self.holders.is_empty()
             && self.global_values.is_empty()
-            && self.const_global_valid_mask.is_none()
-            && self.inherited_valid_mask.is_none()
+            && self.valid_mask_slots.is_empty()
             && self.array_proto_clean.is_none()
-            && self.instanceof_valid_mask.is_none()
-            && self.vconstruct_valid_mask.is_none()
         {
             return;
         }
@@ -368,20 +367,11 @@ impl Emitter<'_, '_> {
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
         }
-        if let Some(mask_var) = self.const_global_valid_mask {
-            self.builder.def_var(mask_var, zero);
-        }
-        if let Some(mask_var) = self.inherited_valid_mask {
-            self.builder.def_var(mask_var, zero);
+        for &slot in &self.valid_mask_slots {
+            self.builder.def_var(slot.var, zero);
         }
         if let Some((_, flag)) = self.array_proto_clean {
             self.builder.def_var(flag, zero);
-        }
-        if let Some(mask_var) = self.instanceof_valid_mask {
-            self.builder.def_var(mask_var, zero);
-        }
-        if let Some(mask_var) = self.vconstruct_valid_mask {
-            self.builder.def_var(mask_var, zero);
         }
     }
 
@@ -450,26 +440,18 @@ impl Emitter<'_, '_> {
             self.builder.def_var(flag, z);
         }
         if preserve_const_cache && let Some(pre_gen) = pre_call_gen {
-            let all_cg_cacheable = self
-                .const_global_bits
-                .values()
-                .fold(0u64, |acc, &b| acc | b)
-                == self.const_global_cacheable_mask;
-            let all_inh_cacheable = self.inherited_values.values().fold(0u64, |acc, &b| acc | b)
-                == self.inherited_cacheable_mask;
-            let all_vc_cacheable = self
-                .vconstruct_guards
-                .values()
-                .fold(0u64, |acc, &b| acc | b)
-                == self.vconstruct_cacheable_mask;
-            if !all_cg_cacheable {
-                self.clear_const_global_bits(!self.const_global_cacheable_mask);
-            }
-            if !all_inh_cacheable {
-                self.clear_inherited_bits(!self.inherited_cacheable_mask);
-            }
-            if !all_vc_cacheable {
-                self.clear_vconstruct_bits(!self.vconstruct_cacheable_mask);
+            for idx in 0..self.valid_mask_slots.len() {
+                let slot = self.valid_mask_slots[idx];
+                if slot.all_bits != slot.cacheable_mask {
+                    if slot.cacheable_mask == 0 {
+                        let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
+                        self.builder.def_var(slot.var, z);
+                    } else {
+                        let cur = self.builder.use_var(slot.var);
+                        let kept = self.builder.ins().band_imm(cur, slot.cacheable_mask as i64);
+                        self.builder.def_var(slot.var, kept);
+                    }
+                }
             }
             let gen_ptr = self.word(self.const_gen_addr);
             let post_gen = self
@@ -549,11 +531,8 @@ impl Emitter<'_, '_> {
     pub(super) fn clobber_local_global_values(&mut self) {
         self.known_valid_masks = KnownValidMasks::default();
         if self.global_values.is_empty()
-            && self.const_global_valid_mask.is_none()
-            && self.inherited_valid_mask.is_none()
+            && self.valid_mask_slots.is_empty()
             && self.array_proto_clean.is_none()
-            && self.instanceof_valid_mask.is_none()
-            && self.vconstruct_valid_mask.is_none()
         {
             return;
         }
@@ -561,20 +540,11 @@ impl Emitter<'_, '_> {
         for cache in self.global_values.values() {
             self.builder.def_var(cache.valid, zero);
         }
-        if let Some(mask_var) = self.const_global_valid_mask {
-            self.builder.def_var(mask_var, zero);
-        }
-        if let Some(mask_var) = self.inherited_valid_mask {
-            self.builder.def_var(mask_var, zero);
+        for &slot in &self.valid_mask_slots {
+            self.builder.def_var(slot.var, zero);
         }
         if let Some((_, flag)) = self.array_proto_clean {
             self.builder.def_var(flag, zero);
-        }
-        if let Some(mask_var) = self.instanceof_valid_mask {
-            self.builder.def_var(mask_var, zero);
-        }
-        if let Some(mask_var) = self.vconstruct_valid_mask {
-            self.builder.def_var(mask_var, zero);
         }
     }
 
@@ -605,11 +575,17 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(cache.valid, z);
             }
         }
-        self.clear_const_global_bits(
-            self.const_global_shared_mask & !self.const_global_cacheable_mask,
-        );
-        self.clear_inherited_bits(self.inherited_shared_mask & !self.inherited_cacheable_mask);
-        self.clear_vconstruct_bits(self.vconstruct_shared_mask & !self.vconstruct_cacheable_mask);
+        let slot_cacheable = |var: Option<Variable>| -> u64 {
+            var.and_then(|v| self.valid_mask_slots.iter().find(|s| s.var == v))
+                .map_or(0, |s| s.cacheable_mask)
+        };
+        let cg_clear =
+            self.const_global_shared_mask & !slot_cacheable(self.const_global_valid_mask);
+        let inh_clear = self.inherited_shared_mask & !slot_cacheable(self.inherited_valid_mask);
+        let vc_clear = self.vconstruct_shared_mask & !slot_cacheable(self.vconstruct_valid_mask);
+        self.clear_const_global_bits(cg_clear);
+        self.clear_inherited_bits(inh_clear);
+        self.clear_vconstruct_bits(vc_clear);
     }
 
     /// Clobbers local facts, holders, and global/inherited/instanceof masks
