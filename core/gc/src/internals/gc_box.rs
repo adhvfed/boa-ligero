@@ -46,6 +46,9 @@ impl<T: Trace> GcBox<T> {
     pub const NO_COUNTED_EDGES_BIT: u32 = crate::internals::gc_header::NO_COUNTED_EDGES_BIT;
 
     #[doc(hidden)]
+    pub const LEAF_TRACE_BIT: u32 = crate::internals::gc_header::LEAF_TRACE_BIT;
+
+    #[doc(hidden)]
     pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, value);
 
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.

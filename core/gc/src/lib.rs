@@ -471,6 +471,8 @@ thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     pending_ephemerons: Vec::default(),
     cleared_entries: Vec::default(),
     mark_bit: internals::MARK_A,
+    leaf_edge_offset: 0,
+    leaf_edge_mask: 0,
 }));
 
 /// Cursor-based young-generation strong-box buffer (`cur, end, base`) with the exact same
@@ -736,6 +738,11 @@ struct BoaGc {
     /// Active mark epoch bit (`MARK_A` or `MARK_B`); flipped on every full collection so
     /// surviving old boxes never need an eager mark-clearing pass before Phase 0.
     mark_bit: u32,
+    /// Registered byte offset (0 = disabled) of the single outgoing `GcBox` pointer on boxes
+    /// carrying `LEAF_TRACE_BIT`.
+    leaf_edge_offset: usize,
+    /// Low-bit tag mask stripped from the single outgoing `GcBox` pointer at `leaf_edge_offset`.
+    leaf_edge_mask: usize,
 }
 
 impl Drop for BoaGc {
@@ -1131,7 +1138,7 @@ pub(crate) unsafe fn record_extra_counted_cold(owner: *mut u8) {
     let _ = EXTRA_COUNTED.try_with(|slot| slot.borrow_mut().push(node));
 }
 
-/// Clears `TRIVIAL_DROP_BIT` on the live `GcBox` pointed to by `owner`.
+/// Clears `TRIVIAL_DROP_BIT` (and `LEAF_TRACE_BIT`) on the live `GcBox` pointed to by `owner`.
 ///
 /// # Safety
 ///
@@ -1147,6 +1154,46 @@ pub unsafe fn clear_trivial_drop_raw(owner: NonNull<u8>) {
         // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
         unsafe { Arena::mark_nursery_non_trivial(owner) };
     }
+}
+
+/// Registers the byte offset and low-bit tag mask of the sole outgoing `GcBox` pointer for
+/// boxes carrying `LEAF_TRACE_BIT` on the current thread.
+///
+/// # Safety
+///
+/// Every box on the current thread that carries `LEAF_TRACE_BIT` during any GC must have no
+/// outgoing GC edges other than a single live `GcBox` pointer stored as a `usize` at `offset`
+/// whose address with `mask` cleared points to that live `GcBox`.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn register_leaf_single_edge(offset: usize, mask: usize) {
+    debug_assert_ne!(offset, 0);
+    debug_assert!(offset.is_multiple_of(align_of::<usize>()));
+    BOA_GC.with(|current| {
+        let mut gc = current.borrow_mut();
+        debug_assert!(
+            gc.leaf_edge_offset == 0
+                || (gc.leaf_edge_offset == offset && gc.leaf_edge_mask == mask),
+            "conflicting leaf_single_edge registration"
+        );
+        gc.leaf_edge_offset = offset;
+        gc.leaf_edge_mask = mask;
+    });
+}
+
+/// Sets `LEAF_TRACE_BIT` on the `GcHeader` at `owner` (e.g. a prototype header buffer).
+///
+/// # Safety
+///
+/// `owner` must point to an initialized `GcHeader` whose box satisfies the
+/// [`register_leaf_single_edge`] invariant.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn set_leaf_trace_raw(owner: NonNull<u8>) {
+    let node: GcErasedPointer = owner.cast();
+    // SAFETY: Caller guarantees `owner` points to an initialized `GcHeader`.
+    let header = unsafe { GcHeader::from_erased(&node) };
+    header.set_leaf_trace();
 }
 
 #[inline]
@@ -1952,7 +1999,13 @@ impl Collector {
         let mark_bit = gc.mark_bit;
         // Minor collections skip old boxes and mostly visit recently
         // allocated objects. Delay header loads only on full traversals.
-        let mut tracer = Tracer::from_vec(mem::take(&mut gc.mark_stack), mark_bit, !young_only);
+        let mut tracer = Tracer::from_vec(
+            mem::take(&mut gc.mark_stack),
+            mark_bit,
+            !young_only,
+            gc.leaf_edge_offset,
+            gc.leaf_edge_mask,
+        );
         let mut unmarked_old = mem::take(&mut gc.dead_scratch);
         let mut resurrecting_dead = mem::take(&mut gc.resurrecting_dead);
         let mut pending_ephemerons = mem::take(&mut gc.pending_ephemerons);

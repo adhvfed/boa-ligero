@@ -22,11 +22,41 @@ const PREFETCH_DISTANCE: usize = 16;
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn on_marked_node(node: GcErasedPointer, header: &crate::internals::GcHeader) {
-    if header.is_young_uncounted() {
+fn on_marked_node(node: GcErasedPointer, rc: u32) {
+    if (rc & (crate::internals::IN_UNCOUNTED_LIST_BIT | crate::internals::NEEDS_BARRIER_BIT))
+        == crate::internals::IN_UNCOUNTED_LIST_BIT
+    {
         // SAFETY: Every `IN_UNCOUNTED_LIST_BIT` box lives in a live arena `Page`.
         unsafe { crate::arena::Arena::mark_nursery_survivor(node.cast()) };
     }
+}
+
+#[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
+#[inline(always)]
+unsafe fn can_skip_leaf_push(
+    node: GcErasedPointer,
+    rc: u32,
+    mark_bit: u32,
+    leaf_edge_offset: usize,
+    leaf_edge_mask: usize,
+) -> bool {
+    if (rc & crate::internals::LEAF_TRACE_BIT) != 0 && leaf_edge_offset != 0 {
+        // SAFETY: Boxes carrying `LEAF_TRACE_BIT` guarantee a single live `GcBox` pointer
+        // at `leaf_edge_offset` (masked with `!leaf_edge_mask`) as their sole outgoing GC edge.
+        let raw = unsafe {
+            *node
+                .as_ptr()
+                .cast::<u8>()
+                .add(leaf_edge_offset)
+                .cast::<usize>()
+        };
+        let edge = (raw & !leaf_edge_mask) as *const crate::GcBox<crate::pointers::NonTraceable>;
+        // SAFETY: `edge` is a live `GcBox` in the current heap.
+        if !edge.is_null() && unsafe { (*edge).header.raw_non_root_count() } == mark_bit {
+            return true;
+        }
+    }
+    false
 }
 
 /// A stack used to trace [`crate::Gc<T>`] non-recursively.
@@ -39,6 +69,8 @@ pub struct Tracer {
     mark_bit: u32,
     base: *mut GcErasedPointer,
     marked_count: usize,
+    leaf_edge_offset: usize,
+    leaf_edge_mask: usize,
     // Delay cold header checks until other edges have been visited. Entries
     // fill from index zero, then overwrite the oldest in circular order.
     // Each displaced pointer goes through the ordinary mark-once check.
@@ -49,14 +81,16 @@ pub struct Tracer {
 
 /// Register-resident write cursor into [`Tracer`]'s mark stack.
 ///
-/// Keeps the current write pointer and active mark epoch bit in local variables across a batch
-/// of unchecked enqueues so LLVM does not reload or store `Tracer::cur` after every pushed edge,
-/// writing `cur` back once when finished.
+/// Keeps the current write pointer, prefetch ring index, leaf mark count, and active mark epoch
+/// bit in local variables across a batch of unchecked enqueues so LLVM does not reload or store
+/// them back to [`Tracer`] after every pushed edge, writing them back once when finished.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct MarkCursor<'a> {
     tracer: &'a mut Tracer,
     cur: *mut GcErasedPointer,
+    next_pending: usize,
+    leaf_marked: usize,
     mark_bit: u32,
 }
 
@@ -76,8 +110,8 @@ impl MarkCursor<'_> {
         }
         const { assert!(PREFETCH_DISTANCE.is_power_of_two()) };
         crate::prefetch_header_and_payload(node);
-        let slot = self.tracer.next_pending & (PREFETCH_DISTANCE - 1);
-        self.tracer.next_pending = (slot + 1) & (PREFETCH_DISTANCE - 1);
+        let slot = self.next_pending & (PREFETCH_DISTANCE - 1);
+        self.next_pending = (slot + 1) & (PREFETCH_DISTANCE - 1);
         if let Some(ready) = self.tracer.pending[slot].replace(node) {
             // SAFETY: Each replacement pushes at most one entry.
             unsafe { self.enqueue_erased_ptr_unchecked(ready) };
@@ -115,7 +149,21 @@ impl MarkCursor<'_> {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            on_marked_node(node, &node_ref.header);
+            let rc = node_ref.header.raw_ref_count();
+            on_marked_node(node, rc);
+            // SAFETY: Forwarded to `LEAF_TRACE_BIT` invariant.
+            if unsafe {
+                can_skip_leaf_push(
+                    node,
+                    rc,
+                    self.mark_bit,
+                    self.tracer.leaf_edge_offset,
+                    self.tracer.leaf_edge_mask,
+                )
+            } {
+                self.leaf_marked += 1;
+                return;
+            }
             // SAFETY: Caller guarantees `self.cur < self.tracer.end`.
             unsafe {
                 debug_assert!(self.cur < self.tracer.end);
@@ -130,6 +178,8 @@ impl MarkCursor<'_> {
     #[inline(always)]
     pub fn finish(self) {
         self.tracer.cur = self.cur;
+        self.tracer.next_pending = self.next_pending;
+        self.tracer.marked_count += self.leaf_marked;
     }
 }
 
@@ -148,10 +198,16 @@ impl Drop for Tracer {
 impl Tracer {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::from_vec(Vec::new(), crate::internals::MARK_A, true)
+        Self::from_vec(Vec::new(), crate::internals::MARK_A, true, 0, 0)
     }
 
-    pub(crate) fn from_vec(mut stack: Vec<GcErasedPointer>, mark_bit: u32, prefetch: bool) -> Self {
+    pub(crate) fn from_vec(
+        mut stack: Vec<GcErasedPointer>,
+        mark_bit: u32,
+        prefetch: bool,
+        leaf_edge_offset: usize,
+        leaf_edge_mask: usize,
+    ) -> Self {
         stack.clear();
         let mut stack = std::mem::ManuallyDrop::new(stack);
         let base = stack.as_mut_ptr();
@@ -164,6 +220,8 @@ impl Tracer {
             mark_bit,
             base,
             marked_count: 0,
+            leaf_edge_offset,
+            leaf_edge_mask,
             pending: [None; PREFETCH_DISTANCE],
             next_pending: 0,
             prefetch,
@@ -259,10 +317,13 @@ impl Tracer {
     #[inline(always)]
     pub fn unchecked_cursor(&mut self) -> MarkCursor<'_> {
         let cur = self.cur;
+        let next_pending = self.next_pending;
         let mark_bit = self.mark_bit;
         MarkCursor {
             tracer: self,
             cur,
+            next_pending,
+            leaf_marked: 0,
             mark_bit,
         }
     }
@@ -281,7 +342,21 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            on_marked_node(node, &node_ref.header);
+            let rc = node_ref.header.raw_ref_count();
+            on_marked_node(node, rc);
+            // SAFETY: Forwarded to `LEAF_TRACE_BIT` invariant.
+            if unsafe {
+                can_skip_leaf_push(
+                    node,
+                    rc,
+                    self.mark_bit,
+                    self.leaf_edge_offset,
+                    self.leaf_edge_mask,
+                )
+            } {
+                self.marked_count += 1;
+                return;
+            }
             debug_assert!(self.cur < self.end);
             // SAFETY: Caller guarantees `self.cur < self.end`.
             unsafe {
@@ -297,7 +372,21 @@ impl Tracer {
         let node_ref = unsafe { node.as_ref() };
         if node_ref.header.raw_non_root_count() != self.mark_bit {
             node_ref.header.mark_and_reset_with(self.mark_bit);
-            on_marked_node(node, &node_ref.header);
+            let rc = node_ref.header.raw_ref_count();
+            on_marked_node(node, rc);
+            // SAFETY: Forwarded to `LEAF_TRACE_BIT` invariant.
+            if unsafe {
+                can_skip_leaf_push(
+                    node,
+                    rc,
+                    self.mark_bit,
+                    self.leaf_edge_offset,
+                    self.leaf_edge_mask,
+                )
+            } {
+                self.marked_count += 1;
+                return;
+            }
             if self.cur < self.end {
                 // SAFETY: `self.cur < self.end`, so the slot is within the allocated buffer.
                 unsafe {
@@ -322,17 +411,17 @@ impl Tracer {
         // SAFETY: Caller guarantees `node` is a valid, unmarked GC box.
         let node_ref = unsafe { node.as_ref() };
         node_ref.header.mark_and_reset_with(self.mark_bit);
-        on_marked_node(node, &node_ref.header);
+        let rc = node_ref.header.raw_ref_count();
+        on_marked_node(node, rc);
         self.marked_count += 1;
         let before = self.marked_count;
         let trace_fn = node_ref.trace_fn();
         // SAFETY: `trace_fn` comes from `node`'s own vtable.
         unsafe { trace_fn(node, self) };
-        if self.is_empty() {
-            return false;
+        if !self.is_empty() {
+            // SAFETY: All pointers enqueued by `trace_fn` are valid live GC boxes.
+            unsafe { self.trace_until_empty() };
         }
-        // SAFETY: All pointers enqueued by `trace_fn` are valid live GC boxes.
-        unsafe { self.trace_until_empty() };
         self.marked_count > before
     }
 

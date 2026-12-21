@@ -455,13 +455,12 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
         if off == 0 {
             let mut expected_flags =
                 JsObject::JIT_NO_PRE_SWEEP_BIT | JsObject::JIT_NO_COUNTED_EDGES_BIT;
+            let mut expected_tpl_flags = expected_flags | JsObject::JIT_IN_UNCOUNTED_LIST_BIT;
             if cfg!(not(feature = "trace")) {
                 expected_flags |= JsObject::JIT_TRIVIAL_DROP_BIT;
+                expected_tpl_flags |= JsObject::JIT_TRIVIAL_DROP_BIT | JsObject::JIT_LEAF_TRACE_BIT;
             }
-            assert_eq!(
-                tpl_word,
-                u64::from(expected_flags | JsObject::JIT_IN_UNCOUNTED_LIST_BIT)
-            );
+            assert_eq!(tpl_word, u64::from(expected_tpl_flags));
             assert_eq!(live_word, u64::from(expected_flags | 1));
         } else if off == size_of::<u64>() {
             assert_ne!(tpl_word, 0);
@@ -480,6 +479,54 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
     }
     drop(unsafe { JsObject::from_raw(raw) });
     boa_gc::force_collect();
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn leaf_trace_array_keeps_detached_realm_shape_alive_across_full_gc() {
+    use crate::{Context, Source};
+    // Create a JIT-compiled array literal in a realm that is then dropped, keeping only
+    // the returned `Array` (and a custom marker on its `Array.prototype`) alive across
+    // multiple full collections. Even with `LEAF_TRACE_BIT`, the collector must detect
+    // that the detached realm's `SharedShape` is unmarked and trace it.
+    let detached_array = {
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes(
+            r"
+            Array.prototype.__detachedMarker = 'still-alive';
+            function makeLeaf() {
+                return { a: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], s: 'p' + 'q' + 'r' };
+            }
+            for (let i = 0; i < 400; i++) makeLeaf();
+            makeLeaf();
+            ",
+        ))
+        .expect("eval detached realm")
+        .as_object()
+        .expect("object")
+    };
+    for _ in 0..3 {
+        boa_gc::force_collect();
+    }
+    let mut ctx2 = Context::default();
+    let arr = detached_array
+        .get(crate::js_string!("a"), &mut ctx2)
+        .expect("get a")
+        .as_object()
+        .expect("array");
+    assert_eq!(
+        arr.get(crate::js_string!("__detachedMarker"), &mut ctx2)
+            .expect("marker"),
+        crate::JsValue::from(crate::js_string!("still-alive"))
+    );
+    assert_eq!(
+        arr.get(9, &mut ctx2).expect("elem 9"),
+        crate::JsValue::new(9)
+    );
 }
 
 #[cfg(all(

@@ -142,6 +142,31 @@ impl DenseI32Vec {
         Self { ptr }
     }
 
+    /// Creates a `DenseI32Vec` copied from `slice` using the process-global system allocator
+    /// (never thread-local `boa_gc::raw`), intended solely for `'static` immortal `SharedI32`
+    /// literals that are never dropped.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(miri)
+    ))]
+    #[must_use]
+    pub(crate) fn from_slice_static(slice: &[i32]) -> Self {
+        let len = slice.len();
+        if len == 0 {
+            return Self::new();
+        }
+        let (ptr, cap) = Self::allocate_heap(len);
+        // SAFETY: `ptr` holds `Header` followed by at least `len` `i32` slots.
+        unsafe {
+            ptr.as_ptr().write(Header { len, cap });
+            let dst = ptr.as_ptr().add(1).cast::<i32>();
+            ptr::copy_nonoverlapping(slice.as_ptr(), dst, len);
+        }
+        Self { ptr }
+    }
+
     /// Returns the number of elements.
     #[inline]
     #[must_use]

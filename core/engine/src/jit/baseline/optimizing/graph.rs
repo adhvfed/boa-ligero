@@ -26,6 +26,7 @@ use crate::{
     native_function::{NativeFunctionObject, NativeFunctionPointer},
     object::{
         ErasedObject, IndexedProperties, JitInlineTemplate, ObjectStorage, PROTOTYPE, SharedI32,
+        SharedI32Handle,
         internal_methods::{
             ordinary_get_prototype_of,
             prototype::{has_fixed_builtin, ordinary_chain_contains},
@@ -959,7 +960,7 @@ pub(super) struct Plan {
     pub(super) pure_constructor: bool,
     pub(super) pure_constructor_with_construct: bool,
     pub(super) final_shape_init: Option<FinalShapeInit>,
-    i32_arrays: Vec<Rc<SharedI32>>,
+    i32_arrays: Vec<SharedI32Handle>,
     methods: FxHashMap<u32, MethodLoad>,
     /// The keys of each object literal that starts in its final shape, by
     /// the pc of its `EmptyObject`.
@@ -2015,7 +2016,7 @@ impl Plan {
                 }
                 if let (Some(tmp), Some(&last_val)) = (elem_tmp, values.last()) {
                     let array_index = self.i32_arrays.len();
-                    self.i32_arrays.push(Rc::new(SharedI32::new(&values)));
+                    self.i32_arrays.push(SharedI32::intern_or_rc(&values));
                     let start = &self.operations[i];
                     let end = &self.operations[j - 1];
                     let writes = (1_u64 << u32::from(arr)) | (1_u64 << u32::from(tmp));
@@ -9401,7 +9402,7 @@ unsafe fn try_alloc_array_fast_raw(
     let Some((slot, payload)) = (unsafe { tpl.try_allocate_exact::<1>(activation.fast_gc) }) else {
         return Err(dense);
     };
-    let is_empty_dense = dense.is_empty_dense_i32();
+    let is_trivial_drop = dense.is_trivial_drop();
     // SAFETY: The template reserves space for the caller's inline values.
     unsafe {
         if rooted {
@@ -9409,18 +9410,18 @@ unsafe fn try_alloc_array_fast_raw(
                 | JsObject::JIT_IN_UNCOUNTED_LIST_BIT
                 | JsObject::JIT_NO_COUNTED_EDGES_BIT
                 | 1;
-            if cfg!(not(feature = "trace")) && is_empty_dense {
-                flags |= JsObject::JIT_TRIVIAL_DROP_BIT;
+            if cfg!(not(feature = "trace")) && is_trivial_drop {
+                flags |= JsObject::JIT_TRIVIAL_DROP_BIT | JsObject::JIT_LEAF_TRACE_BIT;
             }
             slot.as_ptr()
                 .add(JsObject::JIT_REF_COUNT_OFFSET)
                 .cast::<u32>()
                 .write(flags);
-            if !is_empty_dense {
+            if !is_trivial_drop {
                 boa_gc::clear_trivial_drop_raw(slot);
             }
             boa_gc::record_rc_candidate_cold(slot.as_ptr());
-        } else if !is_empty_dense {
+        } else if !is_trivial_drop {
             boa_gc::clear_trivial_drop_raw(slot);
         }
         payload.write(JsValue::new(len_u32));
@@ -9508,7 +9509,9 @@ extern "C" fn new_object_literal_i32_array_concat3(
                     // `arr_bits` as an uncounted edge and `str_val` with `HAS_NON_GC_OWNED_TAG`
                     // (clearing `TRIVIAL_DROP_BIT`) keeps GC invariants exact with zero RC traffic.
                     unsafe {
-                        mark_object_storage_non_gc_owned(outer_slot.as_ptr());
+                        if str_val.is_non_gc_owned() {
+                            mark_object_storage_non_gc_owned(outer_slot.as_ptr());
+                        }
                         if meta.array_slot == 0 {
                             outer_payload.cast::<u64>().write(arr_bits);
                             outer_payload.add(1).write(str_val);
@@ -9974,6 +9977,21 @@ fn format_i32_latin1(value: i32, buf: &mut [u8; 16]) -> &[u8] {
 
 #[inline]
 unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Option<JsString> {
+    struct Concat3Last {
+        a_bits: u64,
+        b_bits: u64,
+        c_bits: u64,
+        // Keep all three input strings alive so their raw pointer bits cannot be freed and
+        // reused by a different string allocation while cached here.
+        _inputs: [JsString; 3],
+        result: JsString,
+    }
+
+    thread_local! {
+        static CONCAT3_LAST: std::cell::UnsafeCell<Option<Concat3Last>> =
+            const { std::cell::UnsafeCell::new(None) };
+    }
+
     fn concat(parts: [JsStr<'_>; 3]) -> Option<JsString> {
         use crate::builtins::string::String as StringBuiltIn;
 
@@ -9981,6 +9999,22 @@ unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Optio
             StringBuiltIn::checked_concat_length(parts[0].len(), parts[1].len()).ok()?;
         StringBuiltIn::checked_concat_length(first_two, parts[2].len()).ok()?;
         Some(JsString::concat_array(&parts))
+    }
+
+    if let Ok(Some(hit)) = CONCAT3_LAST.try_with(|cell| {
+        // SAFETY: Thread-local and non-reentrant; `JsString::clone` never calls back here.
+        let cached = unsafe { &*cell.get() };
+        if let Some(entry) = cached
+            && entry.a_bits == a_bits
+            && entry.b_bits == b_bits
+            && entry.c_bits == c_bits
+        {
+            Some(entry.result.clone())
+        } else {
+            None
+        }
+    }) {
+        return Some(hit);
     }
 
     // SAFETY: caller guarantees all three words hold live `JsValue` bit patterns.
@@ -9992,7 +10026,27 @@ unsafe fn build_concat_strings_3(a_bits: u64, b_bits: u64, c_bits: u64) -> Optio
         let b_str = b_val.as_string_borrowed();
         let c_str = c_val.as_string_borrowed();
         if let (Some(sa), Some(sb), Some(sc)) = (&a_str, &b_str, &c_str) {
-            return concat([sa.as_str(), sb.as_str(), sc.as_str()]);
+            let result = concat([sa.as_str(), sb.as_str(), sc.as_str()])?;
+            if result.len() <= 256 {
+                let entry = Concat3Last {
+                    a_bits,
+                    b_bits,
+                    c_bits,
+                    _inputs: [
+                        JsString::clone(sa),
+                        JsString::clone(sb),
+                        JsString::clone(sc),
+                    ],
+                    result: result.clone(),
+                };
+                // Drop any replaced entry outside the `UnsafeCell` borrow.
+                let old = CONCAT3_LAST
+                    .try_with(|cell| (*cell.get()).replace(entry))
+                    .ok()
+                    .flatten();
+                drop(old);
+            }
+            return Some(result);
         }
         let mut buf_a = [0u8; 16];
         let mut buf_b = [0u8; 16];

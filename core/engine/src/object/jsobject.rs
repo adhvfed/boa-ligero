@@ -360,7 +360,7 @@ impl<T: NativeObject> VTableObject<T> {
         let trivial_drop = cfg!(not(feature = "trace"))
             && no_counted
             && props.storage.is_empty()
-            && props.indexed_properties.is_empty_dense_i32();
+            && props.indexed_properties.is_trivial_drop();
         Gc::set_no_pre_sweep_flags(&gc, trivial_drop, no_counted);
         gc
     }
@@ -448,7 +448,7 @@ impl<T: NativeObject> VTableObject<T> {
                     && !props.storage.has_private_elements();
                 let trivial_drop = cfg!(not(feature = "trace"))
                     && no_counted
-                    && props.indexed_properties.is_empty_dense_i32()
+                    && props.indexed_properties.is_trivial_drop()
                     && !props.storage.has_non_gc_owned();
                 Gc::set_no_pre_sweep_flags(&inner, trivial_drop, no_counted);
             }
@@ -650,7 +650,7 @@ impl<T: NativeObject> VTableObject<T> {
             let trivial_drop = cfg!(not(feature = "trace"))
                 && no_counted
                 && props.storage.is_empty()
-                && props.indexed_properties.is_empty_dense_i32();
+                && props.indexed_properties.is_trivial_drop();
             Gc::set_no_pre_sweep_flags(&gc, trivial_drop, no_counted);
         }
         gc
@@ -674,6 +674,7 @@ impl JsObject {
         GcBox::<ErasedVTableObject>::IN_RC_CANDIDATES_BIT;
     pub(crate) const JIT_NO_COUNTED_EDGES_BIT: u32 =
         GcBox::<ErasedVTableObject>::NO_COUNTED_EDGES_BIT;
+    pub(crate) const JIT_LEAF_TRACE_BIT: u32 = GcBox::<ErasedVTableObject>::LEAF_TRACE_BIT;
     const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedVTableObject, object);
     /// Byte offset of the packed 64-bit little-endian `(vtable_tag: u32, borrow: u32)` word.
@@ -754,13 +755,30 @@ impl JsObject {
     pub(crate) fn jit_inline_array_template(
         shape: &SharedShape,
     ) -> Option<JitInlineTemplate<crate::builtins::Array>> {
-        JitInlineTemplate::new(
+        #[cfg_attr(feature = "trace", allow(unused_mut))]
+        let mut tpl = JitInlineTemplate::new(
             &Shape::from(shape.clone()),
             1,
             1,
             &ARRAY_EXOTIC_INTERNAL_METHODS,
             crate::builtins::Array,
-        )
+        )?;
+        #[cfg(not(feature = "trace"))]
+        {
+            // SAFETY: A freshly allocated template `Array` has only a numeric `length` slot,
+            // non-traced dense/shared `i32` indexed storage, ZST `Array` data, and no private
+            // elements; its sole outgoing GC edge is `properties.shape` at `JIT_SHAPE_OFFSET`
+            // masked with `!ObjectShape::JIT_LEAF_EDGE_MASK`. Any mutation (`try_borrow_mut`,
+            // `try_borrow_mut_dense_grow`, `clear_trivial_drop_raw`) clears `LEAF_TRACE_BIT`.
+            unsafe {
+                boa_gc::register_leaf_single_edge(
+                    Self::JIT_SHAPE_OFFSET,
+                    crate::object::shape::ObjectShape::JIT_LEAF_EDGE_MASK,
+                );
+                boa_gc::set_leaf_trace_raw(NonNull::from(&mut tpl.words).cast());
+            }
+        }
+        Some(tpl)
     }
 
     // Only the trailing capacity varies between plain objects. Keep these offsets
@@ -769,6 +787,9 @@ impl JsObject {
         boa_gc::jit::extended_box_layout::<ErasedVTableObject>(0)
             .expect("the erased object header fits an arena slot")
             .payload_offset();
+    #[cfg(not(feature = "trace"))]
+    pub(crate) const JIT_SHAPE_OFFSET: usize =
+        Self::JIT_PROPERTIES_OFFSET + std::mem::offset_of!(PropertyMap, shape);
     pub(super) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
         + std::mem::offset_of!(PropertyMap, storage)
         + ObjectStorage::DATA_OFFSET;

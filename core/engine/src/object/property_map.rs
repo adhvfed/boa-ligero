@@ -84,12 +84,59 @@ const TAG_SPARSE_ELEMENT: usize = 5;
 const TAG_SPARSE_PROPERTY: usize = 6;
 const TAG_SHARED_I32: usize = 7;
 
-/// A literal's immutable initial elements. Each array owns one reference
-/// until its first mutation, even after the creating code is retired.
+/// A literal's immutable initial elements. Each array either borrows a bounded
+/// `'static` interned literal (`is_static == true`, zero RC traffic and trivial
+/// GC drop) or owns one `Rc` reference until its first mutation.
 #[repr(C, align(8))]
 pub(crate) struct SharedI32 {
     values: DenseI32Vec,
-    written: std::cell::Cell<bool>,
+    written: std::sync::atomic::AtomicBool,
+    is_static: bool,
+}
+
+// SAFETY: `SharedI32::values` is immutable after construction (and backed by the
+// process-global allocator when `is_static == true`), and `written` is atomic.
+unsafe impl Send for SharedI32 {}
+// SAFETY: Shared references only read `values` and perform atomic operations on `written`.
+unsafe impl Sync for SharedI32 {}
+
+/// Owning handle for a compiled constant integer array literal.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+pub(crate) enum SharedI32Handle {
+    #[cfg(not(miri))]
+    Static(&'static SharedI32),
+    Rc(Rc<SharedI32>),
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+impl SharedI32Handle {
+    #[inline]
+    pub(crate) fn instantiate(&self) -> (u32, IndexedProperties) {
+        match self {
+            #[cfg(not(miri))]
+            Self::Static(shared) => {
+                let len = shared.values.len() as u32;
+                let storage = if shared.written.load(std::sync::atomic::Ordering::Relaxed) {
+                    IndexedProperties::dense_i32(shared.values.clone())
+                } else {
+                    IndexedProperties::from_ptr_and_tag(
+                        NonNull::from(*shared).cast(),
+                        TAG_SHARED_I32,
+                    )
+                };
+                (len, storage)
+            }
+            Self::Rc(rc) => rc.instantiate(),
+        }
+    }
 }
 
 #[cfg(all(
@@ -101,8 +148,47 @@ impl SharedI32 {
     pub(crate) fn new(values: &[i32]) -> Self {
         Self {
             values: DenseI32Vec::from_slice(values),
-            written: std::cell::Cell::new(false),
+            written: std::sync::atomic::AtomicBool::new(false),
+            is_static: false,
         }
+    }
+
+    /// Interns short constant integer array literals (`1..=32` elements) into a bounded
+    /// process-global `'static` pool (at most 256 unique slices, ~40 `KiB` upper bound),
+    /// falling back to `Rc<SharedI32>` for longer slices or when the pool is full.
+    pub(crate) fn intern_or_rc(values: &[i32]) -> SharedI32Handle {
+        #[cfg(not(miri))]
+        {
+            use std::sync::{OnceLock, RwLock};
+            const MAX_INTERNED_LEN: usize = 32;
+            const MAX_INTERNED_ENTRIES: usize = 256;
+            static POOL: OnceLock<RwLock<FxHashMap<&'static [i32], &'static SharedI32>>> =
+                OnceLock::new();
+
+            if !values.is_empty() && values.len() <= MAX_INTERNED_LEN {
+                let pool = POOL.get_or_init(|| RwLock::new(FxHashMap::default()));
+                if let Ok(guard) = pool.read()
+                    && let Some(&entry) = guard.get(values)
+                {
+                    return SharedI32Handle::Static(entry);
+                }
+                if let Ok(mut guard) = pool.write() {
+                    if let Some(&entry) = guard.get(values) {
+                        return SharedI32Handle::Static(entry);
+                    }
+                    if guard.len() < MAX_INTERNED_ENTRIES {
+                        let leaked: &'static SharedI32 = Box::leak(Box::new(Self {
+                            values: DenseI32Vec::from_slice_static(values),
+                            written: std::sync::atomic::AtomicBool::new(false),
+                            is_static: true,
+                        }));
+                        guard.insert(leaked.values.as_slice(), leaked);
+                        return SharedI32Handle::Static(leaked);
+                    }
+                }
+            }
+        }
+        SharedI32Handle::Rc(Rc::new(Self::new(values)))
     }
 
     /// After the first mutation at this literal site, subsequent arrays
@@ -110,7 +196,7 @@ impl SharedI32 {
     #[inline]
     pub(crate) fn instantiate(self: &Rc<Self>) -> (u32, IndexedProperties) {
         let len = self.values.len() as u32;
-        let storage = if self.written.get() {
+        let storage = if self.written.load(std::sync::atomic::Ordering::Relaxed) {
             IndexedProperties::dense_i32(self.values.clone())
         } else {
             let ptr = NonNull::new(Rc::into_raw(self.clone()).cast_mut()).expect("Rc is non-null");
@@ -238,7 +324,9 @@ impl IndexedProperties {
     #[cold]
     fn detach_shared_i32(&mut self) {
         let shared = self.shared_values();
-        shared.written.set(true);
+        shared
+            .written
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         *self = Self::dense_i32(shared.values.clone());
     }
 
@@ -247,8 +335,13 @@ impl IndexedProperties {
     /// access or drop this storage again.
     unsafe fn drop_shared_i32(&mut self) {
         debug_assert_eq!(self.tag(), TAG_SHARED_I32);
-        // SAFETY: The caller releases exactly the reference from Rc::into_raw.
-        unsafe { Rc::decrement_strong_count(self.untagged_ptr().cast::<SharedI32>().as_ptr()) };
+        let ptr = self.untagged_ptr().cast::<SharedI32>();
+        // SAFETY: `TAG_SHARED_I32` points to either a `'static` interned `SharedI32`
+        // (`is_static == true`) or an `Rc<SharedI32>` owned by this storage.
+        if !unsafe { ptr.as_ref() }.is_static {
+            // SAFETY: The caller releases exactly the reference from Rc::into_raw.
+            unsafe { Rc::decrement_strong_count(ptr.as_ptr()) };
+        }
     }
 
     #[inline]
@@ -611,6 +704,16 @@ impl IndexedProperties {
     #[inline]
     pub(crate) fn is_empty_dense_i32(&self) -> bool {
         ptr::eq(self.raw.as_ptr(), DenseI32Vec::empty_header_ptr())
+    }
+
+    /// Whether dropping this indexed property storage is a guaranteed no-op (either an unallocated
+    /// empty `DenseI32` or a `'static` interned `SharedI32`).
+    #[inline]
+    pub(crate) fn is_trivial_drop(&self) -> bool {
+        if self.is_empty_dense_i32() {
+            return true;
+        }
+        self.tag() == TAG_SHARED_I32 && self.shared_values().is_static
     }
 
     #[cfg(not(feature = "trace"))]
@@ -3513,5 +3616,37 @@ mod tests {
             assert_eq!(*data.add(0), JsValue::new(7).jit_bits());
             assert_eq!(*data.add(1), JsValue::from(true).jit_bits());
         }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(miri)
+    ))]
+    #[test]
+    fn static_interned_shared_i32_deduplicates_is_trivial_and_detaches() {
+        let h1 = super::SharedI32::intern_or_rc(&[10, 20, 30, 40]);
+        let h2 = super::SharedI32::intern_or_rc(&[10, 20, 30, 40]);
+        let (_, mut a) = h1.instantiate();
+        let (_, b) = h2.instantiate();
+        assert_eq!(a.raw, b.raw);
+        assert!(a.is_trivial_drop());
+        assert!(b.is_trivial_drop());
+        assert_eq!(a.dense_value(2), Some(30.into()));
+
+        // Mutating detaches only `a` into private `DenseI32` storage.
+        assert!(a.replace_dense(1, &99.into(), None));
+        assert!(!a.is_trivial_drop());
+        assert!(b.is_trivial_drop());
+        assert_eq!(a.dense_value(1), Some(99.into()));
+        assert_eq!(b.dense_value(1), Some(20.into()));
+
+        // Long literals (>32 elements) fall back to `Rc<SharedI32>` (non-trivial drop).
+        let long: Vec<i32> = (0..40).collect();
+        let h_long = super::SharedI32::intern_or_rc(&long);
+        let (_, long_props) = h_long.instantiate();
+        assert!(!long_props.is_trivial_drop());
+        assert_eq!(long_props.dense_len(), Some(40));
     }
 }

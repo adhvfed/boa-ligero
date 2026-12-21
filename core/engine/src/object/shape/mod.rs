@@ -686,6 +686,16 @@ const _: () = {
 };
 
 impl ObjectShape {
+    /// Low-bit tag mask stripped from an [`ObjectShape`]'s raw pointer word to recover the
+    /// underlying `GcBox<SharedShape>` / `GcBox<UniqueShape>` address.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    pub(crate) const JIT_LEAF_EDGE_MASK: usize = Inner::TAG_MASK;
+
     /// Converts a counted [`Shape`] into an [`ObjectShape`], releasing the temporary RC on
     /// [`SharedShape`] while transferring ownership of [`UniqueShape`].
     ///

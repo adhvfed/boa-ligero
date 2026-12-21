@@ -32,6 +32,10 @@ pub(crate) const DROPPED_BOXED_MASK: u32 = DROPPED_MASK | 1;
 /// `RC_CANDIDATES` / `gc.rc_candidates` (having transitioned `ref_count: 0 -> 1`).
 /// Bit 24 of `ref_count`: set iff this `NO_PRE_SWEEP_BIT` box carries zero counted outgoing GC
 /// edges, so `trace_non_roots` can skip invoking `vtable.trace_non_roots_fn`.
+/// Bit 23 of `ref_count`: set iff this box's only possible outgoing GC edge is a single live
+/// `GcBox` pointer stored at the collector's registered `leaf_edge_offset` (masked with
+/// `!leaf_edge_mask`). When that edge is already marked in the current epoch, `Tracer` marks
+/// this box without pushing it onto the mark stack.
 ///
 /// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
 /// increments, while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0` and none of the
@@ -43,7 +47,8 @@ pub(crate) const TRIVIAL_DROP_BIT: u32 = 1 << (u32::BITS - 5);
 pub(crate) const IN_UNCOUNTED_LIST_BIT: u32 = 1 << (u32::BITS - 6);
 pub(crate) const IN_RC_CANDIDATES_BIT: u32 = 1 << (u32::BITS - 7);
 pub(crate) const NO_COUNTED_EDGES_BIT: u32 = 1 << (u32::BITS - 8);
-pub(crate) const REF_COUNT_MASK: u32 = NO_COUNTED_EDGES_BIT - 1;
+pub(crate) const LEAF_TRACE_BIT: u32 = 1 << (u32::BITS - 9);
+pub(crate) const REF_COUNT_MASK: u32 = LEAF_TRACE_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,15 +168,6 @@ impl GcHeader {
         self.ref_count.get() & IN_UNCOUNTED_LIST_BIT != 0
     }
 
-    /// Returns whether this box is a young pure-tracing box (`IN_UNCOUNTED_LIST_BIT == 1` and
-    /// `NEEDS_BARRIER_BIT == 0`), used by `Tracer` to flag nursery pages with survivors.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(crate) fn is_young_uncounted(&self) -> bool {
-        (self.ref_count.get() & (IN_UNCOUNTED_LIST_BIT | NEEDS_BARRIER_BIT))
-            == IN_UNCOUNTED_LIST_BIT
-    }
-
     /// Returns whether this `IN_UNCOUNTED_LIST_BIT` box is currently recorded in `RC_CANDIDATES`
     /// or `gc.rc_candidates`.
     #[inline]
@@ -209,19 +205,32 @@ impl GcHeader {
         self.ref_count.get() & NO_COUNTED_EDGES_BIT != 0
     }
 
-    /// Clears `TRIVIAL_DROP_BIT` when an external resource (`JsString`, out-of-line storage,
-    /// non-empty indexed storage, etc.) is attached to the box.
+    /// Sets `LEAF_TRACE_BIT` on this header.
+    #[inline]
+    pub(crate) fn set_leaf_trace(&self) {
+        self.ref_count.set(self.ref_count.get() | LEAF_TRACE_BIT);
+    }
+
+    /// Returns the raw `ref_count` word including all flag bits.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn raw_ref_count(&self) -> u32 {
+        self.ref_count.get()
+    }
+
+    /// Clears `TRIVIAL_DROP_BIT` (and `LEAF_TRACE_BIT`) when an external resource (`JsString`,
+    /// out-of-line storage, non-empty indexed storage, etc.) is attached to the box.
     #[inline]
     pub(crate) fn clear_trivial_drop(&self) {
         let rc = self.ref_count.get();
-        let cleared = rc & !TRIVIAL_DROP_BIT;
+        let cleared = rc & !(TRIVIAL_DROP_BIT | LEAF_TRACE_BIT);
         if rc != cleared {
             self.ref_count.set(cleared);
         }
     }
 
-    /// Clears both `TRIVIAL_DROP_BIT` and `NO_COUNTED_EDGES_BIT` (e.g. when exposing `&mut Object`
-    /// via `borrow_mut`, which may attach arbitrary resources or counted edges).
+    /// Clears `TRIVIAL_DROP_BIT`, `NO_COUNTED_EDGES_BIT`, and `LEAF_TRACE_BIT` (e.g. when
+    /// exposing `&mut Object` via `borrow_mut`, which may attach arbitrary resources or edges).
     ///
     /// Returns `true` iff this box lives in `uncounted_young`/`uncounted_old` AND
     /// `NO_COUNTED_EDGES_BIT` just transitioned `1 -> 0` (so the caller must record it in
@@ -229,7 +238,7 @@ impl GcHeader {
     #[inline]
     pub(crate) fn clear_trivial_and_no_counted(&self) -> bool {
         let rc = self.ref_count.get();
-        let cleared = rc & !(TRIVIAL_DROP_BIT | NO_COUNTED_EDGES_BIT);
+        let cleared = rc & !(TRIVIAL_DROP_BIT | NO_COUNTED_EDGES_BIT | LEAF_TRACE_BIT);
         if rc != cleared {
             self.ref_count.set(cleared);
         }
