@@ -489,6 +489,10 @@ impl Emitter<'_, '_> {
                         if let Some(var) = record_var {
                             self.known_arrays
                                 .insert(src_alias, KnownArray::Guarded(var));
+                        } else if known_inline_array && src_alias != 0 {
+                            self.known_arrays
+                                .entry(src_alias)
+                                .or_insert(KnownArray::Static);
                         }
                         reg(dst).set_pair(self.builder, value);
                         if src_alias != 0 {
@@ -916,11 +920,11 @@ impl Emitter<'_, '_> {
                         .array()
                         .shape()
                         .jit_raw_shape(true);
+                    let known_inline_array = obj_ty.as_object_shape() == Some(array_shape_inline);
                     let known_array = (obj_alias != 0)
                         .then(|| self.known_arrays.get(&obj_alias).copied())
                         .flatten()
-                        .or((obj_ty.as_object_shape() == Some(array_shape_inline))
-                            .then_some(KnownArray::Static));
+                        .or(known_inline_array.then_some(KnownArray::Static));
                     let record_var = (obj_alias != 0 && known_array.is_none())
                         .then(|| self.builder.declare_var(types::I8));
                     let idx_ty = reg_ty(index);
@@ -954,6 +958,10 @@ impl Emitter<'_, '_> {
                     if let Some(var) = record_var {
                         self.known_arrays
                             .insert(obj_alias, KnownArray::Guarded(var));
+                    } else if known_inline_array && obj_alias != 0 {
+                        self.known_arrays
+                            .entry(obj_alias)
+                            .or_insert(KnownArray::Static);
                     }
                     reg(dst).set_pair(self.builder, value);
                 }
@@ -970,11 +978,11 @@ impl Emitter<'_, '_> {
                     .array()
                     .shape()
                     .jit_raw_shape(true);
+                let known_inline_array = obj_ty.as_object_shape() == Some(array_shape_inline);
                 let known_array = (obj_alias != 0)
                     .then(|| self.known_arrays.get(&obj_alias).copied())
                     .flatten()
-                    .or((obj_ty.as_object_shape() == Some(array_shape_inline))
-                        .then_some(KnownArray::Static));
+                    .or(known_inline_array.then_some(KnownArray::Static));
                 let record_var = (obj_alias != 0 && known_array.is_none())
                     .then(|| self.builder.declare_var(types::I8));
                 let idx_ty = reg_ty(index);
@@ -1002,6 +1010,10 @@ impl Emitter<'_, '_> {
                 if let Some(var) = record_var {
                     self.known_arrays
                         .insert(obj_alias, KnownArray::Guarded(var));
+                } else if known_inline_array && obj_alias != 0 {
+                    self.known_arrays
+                        .entry(obj_alias)
+                        .or_insert(KnownArray::Static);
                 }
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;

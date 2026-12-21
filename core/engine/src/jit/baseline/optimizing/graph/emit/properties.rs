@@ -2145,74 +2145,145 @@ impl Emitter<'_, '_> {
             .collect();
         if let Some((known_raw, needs_null_check)) = known_shape_info
             && let known_clean = known_raw & !Shape::JIT_INLINE_STORAGE_BIT
-            && let Some(entry) = own
+        {
+            let resolved_own = if let Some(entry) = own
                 .iter()
                 .find(|e| e.shape() == known_clean && e.is_ordinary_vtable())
-        {
-            if needs_null_check {
-                let is_null = self.builder.ins().icmp_imm(
-                    IntCC::Equal,
-                    target.bits,
-                    JsValue::JIT_NULL_BITS.cast_signed(),
-                );
-                self.check(is_null, miss);
-            }
-            let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
-            let object = self.verified_object_ptr(target.bits, true);
-            let entry_rep = entry.slot_rep();
-            if entry_rep != crate::object::shape::shared_shape::SlotRep::Any {
-                self.record_field_rep(entry.shared_shape(), entry.index, entry_rep);
-                self.emit_slot_rep_and_shape_guard(
-                    src.bits,
-                    src_ty,
-                    entry_rep,
-                    entry.raw_slot_shape(),
-                    miss,
-                );
-            }
-            self.clobber_shared_global_values_for(entry.shape(), entry.index);
-            if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&entry.shape()) {
-                self.bump_const_gen();
-            } else {
-                self.spec_written_shapes.push(entry.shape());
-            }
-            let prev_kind = if prev_non_owning || entry_rep.is_non_owning() {
-                PrevSlotKind::NonOwning
-            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::Object {
-                PrevSlotKind::Object
-            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull {
-                PrevSlotKind::ObjectOrNull
-            } else {
-                PrevSlotKind::Any
-            };
-            let eff_src_kind = if entry_rep.is_non_owning() {
-                WriteSrcKind::NonOwning
-            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::Object {
-                WriteSrcKind::Object
-            } else if entry_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull
-                && src_kind == WriteSrcKind::Any
             {
-                WriteSrcKind::ObjectOrNull
+                Some((
+                    entry.shared_shape().clone(),
+                    entry.index,
+                    entry.is_inline_storage(),
+                    false,
+                ))
+            } else if let Some(recv_shape) =
+                lookup_known_shape(&self.dependencies.field_reps, known_clean).cloned()
+                && recv_shape.is_stable()
+                && recv_shape.is_ordinary_vtable()
+                && let Some(slot) = recv_shape.lookup(&PropertyKey::from(ic.name.clone()))
+                && slot
+                    .attributes
+                    .contains(crate::object::shape::slot::SlotAttributes::WRITABLE)
+                && !slot.attributes.is_accessor_descriptor()
+            {
+                self.record_shape_stability(&recv_shape);
+                Some((recv_shape, slot.index, false, true))
             } else {
-                src_kind
+                None
             };
-            let (slot_base, offset) = if known_inline {
-                (
-                    object,
-                    (JsObject::JIT_PAYLOAD_OFFSET + entry.index as usize * size_of::<JsValue>())
-                        as i32,
-                )
-            } else if entry.is_inline_storage() {
-                const SHAPE_OFFSET: i32 =
-                    (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
-                if let Some(f) = facts {
-                    let known = self.builder.use_var(f.shape);
-                    let check_blk = self.create_block();
-                    let ready_blk = self.create_block();
-                    self.builder
-                        .ins()
-                        .brif(known, ready_blk, &[], check_blk, &[]);
-                    self.builder.switch_to_block(check_blk);
+            if let Some((entry_shape, entry_index, entry_inline_storage, entry_from_cold)) =
+                resolved_own
+            {
+                if needs_null_check {
+                    let is_null = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        target.bits,
+                        JsValue::JIT_NULL_BITS.cast_signed(),
+                    );
+                    self.check(is_null, miss);
+                }
+                let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
+                let object = self.verified_object_ptr(target.bits, true);
+                let entry_rep = entry_shape.slot_rep(entry_index);
+                if entry_rep != crate::object::shape::shared_shape::SlotRep::Any {
+                    self.record_field_rep(&entry_shape, entry_index, entry_rep);
+                    self.emit_slot_rep_and_shape_guard(
+                        src.bits,
+                        src_ty,
+                        entry_rep,
+                        entry_shape.raw_slot_shape(entry_index),
+                        miss,
+                    );
+                }
+                self.clobber_shared_global_values_for(known_clean, entry_index);
+                if ic.name == PROTOTYPE || self.const_shared_shapes.contains(&known_clean) {
+                    self.bump_const_gen();
+                } else {
+                    self.spec_written_shapes.push(known_clean);
+                }
+                let prev_kind = if prev_non_owning || entry_rep.is_non_owning() {
+                    PrevSlotKind::NonOwning
+                } else if entry_rep == crate::object::shape::shared_shape::SlotRep::Object {
+                    PrevSlotKind::Object
+                } else if entry_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull {
+                    PrevSlotKind::ObjectOrNull
+                } else {
+                    PrevSlotKind::Any
+                };
+                let eff_src_kind = if entry_rep.is_non_owning() {
+                    WriteSrcKind::NonOwning
+                } else if entry_rep == crate::object::shape::shared_shape::SlotRep::Object {
+                    WriteSrcKind::Object
+                } else if entry_rep == crate::object::shape::shared_shape::SlotRep::ObjectOrNull
+                    && src_kind == WriteSrcKind::Any
+                {
+                    WriteSrcKind::ObjectOrNull
+                } else {
+                    src_kind
+                };
+                let (slot_base, offset) = if known_inline {
+                    (
+                        object,
+                        (JsObject::JIT_PAYLOAD_OFFSET + entry_index as usize * size_of::<JsValue>())
+                            as i32,
+                    )
+                } else if entry_inline_storage {
+                    const SHAPE_OFFSET: i32 =
+                        (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+                    if let Some(f) = facts {
+                        let known = self.builder.use_var(f.shape);
+                        let check_blk = self.create_block();
+                        let ready_blk = self.create_block();
+                        self.builder
+                            .ins()
+                            .brif(known, ready_blk, &[], check_blk, &[]);
+                        self.builder.switch_to_block(check_blk);
+                        let shape_byte = self.builder.ins().load(
+                            types::I8,
+                            MemFlags::trusted(),
+                            object,
+                            SHAPE_OFFSET,
+                        );
+                        let is_inline = self
+                            .builder
+                            .ins()
+                            .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                        let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
+                        self.check(not_inline, miss);
+                        let shape_const = self.word(known_clean | Shape::JIT_INLINE_STORAGE_BIT);
+                        self.nonzero.push(shape_const);
+                        self.builder.def_var(f.shape, shape_const);
+                        if let Some(ws) = f.write_shape {
+                            self.builder.def_var(ws, shape_const);
+                        }
+                        self.builder.ins().jump(ready_blk, &[]);
+                        self.builder.switch_to_block(ready_blk);
+                    } else {
+                        let shape_byte = self.builder.ins().load(
+                            types::I8,
+                            MemFlags::trusted(),
+                            object,
+                            SHAPE_OFFSET,
+                        );
+                        let is_inline = self
+                            .builder
+                            .ins()
+                            .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
+                        let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
+                        self.check(not_inline, miss);
+                    }
+                    (
+                        object,
+                        (JsObject::JIT_PAYLOAD_OFFSET + entry_index as usize * size_of::<JsValue>())
+                            as i32,
+                    )
+                } else if entry_from_cold {
+                    const SHAPE_OFFSET: i32 =
+                        (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+                    const STORAGE_DATA_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                        + offset_of!(PropertyMap, storage)
+                        + ObjectStorage::DATA_OFFSET)
+                        as i32;
                     let shape_byte = self.builder.ins().load(
                         types::I8,
                         MemFlags::trusted(),
@@ -2223,67 +2294,70 @@ impl Emitter<'_, '_> {
                         .builder
                         .ins()
                         .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
-                    let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
-                    self.check(not_inline, miss);
-                    let shape_const = self.word(known_clean | Shape::JIT_INLINE_STORAGE_BIT);
+                    let inline_blk = self.create_block();
+                    let ool_blk = self.builder.create_block();
+                    self.builder.set_cold_block(ool_blk);
+                    let addr_blk = self.create_block();
+                    self.builder.append_block_param(addr_blk, WORD);
+                    self.builder
+                        .ins()
+                        .brif(is_inline, inline_blk, &[], ool_blk, &[]);
+                    self.builder.switch_to_block(inline_blk);
+                    let in_ptr = self.builder.ins().iadd_imm(
+                        object,
+                        (JsObject::JIT_PAYLOAD_OFFSET + entry_index as usize * size_of::<JsValue>())
+                            as i64,
+                    );
+                    self.builder.ins().jump(addr_blk, &[in_ptr.into()]);
+                    self.builder.switch_to_block(ool_blk);
+                    let data = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        object,
+                        STORAGE_DATA_OFFSET,
+                    );
+                    let ool_ptr = self
+                        .builder
+                        .ins()
+                        .iadd_imm(data, (entry_index as usize * size_of::<JsValue>()) as i64);
+                    self.builder.ins().jump(addr_blk, &[ool_ptr.into()]);
+                    self.builder.switch_to_block(addr_blk);
+                    (self.builder.block_params(addr_blk)[0], 0)
+                } else {
+                    const STORAGE_DATA_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                        + offset_of!(PropertyMap, storage)
+                        + ObjectStorage::DATA_OFFSET)
+                        as i32;
+                    let data = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        object,
+                        STORAGE_DATA_OFFSET,
+                    );
+                    (data, (entry_index as usize * size_of::<JsValue>()) as i32)
+                };
+                let done = self.builder.create_block();
+                self.event(9);
+                self.emit_write_object_slot_at(
+                    object,
+                    slot_base,
+                    offset,
+                    src,
+                    eff_src_kind,
+                    prev_kind,
+                    done,
+                );
+                self.builder.switch_to_block(done);
+                if known_inline && let Some(facts) = facts {
+                    let shape_const = self.word(known_raw);
                     self.nonzero.push(shape_const);
-                    self.builder.def_var(f.shape, shape_const);
-                    if let Some(ws) = f.write_shape {
+                    self.builder.def_var(facts.shape, shape_const);
+                    if let Some(ws) = facts.write_shape {
                         self.builder.def_var(ws, shape_const);
                     }
-                    self.builder.ins().jump(ready_blk, &[]);
-                    self.builder.switch_to_block(ready_blk);
-                } else {
-                    let shape_byte = self.builder.ins().load(
-                        types::I8,
-                        MemFlags::trusted(),
-                        object,
-                        SHAPE_OFFSET,
-                    );
-                    let is_inline = self
-                        .builder
-                        .ins()
-                        .band_imm(shape_byte, Shape::JIT_INLINE_STORAGE_BIT as i64);
-                    let not_inline = self.builder.ins().icmp_imm(IntCC::Equal, is_inline, 0);
-                    self.check(not_inline, miss);
                 }
-                (
-                    object,
-                    (JsObject::JIT_PAYLOAD_OFFSET + entry.index as usize * size_of::<JsValue>())
-                        as i32,
-                )
-            } else {
-                const STORAGE_DATA_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
-                    + offset_of!(PropertyMap, storage)
-                    + ObjectStorage::DATA_OFFSET)
-                    as i32;
-                let data =
-                    self.builder
-                        .ins()
-                        .load(WORD, MemFlags::trusted(), object, STORAGE_DATA_OFFSET);
-                (data, (entry.index as usize * size_of::<JsValue>()) as i32)
-            };
-            let done = self.builder.create_block();
-            self.event(9);
-            self.emit_write_object_slot_at(
-                object,
-                slot_base,
-                offset,
-                src,
-                eff_src_kind,
-                prev_kind,
-                done,
-            );
-            self.builder.switch_to_block(done);
-            if known_inline && let Some(facts) = facts {
-                let shape_const = self.word(known_raw);
-                self.nonzero.push(shape_const);
-                self.builder.def_var(facts.shape, shape_const);
-                if let Some(ws) = facts.write_shape {
-                    self.builder.def_var(ws, shape_const);
-                }
+                return true;
             }
-            return true;
         }
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);

@@ -210,9 +210,19 @@ impl Emitter<'_, '_> {
                 let arg_ty = frame.types.operand(op_index, first + 2);
                 let recv_class = frame.classes.operand(op_index, first);
                 let recv_alias = self.alias_for_class(frame, recv_class);
+                let array_shape_inline = frame
+                    .function
+                    .realm
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .shape()
+                    .jit_raw_shape(true);
+                let known_inline_array = receiver_ty.as_object_shape() == Some(array_shape_inline);
                 let known_array = (recv_alias != 0)
                     .then(|| self.known_arrays.get(&recv_alias).copied())
-                    .flatten();
+                    .flatten()
+                    .or(known_inline_array.then_some(KnownArray::Static));
                 let record_var = (recv_alias != 0 && known_array.is_none())
                     .then(|| self.builder.declare_var(types::I8));
                 let recv_facts = frame.class_facts.get(&recv_class).copied();
@@ -235,6 +245,10 @@ impl Emitter<'_, '_> {
                 if let Some(var) = record_var {
                     self.known_arrays
                         .insert(recv_alias, KnownArray::Guarded(var));
+                } else if known_inline_array && recv_alias != 0 {
+                    self.known_arrays
+                        .entry(recv_alias)
+                        .or_insert(KnownArray::Static);
                 }
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;
@@ -249,20 +263,23 @@ impl Emitter<'_, '_> {
                 let receiver_ty = frame.types.operand(op_index, first);
                 let recv_class = frame.classes.operand(op_index, first);
                 let recv_alias = self.alias_for_class(frame, recv_class);
-                let known_array = (recv_alias != 0)
-                    .then(|| self.known_arrays.get(&recv_alias).copied())
-                    .flatten();
-                let record_var = (recv_alias != 0 && known_array.is_none())
-                    .then(|| self.builder.declare_var(types::I8));
-                let recv_facts = frame.class_facts.get(&recv_class).copied();
-                let array_shape_addr = frame
+                let array_shape = frame
                     .function
                     .realm
                     .intrinsics()
                     .templates()
                     .array()
-                    .shape()
-                    .to_addr_usize();
+                    .shape();
+                let array_shape_inline = array_shape.jit_raw_shape(true);
+                let known_inline_array = receiver_ty.as_object_shape() == Some(array_shape_inline);
+                let known_array = (recv_alias != 0)
+                    .then(|| self.known_arrays.get(&recv_alias).copied())
+                    .flatten()
+                    .or(known_inline_array.then_some(KnownArray::Static));
+                let record_var = (recv_alias != 0 && known_array.is_none())
+                    .then(|| self.builder.declare_var(types::I8));
+                let recv_facts = frame.class_facts.get(&recv_class).copied();
+                let array_shape_addr = array_shape.to_addr_usize();
                 let out = self.emit_array_pop(
                     receiver,
                     receiver_ty,
@@ -275,6 +292,10 @@ impl Emitter<'_, '_> {
                 if let Some(var) = record_var {
                     self.known_arrays
                         .insert(recv_alias, KnownArray::Guarded(var));
+                } else if known_inline_array && recv_alias != 0 {
+                    self.known_arrays
+                        .entry(recv_alias)
+                        .or_insert(KnownArray::Static);
                 }
                 self.slot_cache_mutated.record_index_or_length();
                 self.slot_cache_allocated = true;

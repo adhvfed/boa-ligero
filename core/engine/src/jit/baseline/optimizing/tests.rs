@@ -10442,6 +10442,38 @@ fn slot_rep_bool_and_stable_slot_shape_soundness() {
         arw.arr.custom = "mutated";
         out.push(pushLen(arw, 999), arw.arr.custom);
 
+        // 7. Cold-IC ObjectShape load and store + non-writable/accessor invalidation
+        function ColdCell(v) { this.v = v; }
+        function ColdPair(a, b) { this.a = a; this.b = b; }
+        function coldReadWrite(p, flag, next) {
+            if (flag) {
+                p.a.v = next;
+                return p.a.v;
+            }
+            p.b.v = next + 1;
+            return p.b.v;
+        }
+        const cp = new ColdPair(new ColdCell(1), new ColdCell(2));
+        for (let i = 0; i < 40; i++) coldReadWrite(cp, true, i);
+        out.push(coldReadWrite(cp, false, 50), cp.b.v);
+        Object.defineProperty(cp.b, "v", { value: 77, writable: false });
+        out.push(coldReadWrite(cp, false, 99), cp.b.v);
+
+        // 8. KnownArray::Static loop hoisting on ObjectShape(Array) field + sparse transition
+        function HoistWrap(elms) { this.elms = elms; }
+        function sumHoisted(w) {
+            let s = 0;
+            for (let i = 0; i < w.elms.length; i++) {
+                s += w.elms[i].v;
+            }
+            return s;
+        }
+        const hw = new HoistWrap([new ColdCell(10), new ColdCell(20), new ColdCell(30)]);
+        for (let i = 0; i < 40; i++) sumHoisted(hw);
+        out.push(sumHoisted(hw));
+        Object.defineProperty(hw.elms, 1, { get() { return { v: 200 }; } });
+        out.push(sumHoisted(hw));
+
         out.join(",");
     "#;
 
