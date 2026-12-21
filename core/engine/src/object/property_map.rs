@@ -609,7 +609,7 @@ impl IndexedProperties {
     /// Whether this indexed property storage is an unallocated empty `DenseI32` (the default for
     /// ordinary objects without indexed properties).
     #[inline]
-    pub(super) fn is_empty_dense_i32(&self) -> bool {
+    pub(crate) fn is_empty_dense_i32(&self) -> bool {
         ptr::eq(self.raw.as_ptr(), DenseI32Vec::empty_header_ptr())
     }
 

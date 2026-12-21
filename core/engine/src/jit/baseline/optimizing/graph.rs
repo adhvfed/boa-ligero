@@ -8801,6 +8801,7 @@ unsafe fn mark_object_storage_non_gc_owned(gc_box: *mut u8) {
             .add(JsObject::JIT_STORAGE_CAPACITY_OFFSET)
             .cast::<u32>();
         *cap |= ObjectStorage::JIT_HAS_NON_GC_OWNED_TAG;
+        boa_gc::clear_trivial_drop_raw(ptr::NonNull::new_unchecked(gc_box));
     }
 }
 
@@ -9113,13 +9114,24 @@ unsafe fn try_alloc_array_fast_raw(
     let Some((slot, payload)) = (unsafe { tpl.try_allocate_exact::<1>(activation.fast_gc) }) else {
         return Err(dense);
     };
+    let is_empty_dense = dense.is_empty_dense_i32();
     // SAFETY: The template reserves space for the caller's inline values.
     unsafe {
         if rooted {
+            let mut flags = JsObject::JIT_NO_PRE_SWEEP_BIT
+                | JsObject::JIT_IN_UNCOUNTED_LIST_BIT
+                | JsObject::JIT_NO_COUNTED_EDGES_BIT
+                | 1;
+            if cfg!(not(feature = "trace")) && is_empty_dense {
+                flags |= JsObject::JIT_TRIVIAL_DROP_BIT;
+            }
             slot.as_ptr()
                 .add(JsObject::JIT_REF_COUNT_OFFSET)
                 .cast::<u32>()
-                .write(JsObject::JIT_NO_PRE_SWEEP_BIT | 1);
+                .write(flags);
+            boa_gc::record_rc_candidate_cold(slot.as_ptr());
+        } else if !is_empty_dense {
+            boa_gc::clear_trivial_drop_raw(slot);
         }
         payload.write(JsValue::new(len_u32));
         // The template's default indexed storage owns no allocation.
@@ -9179,6 +9191,90 @@ extern "C" fn new_object_literal_i32_array_concat3(
     let Some((shape, inline_alloc)) = meta.get_or_init(func) else {
         return 0;
     };
+    if let Some(tpl) = inline_alloc.as_ref().filter(|_| meta.keys.len() == 2)
+        && let Some(arr_tpl) = &func.array_alloc
+    {
+        let (len, dense) = func.plan.i32_arrays[meta.array_index].instantiate();
+        // Allocate the outer object first so a fast-slot miss never leaves an unrooted nested array.
+        if let Some((outer_slot, outer_payload)) =
+            // SAFETY: The metadata pins the template and `fast_gc` belongs to this thread.
+            unsafe { tpl.try_allocate_exact::<2>(activation_ref.fast_gc) }
+        {
+            // SAFETY: No GC point occurs between allocating `outer_slot` and initializing both slots.
+            match unsafe { try_alloc_array_fast_raw(activation_ref, arr_tpl, len, dense, false) } {
+                Ok(arr_slot) => {
+                    let arr_bits = (arr_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                    let str_val = JsValue::from(string);
+                    let str_bits = str_val.jit_bits();
+                    if meta.rep_span.get() != u64::MAX {
+                        let (b0, b1) = if meta.array_slot == 0 {
+                            (arr_bits, str_bits)
+                        } else {
+                            (str_bits, arr_bits)
+                        };
+                        meta.observe_fixed_pair_once_cold(shape, b0, b1);
+                    }
+                    // SAFETY: Both `outer_slot` and `arr_slot` are unrooted young objects; storing
+                    // `arr_bits` as an uncounted edge and `str_val` with `HAS_NON_GC_OWNED_TAG`
+                    // (clearing `TRIVIAL_DROP_BIT`) keeps GC invariants exact with zero RC traffic.
+                    unsafe {
+                        mark_object_storage_non_gc_owned(outer_slot.as_ptr());
+                        if meta.array_slot == 0 {
+                            outer_payload.cast::<u64>().write(arr_bits);
+                            outer_payload.add(1).write(str_val);
+                        } else {
+                            outer_payload.write(str_val);
+                            outer_payload.add(1).cast::<u64>().write(arr_bits);
+                        }
+                        let outer_bits =
+                            (outer_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                        return activation_ref.push_object_bits_unrooted_raw(outer_bits);
+                    }
+                }
+                Err(dense) => {
+                    // Nested array missed the fast arena; initialize and root `outer_slot` before
+                    // falling back to slow array allocation (which may trigger GC).
+                    unsafe {
+                        outer_payload.write(JsValue::undefined());
+                        outer_payload.add(1).write(JsValue::undefined());
+                        #[allow(clippy::cast_ptr_alignment)]
+                        outer_slot
+                            .as_ptr()
+                            .add(JsObject::JIT_REF_COUNT_OFFSET)
+                            .cast::<u32>()
+                            .write(
+                                JsObject::JIT_NO_PRE_SWEEP_BIT
+                                    | JsObject::JIT_IN_UNCOUNTED_LIST_BIT
+                                    | JsObject::JIT_NO_COUNTED_EDGES_BIT
+                                    | 1,
+                            );
+                        boa_gc::record_rc_candidate_cold(outer_slot.as_ptr());
+                        let outer = JsObject::from_raw(outer_slot.cast());
+                        let array = func
+                            .realm
+                            .intrinsics()
+                            .templates()
+                            .array()
+                            .create_with_indexed_properties(Array, [JsValue::new(len)], dense);
+                        let (v0, v1) = if meta.array_slot == 0 {
+                            (JsValue::from(array), JsValue::from(string))
+                        } else {
+                            (JsValue::from(string), JsValue::from(array))
+                        };
+                        if meta.rep_span.get() != u64::MAX {
+                            meta.observe_fixed_pair_once_cold(shape, v0.jit_bits(), v1.jit_bits());
+                        }
+                        {
+                            let mut obj_mut = outer.borrow_mut();
+                            obj_mut.properties_mut().storage.set(0, v0);
+                            obj_mut.properties_mut().storage.set(1, v1);
+                        }
+                        return activation_ref.push_object_bits(outer);
+                    }
+                }
+            }
+        }
+    }
     let array = nested_i32_array(activation_ref, func, meta.array_index);
     let (v0, v1) = if meta.array_slot == 0 {
         (JsValue::from(array), JsValue::from(string))
@@ -9367,8 +9463,44 @@ extern "C" fn new_i32_array_into_slot(
     // SAFETY: The activation and function stay live. The slot holds undefined in an unescaped,
     // heap-owned object literal rooted by the activation. Storing the array as an uncounted edge
     // plus firing the generational write barrier preserves `ObjectStorage` invariants even if
-    // `nested_i32_array` promoted `owner_gc_box` during allocation.
-    let array = unsafe { nested_i32_array(&*activation, &*function, index) };
+    // slow array allocation promoted `owner_gc_box`.
+    let activation_ref = unsafe { &*activation };
+    let func = unsafe { &*function };
+    let (len, dense) = func.plan.i32_arrays[index].instantiate();
+    if let Some(tpl) = &func.array_alloc {
+        match unsafe { try_alloc_array_fast_raw(activation_ref, tpl, len, dense, false) } {
+            Ok(arr_slot) => {
+                let arr_bits = (arr_slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
+                unsafe {
+                    debug_assert!((*slot).is_undefined());
+                    slot.cast::<u64>().write(arr_bits);
+                    boa_gc::write_barrier_raw(ptr::NonNull::new_unchecked(owner_gc_box));
+                }
+                return;
+            }
+            Err(dense) => {
+                let array = func
+                    .realm
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_with_indexed_properties(Array, [JsValue::new(len)], dense);
+                unsafe {
+                    debug_assert!((*slot).is_undefined());
+                    slot.cast::<std::mem::ManuallyDrop<JsValue>>()
+                        .write(JsValue::from(array).into_uncounted_object_slot());
+                    boa_gc::write_barrier_raw(ptr::NonNull::new_unchecked(owner_gc_box));
+                }
+                return;
+            }
+        }
+    }
+    let array = func
+        .realm
+        .intrinsics()
+        .templates()
+        .array()
+        .create_with_indexed_properties(Array, [JsValue::new(len)], dense);
     unsafe {
         debug_assert!((*slot).is_undefined());
         slot.cast::<std::mem::ManuallyDrop<JsValue>>()
@@ -11241,7 +11373,7 @@ extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoM
     if !object.is_array() {
         return JsValue::null().jit_bits();
     }
-    let Ok(mut array) = object.try_borrow_mut() else {
+    let Ok(mut array) = object.try_borrow_mut_dense_grow() else {
         return JsValue::null().jit_bits();
     };
     let Some(length) = plain_dense_array_length(&array, meta.array_shape_addr) else {
@@ -11312,7 +11444,7 @@ extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits:
     else {
         return JsValue::null().jit_bits();
     };
-    let Ok(mut array) = object.try_borrow_mut() else {
+    let Ok(mut array) = object.try_borrow_mut_dense_grow() else {
         return JsValue::null().jit_bits();
     };
     let properties = array.properties_mut();

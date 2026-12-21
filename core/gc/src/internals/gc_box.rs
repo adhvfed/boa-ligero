@@ -34,6 +34,18 @@ impl<T: Trace> GcBox<T> {
     pub const NEEDS_BARRIER_BIT: u32 = crate::internals::gc_header::NEEDS_BARRIER_BIT;
 
     #[doc(hidden)]
+    pub const TRIVIAL_DROP_BIT: u32 = crate::internals::gc_header::TRIVIAL_DROP_BIT;
+
+    #[doc(hidden)]
+    pub const IN_UNCOUNTED_LIST_BIT: u32 = crate::internals::gc_header::IN_UNCOUNTED_LIST_BIT;
+
+    #[doc(hidden)]
+    pub const IN_RC_CANDIDATES_BIT: u32 = crate::internals::gc_header::IN_RC_CANDIDATES_BIT;
+
+    #[doc(hidden)]
+    pub const NO_COUNTED_EDGES_BIT: u32 = crate::internals::gc_header::NO_COUNTED_EDGES_BIT;
+
+    #[doc(hidden)]
     pub const VALUE_OFFSET: usize = std::mem::offset_of!(Self, value);
 
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.
@@ -184,8 +196,9 @@ impl<T: Trace> GcBox<T> {
     }
 
     /// Like [`Self::write_header_in_extended_canonical`], but initializes `ref_count` to 0
-    /// (with `NO_PRE_SWEEP_BIT` set if `no_pre_sweep`) for a prototype header whose live
-    /// instances are rooted directly in a `with_roots` table.
+    /// (with `NO_PRE_SWEEP_BIT | YOUNG_BIT` and optional `TRIVIAL_DROP_BIT` /
+    /// `NO_COUNTED_EDGES_BIT` flags) for a prototype header whose live instances are rooted
+    /// directly in a `with_roots` table.
     ///
     /// # Safety
     ///
@@ -195,12 +208,14 @@ impl<T: Trace> GcBox<T> {
     pub(crate) unsafe fn write_header_in_extended_canonical_unrooted<C: Trace + 'static>(
         slot: std::ptr::NonNull<Self>,
         no_pre_sweep: bool,
+        trivial_drop: bool,
+        no_counted_edges: bool,
     ) -> *mut T {
         let raw = slot.as_ptr();
         // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
         unsafe {
             std::ptr::addr_of_mut!((*raw).header).write(if no_pre_sweep {
-                GcHeader::new_unrooted_no_pre_sweep()
+                GcHeader::new_unrooted_no_pre_sweep(trivial_drop, no_counted_edges)
             } else {
                 GcHeader::new_unrooted()
             });
@@ -256,8 +271,12 @@ impl<T: Trace + ?Sized> GcBox<T> {
     }
 
     #[inline]
-    pub(crate) fn inc_ref_count(&self) {
-        self.header.inc_ref_count();
+    pub(crate) unsafe fn inc_ref_count_ptr(ptr: std::ptr::NonNull<Self>) {
+        // SAFETY: Caller guarantees `ptr` points to a live `GcBox<T>` with full provenance.
+        if unsafe { (*ptr.as_ptr()).header.inc_ref_count_needs_candidate() } {
+            // SAFETY: `ptr` has full `GcBox` provenance and `IN_UNCOUNTED_LIST_BIT` is set.
+            unsafe { crate::record_rc_candidate_cold(ptr.as_ptr().cast::<u8>()) };
+        }
     }
 
     #[inline]

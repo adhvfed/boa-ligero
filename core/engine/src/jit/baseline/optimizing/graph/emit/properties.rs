@@ -1199,6 +1199,31 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .store(MemFlags::trusted(), next, ptr, offset);
+        let mask = i64::from(
+            JsObject::JIT_REF_COUNT_MASK
+                | JsObject::JIT_IN_UNCOUNTED_LIST_BIT
+                | JsObject::JIT_IN_RC_CANDIDATES_BIT,
+        );
+        let masked = self.builder.ins().band_imm(rc, mask);
+        let need_record = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            masked,
+            i64::from(JsObject::JIT_IN_UNCOUNTED_LIST_BIT),
+        );
+        let record = self.builder.create_block();
+        let retained = self.builder.create_block();
+        self.builder.set_cold_block(record);
+        self.builder
+            .ins()
+            .brif(need_record, record, &[], retained, &[]);
+        self.builder.switch_to_block(record);
+        self.invoke(
+            self.signatures.write_barrier,
+            boa_gc::record_rc_candidate_cold as *const () as usize,
+            &[ptr],
+        );
+        self.builder.ins().jump(retained, &[]);
+        self.builder.switch_to_block(retained);
     }
 
     fn release_gc_box(&mut self, ptr: Value) {

@@ -72,7 +72,7 @@ impl<K: Trace + ?Sized, V: Trace> Ephemeron<K, V> {
 
         // SAFETY: Returned pointer is valid, so this is safe.
         unsafe {
-            key_ptr.as_ref().inc_ref_count();
+            crate::internals::GcBox::inc_ref_count_ptr(key_ptr);
         }
 
         // SAFETY: The gc pointer's reference count has been incremented, so this is safe.

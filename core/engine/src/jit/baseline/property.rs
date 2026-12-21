@@ -57,6 +57,7 @@ extern "C" fn write_object_slot_ptr(
                 .add(JsObject::JIT_STORAGE_CAPACITY_OFFSET)
                 .cast::<u32>();
             *cap |= ObjectStorage::JIT_HAS_NON_GC_OWNED_TAG;
+            boa_gc::clear_trivial_drop_raw(std::ptr::NonNull::new_unchecked(owner_gc_box));
         }
         let new_slot = src.clone_uncounted_object_slot();
         let slot_md = destination.cast::<std::mem::ManuallyDrop<JsValue>>();

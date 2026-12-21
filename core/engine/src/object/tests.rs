@@ -395,9 +395,16 @@ fn jit_inline_ordinary_template_matches_real_allocated_object_bytes() {
         for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
             let off = idx * size_of::<u64>();
             if off == 0 {
-                // Template is unrooted (NO_PRE_SWEEP_BIT | 0); live `Gc` handle has NO_PRE_SWEEP_BIT | 1.
-                assert_eq!(tpl_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT));
-                assert_eq!(live_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT | 1));
+                let mut expected_flags =
+                    JsObject::JIT_NO_PRE_SWEEP_BIT | JsObject::JIT_NO_COUNTED_EDGES_BIT;
+                if cfg!(not(feature = "trace")) {
+                    expected_flags |= JsObject::JIT_TRIVIAL_DROP_BIT;
+                }
+                assert_eq!(
+                    tpl_word,
+                    u64::from(expected_flags | JsObject::JIT_IN_UNCOUNTED_LIST_BIT)
+                );
+                assert_eq!(live_word, u64::from(expected_flags | 1));
             } else if off == size_of::<u64>() {
                 // `GcBox.vtable`: promoted `&'static VTable` may live in different CGUs with identical contents.
                 assert_ne!(tpl_word, 0);
@@ -446,8 +453,16 @@ fn jit_inline_array_template_matches_real_allocated_array_bytes() {
     for (idx, (&tpl_word, &live_word)) in tpl.words.iter().zip(live_words.iter()).enumerate() {
         let off = idx * size_of::<u64>();
         if off == 0 {
-            assert_eq!(tpl_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT));
-            assert_eq!(live_word, u64::from(JsObject::JIT_NO_PRE_SWEEP_BIT | 1));
+            let mut expected_flags =
+                JsObject::JIT_NO_PRE_SWEEP_BIT | JsObject::JIT_NO_COUNTED_EDGES_BIT;
+            if cfg!(not(feature = "trace")) {
+                expected_flags |= JsObject::JIT_TRIVIAL_DROP_BIT;
+            }
+            assert_eq!(
+                tpl_word,
+                u64::from(expected_flags | JsObject::JIT_IN_UNCOUNTED_LIST_BIT)
+            );
+            assert_eq!(live_word, u64::from(expected_flags | 1));
         } else if off == size_of::<u64>() {
             assert_ne!(tpl_word, 0);
             assert_ne!(live_word, 0);
@@ -1101,4 +1116,98 @@ fn uncounted_dense_elements_jit_push_pop_store_and_literal_fusion() {
         .unwrap();
     assert_eq!(result.as_boolean(), Some(true));
     boa_gc::force_collect();
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn uncounted_list_rc_candidates_and_extra_counted_lifecycle() {
+    use crate::{Context, JsValue, Source, js_string, object::WeakJsObject};
+
+    let mut context = Context::default();
+    context.enable_jit();
+
+    // Create pure-tracing JIT objects (in `uncounted_young`) via hot constructor/literal paths,
+    // return one to Rust (refcount 0 -> 1 -> enters `rc_candidates`), verify it survives both
+    // minor and full collections, drops to 0 and re-acquires 0 -> 1, and transitions to
+    // `extra_counted` when mutated via `borrow_mut` (attaching a holey/counted cycle) without
+    // leaking.
+    let make_pair = context
+        .eval(Source::from_bytes(
+            r#"
+            function makePair(a, b) {
+                return { left: a, right: b };
+            }
+            function makeCycle(v) {
+                var a = makePair(v, null);
+                var b = makePair(a, v);
+                a.right = b;
+                return a;
+            }
+            for (var i = 0; i < 600; i++) {
+                makePair(i, i + 1);
+                makeCycle(i);
+            }
+            makePair;
+            "#,
+        ))
+        .unwrap()
+        .as_object()
+        .unwrap();
+
+    // 1. Allocate a live child held only through an uncounted edge on an `rc_candidates` parent.
+    let child = context
+        .eval(Source::from_bytes("makePair(11, 22)"))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let weak_child = WeakJsObject::new(&child);
+    let parent = make_pair
+        .call(
+            &JsValue::undefined(),
+            &[child.clone().into(), 99.into()],
+            &mut context,
+        )
+        .unwrap()
+        .as_object()
+        .unwrap();
+    drop(child);
+
+    // Promote to `uncounted_old` while `parent` is held only by a Rust handle (`rc_candidates`).
+    boa_gc::force_collect();
+    assert!(
+        weak_child.upgrade().is_some(),
+        "child reachable via uncounted edge from rc_candidates parent must survive full GC"
+    );
+    assert_eq!(
+        parent
+            .get(js_string!("left"), &mut context)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get(js_string!("left"), &mut context)
+            .unwrap()
+            .as_i32(),
+        Some(11)
+    );
+
+    // 2. Attach a counted `HoleyElements` cycle via `borrow_mut` (moving `parent` into
+    // `extra_counted`), then drop the Rust handle and verify both collect cleanly.
+    let weak_parent = WeakJsObject::new(&parent);
+    parent
+        .set(1_000_000u32, parent.clone(), false, &mut context)
+        .unwrap();
+    boa_gc::force_collect();
+    assert!(weak_parent.upgrade().is_some());
+    assert!(weak_child.upgrade().is_some());
+
+    drop(parent);
+    boa_gc::force_collect();
+    assert!(
+        weak_parent.upgrade().is_none(),
+        "extra_counted cyclic object must be collected once unreachable"
+    );
+    assert!(
+        weak_child.upgrade().is_none(),
+        "uncounted child must be collected once parent dies"
+    );
 }

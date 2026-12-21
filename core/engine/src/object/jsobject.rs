@@ -351,7 +351,17 @@ impl<T: NativeObject> VTableObject<T> {
                 })
             }
         };
-        Gc::set_no_pre_sweep(&gc);
+        // SAFETY: `gc` was just allocated and has no other handles or borrows yet.
+        let props = unsafe { &(*gc.object.as_ptr()).properties };
+        let is_plain_shared = Self::is_plain_zst() && props.shape.is_shared();
+        let no_counted = is_plain_shared
+            && !props.indexed_properties.is_non_dense_traced()
+            && !props.storage.has_private_elements();
+        let trivial_drop = cfg!(not(feature = "trace"))
+            && no_counted
+            && props.storage.is_empty()
+            && props.indexed_properties.is_empty_dense_i32();
+        Gc::set_no_pre_sweep_flags(&gc, trivial_drop, no_counted);
         gc
     }
 
@@ -411,7 +421,6 @@ impl<T: NativeObject> VTableObject<T> {
                     data,
                 );
                 let gc = Gc::from_raw_box(gc_box);
-                Gc::set_no_pre_sweep(&gc);
                 (gc, slots_ptr)
             };
             // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
@@ -433,6 +442,15 @@ impl<T: NativeObject> VTableObject<T> {
                 if !props.storage.is_empty() {
                     props.shape.observe_slot_values(&props.storage);
                 }
+                let is_plain_shared = Self::is_plain_zst() && props.shape.is_shared();
+                let no_counted = is_plain_shared
+                    && !props.indexed_properties.is_non_dense_traced()
+                    && !props.storage.has_private_elements();
+                let trivial_drop = cfg!(not(feature = "trace"))
+                    && no_counted
+                    && props.indexed_properties.is_empty_dense_i32()
+                    && !props.storage.has_non_gc_owned();
+                Gc::set_no_pre_sweep_flags(&inner, trivial_drop, no_counted);
             }
             inner
         } else {
@@ -493,7 +511,6 @@ impl<T: NativeObject> VTableObject<T> {
                     data,
                 );
                 let gc = Gc::from_raw_box(gc_box);
-                Gc::set_no_pre_sweep(&gc);
                 (gc, slots_ptr)
             };
             // SAFETY: `inner` was just allocated and has no other handles or borrows yet.
@@ -504,6 +521,11 @@ impl<T: NativeObject> VTableObject<T> {
                 if !props.storage.is_empty() {
                     props.shape.observe_slot_values(&props.storage);
                 }
+                let is_plain_shared = Self::is_plain_zst() && props.shape.is_shared();
+                let no_counted = is_plain_shared && !props.storage.has_private_elements();
+                let trivial_drop =
+                    cfg!(not(feature = "trace")) && no_counted && !props.storage.has_non_gc_owned();
+                Gc::set_no_pre_sweep_flags(&inner, trivial_drop, no_counted);
             }
             inner
         } else {
@@ -571,7 +593,10 @@ impl<T: NativeObject> VTableObject<T> {
                     data,
                 );
                 let gc = Gc::from_raw_box(gc_box);
-                Gc::set_no_pre_sweep(&gc);
+                let is_plain_shared =
+                    Self::is_plain_zst() && (*gc.object.as_ptr()).properties.shape.is_shared();
+                let trivial_drop = cfg!(not(feature = "trace")) && is_plain_shared;
+                Gc::set_no_pre_sweep_flags(&gc, trivial_drop, is_plain_shared);
                 gc
             }
         } else {
@@ -611,7 +636,6 @@ impl<T: NativeObject> VTableObject<T> {
         } else {
             Gc::new(value)
         };
-        Gc::set_no_pre_sweep(&gc);
         // SAFETY: `gc` was just allocated and has no other handles or borrows yet; convert its
         // `ObjectStorage` and dense `IndexedProperties` to heap-owned uncounted `JsObject` edges
         // now that GC cannot run first.
@@ -619,6 +643,15 @@ impl<T: NativeObject> VTableObject<T> {
             let props = &mut (*gc.object.as_ptr()).properties;
             props.storage.adopt_into_gc_box();
             props.indexed_properties.adopt_into_gc_box();
+            let is_plain_shared = Self::is_plain_zst() && props.shape.is_shared();
+            let no_counted = is_plain_shared
+                && !props.indexed_properties.is_non_dense_traced()
+                && !props.storage.has_private_elements();
+            let trivial_drop = cfg!(not(feature = "trace"))
+                && no_counted
+                && props.storage.is_empty()
+                && props.indexed_properties.is_empty_dense_i32();
+            Gc::set_no_pre_sweep_flags(&gc, trivial_drop, no_counted);
         }
         gc
     }
@@ -634,6 +667,13 @@ impl JsObject {
     pub(crate) const JIT_REF_COUNT_MASK: u32 = GcBox::<ErasedVTableObject>::REF_COUNT_MASK;
     pub(crate) const JIT_NO_PRE_SWEEP_BIT: u32 = GcBox::<ErasedVTableObject>::NO_PRE_SWEEP_BIT;
     pub(crate) const JIT_NEEDS_BARRIER_BIT: u32 = GcBox::<ErasedVTableObject>::NEEDS_BARRIER_BIT;
+    pub(crate) const JIT_TRIVIAL_DROP_BIT: u32 = GcBox::<ErasedVTableObject>::TRIVIAL_DROP_BIT;
+    pub(crate) const JIT_IN_UNCOUNTED_LIST_BIT: u32 =
+        GcBox::<ErasedVTableObject>::IN_UNCOUNTED_LIST_BIT;
+    pub(crate) const JIT_IN_RC_CANDIDATES_BIT: u32 =
+        GcBox::<ErasedVTableObject>::IN_RC_CANDIDATES_BIT;
+    pub(crate) const JIT_NO_COUNTED_EDGES_BIT: u32 =
+        GcBox::<ErasedVTableObject>::NO_COUNTED_EDGES_BIT;
     const JIT_CELL_OFFSET: usize = GcBox::<ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(ErasedVTableObject, object);
     /// Byte offset of the packed 64-bit little-endian `(vtable_tag: u32, borrow: u32)` word.
@@ -807,7 +847,7 @@ impl<T: NativeObject> JitInlineTemplate<T> {
             let dst = boa_gc::jit::write_extended_prototype_header_canonical_unrooted::<
                 VTableObject<T>,
                 ErasedVTableObject,
-            >(base, true);
+            >(base, true, cfg!(not(feature = "trace")), true);
             let cell_ptr = (&raw mut (*dst).object).cast::<GcRefCell<Object<T>>>();
             let obj_ptr = GcRefCell::init_tag_borrow_and_value_ptr(cell_ptr, vtable_tag(vtable));
             let props = &raw mut (*obj_ptr).properties;
@@ -2232,10 +2272,34 @@ impl<T: NativeObject> JsObject<T> {
     /// ```
     #[inline]
     pub fn try_borrow_mut(&self) -> StdResult<RefMut<'_, Object<T>>, BorrowMutError> {
-        self.inner
+        let borrowed = self
+            .inner
             .object
             .try_borrow_mut()
-            .map_err(|_| BorrowMutError)
+            .map_err(|_| BorrowMutError)?;
+        Gc::clear_trivial_and_no_counted(&self.inner);
+        Ok(borrowed)
+    }
+
+    /// Mutably borrows an `Object` strictly for in-place dense indexed array growth (never
+    /// swapping `Object<T>` or introducing `UniqueShape`, holey/sparse storage, or private
+    /// elements), clearing `TRIVIAL_DROP_BIT` while preserving `NO_COUNTED_EDGES_BIT`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn try_borrow_mut_dense_grow(
+        &self,
+    ) -> StdResult<RefMut<'_, Object<T>>, BorrowMutError> {
+        let borrowed = self
+            .inner
+            .object
+            .try_borrow_mut()
+            .map_err(|_| BorrowMutError)?;
+        Gc::clear_trivial_drop(&self.inner);
+        Ok(borrowed)
     }
 
     /// Checks if the garbage collected memory is the same.

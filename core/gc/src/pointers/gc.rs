@@ -233,9 +233,49 @@ impl<T: Trace + ?Sized> Gc<T> {
     #[doc(hidden)]
     #[inline]
     pub fn set_no_pre_sweep(this: &Self) {
+        Self::set_no_pre_sweep_flags(this, false, false);
+    }
+
+    /// Marks this `Gc<T>` box with `NO_PRE_SWEEP_BIT` and optional `TRIVIAL_DROP_BIT` /
+    /// `NO_COUNTED_EDGES_BIT` flags, exposing its address provenance.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_no_pre_sweep_flags(this: &Self, trivial_drop: bool, no_counted_edges: bool) {
         let _ = this.inner_ptr.as_ptr().expose_provenance();
         // SAFETY: `this` is a live `Gc<T>`, so its header is valid.
-        unsafe { this.inner_ptr.as_ref().header.set_no_pre_sweep() };
+        unsafe {
+            this.inner_ptr
+                .as_ref()
+                .header
+                .set_no_pre_sweep_flags(trivial_drop, no_counted_edges);
+        }
+    }
+
+    /// Clears `TRIVIAL_DROP_BIT` on this `Gc<T>` box.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_trivial_drop(this: &Self) {
+        // SAFETY: `this` is a live `Gc<T>`, so its header is valid.
+        unsafe { this.inner_ptr.as_ref().header.clear_trivial_drop() };
+    }
+
+    /// Clears both `TRIVIAL_DROP_BIT` and `NO_COUNTED_EDGES_BIT` on this `Gc<T>` box, recording
+    /// it in `EXTRA_COUNTED` if it resides in `uncounted_young`/`uncounted_old`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_trivial_and_no_counted(this: &Self) {
+        // SAFETY: `this` is a live `Gc<T>`, so its header is valid and `inner_ptr` carries full
+        // `GcBox` provenance.
+        let need_record = unsafe {
+            this.inner_ptr
+                .as_ref()
+                .header
+                .clear_trivial_and_no_counted()
+        };
+        if need_record {
+            // SAFETY: `this.inner_ptr` points to a live `IN_UNCOUNTED_LIST_BIT` box.
+            unsafe { crate::record_extra_counted_cold(this.inner_ptr.as_ptr().cast::<u8>()) };
+        }
     }
 
     /// Increments the underlying `GcBox` reference count directly.
@@ -248,7 +288,7 @@ impl<T: Trace + ?Sized> Gc<T> {
     #[inline]
     pub unsafe fn inc_ref_raw(&self) {
         // SAFETY: Caller guarantees `self` is live.
-        unsafe { self.inner_ptr.as_ref().inc_ref_count() };
+        unsafe { GcBox::inc_ref_count_ptr(self.inner_ptr) };
     }
 
     /// Decrements the underlying `GcBox` reference count directly.
@@ -770,7 +810,7 @@ impl<T: Trace + ?Sized> Clone for Gc<T> {
         // but it skips the call to `std::mem::forget` since we have a reference instead of an owned
         // value.
         unsafe {
-            ptr.as_ref().inc_ref_count();
+            GcBox::inc_ref_count_ptr(ptr);
             Self::from_raw(ptr)
         }
     }

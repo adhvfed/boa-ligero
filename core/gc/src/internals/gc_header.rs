@@ -23,14 +23,27 @@ pub(crate) const DROPPED_BOXED_MASK: u32 = DROPPED_MASK | 1;
 /// Any uncounted outgoing GC-edge write into a box with `NEEDS_BARRIER_BIT == 1` clears this bit
 /// and pushes the owner box into `REMEMBERED` so the next minor (`young_only`) collection traces
 /// its children as additional roots.
+/// Bit 27 of `ref_count`: set iff this is an arena-allocated non-resurrecting `NO_PRE_SWEEP_BIT`
+/// box whose sweep finalization and drop is a guaranteed no-op (so sweep can release its arena
+/// slot directly without invoking `vtable.finalize_and_drop_fn`).
+/// Bit 26 of `ref_count`: immutable flag set iff this box is owned by the pure-tracing heap lists
+/// (`uncounted_young` / `uncounted_old`) rather than `strongs` / `old_strongs`.
+/// Bit 25 of `ref_count`: set iff this `IN_UNCOUNTED_LIST_BIT` box is currently recorded in
+/// `RC_CANDIDATES` / `gc.rc_candidates` (having transitioned `ref_count: 0 -> 1`).
+/// Bit 24 of `ref_count`: set iff this `NO_PRE_SWEEP_BIT` box carries zero counted outgoing GC
+/// edges, so `trace_non_roots` can skip invoking `vtable.trace_non_roots_fn`.
 ///
 /// Leaving bit 31 clear keeps `ref_count` positive as signed `i32` for JIT inline `ref_count`
-/// increments, while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0 && !can_resurrect()
-/// && !no_pre_sweep && !needs_barrier`.
+/// increments, while ensuring `raw_ref_count() == 0` holds iff `ref_count == 0` and none of the
+/// flag bits are set (preserving fast zero-RC pre-sweep for plain non-`NO_PRE_SWEEP_BIT` boxes).
 pub(crate) const CAN_RESURRECT_BIT: u32 = 1 << (u32::BITS - 2);
 pub(crate) const NO_PRE_SWEEP_BIT: u32 = 1 << (u32::BITS - 3);
 pub(crate) const NEEDS_BARRIER_BIT: u32 = 1 << (u32::BITS - 4);
-pub(crate) const REF_COUNT_MASK: u32 = NEEDS_BARRIER_BIT - 1;
+pub(crate) const TRIVIAL_DROP_BIT: u32 = 1 << (u32::BITS - 5);
+pub(crate) const IN_UNCOUNTED_LIST_BIT: u32 = 1 << (u32::BITS - 6);
+pub(crate) const IN_RC_CANDIDATES_BIT: u32 = 1 << (u32::BITS - 7);
+pub(crate) const NO_COUNTED_EDGES_BIT: u32 = 1 << (u32::BITS - 8);
+pub(crate) const REF_COUNT_MASK: u32 = NO_COUNTED_EDGES_BIT - 1;
 
 /// Phase 0.5 classification of a `GcBox` header after Phase 0 root marking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,12 +101,23 @@ impl GcHeader {
         }
     }
 
-    /// Creates a new non-resurrecting [`GcHeader`] with a ref count of 0 and `NO_PRE_SWEEP_BIT`
-    /// set (for JIT-allocated objects with uncounted GC-graph edges).
+    /// Creates a new non-resurrecting [`GcHeader`] with a ref count of 0, `NO_PRE_SWEEP_BIT`,
+    /// `IN_UNCOUNTED_LIST_BIT`, and optional `TRIVIAL_DROP_BIT` / `NO_COUNTED_EDGES_BIT` flags
+    /// (for JIT-allocated pure-tracing objects in `gc.uncounted_young`).
     #[inline]
-    pub(crate) const fn new_unrooted_no_pre_sweep() -> Self {
+    pub(crate) const fn new_unrooted_no_pre_sweep(
+        trivial_drop: bool,
+        no_counted_edges: bool,
+    ) -> Self {
+        let mut bits = NO_PRE_SWEEP_BIT | IN_UNCOUNTED_LIST_BIT;
+        if trivial_drop {
+            bits |= TRIVIAL_DROP_BIT;
+        }
+        if no_counted_edges {
+            bits |= NO_COUNTED_EDGES_BIT;
+        }
         Self {
-            ref_count: Cell::new(NO_PRE_SWEEP_BIT),
+            ref_count: Cell::new(bits),
             non_root_count: Cell::new(0),
         }
     }
@@ -112,10 +136,96 @@ impl GcHeader {
         }
     }
 
-    /// Marks this header as exempt from Phase 0.5 zero-RC pre-sweep and cascade-drop.
+    /// Marks this header as exempt from Phase 0.5 zero-RC pre-sweep and cascade-drop (used for
+    /// directly-old boxes such as `SharedShape` where `YOUNG_BIT` must remain clear).
     #[inline]
     pub(crate) fn set_no_pre_sweep(&self) {
         self.ref_count.set(self.ref_count.get() | NO_PRE_SWEEP_BIT);
+    }
+
+    /// Marks this header with `NO_PRE_SWEEP_BIT` and optional `TRIVIAL_DROP_BIT` /
+    /// `NO_COUNTED_EDGES_BIT` flags (for boxes allocated in `gc.strongs`).
+    #[inline]
+    pub(crate) fn set_no_pre_sweep_flags(&self, trivial_drop: bool, no_counted_edges: bool) {
+        let mut bits = NO_PRE_SWEEP_BIT;
+        if trivial_drop {
+            bits |= TRIVIAL_DROP_BIT;
+        }
+        if no_counted_edges {
+            bits |= NO_COUNTED_EDGES_BIT;
+        }
+        self.ref_count.set(self.ref_count.get() | bits);
+    }
+
+    /// Returns whether this box is owned by `uncounted_young` / `uncounted_old`.
+    #[inline]
+    pub(crate) fn in_uncounted_list(&self) -> bool {
+        self.ref_count.get() & IN_UNCOUNTED_LIST_BIT != 0
+    }
+
+    /// Returns whether this `IN_UNCOUNTED_LIST_BIT` box is currently recorded in `RC_CANDIDATES`
+    /// or `gc.rc_candidates`.
+    #[inline]
+    pub(crate) fn in_rc_candidates(&self) -> bool {
+        self.ref_count.get() & IN_RC_CANDIDATES_BIT != 0
+    }
+
+    /// Marks this `IN_UNCOUNTED_LIST_BIT` box as recorded in `RC_CANDIDATES`.
+    #[inline]
+    pub(crate) fn set_in_rc_candidates(&self) {
+        debug_assert!(self.in_uncounted_list());
+        self.ref_count
+            .set(self.ref_count.get() | IN_RC_CANDIDATES_BIT);
+    }
+
+    /// Clears `IN_RC_CANDIDATES_BIT` when removing a live zero-RC box from `gc.rc_candidates`.
+    #[inline]
+    pub(crate) fn clear_in_rc_candidates(&self) {
+        let rc = self.ref_count.get();
+        let cleared = rc & !IN_RC_CANDIDATES_BIT;
+        if rc != cleared {
+            self.ref_count.set(cleared);
+        }
+    }
+
+    /// Returns whether this arena box's sweep drop/finalization is a guaranteed no-op.
+    #[inline]
+    pub(crate) fn is_trivial_drop(&self) -> bool {
+        self.ref_count.get() & TRIVIAL_DROP_BIT != 0
+    }
+
+    /// Returns whether this box carries zero counted outgoing GC edges (`trace_non_roots` no-op).
+    #[inline]
+    pub(crate) fn has_no_counted_edges(&self) -> bool {
+        self.ref_count.get() & NO_COUNTED_EDGES_BIT != 0
+    }
+
+    /// Clears `TRIVIAL_DROP_BIT` when an external resource (`JsString`, out-of-line storage,
+    /// non-empty indexed storage, etc.) is attached to the box.
+    #[inline]
+    pub(crate) fn clear_trivial_drop(&self) {
+        let rc = self.ref_count.get();
+        let cleared = rc & !TRIVIAL_DROP_BIT;
+        if rc != cleared {
+            self.ref_count.set(cleared);
+        }
+    }
+
+    /// Clears both `TRIVIAL_DROP_BIT` and `NO_COUNTED_EDGES_BIT` (e.g. when exposing `&mut Object`
+    /// via `borrow_mut`, which may attach arbitrary resources or counted edges).
+    ///
+    /// Returns `true` iff this box lives in `uncounted_young`/`uncounted_old` AND
+    /// `NO_COUNTED_EDGES_BIT` just transitioned `1 -> 0` (so the caller must record it in
+    /// `EXTRA_COUNTED`).
+    #[inline]
+    pub(crate) fn clear_trivial_and_no_counted(&self) -> bool {
+        let rc = self.ref_count.get();
+        let cleared = rc & !(TRIVIAL_DROP_BIT | NO_COUNTED_EDGES_BIT);
+        if rc != cleared {
+            self.ref_count.set(cleared);
+        }
+        (rc & (NO_COUNTED_EDGES_BIT | IN_UNCOUNTED_LIST_BIT))
+            == (NO_COUNTED_EDGES_BIT | IN_UNCOUNTED_LIST_BIT)
     }
 
     /// Returns whether writing an uncounted outgoing edge into this box must record it in the
@@ -143,8 +253,8 @@ impl GcHeader {
         }
     }
 
-    /// Arms `NEEDS_BARRIER_BIT` iff `NO_PRE_SWEEP_BIT` is set when promoting a young box into
-    /// `old_strongs`.
+    /// Arms `NEEDS_BARRIER_BIT` iff `NO_PRE_SWEEP_BIT` is set when promoting a young box into the
+    /// old generation.
     #[inline]
     pub(crate) fn promote_to_old_barrier(&self) {
         const _: () = assert!((NO_PRE_SWEEP_BIT >> 1) == NEEDS_BARRIER_BIT);
@@ -158,7 +268,7 @@ impl GcHeader {
     /// Clears mark bits, `non_root_count`, and `NEEDS_BARRIER_BIT` when retaining a young
     /// survivor back in the nursery.
     #[inline]
-    pub(crate) fn clear_mark_and_barrier(&self) {
+    pub(crate) fn demote_to_young(&self) {
         self.clear_mark_and_non_root_count();
         self.clear_needs_barrier();
     }
@@ -289,6 +399,13 @@ impl GcHeader {
 
     #[inline]
     pub(crate) fn inc_ref_count(&self) {
+        let _ = self.inc_ref_count_needs_candidate();
+    }
+
+    /// Increments `ref_count` and returns `true` iff this box lives in `uncounted_young` /
+    /// `uncounted_old`, transitioned `ref_count: 0 -> 1`, and is not yet in `RC_CANDIDATES`.
+    #[inline]
+    pub(crate) fn inc_ref_count_needs_candidate(&self) -> bool {
         // Mark this as `cold` since the ref count will
         // (almost) never overflow.
         #[cold]
@@ -297,22 +414,25 @@ impl GcHeader {
             panic!("too many references to a gc allocation");
         }
 
-        let next = self.ref_count.get().wrapping_add(1);
+        let rc = self.ref_count.get();
+        let next = rc.wrapping_add(1);
 
-        // `ref_count` uses bits `0..30` (matching `NON_ROOTS_MASK`), with `CAN_RESURRECT_BIT` in
-        // bit 30. Wrapping bits `0..30` from `REF_COUNT_MASK` to `0` would either corrupt
-        // `CAN_RESURRECT_BIT` or exceed `NON_ROOTS_MASK`, so panic before writing.
+        // Wrapping bits `0..24` from `REF_COUNT_MASK` to `0` would corrupt the flag bits,
+        // so panic before writing.
         if (next & REF_COUNT_MASK) == 0 {
             overflow_panic();
         }
 
         self.ref_count.set(next);
+        (rc & (REF_COUNT_MASK | IN_UNCOUNTED_LIST_BIT | IN_RC_CANDIDATES_BIT))
+            == IN_UNCOUNTED_LIST_BIT
     }
 
     #[inline]
     pub(crate) fn dec_ref_count(&self) {
-        debug_assert_ne!(self.ref_count.get() & REF_COUNT_MASK, 0);
-        self.ref_count.set(self.ref_count.get() - 1);
+        let rc = self.ref_count.get();
+        debug_assert_ne!(rc & REF_COUNT_MASK, 0);
+        self.ref_count.set(rc - 1);
     }
 
     /// Decrements the reference count when `raw_ref_count > 1` (shared or resurrecting) and
@@ -382,6 +502,13 @@ impl GcHeader {
     #[inline]
     pub(crate) fn clear_mark_and_non_root_count(&self) {
         debug_assert_eq!(self.non_root_count(), 0);
+        self.non_root_count.set(0);
+    }
+
+    /// Unconditionally zeroes both mark epoch bits and `non_root_count` (used when recomputing
+    /// `non_root_count` from scratch after resurrecting finalizers).
+    #[inline]
+    pub(crate) fn reset_mark_and_non_root_count(&self) {
         self.non_root_count.set(0);
     }
 }
@@ -564,16 +691,21 @@ mod tests {
 
         // Box with NO_PRE_SWEEP_BIT arms NEEDS_BARRIER_BIT on promotion and clears it on demotion.
         let header = GcHeader::new();
-        header.set_no_pre_sweep();
+        header.set_no_pre_sweep_flags(true, true);
         assert!(!header.needs_barrier());
+        assert!(!header.in_uncounted_list());
+        assert!(header.is_trivial_drop());
+        assert!(header.has_no_counted_edges());
         header.promote_to_old_barrier();
         assert!(header.needs_barrier());
+        assert!(header.is_trivial_drop());
+        assert!(header.has_no_counted_edges());
         assert_eq!(header.ref_count(), 1);
         assert!(!header.can_resurrect());
         assert_eq!(header.pre_sweep_state(MARK_A), PreSweepState::UnmarkedKeep);
 
         header.mark_and_reset_with(MARK_A);
-        header.clear_mark_and_barrier();
+        header.demote_to_young();
         assert!(!header.is_marked_any());
         assert!(!header.needs_barrier());
         assert_eq!(header.ref_count(), 1);

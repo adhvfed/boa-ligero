@@ -211,11 +211,6 @@ impl Tracer {
     }
 
     #[inline]
-    pub(crate) fn reset_marked_count(&mut self) {
-        self.marked_count = 0;
-    }
-
-    #[inline]
     pub(crate) fn marked_count(&self) -> usize {
         self.marked_count
     }
