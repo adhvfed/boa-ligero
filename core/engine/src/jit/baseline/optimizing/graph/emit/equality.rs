@@ -469,6 +469,46 @@ impl Emitter<'_, '_> {
             });
             return const_key;
         }
+        if !cfg!(feature = "annex-b")
+            && matches!(mode, Equality::Loose)
+            && !left_ty.is_nullish()
+            && !right_ty.is_nullish()
+            && (left_ty.is_object_or_null() ^ right_ty.is_object_or_null())
+        {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            let other = if left_ty.is_object_or_null() {
+                right
+            } else {
+                left
+            };
+            let shifted = self
+                .builder
+                .ins()
+                .iadd_imm(other.bits, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
+            let is_obj = self.builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                shifted,
+                JsValue::JIT_POINTER_MASK as i64,
+            );
+            let fast_block = self.create_block();
+            let slow = self.builder.create_block();
+            self.builder.set_cold_block(slow);
+            self.builder.ins().brif(is_obj, fast_block, &[], slow, &[]);
+            self.builder.switch_to_block(fast_block);
+            let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+            self.builder
+                .ins()
+                .brif(same_word, eq_block, &[], neq_block, &[]);
+            self.builder.switch_to_block(slow);
+            self.with_cold(|this| {
+                let helper_res = this.equality_helper(left, right, mode, miss);
+                this.builder
+                    .ins()
+                    .brif(helper_res, eq_block, &[], neq_block, &[]);
+            });
+            return const_key;
+        }
         let equal = self.equality_typed(
             left_slot,
             left_ty,
@@ -759,6 +799,33 @@ impl Emitter<'_, '_> {
                 });
                 self.builder.switch_to_block(joined);
                 return self.builder.block_params(joined)[0];
+            }
+            if !cfg!(feature = "annex-b")
+                && (left_ty.is_object_or_null() || right_ty.is_object_or_null())
+            {
+                let left = left_slot.get_pair(self.builder);
+                let right = right_slot.get_pair(self.builder);
+                let other = if left_ty.is_object_or_null() {
+                    right
+                } else {
+                    left
+                };
+                let shifted = self
+                    .builder
+                    .ins()
+                    .iadd_imm(other.bits, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
+                let is_obj = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    shifted,
+                    JsValue::JIT_POINTER_MASK as i64,
+                );
+                let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+                let res = self.guarded_equality(left, right, mode, miss, is_obj, same_word);
+                return if invert {
+                    self.builder.ins().bxor_imm(res, 1)
+                } else {
+                    res
+                };
             }
         }
         let left = left_slot.get_pair(self.builder);

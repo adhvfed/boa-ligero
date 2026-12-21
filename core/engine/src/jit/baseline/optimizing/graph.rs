@@ -3864,38 +3864,60 @@ impl Plan {
                             .ic_fallback_sites
                             .contains(&(function.code().debug_id, op.pc))
                     {
-                        let own = ic.native_own_snapshots();
-                        if !own.is_empty()
-                            && (own.len() == 1 || !own.is_full())
+                        let recv_clean = state[reg(src)]
+                            .as_object_shape_or_null()
+                            .map(|r| r & !Shape::JIT_INLINE_STORAGE_BIT);
+                        let all_own = ic.native_own_snapshots();
+                        let filtered_own: Vec<_> = if let Some(rc) = recv_clean {
+                            all_own.iter().filter(|e| e.shape() == rc).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let own: Vec<_> = if !filtered_own.is_empty() {
+                            filtered_own
+                        } else if !all_own.is_empty()
+                            && (all_own.len() == 1 || !all_own.is_full())
                             && ic.native_inherited_slots().is_empty()
                         {
+                            all_own.iter().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !own.is_empty() {
                             let rep = own[1..]
                                 .iter()
                                 .fold(own[0].slot_rep(), |acc, e| acc.join(e.slot_rep()));
                             if rep != crate::object::shape::shared_shape::SlotRep::Any {
-                                let agreed_slot_shape = if rep
-                                    == crate::object::shape::shared_shape::SlotRep::Object
-                                {
-                                    own[0].stable_slot_shape().filter(|(_, raw0)| {
-                                        own[1..].iter().all(|e| {
-                                            e.stable_slot_shape().is_some_and(|(_, r)| r == *raw0)
+                                let agreed_slot_shape =
+                                    if rep == crate::object::shape::shared_shape::SlotRep::Object {
+                                        own[0].stable_slot_shape().and_then(|(target0, raw0)| {
+                                            let target0_addr = target0.to_addr_usize();
+                                            let mut merged_raw = raw0;
+                                            for e in &own[1..] {
+                                                let (t, r) = e.stable_slot_shape()?;
+                                                if t.to_addr_usize() != target0_addr {
+                                                    return None;
+                                                }
+                                                merged_raw &= r;
+                                            }
+                                            Some((target0, merged_raw))
                                         })
-                                    })
-                                } else {
-                                    None
-                                };
-                                if let Some((ref target_shape, raw_shape)) = agreed_slot_shape {
+                                    } else {
+                                        None
+                                    };
+                                if let Some((ref target_shape, merged_raw)) = agreed_slot_shape {
                                     for entry in &own {
+                                        let entry_raw = entry.raw_slot_shape();
                                         emit::record_field_rep_slot_shape_dep(
                                             fr.deps,
                                             entry.shared_shape(),
                                             entry.index,
                                             rep,
                                             target_shape,
-                                            raw_shape,
+                                            entry_raw,
                                         );
                                     }
-                                    loaded = KnownType::ObjectShape(raw_shape);
+                                    loaded = KnownType::ObjectShape(merged_raw);
                                 } else {
                                     for entry in &own {
                                         emit::record_field_rep_dep(
@@ -3905,6 +3927,62 @@ impl Plan {
                                             rep,
                                         );
                                     }
+                                    loaded = match rep {
+                                        crate::object::shape::shared_shape::SlotRep::Int32 => {
+                                            KnownType::Int32
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Number => {
+                                            KnownType::Number
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Bool => {
+                                            KnownType::Bool
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::NonOwning => {
+                                            KnownType::NonOwning
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Object => {
+                                            KnownType::Object
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::ObjectOrNull => {
+                                            KnownType::ObjectOrNull
+                                        }
+                                        crate::object::shape::shared_shape::SlotRep::Any => {
+                                            KnownType::Any
+                                        }
+                                    };
+                                }
+                            }
+                        } else if let Some(rc) = recv_clean
+                            && let Some(recv_shape) = emit::lookup_known_shape(fr.deps, rc).cloned()
+                            && recv_shape.is_stable()
+                            && recv_shape.is_ordinary_named_reads()
+                            && let Some(slot) =
+                                recv_shape.lookup(&PropertyKey::from(ic.name.clone()))
+                            && !slot.attributes.is_accessor_descriptor()
+                        {
+                            let rep = recv_shape.slot_rep(slot.index);
+                            if rep != crate::object::shape::shared_shape::SlotRep::Any {
+                                emit::record_shape_stability_dep(fr.deps, &recv_shape);
+                                if rep == crate::object::shape::shared_shape::SlotRep::Object
+                                    && let Some((target_shape, raw_shape)) =
+                                        recv_shape.stable_slot_shape(slot.index)
+                                {
+                                    emit::record_field_rep_slot_shape_dep(
+                                        fr.deps,
+                                        &recv_shape,
+                                        slot.index,
+                                        rep,
+                                        &target_shape,
+                                        raw_shape,
+                                    );
+                                    loaded = KnownType::ObjectShape(raw_shape);
+                                } else {
+                                    emit::record_field_rep_dep(
+                                        fr.deps,
+                                        &recv_shape,
+                                        slot.index,
+                                        rep,
+                                    );
                                     loaded = match rep {
                                         crate::object::shape::shared_shape::SlotRep::Int32 => {
                                             KnownType::Int32

@@ -302,6 +302,20 @@ pub(super) fn record_shape_stability_dep(deps: &mut Vec<FieldRepDep>, shape: &Sh
     dep.require_stable = true;
 }
 
+pub(super) fn lookup_known_shape(deps: &[FieldRepDep], known_clean: usize) -> Option<&SharedShape> {
+    for dep in deps {
+        if dep.shape.to_addr_usize() == known_clean {
+            return Some(&dep.shape);
+        }
+        for s in &dep.req_slot_shapes {
+            if s.target.to_addr_usize() == known_clean {
+                return Some(&s.target);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Default, Trace, Finalize)]
 pub(in super::super) struct Dependencies {
     functions: Vec<Gc<Function>>,
