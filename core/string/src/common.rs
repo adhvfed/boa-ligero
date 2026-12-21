@@ -4,7 +4,7 @@ use super::JsString;
 use crate::{JsStr, StaticString};
 use pastey::paste;
 use rustc_hash::FxHashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, RwLock};
 
 macro_rules! well_known_statics {
     ( $( $(#[$attr:meta])* ($name:ident, $string:literal) ),+$(,)? ) => {
@@ -97,6 +97,78 @@ impl StaticJsStrings {
         }
 
         Some(RAW_STATICS_CACHE.get(string)?.str)
+    }
+
+    /// Interns a short Latin1 or UTF-16 string into a bounded process-global pool of
+    /// [`StaticString`] entries so bytecode string literals avoid refcounting,
+    /// preserve `TRIVIAL_DROP_BIT` when stored in GC objects, and share pointer
+    /// identity across functions.
+    #[must_use]
+    pub fn intern_or_clone(string: &JsString) -> JsString {
+        const MAX_INTERNED_LEN: usize = 32;
+        const MAX_INTERNED_ENTRIES: usize = 4096;
+        static INTERNED_LATIN1: LazyLock<RwLock<FxHashMap<&'static [u8], &'static StaticString>>> =
+            LazyLock::new(|| RwLock::new(FxHashMap::default()));
+        static INTERNED_UTF16: LazyLock<RwLock<FxHashMap<&'static [u16], &'static StaticString>>> =
+            LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+        if string.is_static() {
+            return string.clone();
+        }
+        let view = string.as_str();
+        if view.is_empty() {
+            return Self::EMPTY_STRING;
+        }
+        if view.len() > MAX_INTERNED_LEN {
+            return string.clone();
+        }
+        match view.variant() {
+            crate::JsStrVariant::Latin1(bytes) => {
+                if bytes.len() == 1 {
+                    return JsString::from_code_unit(u16::from(bytes[0]));
+                }
+                if let Some(well_known) = Self::get_string(&view) {
+                    return well_known;
+                }
+                if let Ok(guard) = INTERNED_LATIN1.read()
+                    && let Some(&existing) = guard.get(bytes)
+                {
+                    return JsString::from_static(existing);
+                }
+                if let Ok(mut guard) = INTERNED_LATIN1.write() {
+                    if let Some(&existing) = guard.get(bytes) {
+                        return JsString::from_static(existing);
+                    }
+                    if guard.len() < MAX_INTERNED_ENTRIES {
+                        let leaked: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
+                        let leaked_static: &'static StaticString =
+                            Box::leak(Box::new(StaticString::new(JsStr::latin1(leaked))));
+                        guard.insert(leaked, leaked_static);
+                        return JsString::from_static(leaked_static);
+                    }
+                }
+            }
+            crate::JsStrVariant::Utf16(units) => {
+                if let Ok(guard) = INTERNED_UTF16.read()
+                    && let Some(&existing) = guard.get(units)
+                {
+                    return JsString::from_static(existing);
+                }
+                if let Ok(mut guard) = INTERNED_UTF16.write() {
+                    if let Some(&existing) = guard.get(units) {
+                        return JsString::from_static(existing);
+                    }
+                    if guard.len() < MAX_INTERNED_ENTRIES {
+                        let leaked: &'static [u16] = Box::leak(units.to_vec().into_boxed_slice());
+                        let leaked_static: &'static StaticString =
+                            Box::leak(Box::new(StaticString::new(JsStr::utf16(leaked))));
+                        guard.insert(leaked, leaked_static);
+                        return JsString::from_static(leaked_static);
+                    }
+                }
+            }
+        }
+        string.clone()
     }
 
     // Some consts are only used on certain features, which triggers the unused lint.

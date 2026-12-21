@@ -792,7 +792,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
 
         let value = match literal.clone() {
-            Literal::String(value) => Constant::String(value),
+            Literal::String(value) => Constant::String(value.intern_static()),
             Literal::BigInt(value) => Constant::BigInt(value),
         };
 
@@ -808,7 +808,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
 
         let index = self.constants.len() as u32;
-        let string = name.to_js_string(self.interner());
+        let string = name.to_js_string(self.interner()).intern_static();
         self.constants.push(Constant::String(string));
         self.names_map.insert(name, index);
         index

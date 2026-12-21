@@ -561,6 +561,15 @@ impl JsString {
         unsafe { &self.ptr.cast::<HeapHeader>().as_ref().refcount }
     }
 
+    /// Returns an equivalent static (non-refcounted) [`JsString`] if this string
+    /// is a short Latin1 string that fits in the bounded process-global static
+    /// literal pool, or clones `self` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn intern_static(&self) -> Self {
+        StaticJsStrings::intern_or_clone(self)
+    }
+
     /// Create a [`JsString`] from a [`StaticString`] instance. This is assumed that the
     /// static string referenced is available for the duration of the `JsString` instance
     /// returned.

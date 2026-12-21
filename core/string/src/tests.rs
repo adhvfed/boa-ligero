@@ -994,3 +994,33 @@ fn concat_f64_and_after_f64_match_concat() {
         }
     }
 }
+
+#[test]
+fn intern_static_latin1_and_utf16_preserve_contents_and_identity() {
+    let empty = JsString::from("").intern_static();
+    assert!(JsString::ptr_eq(&empty, &StaticJsStrings::EMPTY_STRING));
+
+    let single = JsString::from("q").intern_static();
+    assert!(single.is_static());
+    assert_eq!(single.refcount(), None);
+    assert_eq!(single.as_str(), JsStr::latin1(b"q"));
+
+    let l1 = JsString::from("intern_test_latin1").intern_static();
+    let l2 = JsString::from("intern_test_latin1").intern_static();
+    assert!(l1.is_static());
+    assert_eq!(l1.refcount(), None);
+    assert!(JsString::ptr_eq(&l1, &l2));
+    assert_eq!(l1.as_str(), JsStr::latin1(b"intern_test_latin1"));
+
+    let u1 = JsString::from("\u{1E9C}implies").intern_static();
+    let u2 = JsString::from("\u{1E9C}implies").intern_static();
+    assert!(u1.is_static());
+    assert_eq!(u1.refcount(), None);
+    assert!(JsString::ptr_eq(&u1, &u2));
+    assert_eq!(u1.as_str(), JsString::from("\u{1E9C}implies").as_str());
+
+    let long_src = JsString::from("a".repeat(33).as_str());
+    let long = long_src.intern_static();
+    assert!(!long.is_static());
+    assert_eq!(long.as_str(), long_src.as_str());
+}
