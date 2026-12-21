@@ -29,14 +29,12 @@ impl Emitter<'_, '_> {
                             continue;
                         }
                         let ic = &function.code().ic[index];
-                        if ic.megamorphic.get() || ic.has_observed_inherited() {
+                        if ic.megamorphic.get() {
                             continue;
                         }
                         let own = ic.native_own_snapshots();
-                        if own.is_empty()
-                            || (own.len() > 1 && own.is_full())
-                            || !ic.native_inherited_slots().is_empty()
-                        {
+                        let inherited = ic.native_inherited_slots();
+                        if own.is_empty() || own.len() + inherited.len() >= own.capacity() {
                             continue;
                         }
                         if own.iter().all(|e| e.slot_rep() != SlotRep::Any) {
@@ -485,12 +483,6 @@ impl Emitter<'_, '_> {
                     Step::Load(_, _, index) => {
                         let prop_name = &ic_table[index].name;
                         for entry in ic_table[index].native_inherited_slots() {
-                            let entry_bits = entry.value_bits();
-                            let entry_owning = (entry_bits & JsValue::JIT_KIND_MASK)
-                                >= JsValue::JIT_FIRST_POINTER_TAG;
-                            if !entry_owning {
-                                continue;
-                            }
                             let key = inherited_value_key(&entry);
                             let slot = counts
                                 .entry(key)

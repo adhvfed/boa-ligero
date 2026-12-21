@@ -824,6 +824,14 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
             .property(js_string!("d"), 1, Attribute::all())
             .property(js_string!("test"), 1, Attribute::all())
             .build(),
+        ObjectInitializer::new(context)
+            .property(js_string!("e"), 1, Attribute::all())
+            .property(js_string!("test"), 1, Attribute::all())
+            .build(),
+        ObjectInitializer::new(context)
+            .property(js_string!("f"), 1, Attribute::all())
+            .property(js_string!("test"), 1, Attribute::all())
+            .build(),
     ];
 
     for o in &shapes {
@@ -834,11 +842,11 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
     assert!(code.ic[0].megamorphic.get());
 
     // Regression check: repeated miss should remain empty
-    let o6 = ObjectInitializer::new(context)
-        .property(js_string!("e"), 1, Attribute::all())
+    let o8 = ObjectInitializer::new(context)
+        .property(js_string!("g"), 1, Attribute::all())
         .property(js_string!("test"), 1, Attribute::all())
         .build();
-    function.call(&JsValue::undefined(), &[o6.clone().into()], context)?;
+    function.call(&JsValue::undefined(), &[o8.clone().into()], context)?;
     assert_eq!(code.ic[0].entries.borrow().len(), 0);
     assert!(code.ic[0].megamorphic.get());
 

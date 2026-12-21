@@ -84,7 +84,7 @@ impl DefinitionCache {
     }
 }
 
-pub(crate) const PIC_CAPACITY: usize = 4;
+pub(crate) const PIC_CAPACITY: usize = 6;
 
 /// How many layouts a site that has seen more than [`PIC_CAPACITY`] of them keeps. The table has
 /// sets of [`MEGAMORPHIC_WAYS`] entries, and the address of a layout selects the set.

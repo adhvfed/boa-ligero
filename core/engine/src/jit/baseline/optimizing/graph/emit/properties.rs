@@ -455,7 +455,6 @@ impl Emitter<'_, '_> {
                 .into_iter()
                 .find(|e| e.receiver_shape() == known_clean && e.is_ordinary_named_reads())
                 && let entry_bits = entry.value_bits()
-                && (entry_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG
                 && let (Some(mask_var), Some(bit_mask)) = (
                     self.inherited_valid_mask,
                     self.inherited_values
@@ -503,13 +502,13 @@ impl Emitter<'_, '_> {
         let mut own_slots: Option<Block> = None;
         let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
         let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
-        let allow_ic_retry =
-            method.is_some() || (!own.is_empty() && own.len() < 4 && inherited.is_empty());
+        let allow_ic_retry = method.is_some()
+            || (!ic.megamorphic.get() && own.len() + inherited.len() < own.capacity());
         let speculate_ic = (method.is_some()
             || (self.allow_speculate_ic
-                && (own.len() + inherited.len() == 1
-                    || (!own.is_empty() && !own.is_full() && inherited.is_empty())
-                    || (!inherited.is_empty() && !inherited.is_full() && own.is_empty()))))
+                && !own.is_full()
+                && !inherited.is_full()
+                && own.len() + inherited.len() < own.capacity()))
             && pc.is_some_and(|pc| {
                 has_ic_snapshot
                     && !ic.megamorphic.get()
@@ -724,13 +723,10 @@ impl Emitter<'_, '_> {
                 (entry_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG;
             let elide_callee = method
                 .is_some_and(|m| method_index.is_some_and(|idx| m.elided_target(idx, entry_bits)));
-            let cached_bit = if method_index.is_some() || entry_owning {
-                self.inherited_values
-                    .get(&inherited_value_key(entry))
-                    .copied()
-            } else {
-                None
-            };
+            let cached_bit = self
+                .inherited_values
+                .get(&inherited_value_key(entry))
+                .copied();
             if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
                 if (self.known_valid_masks.inherited & bit_mask) != 0 {
                     if let (Some(method), Some(index)) = (method, method_index) {
@@ -841,20 +837,17 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(other);
         }
         let mut inline_retain = None;
-        let all_own_non_owning = speculate_ic
-            && inherited.is_empty()
+        let own_entries_non_owning = speculate_ic
             && !own.is_empty()
             && !has_string_proto
             && own.iter().all(|e| e.slot_rep().is_non_owning());
-        let all_own_object = speculate_ic
-            && inherited.is_empty()
+        let own_entries_object = speculate_ic
             && !own.is_empty()
             && !has_string_proto
             && own
                 .iter()
                 .all(|e| e.slot_rep() == crate::object::shape::shared_shape::SlotRep::Object);
-        let all_own_object_or_null = speculate_ic
-            && inherited.is_empty()
+        let own_entries_object_or_null = speculate_ic
             && !own.is_empty()
             && !has_string_proto
             && own.iter().all(|e| {
@@ -864,7 +857,10 @@ impl Emitter<'_, '_> {
                         | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
                 )
             });
-        if all_own_non_owning {
+        let all_own_non_owning = own_entries_non_owning && inherited.is_empty();
+        let all_own_object = own_entries_object && inherited.is_empty();
+        let all_own_object_or_null = own_entries_object_or_null && inherited.is_empty();
+        if own_entries_non_owning {
             for entry in &own {
                 self.record_field_rep(
                     entry.shared_shape(),
@@ -872,7 +868,7 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::NonOwning,
                 );
             }
-        } else if all_own_object && !transient {
+        } else if own_entries_object && !transient {
             for entry in &own {
                 self.record_field_rep(
                     entry.shared_shape(),
@@ -880,7 +876,7 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::Object,
                 );
             }
-        } else if all_own_object_or_null && !transient && (self.no_gc || no_gc_object) {
+        } else if own_entries_object_or_null && !transient && (self.no_gc || no_gc_object) {
             for entry in &own {
                 self.record_field_rep(
                     entry.shared_shape(),
@@ -891,16 +887,27 @@ impl Emitter<'_, '_> {
         }
         let skip_retain_on_load = all_own_non_owning
             || ((all_own_object || all_own_object_or_null) && (self.no_gc || no_gc_object));
+        let skip_retain_on_inline_own = own_entries_non_owning
+            || ((own_entries_object || own_entries_object_or_null) && (self.no_gc || no_gc_object));
         if speculate_ic && own.is_empty() {
             self.builder.ins().jump(fallback, &[]);
         } else if let Some(object) = inline_object {
-            if !transient && !own_slots_separate && !skip_retain_on_load {
+            if !transient && !own_slots_separate && !skip_retain_on_inline_own {
                 let block = self.builder.create_block();
                 self.builder.append_block_param(block, WORD);
                 inline_retain = Some(block);
             }
+            let mut own_slot_blocks: Vec<(u32, Block)> = Vec::with_capacity(own.len());
             for (idx, entry) in own.iter().enumerate() {
-                let hit = self.create_block();
+                let hit = if let Some(&(_, existing)) =
+                    own_slot_blocks.iter().find(|&&(i, _)| i == entry.index)
+                {
+                    existing
+                } else {
+                    let blk = self.create_block();
+                    own_slot_blocks.push((entry.index, blk));
+                    blk
+                };
                 let other = self.create_block();
                 if idx + 1 == own.len() {
                     self.builder.set_cold_block(other);
@@ -910,20 +917,6 @@ impl Emitter<'_, '_> {
                         .ins()
                         .icmp_imm(IntCC::Equal, shape, entry.shape_inline() as i64);
                 self.builder.ins().brif(matches, hit, &[], other, &[]);
-                self.builder.switch_to_block(hit);
-                let offset = (JsObject::JIT_PAYLOAD_OFFSET
-                    + entry.index as usize * size_of::<JsValue>())
-                    as i32;
-                let bits = self
-                    .builder
-                    .ins()
-                    .load(WORD, MemFlags::trusted(), object, offset);
-                self.event(10);
-                if let Some(retain_blk) = inline_retain {
-                    self.builder.ins().jump(retain_blk, &[bits.into()]);
-                } else {
-                    self.builder.ins().jump(joined, &[bits.into()]);
-                }
                 self.builder.switch_to_block(other);
             }
             if speculate_ic {
@@ -957,6 +950,22 @@ impl Emitter<'_, '_> {
                     });
                     self.builder.ins().jump(target, &[slot.into()]);
                     self.dependencies.caches.push(cache);
+                }
+            }
+            for (entry_index, hit) in own_slot_blocks {
+                self.builder.switch_to_block(hit);
+                let offset = (JsObject::JIT_PAYLOAD_OFFSET
+                    + entry_index as usize * size_of::<JsValue>())
+                    as i32;
+                let bits = self
+                    .builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), object, offset);
+                self.event(10);
+                if let Some(retain_blk) = inline_retain {
+                    self.builder.ins().jump(retain_blk, &[bits.into()]);
+                } else {
+                    self.builder.ins().jump(joined, &[bits.into()]);
                 }
             }
         } else {
@@ -1069,7 +1078,7 @@ impl Emitter<'_, '_> {
         if let Some(retain_blk) = inline_retain {
             self.builder.switch_to_block(retain_blk);
             let bits = self.builder.block_params(retain_blk)[0];
-            if all_own_object {
+            if own_entries_object {
                 self.borrow_object(bits, miss);
                 self.event(5);
                 self.builder.ins().jump(joined, &[bits.into()]);

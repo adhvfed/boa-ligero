@@ -1074,23 +1074,11 @@ impl Emitter<'_, '_> {
         if !frame.can_return[op_index] || op.target.is_some() {
             return None;
         }
-        let Step::Equal(dst, _, _, _, invert) = op.step else {
-            let Step::InstanceOf(dst, _, _) = op.step else {
-                return None;
-            };
-            if u32::from(dst) >= 64 {
-                return None;
-            }
-            return Self::find_bool_branch_fusion_for(
-                frame,
-                op_index,
-                dst,
-                false,
-                pred_count,
-                backward_targets,
-                opaque,
-                loop_sites,
-            );
+        let (dst, invert) = match op.step {
+            Step::Equal(dst, _, _, _, invert) => (dst, invert),
+            Step::InstanceOf(dst, _, _) => (dst, false),
+            Step::Not(dst) => (dst, true),
+            _ => return None,
         };
         if u32::from(dst) >= 64 {
             return None;
@@ -1801,7 +1789,29 @@ impl Emitter<'_, '_> {
                 );
                 (dst, None)
             }
-            _ => unreachable!("branch fusion starts with Step::Equal or Step::InstanceOf"),
+            Step::Not(dst) => {
+                for fused in &ops[op_index..=branch_idx] {
+                    self.forget(frame.result_resets.get(&fused.pc));
+                }
+                if frame
+                    .virtual_of(frame.classes.register(op_index, dst))
+                    .is_some()
+                {
+                    self.builder.ins().jump(eq_block, &[]);
+                } else {
+                    let truth = self.read_bool_truth(
+                        frame.registers[usize::from(dst)],
+                        frame.reg_type(op_index, dst),
+                    );
+                    self.builder
+                        .ins()
+                        .brif(truth, eq_block, &[], neq_block, &[]);
+                }
+                (dst, None)
+            }
+            _ => unreachable!(
+                "branch fusion starts with Step::Equal, Step::InstanceOf, or Step::Not"
+            ),
         };
         if let Some(value) = target_const {
             self.builder.switch_to_block(target_block);
