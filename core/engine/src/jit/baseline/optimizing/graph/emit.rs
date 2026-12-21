@@ -786,6 +786,7 @@ pub(in super::super) fn compile(
             allow_speculate_ic: emitter.allow_speculate_ic,
             ic_fallback_sites: &emitter.ic_fallback_sites,
             deps: &mut emitter.dependencies.field_reps,
+            has_stability_deps: &mut emitter.has_stability_deps,
         };
         if selected.has_self_recursion {
             let mut current = KnownType::Bottom;

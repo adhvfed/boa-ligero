@@ -3309,7 +3309,10 @@ pub(super) struct FieldRepContext<'a> {
     pub(super) allow_speculate_ic: bool,
     pub(super) ic_fallback_sites: &'a FxHashSet<(u64, u32)>,
     pub(super) deps: &'a mut Vec<emit::FieldRepDep>,
+    pub(super) has_stability_deps: &'a mut bool,
 }
+
+type ArmReceiverShapes = Vec<(usize, SharedShape)>;
 
 /// Static metadata for one virtual object class during [`Plan::value_types`].
 #[derive(Clone)]
@@ -3974,6 +3977,7 @@ impl Plan {
                             let rep = recv_shape.slot_rep(slot.index);
                             if rep != crate::object::shape::shared_shape::SlotRep::Any {
                                 emit::record_shape_stability_dep(fr.deps, &recv_shape);
+                                *fr.has_stability_deps = true;
                                 if rep == crate::object::shape::shared_shape::SlotRep::Object
                                     && let Some((target_shape, raw_shape)) =
                                         recv_shape.stable_slot_shape(slot.index)
@@ -4281,7 +4285,118 @@ impl Plan {
                         }
                         let has_call_virtuals =
                             !call_virtual_inputs.is_empty() || ret_vtarget.is_some();
-                        for target in &site.targets {
+                        let method_arm_shapes: Option<Vec<(usize, ArmReceiverShapes)>> =
+                            if !has_call_virtuals
+                                && site.fn_call.is_none()
+                                && let Some(method) = site.method
+                                && state[MAX_REGISTERS + first].as_object_shape().is_none()
+                                && let Some(ref fr) = field_reps
+                                && fr.allow_speculate_ic
+                                && !fr
+                                    .ic_fallback_sites
+                                    .contains(&(function.code().debug_id, method.pc))
+                                && !fr
+                                    .ic_fallback_sites
+                                    .contains(&(function.code().debug_id, op.pc))
+                                && let Some(ic) = function.code().ic.get(method.index)
+                                && !ic.megamorphic.get()
+                                && ic.native_own_snapshots().is_empty()
+                            {
+                                let inherited = ic.native_inherited_slots();
+                                let straight_line_clean =
+                                    index_of(method.pc).is_some_and(|m_idx| {
+                                        if !matches!(
+                                            self.operations[m_idx].step,
+                                            Step::Load(_, _, load_ic) if load_ic == method.index
+                                        ) {
+                                            return false;
+                                        }
+                                        let mut cur = m_idx;
+                                        for _ in 0..16 {
+                                            if self.operations[cur].target.is_some() {
+                                                return false;
+                                            }
+                                            let Some(next_idx) =
+                                                index_of(self.operations[cur].next)
+                                            else {
+                                                return false;
+                                            };
+                                            if jump_targets.contains(&self.operations[next_idx].pc)
+                                            {
+                                                return false;
+                                            }
+                                            if next_idx == index {
+                                                return true;
+                                            }
+                                            if !matches!(
+                                                self.operations[next_idx].step,
+                                                Step::Push(..)
+                                                    | Step::Pop(..)
+                                                    | Step::This(..)
+                                                    | Step::Argument(..)
+                                                    | Step::Literal(..)
+                                                    | Step::Accumulator(..)
+                                                    | Step::FromAccumulator(..)
+                                                    | Step::Primitive(
+                                                        Primitive::Constant(..)
+                                                            | Primitive::Move(..)
+                                                    )
+                                            ) {
+                                                return false;
+                                            }
+                                            cur = next_idx;
+                                        }
+                                        false
+                                    });
+                                if straight_line_clean && !inherited.is_empty() {
+                                    let all_exact = inherited
+                                        .iter()
+                                        .all(crate::vm::NativeInheritedSlot::is_exact_shape);
+                                    let mut per_target: Vec<Vec<(usize, SharedShape)>> =
+                                        vec![Vec::new(); site.targets.len()];
+                                    let mut all_valid = true;
+                                    for entry in &inherited {
+                                        let shared = entry.receiver_shared_shape();
+                                        if !shared.is_stable() || !shared.is_ordinary_named_reads()
+                                        {
+                                            all_valid = false;
+                                            break;
+                                        }
+                                        let Some(t_idx) = site.targets.iter().position(|target| {
+                                            Key::from_value(
+                                                &entry.value,
+                                                target.function().key.arguments,
+                                            ) == Some(target.function().key)
+                                        }) else {
+                                            all_valid = false;
+                                            break;
+                                        };
+                                        let raw = if all_exact {
+                                            entry
+                                                .exact_receiver_shape()
+                                                .unwrap_or_else(|| entry.receiver_shape())
+                                        } else {
+                                            entry.receiver_shape()
+                                        };
+                                        let list = &mut per_target[t_idx];
+                                        if !list.iter().any(|&(r, _)| r == raw) {
+                                            list.push((raw, shared.clone()));
+                                        }
+                                    }
+                                    all_valid.then(|| {
+                                        per_target
+                                            .into_iter()
+                                            .enumerate()
+                                            .filter(|(_, shapes)| !shapes.is_empty())
+                                            .collect()
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                        for (target_idx, target) in site.targets.iter().enumerate() {
                             let ty = match target {
                                 Call::Inline(callee, callee_selected) => {
                                     let call_inputs = call_inputs_opt.get_or_insert_with(|| {
@@ -4464,21 +4579,62 @@ impl Plan {
                                                 .call_return_vfields_float
                                                 .contains(&op.pc),
                                         };
-                                        callee
-                                            .plan
-                                            .value_types(
-                                                callee,
-                                                callee_selected,
-                                                call_inputs,
-                                                &empty_opaque,
-                                                callee.key.arguments,
-                                                skip_const_globals,
-                                                self_return_type,
-                                                callee_hint,
-                                                None,
-                                                field_reps.as_deref_mut(),
-                                            )
-                                            .return_type()
+                                        if let Some(shapes) =
+                                            method_arm_shapes.as_ref().and_then(|list| {
+                                                list.iter()
+                                                    .find(|(idx, _)| *idx == target_idx)
+                                                    .map(|(_, s)| s.as_slice())
+                                            })
+                                            && !call_inputs.is_empty()
+                                        {
+                                            let mut arm_joined = KnownType::Bottom;
+                                            let mut spec_inputs = call_inputs.clone();
+                                            for (raw_shape, shared) in shapes {
+                                                if let Some(ref mut fr) = field_reps {
+                                                    emit::record_shape_stability_dep(
+                                                        fr.deps, shared,
+                                                    );
+                                                    *fr.has_stability_deps = true;
+                                                }
+                                                spec_inputs[0] = KnownType::ObjectShape(*raw_shape);
+                                                let arm_rt = callee
+                                                    .plan
+                                                    .value_types(
+                                                        callee,
+                                                        callee_selected,
+                                                        &spec_inputs,
+                                                        &empty_opaque,
+                                                        callee.key.arguments,
+                                                        skip_const_globals,
+                                                        self_return_type,
+                                                        callee_hint,
+                                                        None,
+                                                        field_reps.as_deref_mut(),
+                                                    )
+                                                    .return_type();
+                                                arm_joined = arm_joined.join(arm_rt);
+                                                if arm_joined == KnownType::Any {
+                                                    break;
+                                                }
+                                            }
+                                            arm_joined
+                                        } else {
+                                            callee
+                                                .plan
+                                                .value_types(
+                                                    callee,
+                                                    callee_selected,
+                                                    call_inputs,
+                                                    &empty_opaque,
+                                                    callee.key.arguments,
+                                                    skip_const_globals,
+                                                    self_return_type,
+                                                    callee_hint,
+                                                    None,
+                                                    field_reps.as_deref_mut(),
+                                                )
+                                                .return_type()
+                                        }
                                     }
                                 }
                                 Call::Native(_, _, _, Some(st), _) => {

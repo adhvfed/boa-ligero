@@ -274,7 +274,8 @@ impl Emitter<'_, '_> {
                     block: self.builder.create_block(),
                     target_idx: index,
                     arm_shape: method_dispatch.and_then(|m| m.arm_shapes[index]),
-                    arm_known_shape: None,
+                    arm_known_shape: method_dispatch
+                        .and_then(|m| m.arm_known_shapes[index].clone()),
                     elided_bits: method_dispatch.and_then(|m| m.elided[index].map(|(b, _)| b)),
                 })
                 .collect::<Vec<_>>();

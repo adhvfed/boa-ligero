@@ -310,6 +310,7 @@ pub(super) struct MethodDispatch<'a> {
     pub(super) elided: Vec<Option<(u64, usize)>>,
     pub(super) all_paths_selected: Cell<bool>,
     pub(super) arm_shapes: Vec<Option<usize>>,
+    pub(super) arm_known_shapes: Vec<Option<(usize, SharedShape)>>,
     pub(super) load_epoch: Cell<Option<u32>>,
     pub(super) verified_ordinary_writes: Cell<bool>,
 }

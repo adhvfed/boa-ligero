@@ -10725,3 +10725,103 @@ fn self_inlining_and_nested_deferred_literal_deopt_soundness() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn method_receiver_shape_specialization_valuetypes_and_invalidation() {
+    let source = r#"
+        const out = [];
+
+        function Var(v) {
+            this.value = v;
+            this.mark = 0;
+        }
+        function Unary(v, sat) {
+            this.myOutput = v;
+            this.satisfied = sat;
+        }
+        Unary.prototype.output = function () { return this.myOutput; };
+        Unary.prototype.isSatisfied = function () { return this.satisfied; };
+        Unary.prototype.checkMark = function (m) { return this.myOutput.mark === m; };
+
+        function Binary(v1, v2, dir) {
+            this.v1 = v1;
+            this.v2 = v2;
+            this.direction = dir;
+        }
+        Binary.prototype.output = function () {
+            return this.direction === 1 ? this.v2 : this.v1;
+        };
+        Binary.prototype.isSatisfied = function () {
+            return this.direction !== 0;
+        };
+        Binary.prototype.checkMark = function (m) {
+            return this.v1.mark === m && this.v2.mark === m;
+        };
+
+        function Box(arr) { this.elms = arr; }
+        Box.prototype.size = function () { return this.elms.length; };
+        Box.prototype.at = function (i) { return this.elms[i]; };
+
+        function runPoly(box, mark) {
+            let sum = 0;
+            for (let i = 0; i < box.size(); i++) {
+                const c = box.at(i);
+                if (c.isSatisfied() && c.checkMark(mark)) {
+                    const v = c.output();
+                    v.value = v.value + 1;
+                    sum += v.value;
+                }
+            }
+            return sum;
+        }
+
+        const v1 = new Var(10);
+        const v2 = new Var(20);
+        const u = new Unary(v1, true);
+        const b = new Binary(v1, v2, 1);
+        const box = new Box([u, b]);
+
+        let warm = 0;
+        for (let t = 0; t < 40; t++) {
+            warm += runPoly(box, 0);
+        }
+        out.push(warm, v1.value, v2.value);
+
+        // 1. Mutate slot shape (`myOutput` changes to a different shape) -> must deopt cleanly
+        const altVar = { value: 100, mark: 0, extra: 1 };
+        u.myOutput = altVar;
+        out.push(runPoly(box, 0), altVar.value);
+
+        // 2. Mutate prototype with accessor -> shape stability dependency must invalidate cleanly
+        Object.defineProperty(Unary.prototype, "isSatisfied", {
+            value: function () { return false; },
+            configurable: true,
+            writable: true,
+        });
+        out.push(runPoly(box, 0), altVar.value, v2.value);
+
+        // 3. Receiver shape transition on non-direct method receiver `Box`
+        Object.defineProperty(box, "elms", {
+            get() { return [b]; },
+        });
+        out.push(runPoly(box, 0), v2.value);
+
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

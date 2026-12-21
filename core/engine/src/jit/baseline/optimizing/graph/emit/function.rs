@@ -311,6 +311,7 @@ impl Emitter<'_, '_> {
                 allow_speculate_ic: self.allow_speculate_ic,
                 ic_fallback_sites: &self.ic_fallback_sites,
                 deps: &mut self.dependencies.field_reps,
+                has_stability_deps: &mut self.has_stability_deps,
             };
             function.plan.value_types(
                 function,
@@ -400,6 +401,7 @@ impl Emitter<'_, '_> {
                     allow_speculate_ic: self.allow_speculate_ic,
                     ic_fallback_sites: &self.ic_fallback_sites,
                     deps: &mut self.dependencies.field_reps,
+                    has_stability_deps: &mut self.has_stability_deps,
                 };
                 final_types = function.plan.value_types(
                     function,
@@ -540,6 +542,46 @@ impl Emitter<'_, '_> {
                 } else {
                     vec![None; site.targets.len()]
                 };
+                let arm_known_shapes = site
+                    .targets
+                    .iter()
+                    .map(|target| {
+                        let mut unique: Option<(usize, SharedShape)> = None;
+                        for entry in &inherited {
+                            if runtime::Key::from_value(
+                                &entry.value,
+                                target.function().key.arguments,
+                            ) == Some(target.function().key)
+                            {
+                                let shared = entry.receiver_shared_shape();
+                                if !shared.is_stable() || !shared.is_ordinary_named_reads() {
+                                    return None;
+                                }
+                                let raw = if all_exact {
+                                    entry.exact_receiver_shape()?
+                                } else {
+                                    entry.receiver_shape()
+                                };
+                                match unique {
+                                    None => unique = Some((raw, shared.clone())),
+                                    Some((prev_raw, _))
+                                        if (prev_raw & !Shape::JIT_INLINE_STORAGE_BIT)
+                                            == (raw & !Shape::JIT_INLINE_STORAGE_BIT) =>
+                                    {
+                                        if prev_raw != raw {
+                                            unique = Some((
+                                                prev_raw & !Shape::JIT_INLINE_STORAGE_BIT,
+                                                shared.clone(),
+                                            ));
+                                        }
+                                    }
+                                    Some(_) => return None,
+                                }
+                            }
+                        }
+                        unique
+                    })
+                    .collect();
                 let elided = if load.elidable {
                     site.targets
                         .iter()
@@ -583,6 +625,7 @@ impl Emitter<'_, '_> {
                         elided,
                         all_paths_selected: Cell::new(false),
                         arm_shapes,
+                        arm_known_shapes,
                         load_epoch: Cell::new(None),
                         verified_ordinary_writes: Cell::new(false),
                     },
