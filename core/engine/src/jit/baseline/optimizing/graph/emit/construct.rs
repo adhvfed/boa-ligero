@@ -48,6 +48,10 @@ impl Emitter<'_, '_> {
                 self.event(12);
                 let value = self.root_value(owner);
                 frame.operands[first].set(self.builder, value);
+                let dst_alias = self.alias_for_class(frame, frame.classes.result(op_index, 0));
+                if dst_alias != 0 {
+                    self.known_arrays.insert(dst_alias, KnownArray::Static);
+                }
                 return true;
             }
             ConstructSite::Ordinary(site) => {
@@ -152,6 +156,7 @@ impl Emitter<'_, '_> {
                     input_aliases: &[],
                     return_virtual: None,
                     return_transient: None,
+                    return_no_gc_object: false,
                     is_construct: false,
                     vclosure: None,
                     float_demand: FloatDemandHint::default(),
@@ -287,6 +292,7 @@ impl Emitter<'_, '_> {
                     input_aliases: &[],
                     return_virtual: None,
                     return_transient: None,
+                    return_no_gc_object: false,
                     is_construct: false,
                     vclosure: None,
                     float_demand: FloatDemandHint::default(),
@@ -483,6 +489,7 @@ impl Emitter<'_, '_> {
                     input_aliases: &[],
                     return_virtual: None,
                     return_transient: None,
+                    return_no_gc_object: false,
                     is_construct: false,
                     vclosure: None,
                     float_demand: FloatDemandHint::default(),
@@ -762,6 +769,7 @@ impl Emitter<'_, '_> {
                         input_aliases: &[],
                         return_virtual: None,
                         return_transient: None,
+                        return_no_gc_object: false,
                         is_construct: inline_is_construct,
                         vclosure: None,
                         float_demand: FloatDemandHint::default(),

@@ -1543,12 +1543,14 @@ pub(super) fn compute_frame_transient_shared_loads(
 }
 
 /// Identifies `Step::Load`, `Step::LoadIndexed`, `Step::Global`,
-/// `Step::CaptureGlobalLocator`, and `Step::Captured` PCs in an allocating
-/// frame whose loaded value never reaches a GC allocation, `Step::Return`,
-/// loop kernel, or live `VirtualObject` point (which could allocate on deopt).
+/// `Step::CaptureGlobalLocator`, and `Step::Captured` PCs — plus inlined
+/// GC-free `Step::Call` PCs — in an allocating frame whose loaded/returned
+/// value never reaches a GC allocation, virtual-object store, or disallowed
+/// `Step::Return`.
 ///
-/// For these loads, `JsObject` values can safely skip `borrow_object` rooting
-/// (`owner = 0`) while non-object owning values still clone via the cold path.
+/// For these loads and calls, `JsObject` values can safely skip `borrow_object`
+/// rooting (`owner = 0`) while non-object owning values still clone via the cold
+/// path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_frame_no_gc_object_loads(
     function: &Function,
@@ -1560,23 +1562,12 @@ pub(super) fn compute_frame_no_gc_object_loads(
     opaque: &FxHashSet<u32>,
     ic_fallback_sites: &FxHashSet<(u64, u32)>,
     allow_speculate_ic: bool,
-) -> FxHashSet<u32> {
+    return_no_gc_object: bool,
+) -> (FxHashSet<u32>, FxHashSet<u32>) {
     let ops = &function.plan.operations;
     let len = ops.len();
     if len == 0 {
-        return FxHashSet::default();
-    }
-    let mut op_has_live_virtual = vec![false; len];
-    if !virtuals.is_empty() {
-        for (idx, op) in ops.iter().enumerate() {
-            let state = classes.state(idx);
-            let live_reg_virtual = (0..MAX_REGISTERS)
-                .any(|r| (op.live & (1_u64 << r)) != 0 && virtuals.contains_key(&state[r]));
-            let live_stack_virtual =
-                (0..op.depth).any(|s| virtuals.contains_key(&state[MAX_REGISTERS + s]));
-            let acc_virtual = virtuals.contains_key(&state[ACCUMULATOR_LOCATION]);
-            op_has_live_virtual[idx] = live_reg_virtual || live_stack_virtual || acc_virtual;
-        }
+        return (FxHashSet::default(), FxHashSet::default());
     }
     let edge_materializes = |idx: usize, succ_pc: u32| -> bool {
         virtual_edges.get(&(idx, succ_pc)).is_some_and(|actions| {
@@ -1587,36 +1578,73 @@ pub(super) fn compute_frame_no_gc_object_loads(
     };
     let mut seen = vec![(0_u64, 0_u64, false); len];
     let mut worklist = Vec::new();
-    let mut result = FxHashSet::default();
+    let mut loads = FxHashSet::default();
+    let mut calls = FxHashSet::default();
     for (start_idx, start_op) in ops.iter().enumerate() {
-        let (Step::Load(dst, _, _)
-        | Step::LoadIndexed(dst, _, _, _)
-        | Step::Global(dst, _, _)
-        | Step::CaptureGlobalLocator(Some(dst), _, _)
-        | Step::Captured(dst, _)) = start_op.step
-        else {
-            continue;
-        };
         let pc = start_op.pc;
-        if function.plan.transient_loads.contains(&pc)
-            || opaque.contains(&pc)
-            || op_has_live_virtual[start_idx]
-            || edge_materializes(start_idx, start_op.next)
-        {
+        if opaque.contains(&pc) || edge_materializes(start_idx, start_op.next) {
             continue;
         }
         let Ok(next_idx) = ops.binary_search_by_key(&start_op.next, |o| o.pc) else {
             continue;
         };
-        if types.register(next_idx, dst).is_non_owning() {
-            continue;
-        }
+        let (is_call, initial_reg, initial_stack) = match start_op.step {
+            Step::Load(dst, recv, _) => {
+                if function.plan.transient_loads.contains(&pc)
+                    || virtuals.contains_key(&classes.register(start_idx, recv))
+                    || types.register(next_idx, dst).is_non_owning()
+                {
+                    continue;
+                }
+                (false, (1_u64 << u32::from(dst)) & ops[next_idx].live, 0_u64)
+            }
+            Step::LoadIndexed(dst, _, _, _)
+            | Step::Global(dst, _, _)
+            | Step::CaptureGlobalLocator(Some(dst), _, _)
+            | Step::Captured(dst, _) => {
+                if function.plan.transient_loads.contains(&pc)
+                    || types.register(next_idx, dst).is_non_owning()
+                {
+                    continue;
+                }
+                (false, (1_u64 << u32::from(dst)) & ops[next_idx].live, 0_u64)
+            }
+            Step::Call(argc) => {
+                if start_op.depth >= 64
+                    || start_op.depth < argc + 2
+                    || selected.intrinsics.contains_key(&pc)
+                    || virtuals.contains_key(&classes.result(start_idx, 0))
+                    || types.call_result(pc).is_non_owning()
+                {
+                    continue;
+                }
+                let Some(site) = selected.calls.get(&pc) else {
+                    continue;
+                };
+                if site.boundary
+                    || site.targets.is_empty()
+                    || !site.targets.iter().all(
+                        |target| matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc),
+                    )
+                {
+                    continue;
+                }
+                let first = start_op.depth - argc - 2;
+                let next_depth = ops[next_idx].depth;
+                let init_stack = if next_depth >= 64 {
+                    1_u64 << first
+                } else {
+                    (1_u64 << first) & ((1_u64 << next_depth) - 1)
+                };
+                (true, 0_u64, init_stack)
+            }
+            _ => continue,
+        };
         seen.fill((0, 0, false));
         worklist.clear();
-        let initial_reg = (1_u64 << u32::from(dst)) & ops[next_idx].live;
-        if initial_reg != 0 {
-            seen[next_idx] = (initial_reg, 0, false);
-            worklist.push((next_idx, initial_reg, 0_u64, false));
+        if initial_reg != 0 || initial_stack != 0 {
+            seen[next_idx] = (initial_reg, initial_stack, false);
+            worklist.push((next_idx, initial_reg, initial_stack, false));
         }
         let mut ok = true;
         while let Some((idx, mut reg_mask, mut stack_mask, mut acc)) = worklist.pop() {
@@ -1624,7 +1652,7 @@ pub(super) fn compute_frame_no_gc_object_loads(
                 continue;
             }
             let op = &ops[idx];
-            if opaque.contains(&op.pc) || op_has_live_virtual[idx] {
+            if opaque.contains(&op.pc) {
                 ok = false;
                 break;
             }
@@ -1724,6 +1752,30 @@ pub(super) fn compute_frame_no_gc_object_loads(
                         break;
                     };
                     let arg_tracked = (stack_mask & pop_mask) != 0;
+                    if arg_tracked && !virtuals.is_empty() {
+                        let state = classes.state(idx);
+                        let virtual_args_may_store = (first..op.depth).any(|s| {
+                            let Some(vobj) = virtuals.get(&state[MAX_REGISTERS + s]) else {
+                                return false;
+                            };
+                            let Some(site) = selected.calls.get(&op.pc) else {
+                                return true;
+                            };
+                            site.targets.iter().any(|target| match target {
+                                Call::Inline(_, sub) => vobj.keys.iter().any(|k| match k {
+                                    PropertyKey::String(name) => {
+                                        sub.written_properties.contains(name)
+                                    }
+                                    _ => true,
+                                }),
+                                _ => true,
+                            })
+                        });
+                        if virtual_args_may_store {
+                            ok = false;
+                            break;
+                        }
+                    }
                     stack_mask &= !pop_mask;
                     if arg_tracked && result_may_alias {
                         stack_mask |= 1_u64 << first;
@@ -1740,8 +1792,14 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     ok = false;
                     break;
                 }
-                Step::Store(_, _, store_index) => {
-                    if allow_speculate_ic
+                Step::Store(store_obj, store_val, store_index) => {
+                    if virtuals.contains_key(&classes.register(idx, store_obj)) {
+                        if (reg_mask & (1_u64 << u32::from(store_val))) != 0 {
+                            ok = false;
+                            break;
+                        }
+                        reg_mask &= !op.writes;
+                    } else if allow_speculate_ic
                         && is_speculative_store_ic(ic_fallback_sites, function, op.pc, store_index)
                     {
                         reg_mask &= !op.writes;
@@ -1750,8 +1808,18 @@ pub(super) fn compute_frame_no_gc_object_loads(
                         break;
                     }
                 }
+                Step::Load(_, recv, _) => {
+                    if virtuals
+                        .get(&classes.register(idx, recv))
+                        .is_some_and(|v| v.deferred.is_some())
+                    {
+                        ok = false;
+                        break;
+                    }
+                    reg_mask &= !op.writes;
+                }
                 Step::Return => {
-                    if acc {
+                    if acc && !return_no_gc_object {
                         ok = false;
                         break;
                     }
@@ -1764,7 +1832,6 @@ pub(super) fn compute_frame_no_gc_object_loads(
                 | Step::LoopIteration
                 | Step::CaptureGlobalLocator(..)
                 | Step::CaptureCapturedLocator(..)
-                | Step::Load(..)
                 | Step::Length(..)
                 | Step::GetPrivate(..)
                 | Step::SetPrivate(..)
@@ -1849,8 +1916,12 @@ pub(super) fn compute_frame_no_gc_object_loads(
             }
         }
         if ok {
-            result.insert(pc);
+            if is_call {
+                calls.insert(pc);
+            } else {
+                loads.insert(pc);
+            }
         }
     }
-    result
+    (loads, calls)
 }

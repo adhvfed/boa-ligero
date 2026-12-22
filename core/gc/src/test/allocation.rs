@@ -40,6 +40,32 @@ mod miri {
     }
 
     #[test]
+    fn with_gc_deferred_blocks_auto_collect_and_restores_on_exit() {
+        run_test(|| {
+            super::super::without_stress();
+            crate::BOA_GC.with(|gc| {
+                gc.borrow_mut().config.threshold = 1;
+            });
+            let before = crate::stats().collections;
+            crate::with_gc_deferred(|| {
+                // Nested re-entrancy must keep defer counter balanced.
+                crate::with_gc_deferred(|| {
+                    let _a = Gc::new([1_u64; 16]);
+                    let _b = Gc::new([2_u64; 16]);
+                });
+                let _c = Gc::new([3_u64; 16]);
+                assert_eq!(crate::stats().collections, before);
+            });
+            // After exiting `with_gc_deferred`, automatic collections work again.
+            let d = Gc::new([4_u64; 16]);
+            assert!(crate::stats().collections > before);
+            drop(d);
+            force_collect();
+            Harness::assert_empty_gc();
+        });
+    }
+
+    #[test]
     fn prefetched_edges_survive_partial_batches_wraparound_and_duplicates() {
         struct Children(Vec<Gc<u32>>);
 

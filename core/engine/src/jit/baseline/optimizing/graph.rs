@@ -3849,10 +3849,25 @@ impl Plan {
                 Step::Push(src) => state[MAX_REGISTERS + op.depth] = state[reg(src)],
                 Step::Pop(Some(dst)) => state[reg(dst)] = state[MAX_REGISTERS + op.depth - 1],
                 Step::EmptyObject(dst)
-                | Step::NewArray(dst)
                 | Step::GetFunction(dst, _)
                 | Step::VirtualArguments(dst, _) => {
                     state[reg(dst)] = KnownType::Object;
+                }
+                Step::NewArray(dst) => {
+                    state[reg(dst)] = if let Some(fr) = field_reps.as_deref_mut()
+                        && fr.allow_speculate_ic
+                        && *fr.has_stability_deps
+                    {
+                        let array_shape = function.realm.intrinsics().templates().array().shape();
+                        if array_shape.is_stable() && array_shape.is_ordinary_named_reads() {
+                            emit::record_shape_stability_dep(fr.deps, array_shape);
+                            KnownType::ObjectShape(array_shape.jit_raw_shape(true))
+                        } else {
+                            KnownType::Object
+                        }
+                    } else {
+                        KnownType::Object
+                    };
                 }
                 Step::Length(dst, _, _) | Step::Load(dst, _, _)
                     if self.varg_length_pcs.contains(&op.pc) =>
@@ -4915,7 +4930,23 @@ impl Plan {
                     for slot in first..MAX_OPERANDS {
                         state[MAX_REGISTERS + slot] = KnownType::Any;
                     }
-                    state[MAX_REGISTERS + first] = KnownType::Object;
+                    state[MAX_REGISTERS + first] = if matches!(
+                        selected.constructs.get(&op.pc),
+                        Some(ConstructSite::Array { .. })
+                    ) && let Some(fr) = field_reps.as_deref_mut()
+                        && fr.allow_speculate_ic
+                        && *fr.has_stability_deps
+                    {
+                        let array_shape = function.realm.intrinsics().templates().array().shape();
+                        if array_shape.is_stable() && array_shape.is_ordinary_named_reads() {
+                            emit::record_shape_stability_dep(fr.deps, array_shape);
+                            KnownType::ObjectShape(array_shape.jit_raw_shape(true))
+                        } else {
+                            KnownType::Object
+                        }
+                    } else {
+                        KnownType::Object
+                    };
                     state[ACCUMULATOR_LOCATION] = KnownType::Any;
                 }
                 _ => {
@@ -12156,64 +12187,67 @@ pub(super) extern "C" fn materialize_virtual_closure(
     fallback_callee_bits: u64,
     own_binding_index: u32,
 ) -> *const JsValue {
-    // SAFETY: activation, function, and fallback_callee_bits stay live for the
-    // duration of the cold deopt exit sequence.
-    let function = unsafe { &*function };
-    let code = function.code().constant_function(fn_index);
-    let code = code.lazy_compiled.get().cloned().unwrap_or(code);
-    let ctx = unsafe { &mut *(*activation).context };
-    let environments = if let Some(envs) = unsafe { (*activation).active_environments.as_ref() } {
-        Some(envs.snapshot_for_closure())
-    } else if let Some(callee_val) = unsafe { object_value_from_bits(&fallback_callee_bits) }
-        && let Some(callee_obj) = callee_val.as_object()
-        && let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>()
-    {
-        Some(ordinary.environments.clone())
-    } else {
-        None
-    };
-    let closure = if let Some(environments) = environments {
-        let name: JsValue = code.name().clone().into();
-        let length: JsValue = code.length.into();
-        let script_or_module = function
-            .runnable
-            .clone()
-            .or_else(|| ctx.get_active_script_or_module());
-        let has_prototype_property = code.has_prototype_property();
-        let ordinary =
-            OrdinaryFunction::new(code, environments, script_or_module, function.realm.clone());
-        let templates = function.realm.intrinsics().templates();
-        if has_prototype_property {
-            let prototype = templates
-                .function_prototype()
-                .create(OrdinaryObject, [JsValue::undefined()]);
-            let constructor = templates
-                .function_with_prototype()
-                .create(ordinary, [length, name, prototype.clone().into()]);
-            prototype
-                .borrow_mut()
-                .properties_mut()
-                .write_slot(0, constructor.clone().into());
-            constructor
+    boa_gc::with_gc_deferred(|| {
+        // SAFETY: activation, function, and fallback_callee_bits stay live for the
+        // duration of the cold deopt exit sequence.
+        let function = unsafe { &*function };
+        let code = function.code().constant_function(fn_index);
+        let code = code.lazy_compiled.get().cloned().unwrap_or(code);
+        let ctx = unsafe { &mut *(*activation).context };
+        let environments = if let Some(envs) = unsafe { (*activation).active_environments.as_ref() }
+        {
+            Some(envs.snapshot_for_closure())
+        } else if let Some(callee_val) = unsafe { object_value_from_bits(&fallback_callee_bits) }
+            && let Some(callee_obj) = callee_val.as_object()
+            && let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>()
+        {
+            Some(ordinary.environments.clone())
         } else {
-            templates.function().create(ordinary, [length, name])
+            None
+        };
+        let closure = if let Some(environments) = environments {
+            let name: JsValue = code.name().clone().into();
+            let length: JsValue = code.length.into();
+            let script_or_module = function
+                .runnable
+                .clone()
+                .or_else(|| ctx.get_active_script_or_module());
+            let has_prototype_property = code.has_prototype_property();
+            let ordinary =
+                OrdinaryFunction::new(code, environments, script_or_module, function.realm.clone());
+            let templates = function.realm.intrinsics().templates();
+            if has_prototype_property {
+                let prototype = templates
+                    .function_prototype()
+                    .create(OrdinaryObject, [JsValue::undefined()]);
+                let constructor = templates
+                    .function_with_prototype()
+                    .create(ordinary, [length, name, prototype.clone().into()]);
+                prototype
+                    .borrow_mut()
+                    .properties_mut()
+                    .write_slot(0, constructor.clone().into());
+                constructor
+            } else {
+                templates.function().create(ordinary, [length, name])
+            }
+        } else {
+            create_function_object_fast(code, ctx)
+        };
+        if own_binding_index != u32::MAX
+            && let Some(own_idx) = function.plan.own_scope_stack_idx
+            && let Some(envs) = unsafe { (*activation).active_environments.as_ref() }
+            && let Some(Environment::Declarative(decl)) = envs.get(own_idx as usize)
+        {
+            decl.set(own_binding_index, JsValue::from(closure.clone()));
         }
-    } else {
-        create_function_object_fast(code, ctx)
-    };
-    if own_binding_index != u32::MAX
-        && let Some(own_idx) = function.plan.own_scope_stack_idx
-        && let Some(envs) = unsafe { (*activation).active_environments.as_ref() }
-        && let Some(Environment::Declarative(decl)) = envs.get(own_idx as usize)
-    {
-        decl.set(own_binding_index, JsValue::from(closure.clone()));
-    }
-    let boxed = Box::new(JsValue::from(closure));
-    let ptr = ptr::from_ref(&*boxed);
-    unsafe {
-        (*activation).exit_virtuals.push(boxed);
-    }
-    ptr
+        let boxed = Box::new(JsValue::from(closure));
+        let ptr = ptr::from_ref(&*boxed);
+        unsafe {
+            (*activation).exit_virtuals.push(boxed);
+        }
+        ptr
+    })
 }
 
 /// The `typeof` string of a value, as an entry of the tier's table of names.
@@ -14104,27 +14138,29 @@ pub(super) extern "C" fn materialize_virtual_object(
     values: *const JsValue,
     count: usize,
 ) -> *const JsValue {
-    // SAFETY: called only on cold deopt exit; activation, template, and
-    // spilled field values stay live for the duration of the call.
-    let template = unsafe { &*template };
-    let inline_capacity = template
-        .inline_alloc
-        .as_ref()
-        .map_or(count, JitInlineTemplate::inline_capacity);
-    let obj = JsObject::from_shape_and_values_with_capacity(
-        template.final_shape.clone(),
-        unsafe { std::slice::from_raw_parts(values, count) }
-            .iter()
-            .cloned(),
-        inline_capacity,
-        OrdinaryObject,
-    );
-    let boxed = Box::new(JsValue::from(obj));
-    let ptr = ptr::from_ref(&*boxed);
-    unsafe {
-        (*activation).exit_virtuals.push(boxed);
-    }
-    ptr
+    boa_gc::with_gc_deferred(|| {
+        // SAFETY: called only on cold deopt exit; activation, template, and
+        // spilled field values stay live for the duration of the call.
+        let template = unsafe { &*template };
+        let inline_capacity = template
+            .inline_alloc
+            .as_ref()
+            .map_or(count, JitInlineTemplate::inline_capacity);
+        let obj = JsObject::from_shape_and_values_with_capacity(
+            template.final_shape.clone(),
+            unsafe { std::slice::from_raw_parts(values, count) }
+                .iter()
+                .cloned(),
+            inline_capacity,
+            OrdinaryObject,
+        );
+        let boxed = Box::new(JsValue::from(obj));
+        let ptr = ptr::from_ref(&*boxed);
+        unsafe {
+            (*activation).exit_virtuals.push(boxed);
+        }
+        ptr
+    })
 }
 
 /// Materializes a multi-state (growing) virtual object on a cold deopt path.
@@ -14134,16 +14170,18 @@ pub(super) extern "C" fn materialize_virtual_object_state(
     state_id: usize,
     values: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: called only on cold deopt exit; activation, table, and spilled
-    // union field values stay live for the duration of the call.
-    let entry = unsafe { &(&*table).entries[state_id] };
-    let obj = unsafe { entry.materialize(values) };
-    let boxed = Box::new(JsValue::from(obj));
-    let ptr = ptr::from_ref(&*boxed);
-    unsafe {
-        (*activation).exit_virtuals.push(boxed);
-    }
-    ptr
+    boa_gc::with_gc_deferred(|| {
+        // SAFETY: called only on cold deopt exit; activation, table, and spilled
+        // union field values stay live for the duration of the call.
+        let entry = unsafe { &(&*table).entries[state_id] };
+        let obj = unsafe { entry.materialize(values) };
+        let boxed = Box::new(JsValue::from(obj));
+        let ptr = ptr::from_ref(&*boxed);
+        unsafe {
+            (*activation).exit_virtuals.push(boxed);
+        }
+        ptr
+    })
 }
 
 /// Dispatch staged constructors and materialized objects through one set
@@ -15274,43 +15312,45 @@ pub(super) extern "C" fn materialize_virtual_arguments(
     inputs: *const Value,
     mapped: usize,
 ) -> *const JsValue {
-    // SAFETY: called only on cold deopt exit; activation, function, and
-    // spilled inputs stay live for the duration of the call.
-    let function = unsafe { &*function };
-    let ctx = unsafe { &mut *(*activation).context };
-    let values: Vec<JsValue> = (0..function.key.arguments)
-        .map(|index| unsafe { inputs.add(index + 2).read().clone_value() })
-        .collect();
-    let obj = if mapped != 0 {
-        let func_val = unsafe { inputs.add(1).read().clone_value() };
-        let func_obj = func_val
-            .as_object()
-            .expect("virtual arguments callee must be an object");
-        let env = unsafe { (*activation).active_environments.as_ref() }
-            .and_then(|envs| envs.current_declarative_ref(function.realm.environment()))
-            .or_else(|| {
-                ctx.vm.frames.last().and_then(|frame| {
-                    frame
-                        .environments
-                        .current_declarative_ref(function.realm.environment())
+    boa_gc::with_gc_deferred(|| {
+        // SAFETY: called only on cold deopt exit; activation, function, and
+        // spilled inputs stay live for the duration of the call.
+        let function = unsafe { &*function };
+        let ctx = unsafe { &mut *(*activation).context };
+        let values: Vec<JsValue> = (0..function.key.arguments)
+            .map(|index| unsafe { inputs.add(index + 2).read().clone_value() })
+            .collect();
+        let obj = if mapped != 0 {
+            let func_val = unsafe { inputs.add(1).read().clone_value() };
+            let func_obj = func_val
+                .as_object()
+                .expect("virtual arguments callee must be an object");
+            let env = unsafe { (*activation).active_environments.as_ref() }
+                .and_then(|envs| envs.current_declarative_ref(function.realm.environment()))
+                .or_else(|| {
+                    ctx.vm.frames.last().and_then(|frame| {
+                        frame
+                            .environments
+                            .current_declarative_ref(function.realm.environment())
+                    })
                 })
-            })
-            .cloned()
-            .unwrap_or_else(|| function.realm.environment().clone());
-        crate::builtins::function::arguments::MappedArguments::new(
-            &func_obj,
-            &[],
-            &values,
-            &env,
-            ctx,
-        )
-    } else {
-        crate::builtins::function::arguments::UnmappedArguments::new(&values, ctx)
-    };
-    let boxed = Box::new(JsValue::from(obj));
-    let ptr = ptr::from_ref(&*boxed);
-    unsafe {
-        (*activation).exit_virtuals.push(boxed);
-    }
-    ptr
+                .cloned()
+                .unwrap_or_else(|| function.realm.environment().clone());
+            crate::builtins::function::arguments::MappedArguments::new(
+                &func_obj,
+                &[],
+                &values,
+                &env,
+                ctx,
+            )
+        } else {
+            crate::builtins::function::arguments::UnmappedArguments::new(&values, ctx)
+        };
+        let boxed = Box::new(JsValue::from(obj));
+        let ptr = ptr::from_ref(&*boxed);
+        unsafe {
+            (*activation).exit_virtuals.push(boxed);
+        }
+        ptr
+    })
 }

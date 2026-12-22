@@ -367,6 +367,10 @@ pub(super) struct Frame<'a> {
     /// Inlined `Step::Call` PCs whose return value dies without GC allocations or
     /// backedges, mapped to the set of properties mutated while the return value is live.
     pub(super) return_transient_calls: FxHashMap<u32, WrittenProperties>,
+    /// Inlined `Step::Call` PCs targeting GC-free callees whose return value never
+    /// crosses a GC allocation, virtual store, or disallowed return, allowing the
+    /// callee to return unrooted `JsObject`s (`no_gc_object`).
+    pub(super) return_no_gc_object_calls: FxHashSet<u32>,
     /// Value classes known to hold a constant object (from speculative global or
     /// constant-receiver own-property snapshots), used to specialize chained loads.
     pub(super) const_objects: std::cell::RefCell<FxHashMap<u32, JsObject>>,

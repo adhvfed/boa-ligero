@@ -254,6 +254,7 @@ impl Emitter<'_, '_> {
             input_aliases: &input_aliases,
             return_virtual: return_virtual.as_ref(),
             return_transient: frame.return_transient_calls.get(&op.pc),
+            return_no_gc_object: frame.return_no_gc_object_calls.contains(&op.pc),
             is_construct: false,
             vclosure: None,
             float_demand: FloatDemandHint {
@@ -1357,6 +1358,7 @@ impl Emitter<'_, '_> {
                 input_aliases: &[],
                 return_virtual: None,
                 return_transient: None,
+                return_no_gc_object: false,
                 is_construct: false,
                 vclosure: Some((site.id, site.has_tail_calls)),
                 float_demand: FloatDemandHint::default(),

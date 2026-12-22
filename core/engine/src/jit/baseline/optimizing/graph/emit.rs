@@ -1064,6 +1064,7 @@ pub(in super::super) fn compile(
             input_aliases: &[],
             return_virtual: None,
             return_transient: None,
+            return_no_gc_object: false,
             is_construct: false,
             vclosure: None,
             float_demand: FloatDemandHint::default(),

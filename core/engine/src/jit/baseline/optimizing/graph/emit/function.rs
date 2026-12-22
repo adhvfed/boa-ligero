@@ -139,6 +139,7 @@ impl Emitter<'_, '_> {
             input_aliases,
             return_virtual,
             return_transient,
+            return_no_gc_object,
             is_construct,
             vclosure,
             float_demand,
@@ -1144,13 +1145,12 @@ impl Emitter<'_, '_> {
         } else {
             (FxHashMap::default(), FxHashSet::default())
         };
-        let no_gc_object_loads = if !self.no_gc
+        let (no_gc_object_loads, return_no_gc_object_calls) = if !self.no_gc
             && staged_init.is_none()
             && !function.plan.lazy_vm_env
             && !function.plan.needs_vm_frame
             && vclosure.is_none()
             && self.vclosure_frames.is_empty()
-            && input_virtuals.iter().all(Option::is_none)
         {
             compute_frame_no_gc_object_loads(
                 function,
@@ -1162,12 +1162,15 @@ impl Emitter<'_, '_> {
                 &opaque,
                 &self.ic_fallback_sites,
                 self.allow_speculate_ic,
+                return_no_gc_object,
             )
         } else {
-            FxHashSet::default()
+            (FxHashSet::default(), FxHashSet::default())
         };
-        let may_hold_unrooted_objects =
-            self.caller_has_unrooted_objects || !no_gc_object_loads.is_empty();
+        let may_hold_unrooted_objects = self.caller_has_unrooted_objects
+            || !no_gc_object_loads.is_empty()
+            || !return_no_gc_object_calls.is_empty()
+            || return_no_gc_object;
         let prev_caller_has_unrooted_objects = self.caller_has_unrooted_objects;
         self.caller_has_unrooted_objects = may_hold_unrooted_objects;
         let mut frame = Frame {
@@ -1220,6 +1223,7 @@ impl Emitter<'_, '_> {
             no_gc_object_loads,
             may_hold_unrooted_objects,
             return_transient_calls,
+            return_no_gc_object_calls,
             const_objects: {
                 let mut map = FxHashMap::default();
                 for (index, opt) in input_const_objects.iter().enumerate() {

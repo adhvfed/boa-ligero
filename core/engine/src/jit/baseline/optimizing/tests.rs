@@ -11773,3 +11773,103 @@ fn loop_root_inlines_mono_loop_helper_and_virtualizes_passed_object() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 2 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn return_no_gc_object_deopt_materialization_and_array_shape_invalidation() {
+    const SOURCE: &str = r#"
+        function Holder() {
+            this.elms = new Array();
+        }
+        Holder.prototype.add = function(x) { this.elms.push(x); };
+        Holder.prototype.pop = function() { return this.elms.pop(); };
+        Holder.prototype.size = function() { return this.elms.length; };
+        Holder.prototype.at = function(i) { return this.elms[i]; };
+
+        function Item(v, tag) {
+            this.v = v;
+            this.tag = tag;
+            this.next = null;
+        }
+        Item.prototype.value = function() { return this.v; };
+
+        function scanAndCollect(list, extra, triggerDeopt, mutateArray) {
+            var todo = new Holder();
+            todo.add(extra);
+            var sum = 0;
+            // Pure inlined `list.at(i)` returns an unrooted `no_gc_object` while `todo` is virtual.
+            for (var i = 0; i < list.size(); i++) {
+                var c = list.at(i);
+                if (triggerDeopt && i === 1) {
+                    // Cold deopt materializes virtual `todo` while `c` is live & unrooted.
+                    sum += c.extraField;
+                } else {
+                    sum += c.value();
+                }
+                todo.add(c);
+            }
+            if (mutateArray) {
+                todo.elms.customFlag = 7;
+                sum += todo.elms.customFlag;
+            }
+            while (todo.size() > 0) {
+                var d = todo.pop();
+                sum += d.v;
+            }
+            return sum;
+        }
+
+        var list = new Holder();
+        var a = new Item(10, "a");
+        var b = new Item(20, "b");
+        b.extraField = 99;
+        var c = new Item(30, "c");
+        list.add(a);
+        list.add(b);
+        list.add(c);
+
+        var acc = 0;
+        for (var r = 0; r < 60; r++) {
+            acc += scanAndCollect(list, a, false, false);
+        }
+        // 1. Deopt with unrooted `c` live while materializing virtual `todo` (tests `with_gc_deferred`).
+        acc += scanAndCollect(list, a, true, false);
+        // 2. Transition `todo.elms` off `array_shape` (tests `FIELD_REP_GEN` invalidation).
+        acc += scanAndCollect(list, a, false, true);
+        // 3. Re-run after `array_shape` became unstable.
+        for (var r = 0; r < 10; r++) {
+            acc += scanAndCollect(list, a, false, false);
+        }
+
+        // Also verify `NewArray` literal shape invalidation via mid-call helper.
+        function poisonArray(arr) {
+            arr.poisoned = 42;
+            return arr.poisoned;
+        }
+        function literalArrayTest(flag) {
+            var arr = [];
+            arr.push(1);
+            arr.push(2);
+            var res = arr.length;
+            if (flag) {
+                res += poisonArray(arr);
+            }
+            res += arr.length + arr.pop();
+            return res;
+        }
+        for (var r = 0; r < 40; r++) {
+            acc += literalArrayTest(false);
+        }
+        acc += literalArrayTest(true);
+        acc += literalArrayTest(false);
+        String(acc);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2 && stats.entries >= 50, "{stats:?}");
+}

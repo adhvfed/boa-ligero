@@ -495,6 +495,7 @@ thread_local!(static BOA_GC: HeapCell<BoaGc> = HeapCell::new(BoaGc {
     mark_bit: internals::MARK_A,
     leaf_edge_offset: 0,
     leaf_edge_mask: 0,
+    defer_collect: 0,
 }));
 
 /// Cursor-based young-generation strong-box buffer (`cur, end, base`) with the exact same
@@ -768,6 +769,8 @@ struct BoaGc {
     leaf_edge_offset: usize,
     /// Low-bit tag mask stripped from the single outgoing `GcBox` pointer at `leaf_edge_offset`.
     leaf_edge_mask: usize,
+    /// Re-entrant counter deferring automatic collections during cold JIT deopt materialization.
+    defer_collect: u32,
 }
 
 impl Drop for BoaGc {
@@ -1455,6 +1458,29 @@ pub fn stats() -> GcStats {
     })
 }
 
+/// Defers automatic garbage collection on the current thread for the duration of `f`.
+///
+/// Used around cold JIT deopt virtual-object materialization so unrooted `no_gc_object`
+/// registers remain alive until `finish_exit` roots them in the interpreter frame.
+pub fn with_gc_deferred<R>(f: impl FnOnce() -> R) -> R {
+    struct DeferGuard;
+    impl Drop for DeferGuard {
+        fn drop(&mut self) {
+            let _ = BOA_GC.try_with(|gc| {
+                if let Some(mut gc) = gc.try_borrow_mut() {
+                    gc.defer_collect = gc.defer_collect.saturating_sub(1);
+                }
+            });
+        }
+    }
+    with_gc(|gc| {
+        let mut gc = gc.borrow_mut();
+        gc.defer_collect += 1;
+    });
+    let _guard = DeferGuard;
+    f()
+}
+
 /// Returns `true` if it is safe for a type to run [`Finalize::finalize`].
 #[must_use]
 #[inline]
@@ -1842,7 +1868,8 @@ impl Allocator {
     fn manage_state(gc: &mut BoaGc) {
         #[cfg(feature = "gc-stress")]
         if let Some(stress) = &mut gc.stress {
-            if !cell::has_active_mut_borrows()
+            if gc.defer_collect == 0
+                && !cell::has_active_mut_borrows()
                 && let Some(young_only) = stress.on_allocation()
             {
                 Collector::collect(gc, young_only, false);
@@ -1858,6 +1885,9 @@ impl Allocator {
     #[cold]
     #[inline(never)]
     fn trigger_collect(gc: &mut BoaGc) {
+        if gc.defer_collect != 0 {
+            return;
+        }
         let young_only = gc.runtime.bytes_allocated <= gc.config.major_threshold;
         Collector::collect(gc, young_only, false);
     }

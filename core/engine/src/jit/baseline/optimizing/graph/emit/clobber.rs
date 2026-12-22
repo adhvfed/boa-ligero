@@ -349,6 +349,7 @@ impl Emitter<'_, '_> {
                     | Step::Length(..) => true,
                     Step::Call(..) => {
                         !frame.return_transient_calls.contains_key(&def_op.pc)
+                            && !frame.return_no_gc_object_calls.contains(&def_op.pc)
                             && !frame.may_hold_unrooted_objects
                     }
                     Step::Load(_, load_src, _) => {

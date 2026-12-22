@@ -20,6 +20,8 @@ impl Emitter<'_, '_> {
             ic_fallback_sites: &FxHashSet<(u64, u32)>,
             out: &mut Vec<usize>,
             has_stability: &mut bool,
+            has_array_alloc: &mut bool,
+            has_array_push_pop: &mut bool,
         ) {
             for op in &function.plan.operations {
                 match op.step {
@@ -53,6 +55,11 @@ impl Emitter<'_, '_> {
                         }
                     }
                     Step::Call(_) => {
+                        if let Some((_, Intrinsic::ArrayPush | Intrinsic::ArrayPop)) =
+                            selected.intrinsics.get(&op.pc)
+                        {
+                            *has_array_push_pop = true;
+                        }
                         if let Some(site) = selected.calls.get(&op.pc) {
                             for call in &site.targets {
                                 if let Call::Inline(callee, callee_selected) = call {
@@ -62,6 +69,8 @@ impl Emitter<'_, '_> {
                                         ic_fallback_sites,
                                         out,
                                         has_stability,
+                                        has_array_alloc,
+                                        has_array_push_pop,
                                     );
                                 }
                             }
@@ -72,22 +81,33 @@ impl Emitter<'_, '_> {
                                 ic_fallback_sites,
                                 out,
                                 has_stability,
+                                has_array_alloc,
+                                has_array_push_pop,
                             );
                         }
                     }
-                    Step::Construct(_) => {
-                        if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
-                            && let Call::Inline(callee, callee_selected) = &site.target
-                        {
-                            scan(
-                                callee,
-                                callee_selected,
-                                ic_fallback_sites,
-                                out,
-                                has_stability,
-                            );
-                        }
+                    Step::NewArray(_) => {
+                        *has_array_alloc = true;
                     }
+                    Step::Construct(_) => match selected.constructs.get(&op.pc) {
+                        Some(ConstructSite::Array { .. }) => {
+                            *has_array_alloc = true;
+                        }
+                        Some(ConstructSite::Ordinary(site)) => {
+                            if let Call::Inline(callee, callee_selected) = &site.target {
+                                scan(
+                                    callee,
+                                    callee_selected,
+                                    ic_fallback_sites,
+                                    out,
+                                    has_stability,
+                                    has_array_alloc,
+                                    has_array_push_pop,
+                                );
+                            }
+                        }
+                        None => {}
+                    },
                     _ => {}
                 }
             }
@@ -95,13 +115,23 @@ impl Emitter<'_, '_> {
         if !self.allow_speculate_ic {
             return;
         }
+        let mut has_array_alloc = false;
+        let mut has_array_push_pop = false;
         scan(
             function,
             selected,
             &self.ic_fallback_sites,
             &mut self.potential_field_rep_shapes,
             &mut self.has_stability_deps,
+            &mut has_array_alloc,
+            &mut has_array_push_pop,
         );
+        if has_array_alloc && has_array_push_pop {
+            let array_shape = function.realm.intrinsics().templates().array().shape();
+            if array_shape.is_stable() && array_shape.is_ordinary_named_reads() {
+                self.has_stability_deps = true;
+            }
+        }
     }
 
     /// Pre-declares cached global and constant-object slot variables for slots

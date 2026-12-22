@@ -194,6 +194,10 @@ pub(super) struct FrameEntry<'a> {
     /// When `Some(mutated)`, the caller allows this inlined frame to return an
     /// unrooted transient shared/indexed load for any property not in `mutated`.
     pub(super) return_transient: Option<&'a WrittenProperties>,
+    /// When `true`, the caller allows this inlined frame to return an unrooted
+    /// `JsObject` loaded by a `no_gc_object` load (non-object owning values are
+    /// still rooted).
+    pub(super) return_no_gc_object: bool,
     /// Whether this frame was entered as a `[[Construct]]` call.
     pub(super) is_construct: bool,
     /// When `Some((vc_id, has_tail_calls))`, this frame is an inlined virtual closure.
