@@ -1378,3 +1378,416 @@ pub(super) fn callee_input_escapes(
     );
     escaped.contains(&input_class)
 }
+
+/// Returns `true` if a LIFO scratch-backed `VirtualArray` (either standalone
+/// classes in `seed_array_classes` or loaded from `seed_vobj_deferred = Some((vobj_cls, key))`)
+/// escapes `function` or violates scratch-array invariants.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn virtual_array_escapes(
+    function: &Function,
+    selected: &Selected,
+    classes: &ValueClasses,
+    opaque: &FxHashSet<u32>,
+    reachable: &[bool],
+    can_return: &[bool],
+    afters: &[[u32; super::super::VALUE_LOCATIONS]],
+    seed_array_classes: &[u32],
+    seed_vobj_deferred: Option<(u32, &PropertyKey)>,
+    self_materializes: bool,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    let ops = &function.plan.operations;
+    let register_count = function.code().register_count as usize;
+    let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+    let array_shape_addr = function
+        .realm
+        .intrinsics()
+        .templates()
+        .array()
+        .shape()
+        .jit_raw_shape(false);
+
+    let mut array_classes: FxHashSet<u32> = seed_array_classes.iter().copied().collect();
+    if let Some((vobj_cls, def_key)) = seed_vobj_deferred {
+        for (op_index, op) in ops.iter().enumerate() {
+            if !reachable[op_index] || !can_return[op_index] {
+                continue;
+            }
+            match op.step {
+                Step::Load(_, src, ic_index) => {
+                    if classes.register(op_index, src) == vobj_cls {
+                        let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                        if key == *def_key {
+                            let dst_cls = classes.result(op_index, 0);
+                            if dst_cls == 0 {
+                                return true;
+                            }
+                            array_classes.insert(dst_cls);
+                        }
+                    }
+                }
+                Step::Store(target, _, ic_index)
+                    if classes.register(op_index, target) == vobj_cls =>
+                {
+                    let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                    if key == *def_key {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if function.plan.has_virtual_arguments {
+        for index in 2..=function.key.arguments + 1 {
+            if array_classes.contains(&ValueClasses::input(index)) {
+                return true;
+            }
+        }
+    }
+
+    let live_contains_array = |state: &[u32], live_regs: u64, op_depth: usize| -> bool {
+        for (r, &cls) in state.iter().enumerate().take(register_count) {
+            if live_regs & (1_u64 << r) != 0 && array_classes.contains(&cls) {
+                return true;
+            }
+        }
+        for slot in 0..op_depth {
+            if array_classes.contains(&state[MAX_REGISTERS + slot]) {
+                return true;
+            }
+        }
+        array_classes.contains(&state[ACCUMULATOR_LOCATION])
+    };
+
+    for (op_index, op) in ops.iter().enumerate() {
+        if !reachable[op_index] {
+            continue;
+        }
+        let state = classes.state(op_index);
+        if opaque.contains(&op.pc) && state.iter().any(|c| array_classes.contains(c)) {
+            return true;
+        }
+        if !can_return[op_index] {
+            continue;
+        }
+        if matches!(
+            op.step,
+            Step::NewArray(_) | Step::Construct(_) | Step::Call(_)
+        ) {
+            let res = classes.result(op_index, 0);
+            if array_classes.contains(&res)
+                && live_contains_array(state, function.plan.live_registers(op.pc), op.depth)
+            {
+                return true;
+            }
+        }
+        match op.step {
+            Step::This(_)
+            | Step::Argument(_, _)
+            | Step::Accumulator(_)
+            | Step::FromAccumulator(_)
+            | Step::Push(_)
+            | Step::Pop(_)
+            | Step::PopBinding
+            | Step::DefVar(_)
+            | Step::VirtualArguments(..)
+            | Step::CheckReturn
+            | Step::Jump
+            | Step::LoopIteration
+            | Step::Length(_, _, _)
+            | Step::Primitive(Primitive::Move(_, _) | Primitive::Constant(_, _)) => {}
+            Step::Load(_, src, ic_index) => {
+                let cls = classes.register(op_index, src);
+                if array_classes.contains(&cls) {
+                    let ic = &function.code().ic[ic_index];
+                    let is_len = ic.name == StaticJsStrings::LENGTH;
+                    let is_inherited = !is_len
+                        && ic
+                            .native_inherited_slots()
+                            .iter()
+                            .any(|entry| entry.receiver_shape() == array_shape_addr);
+                    if !is_len && !is_inherited {
+                        return true;
+                    }
+                }
+            }
+            Step::LoadIndexed(_, _, index, _) => {
+                if array_classes.contains(&classes.register(op_index, index)) {
+                    return true;
+                }
+            }
+            Step::StoreIndexed(_, index, src, _) => {
+                if array_classes.contains(&classes.register(op_index, index))
+                    || array_classes.contains(&classes.register(op_index, src))
+                {
+                    return true;
+                }
+            }
+            Step::Construct(argc) => {
+                let materializes = selected.boundary_calls.contains(&op.pc)
+                    || matches!(
+                        selected.constructs.get(&op.pc),
+                        Some(ConstructSite::Ordinary(site))
+                            if matches!(site.target, Call::Native(_, _, true, _, _))
+                    );
+                if materializes
+                    && live_contains_array(state, function.plan.live_registers(op.pc), op.depth)
+                {
+                    return true;
+                }
+                let first = op.depth - argc - 2;
+                for slot in first..op.depth {
+                    if array_classes.contains(&classes.operand(op_index, slot)) {
+                        return true;
+                    }
+                }
+            }
+            Step::Call(argc) => {
+                let first = op.depth - argc - 2;
+                if selected.boundary_calls.contains(&op.pc) {
+                    if live_contains_array(state, function.plan.live_registers(op.pc), op.depth) {
+                        return true;
+                    }
+                } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
+                    match kind {
+                        Intrinsic::ArrayPush if argc == 1 => {
+                            if array_classes.contains(&classes.operand(op_index, first + 1))
+                                || array_classes.contains(&classes.operand(op_index, first + 2))
+                            {
+                                return true;
+                            }
+                        }
+                        Intrinsic::ArrayPop if argc == 0 => {
+                            if array_classes.contains(&classes.operand(op_index, first + 1)) {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            for slot in first..op.depth {
+                                if array_classes.contains(&classes.operand(op_index, slot)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(site) = selected.calls.get(&op.pc) {
+                    let materializes = site.boundary
+                        || site.targets.iter().any(|target| {
+                            matches!(
+                                target,
+                                Call::Native(_, _, true, _, _) | Call::NativeVmFrame(..)
+                            ) || (matches!(target, Call::SelfRecursive(_)) && self_materializes)
+                        });
+                    if materializes
+                        && live_contains_array(state, function.plan.live_registers(op.pc), op.depth)
+                    {
+                        return true;
+                    }
+                    if site.fn_call.is_none()
+                        && !site.targets.is_empty()
+                        && site
+                            .targets
+                            .iter()
+                            .all(|target| matches!(target, Call::Inline(..)))
+                    {
+                        if array_classes.contains(&classes.operand(op_index, first + 1)) {
+                            return true;
+                        }
+                        for input_idx in 0..(argc + 2) {
+                            if input_idx == 1 {
+                                continue;
+                            }
+                            let cls = classes.operand(op_index, first + input_idx);
+                            if array_classes.contains(&cls) {
+                                for target in &site.targets {
+                                    let Call::Inline(callee, callee_sel) = target else {
+                                        return true;
+                                    };
+                                    if callee_virtual_array_input_escapes(
+                                        callee,
+                                        callee_sel,
+                                        input_idx,
+                                        self_materializes,
+                                        depth + 1,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                            } else if let Some((vobj_cls, def_key)) = seed_vobj_deferred
+                                && cls == vobj_cls
+                            {
+                                for target in &site.targets {
+                                    let Call::Inline(callee, callee_sel) = target else {
+                                        return true;
+                                    };
+                                    if callee_deferred_array_escapes(
+                                        callee,
+                                        callee_sel,
+                                        input_idx,
+                                        def_key,
+                                        self_materializes,
+                                        depth + 1,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for slot in first..op.depth {
+                            let cls = classes.operand(op_index, slot);
+                            if array_classes.contains(&cls)
+                                || seed_vobj_deferred.is_some_and(|(vc, _)| vc == cls)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    for slot in first..op.depth {
+                        let cls = classes.operand(op_index, slot);
+                        if array_classes.contains(&cls)
+                            || seed_vobj_deferred.is_some_and(|(vc, _)| vc == cls)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Step::Return => {
+                if array_classes.contains(&classes.accumulator(op_index)) {
+                    return true;
+                }
+            }
+            _ => {
+                let mut reads = op.reads;
+                while reads != 0 {
+                    let reg = reads.trailing_zeros() as usize;
+                    reads &= reads - 1;
+                    if array_classes.contains(&state[reg]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify no CFG edge mixes a virtual array with a non-virtual or different class.
+    for (pred_idx, pred_op) in ops.iter().enumerate() {
+        if !reachable[pred_idx] || !can_return[pred_idx] {
+            continue;
+        }
+        let after = &afters[pred_idx];
+        let fallthrough = pred_op.step.falls_through().then_some(pred_op.next);
+        for succ_pc in pred_op.target.into_iter().chain(fallthrough) {
+            let Some(succ_idx) = index_of(succ_pc) else {
+                continue;
+            };
+            let succ_op = &ops[succ_idx];
+            let succ_live = function.plan.live_registers(succ_pc);
+            let succ_state = classes.state(succ_idx);
+            let check_loc = |loc: usize| -> bool {
+                let src = after[loc];
+                let dst = succ_state[loc];
+                let s_arr = array_classes.contains(&src);
+                let d_arr = array_classes.contains(&dst);
+                (s_arr != d_arr) || (d_arr && src != dst)
+            };
+            for r in 0..register_count {
+                if succ_live & (1_u64 << r) != 0 && check_loc(r) {
+                    return true;
+                }
+            }
+            for slot in 0..succ_op.depth {
+                if check_loc(MAX_REGISTERS + slot) {
+                    return true;
+                }
+            }
+            if check_loc(ACCUMULATOR_LOCATION) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+pub(super) fn callee_virtual_array_input_escapes(
+    callee: &Function,
+    callee_selected: &Selected,
+    input_idx: usize,
+    self_materializes: bool,
+    depth: u8,
+) -> bool {
+    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 {
+        return true;
+    }
+    let opaque = plan_opaque_pcs(callee, callee_selected);
+    let classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
+    let can_return = &callee.plan.can_return;
+    let reachable = compute_reachable_ops(&callee.plan.operations, &opaque);
+    let afters: Vec<_> = callee
+        .plan
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| classes.transfer_copy(idx, op))
+        .collect();
+    let input_class = ValueClasses::input(input_idx);
+    virtual_array_escapes(
+        callee,
+        callee_selected,
+        &classes,
+        &opaque,
+        &reachable,
+        can_return,
+        &afters,
+        &[input_class],
+        None,
+        self_materializes,
+        depth,
+    )
+}
+
+pub(super) fn callee_deferred_array_escapes(
+    callee: &Function,
+    callee_selected: &Selected,
+    input_idx: usize,
+    def_key: &PropertyKey,
+    self_materializes: bool,
+    depth: u8,
+) -> bool {
+    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 {
+        return true;
+    }
+    let opaque = plan_opaque_pcs(callee, callee_selected);
+    let classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
+    let can_return = &callee.plan.can_return;
+    let reachable = compute_reachable_ops(&callee.plan.operations, &opaque);
+    let afters: Vec<_> = callee
+        .plan
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| classes.transfer_copy(idx, op))
+        .collect();
+    let input_class = ValueClasses::input(input_idx);
+    virtual_array_escapes(
+        callee,
+        callee_selected,
+        &classes,
+        &opaque,
+        &reachable,
+        can_return,
+        &afters,
+        &[],
+        Some((input_class, def_key)),
+        self_materializes,
+        depth,
+    )
+}

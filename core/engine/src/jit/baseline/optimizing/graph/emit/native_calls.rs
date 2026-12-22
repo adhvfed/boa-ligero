@@ -426,6 +426,10 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn failed(&mut self) {
+        if self.scratch_array_claimed {
+            let (base, _, active) = self.scratch_array_vars;
+            self.cleanup_virtual_array_vars(base, active);
+        }
         let sentinel = self.word(runtime::DEOPT_SENTINEL as usize);
         self.builder.ins().return_(&[sentinel]);
     }

@@ -12,6 +12,7 @@ impl Emitter<'_, '_> {
         opaque: &FxHashSet<u32>,
         can_return: &[bool],
         input_virtuals: &[Option<VirtualObject>],
+        input_virtual_arrays: &[Option<VirtualArray>],
         return_virtual: Option<&VirtualObject>,
         undefined: Pair,
     ) -> FrameVirtualPlan {
@@ -20,6 +21,8 @@ impl Emitter<'_, '_> {
             u32,
             (u32, bool, VirtualConstructMeta, Option<DeferredChildSpec>),
         > = FxHashMap::default();
+        let mut local_deferred_arrays: FxHashMap<u32, (u32, DeferredArraySpec)> =
+            FxHashMap::default();
         let mut init_state_lists: FxHashMap<u32, Vec<Vec<PropertyKey>>> = FxHashMap::default();
         let mut extra_state_lists: FxHashMap<u32, Vec<Vec<PropertyKey>>> = FxHashMap::default();
 
@@ -57,6 +60,11 @@ impl Emitter<'_, '_> {
                             .as_ref()
                             .map_or(0, |d| d.child_meta.template.keys.len());
                         let class = classes.result(op_index, 0);
+                        if deferred.is_none()
+                            && let Some(da_spec) = detect_staged_deferred_array(site)
+                        {
+                            local_deferred_arrays.insert(class, (op.pc, da_spec));
+                        }
                         let spec = VirtualSpec {
                             base_shape_addr: meta.base_shape_addr,
                             final_shape_addr: meta.template.final_shape_addr,
@@ -158,11 +166,20 @@ impl Emitter<'_, '_> {
             }
         }
 
-        if candidates.is_empty() {
+        let ops = &function.plan.operations;
+        let has_array_cand = input_virtual_arrays.iter().any(Option::is_some)
+            || (!self.scratch_array_claimed
+                && ops.iter().any(|op| {
+                    matches!(op.step, Step::NewArray(_))
+                        || (matches!(op.step, Step::Construct(0))
+                            && matches!(
+                                selected.constructs.get(&op.pc),
+                                Some(ConstructSite::Array { .. })
+                            ))
+                }));
+        if candidates.is_empty() && !has_array_cand {
             return FrameVirtualPlan::default();
         }
-
-        let ops = &function.plan.operations;
         let reachable = compute_reachable_ops(ops, opaque);
         let afters: Vec<_> = ops
             .iter()
@@ -170,479 +187,724 @@ impl Emitter<'_, '_> {
             .map(|(idx, op)| classes.transfer_copy(idx, op))
             .collect();
 
-        propagate_merge_virtuals(
-            function,
-            classes,
-            opaque,
-            &reachable,
-            can_return,
-            &afters,
-            &mut candidates,
-        );
-
-        let (mut growing_groups, virtual_op_states) = discover_growing_states(
-            function,
-            classes,
-            &reachable,
-            can_return,
-            &afters,
-            &mut candidates,
-            &init_state_lists,
-            &extra_state_lists,
-            &mut local_metas,
-            allowed_return_class.zip(return_virtual),
-        );
-
-        let escaped = find_escaped_classes(
-            function,
-            selected,
-            classes,
-            opaque,
-            &reachable,
-            can_return,
-            &afters,
-            &candidates,
-            &growing_groups,
-            &virtual_op_states,
-            allowed_return_class,
-            self.self_materializes,
-        );
-
-        // Materialize `VirtualStateTable` dependencies only for growing groups with
-        // at least one non-escaped class.
-        let mut group_tables: FxHashMap<
-            (usize, DeferredKey),
+        let (
+            mut virtuals,
+            virtual_constructs,
+            virtual_deferred_constructs,
+            virtual_op_states,
+            virtual_edges,
+            coalesced_classes,
+        ) = if candidates.is_empty() {
             (
-                usize,
-                Rc<[Rc<[PropertyKey]>]>,
-                Rc<[usize]>,
-                Rc<[PropertyKey]>,
-            ),
-        > = FxHashMap::default();
-        for (cls, spec) in &candidates {
-            if escaped.contains(cls) || !spec.growing {
-                continue;
-            }
-            let gkey = spec.group_key();
-            if group_tables.contains_key(&gkey) {
-                continue;
-            }
-            if let Some(group) = growing_groups.remove(&gkey) {
-                let table_ptr = if let Some(table) = group.table {
-                    let ptr = std::ptr::from_ref(&*table) as usize;
-                    self.dependencies.virtual_state_tables.push(table);
-                    ptr
-                } else {
-                    group
-                        .existing_table_ptr
-                        .expect("reused growing group must carry table_ptr")
-                };
-                group_tables.insert(
-                    gkey,
-                    (
-                        table_ptr,
-                        group.state_keys,
-                        group.state_shape_addrs,
-                        group.union_keys,
-                    ),
-                );
-            }
-        }
+                FxHashMap::default(),
+                FxHashMap::default(),
+                FxHashMap::default(),
+                FxHashMap::default(),
+                FxHashMap::default(),
+                FxHashSet::default(),
+            )
+        } else {
+            propagate_merge_virtuals(
+                function,
+                classes,
+                opaque,
+                &reachable,
+                can_return,
+                &afters,
+                &mut candidates,
+            );
 
-        let mut virtuals = FxHashMap::default();
-        let mut virtual_constructs = FxHashMap::default();
-        let mut virtual_deferred_constructs = FxHashMap::default();
-        let mut shape_templates: FxHashMap<usize, usize> = FxHashMap::default();
-        let mut deferred_templates: FxHashMap<(PropertyKey, usize), (usize, usize)> =
-            FxHashMap::default();
+            let (mut growing_groups, virtual_op_states) = discover_growing_states(
+                function,
+                classes,
+                &reachable,
+                can_return,
+                &afters,
+                &mut candidates,
+                &init_state_lists,
+                &extra_state_lists,
+                &mut local_metas,
+                allowed_return_class.zip(return_virtual),
+            );
 
-        for (index, opt) in input_virtuals.iter().enumerate() {
-            if let Some(vobj) = opt {
-                let class = ValueClasses::input(index);
+            let escaped = find_escaped_classes(
+                function,
+                selected,
+                classes,
+                opaque,
+                &reachable,
+                can_return,
+                &afters,
+                &candidates,
+                &growing_groups,
+                &virtual_op_states,
+                allowed_return_class,
+                self.self_materializes,
+            );
+
+            // Materialize `VirtualStateTable` dependencies only for growing groups with
+            // at least one non-escaped class.
+            let mut group_tables: FxHashMap<
+                (usize, DeferredKey),
+                (
+                    usize,
+                    Rc<[Rc<[PropertyKey]>]>,
+                    Rc<[usize]>,
+                    Rc<[PropertyKey]>,
+                ),
+            > = FxHashMap::default();
+            for (cls, spec) in &candidates {
+                if escaped.contains(cls) || !spec.growing {
+                    continue;
+                }
+                let gkey = spec.group_key();
+                if group_tables.contains_key(&gkey) {
+                    continue;
+                }
+                if let Some(group) = growing_groups.remove(&gkey) {
+                    let table_ptr = if let Some(table) = group.table {
+                        let ptr = std::ptr::from_ref(&*table) as usize;
+                        self.dependencies.virtual_state_tables.push(table);
+                        ptr
+                    } else {
+                        group
+                            .existing_table_ptr
+                            .expect("reused growing group must carry table_ptr")
+                    };
+                    group_tables.insert(
+                        gkey,
+                        (
+                            table_ptr,
+                            group.state_keys,
+                            group.state_shape_addrs,
+                            group.union_keys,
+                        ),
+                    );
+                }
+            }
+
+            let mut virtuals = FxHashMap::default();
+            let mut virtual_constructs = FxHashMap::default();
+            let mut virtual_deferred_constructs = FxHashMap::default();
+            let mut shape_templates: FxHashMap<usize, usize> = FxHashMap::default();
+            let mut deferred_templates: FxHashMap<(PropertyKey, usize), (usize, usize)> =
+                FxHashMap::default();
+
+            for (index, opt) in input_virtuals.iter().enumerate() {
+                if let Some(vobj) = opt {
+                    let class = ValueClasses::input(index);
+                    debug_assert!(
+                        !escaped.contains(&class),
+                        "inlined callee input virtual must not escape"
+                    );
+                    shape_templates.insert(vobj.final_shape_addr, vobj.template_ptr);
+                    if let Some(ref d) = vobj.deferred {
+                        deferred_templates.insert(
+                            (d.key.clone(), d.child_shape_addr),
+                            (d.template_ptr, d.fields.len()),
+                        );
+                    }
+                    virtuals.insert(class, vobj.clone());
+                }
+            }
+
+            if let (Some(ret_vobj), Some(ret_class)) = (return_virtual, allowed_return_class) {
                 debug_assert!(
-                    !escaped.contains(&class),
-                    "inlined callee input virtual must not escape"
+                    !escaped.contains(&ret_class),
+                    "inlined callee return virtual must not escape"
                 );
-                shape_templates.insert(vobj.final_shape_addr, vobj.template_ptr);
-                if let Some(ref d) = vobj.deferred {
+                shape_templates.insert(ret_vobj.final_shape_addr, ret_vobj.template_ptr);
+                if let Some(ref d) = ret_vobj.deferred {
                     deferred_templates.insert(
                         (d.key.clone(), d.child_shape_addr),
                         (d.template_ptr, d.fields.len()),
                     );
                 }
-                virtuals.insert(class, vobj.clone());
+                virtuals.insert(ret_class, ret_vobj.clone());
+                if let Some((op_pc, true, meta, deferred)) = local_metas.remove(&ret_class) {
+                    let meta_idx = self.dependencies.virtual_construct_metas.len();
+                    self.dependencies
+                        .virtual_construct_metas
+                        .push(Box::new(meta));
+                    virtual_constructs.insert(op_pc, meta_idx);
+                    if let Some(def_spec) = deferred {
+                        let child_meta_idx = self.dependencies.virtual_construct_metas.len();
+                        let child_box = Box::new(def_spec.child_meta);
+                        let child_tpl = std::ptr::from_ref(&child_box.template) as usize;
+                        let child_shape = child_box.template.final_shape_addr;
+                        let child_len = child_box.template.keys.len();
+                        self.dependencies.virtual_construct_metas.push(child_box);
+                        deferred_templates
+                            .insert((def_spec.key, child_shape), (child_tpl, child_len));
+                        virtual_deferred_constructs.insert(
+                            op_pc,
+                            (def_spec.child_pc, child_meta_idx, def_spec.ctor_field_idx),
+                        );
+                    }
+                } else {
+                    local_metas.remove(&ret_class);
+                }
             }
-        }
 
-        if let (Some(ret_vobj), Some(ret_class)) = (return_virtual, allowed_return_class) {
-            debug_assert!(
-                !escaped.contains(&ret_class),
-                "inlined callee return virtual must not escape"
-            );
-            shape_templates.insert(ret_vobj.final_shape_addr, ret_vobj.template_ptr);
-            if let Some(ref d) = ret_vobj.deferred {
-                deferred_templates.insert(
-                    (d.key.clone(), d.child_shape_addr),
-                    (d.template_ptr, d.fields.len()),
-                );
-            }
-            virtuals.insert(ret_class, ret_vobj.clone());
-            if let Some((op_pc, true, meta, deferred)) = local_metas.remove(&ret_class) {
+            let mut surviving: Vec<_> = local_metas
+                .into_iter()
+                .filter(|(class, _)| !escaped.contains(class))
+                .collect();
+            surviving.sort_unstable_by_key(|&(class, _)| class);
+
+            // Collect all local + merge virtual specs so non-interfering Copy-connected
+            // classes can share a single VirtualObject (avoiding redundant SSA vars and
+            // edge-copy trampoline blocks across CFG joins).
+            let mut alloc_specs: Vec<AllocVirtualSpec> = Vec::new();
+            for (class, (op_pc, is_construct, meta, deferred)) in surviving {
                 let meta_idx = self.dependencies.virtual_construct_metas.len();
-                self.dependencies
-                    .virtual_construct_metas
-                    .push(Box::new(meta));
-                virtual_constructs.insert(op_pc, meta_idx);
-                if let Some(def_spec) = deferred {
+                let boxed = Box::new(meta);
+                let template_ptr = std::ptr::from_ref(&boxed.template) as usize;
+                let base_shape_addr = boxed.base_shape_addr;
+                let final_shape_addr = boxed.template.final_shape_addr;
+                let default_keys = Rc::clone(&boxed.template.keys);
+                self.dependencies.virtual_construct_metas.push(boxed);
+                shape_templates.insert(final_shape_addr, template_ptr);
+                if is_construct {
+                    virtual_constructs.insert(op_pc, meta_idx);
+                }
+                let deferred_key = if let Some(def_spec) = deferred {
                     let child_meta_idx = self.dependencies.virtual_construct_metas.len();
                     let child_box = Box::new(def_spec.child_meta);
                     let child_tpl = std::ptr::from_ref(&child_box.template) as usize;
                     let child_shape = child_box.template.final_shape_addr;
                     let child_len = child_box.template.keys.len();
                     self.dependencies.virtual_construct_metas.push(child_box);
-                    deferred_templates.insert((def_spec.key, child_shape), (child_tpl, child_len));
-                    virtual_deferred_constructs.insert(
-                        op_pc,
-                        (def_spec.child_pc, child_meta_idx, def_spec.ctor_field_idx),
-                    );
-                }
+                    deferred_templates
+                        .insert((def_spec.key.clone(), child_shape), (child_tpl, child_len));
+                    if is_construct {
+                        virtual_deferred_constructs.insert(
+                            op_pc,
+                            (def_spec.child_pc, child_meta_idx, def_spec.ctor_field_idx),
+                        );
+                    }
+                    Some((def_spec.key, child_shape))
+                } else {
+                    None
+                };
+                let group_key = (base_shape_addr, deferred_key.clone());
+                let (growing_table_ptr, keys) = if candidates.get(&class).is_some_and(|s| s.growing)
+                    && let Some((table_ptr, _, _, union_keys)) = group_tables.get(&group_key)
+                {
+                    (Some(*table_ptr), Rc::clone(union_keys))
+                } else {
+                    (None, default_keys)
+                };
+                alloc_specs.push(AllocVirtualSpec {
+                    class,
+                    template_ptr,
+                    base_shape_addr,
+                    final_shape_addr,
+                    keys,
+                    deferred_key,
+                    growing_table_ptr,
+                    group_key,
+                });
+            }
+
+            let mut surviving_merges: Vec<(u32, VirtualSpec)> = candidates
+                .into_iter()
+                .filter(|(class, _)| {
+                    !escaped.contains(class)
+                        && !virtuals.contains_key(class)
+                        && !alloc_specs.iter().any(|s| s.class == *class)
+                })
+                .collect();
+            surviving_merges.sort_unstable_by_key(|&(class, _)| class);
+            for (class, spec) in surviving_merges {
+                let group_key = spec.group_key();
+                let (growing_table_ptr, keys, template_ptr) = if spec.growing {
+                    let Some((table_ptr, _, _, union_keys)) = group_tables.get(&group_key) else {
+                        continue;
+                    };
+                    let tpl = shape_templates
+                        .get(&spec.final_shape_addr)
+                        .copied()
+                        .unwrap_or(0);
+                    (Some(*table_ptr), Rc::clone(union_keys), tpl)
+                } else {
+                    let Some(&tpl) = shape_templates.get(&spec.final_shape_addr) else {
+                        continue;
+                    };
+                    (None, spec.keys, tpl)
+                };
+                alloc_specs.push(AllocVirtualSpec {
+                    class,
+                    template_ptr,
+                    base_shape_addr: spec.base_shape_addr,
+                    final_shape_addr: spec.final_shape_addr,
+                    keys,
+                    deferred_key: spec.deferred_key,
+                    growing_table_ptr,
+                    group_key,
+                });
+            }
+
+            let register_count = function.code().register_count as usize;
+            let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
+
+            let coalesced_classes = if alloc_specs.is_empty() {
+                FxHashSet::default()
             } else {
-                local_metas.remove(&ret_class);
+                let spec_idx: FxHashMap<u32, usize> = alloc_specs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.class, i))
+                    .collect();
+                let n = alloc_specs.len();
+                let mut interferes: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); n];
+                let mut copy_pairs: Vec<(usize, usize)> = Vec::new();
+                let mut before_set: Vec<usize> = Vec::new();
+                let mut after_set: Vec<usize> = Vec::new();
+
+                let mark_clique = |set: &[usize], interferes: &mut [FxHashSet<usize>]| {
+                    for i in 0..set.len() {
+                        let a = set[i];
+                        for &b in &set[i + 1..] {
+                            if a != b {
+                                interferes[a].insert(b);
+                                interferes[b].insert(a);
+                            }
+                        }
+                    }
+                };
+
+                for (op_idx, op) in ops.iter().enumerate() {
+                    if !reachable[op_idx] || !can_return[op_idx] {
+                        continue;
+                    }
+                    let state = classes.state(op_idx);
+                    let live_regs = function.plan.live_registers(op.pc);
+                    before_set.clear();
+                    for (r, &cls) in state.iter().enumerate().take(register_count) {
+                        if live_regs & (1_u64 << r) != 0
+                            && let Some(&idx) = spec_idx.get(&cls)
+                        {
+                            before_set.push(idx);
+                        }
+                    }
+                    for slot in 0..op.depth {
+                        if let Some(&idx) = spec_idx.get(&state[MAX_REGISTERS + slot]) {
+                            before_set.push(idx);
+                        }
+                    }
+                    if let Some(&idx) = spec_idx.get(&state[ACCUMULATOR_LOCATION]) {
+                        before_set.push(idx);
+                    }
+                    mark_clique(&before_set, &mut interferes);
+
+                    let after = &afters[op_idx];
+                    // Any virtual produced by this op (e.g. Call/Construct) executes while
+                    // live-before virtuals are active and thus interferes with all of them.
+                    if matches!(op.step, Step::Call(_) | Step::Construct(_)) {
+                        let res = classes.result(op_idx, 0);
+                        if let Some(&res_idx) = spec_idx.get(&res) {
+                            for &b in &before_set {
+                                if b != res_idx {
+                                    interferes[res_idx].insert(b);
+                                    interferes[b].insert(res_idx);
+                                }
+                            }
+                        }
+                    }
+
+                    let fallthrough = op.step.falls_through().then_some(op.next);
+                    for succ_pc in op.target.into_iter().chain(fallthrough) {
+                        let Some(succ_idx) = index_of(succ_pc) else {
+                            continue;
+                        };
+                        let succ_op = &ops[succ_idx];
+                        let succ_live = function.plan.live_registers(succ_pc);
+                        let succ_state = classes.state(succ_idx);
+                        after_set.clear();
+                        let mut visit_loc = |loc: usize| {
+                            let src = after[loc];
+                            let dst = succ_state[loc];
+                            if let Some(&s_idx) = spec_idx.get(&src) {
+                                after_set.push(s_idx);
+                                if src != dst
+                                    && let Some(&d_idx) = spec_idx.get(&dst)
+                                    && alloc_specs[s_idx].coalescable_with(&alloc_specs[d_idx])
+                                {
+                                    copy_pairs.push((s_idx, d_idx));
+                                }
+                            }
+                        };
+                        for r in 0..register_count {
+                            if succ_live & (1_u64 << r) != 0 {
+                                visit_loc(r);
+                            }
+                        }
+                        for slot in 0..succ_op.depth {
+                            visit_loc(MAX_REGISTERS + slot);
+                        }
+                        visit_loc(ACCUMULATOR_LOCATION);
+                        mark_clique(&after_set, &mut interferes);
+                    }
+                }
+
+                let mut group_of: Vec<usize> = (0..n).collect();
+                let mut groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+                for (a, b) in copy_pairs {
+                    let ga = group_of[a];
+                    let gb = group_of[b];
+                    if ga == gb || !alloc_specs[a].coalescable_with(&alloc_specs[b]) {
+                        continue;
+                    }
+                    let conflicts = groups[ga]
+                        .iter()
+                        .any(|&x| groups[gb].iter().any(|&y| interferes[x].contains(&y)));
+                    if !conflicts {
+                        let moved = std::mem::take(&mut groups[gb]);
+                        for &member in &moved {
+                            group_of[member] = ga;
+                        }
+                        groups[ga].extend(moved);
+                    }
+                }
+
+                let zero_i8 = self.builder.ins().iconst(types::I8, 0);
+                let zero_i32 = self.builder.ins().iconst(types::I32, 0);
+                let mut coalesced_classes = FxHashSet::default();
+                for members in groups {
+                    let Some(&rep_idx) = members.first() else {
+                        continue;
+                    };
+                    if members.len() > 1 {
+                        for &idx in &members {
+                            coalesced_classes.insert(alloc_specs[idx].class);
+                        }
+                    }
+                    let rep = &alloc_specs[rep_idx];
+                    let id = self.next_virtual_id;
+                    self.next_virtual_id += 1;
+                    let fields = Rc::new(std::cell::RefCell::new(
+                        (0..rep.keys.len())
+                            .map(|_| FieldSlot::Boxed(Slot::new(self.builder, undefined)))
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
+                    ));
+                    let field_types = Rc::new(std::cell::RefCell::new(
+                        vec![KnownType::Any; rep.keys.len()].into_boxed_slice(),
+                    ));
+                    let deferred = rep
+                        .deferred_key
+                        .as_ref()
+                        .and_then(|(def_key, child_shape)| {
+                            let &(child_tpl, child_len) =
+                                deferred_templates.get(&(def_key.clone(), *child_shape))?;
+                            let field_idx = rep.keys.iter().position(|k| k == def_key)?;
+                            let active = self.builder.declare_var(types::I8);
+                            self.builder.def_var(active, zero_i8);
+                            let def_fields: Rc<[Slot]> = (0..child_len)
+                                .map(|_| Slot::new(self.builder, undefined))
+                                .collect();
+                            Some(DeferredField {
+                                key: def_key.clone(),
+                                field_idx,
+                                active,
+                                template_ptr: child_tpl,
+                                child_shape_addr: *child_shape,
+                                fields: def_fields,
+                            })
+                        });
+                    let states = rep.growing_table_ptr.map(|table_ptr| {
+                        let (_, ref state_keys, ref state_shape_addrs, _) =
+                            group_tables[&rep.group_key];
+                        let state_var = self.builder.declare_var(types::I32);
+                        self.builder.def_var(state_var, zero_i32);
+                        VirtualStateLayout {
+                            state_var,
+                            table_ptr,
+                            state_keys: Rc::clone(state_keys),
+                            state_shape_addrs: Rc::clone(state_shape_addrs),
+                        }
+                    });
+                    let vobj = VirtualObject {
+                        id,
+                        template_ptr: rep.template_ptr,
+                        base_shape_addr: rep.base_shape_addr,
+                        final_shape_addr: rep.final_shape_addr,
+                        keys: Rc::clone(&rep.keys),
+                        fields,
+                        field_types,
+                        deferred,
+                        deferred_array: None,
+                        states,
+                    };
+                    for idx in members {
+                        virtuals.insert(alloc_specs[idx].class, vobj.clone());
+                    }
+                }
+                coalesced_classes
+            };
+
+            // Collect virtual edge transitions.
+            let mut virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>> =
+                FxHashMap::default();
+
+            if !virtuals.is_empty() {
+                for (pred_idx, pred_op) in ops.iter().enumerate() {
+                    if !reachable[pred_idx] || !can_return[pred_idx] {
+                        continue;
+                    }
+                    let after = &afters[pred_idx];
+                    let fallthrough = pred_op.step.falls_through().then_some(pred_op.next);
+                    for succ_pc in pred_op.target.into_iter().chain(fallthrough) {
+                        let Some(succ_idx) = index_of(succ_pc) else {
+                            continue;
+                        };
+                        let succ_op = &ops[succ_idx];
+                        let succ_live = function.plan.live_registers(succ_pc);
+                        let succ_state = classes.state(succ_idx);
+                        let mut actions = Vec::new();
+                        let mut check_loc = |loc: usize| {
+                            let src = after[loc];
+                            let dst = succ_state[loc];
+                            let src_vobj = virtuals.get(&src);
+                            let dst_vobj = virtuals.get(&dst);
+                            if let (Some(sv), Some(dv)) = (src_vobj, dst_vobj) {
+                                if sv.id != dv.id {
+                                    actions.push(VirtualEdgeAction::Copy { src, dst });
+                                }
+                            } else if dst_vobj.is_none() && src_vobj.is_some() {
+                                actions.push(VirtualEdgeAction::Materialize { src, loc });
+                            }
+                        };
+                        for r in 0..register_count {
+                            if succ_live & (1_u64 << r) != 0 {
+                                check_loc(r);
+                            }
+                        }
+                        for slot in 0..succ_op.depth {
+                            check_loc(MAX_REGISTERS + slot);
+                        }
+                        check_loc(ACCUMULATOR_LOCATION);
+                        if !actions.is_empty() {
+                            virtual_edges.insert((pred_idx, succ_pc), actions);
+                        }
+                    }
+                }
+            }
+            (
+                virtuals,
+                virtual_constructs,
+                virtual_deferred_constructs,
+                virtual_op_states,
+                virtual_edges,
+                coalesced_classes,
+            )
+        };
+
+        // Propagate and analyze LIFO scratch-backed `VirtualArray`s.
+        let mut virtual_arrays: FxHashMap<u32, VirtualArray> = FxHashMap::default();
+        let mut virtual_array_creations: FxHashMap<u32, (VirtualArray, Option<u64>)> =
+            FxHashMap::default();
+        let mut virtual_deferred_arrays: FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)> =
+            FxHashMap::default();
+        let mut owned_virtual_array: Option<VirtualArray> = None;
+
+        for (index, opt) in input_virtual_arrays.iter().enumerate() {
+            if let Some(va) = opt {
+                virtual_arrays.insert(ValueClasses::input(index), *va);
             }
         }
-
-        let mut surviving: Vec<_> = local_metas
-            .into_iter()
-            .filter(|(class, _)| !escaped.contains(class))
-            .collect();
-        surviving.sort_unstable_by_key(|&(class, _)| class);
-
-        // Collect all local + merge virtual specs so non-interfering Copy-connected
-        // classes can share a single VirtualObject (avoiding redundant SSA vars and
-        // edge-copy trampoline blocks across CFG joins).
-        let mut alloc_specs: Vec<AllocVirtualSpec> = Vec::new();
-        for (class, (op_pc, is_construct, meta, deferred)) in surviving {
-            let meta_idx = self.dependencies.virtual_construct_metas.len();
-            let boxed = Box::new(meta);
-            let template_ptr = std::ptr::from_ref(&boxed.template) as usize;
-            let base_shape_addr = boxed.base_shape_addr;
-            let final_shape_addr = boxed.template.final_shape_addr;
-            let default_keys = Rc::clone(&boxed.template.keys);
-            self.dependencies.virtual_construct_metas.push(boxed);
-            shape_templates.insert(final_shape_addr, template_ptr);
-            if is_construct {
-                virtual_constructs.insert(op_pc, meta_idx);
-            }
-            let deferred_key = if let Some(def_spec) = deferred {
-                let child_meta_idx = self.dependencies.virtual_construct_metas.len();
-                let child_box = Box::new(def_spec.child_meta);
-                let child_tpl = std::ptr::from_ref(&child_box.template) as usize;
-                let child_shape = child_box.template.final_shape_addr;
-                let child_len = child_box.template.keys.len();
-                self.dependencies.virtual_construct_metas.push(child_box);
-                deferred_templates
-                    .insert((def_spec.key.clone(), child_shape), (child_tpl, child_len));
-                if is_construct {
-                    virtual_deferred_constructs.insert(
-                        op_pc,
-                        (def_spec.child_pc, child_meta_idx, def_spec.ctor_field_idx),
-                    );
-                }
-                Some((def_spec.key, child_shape))
-            } else {
-                None
-            };
-            let group_key = (base_shape_addr, deferred_key.clone());
-            let (growing_table_ptr, keys) = if candidates.get(&class).is_some_and(|s| s.growing)
-                && let Some((table_ptr, _, _, union_keys)) = group_tables.get(&group_key)
+        for (index, opt) in input_virtuals.iter().enumerate() {
+            if let Some(vobj) = opt
+                && let Some(ref da) = vobj.deferred_array
             {
-                (Some(*table_ptr), Rc::clone(union_keys))
-            } else {
-                (None, default_keys)
-            };
-            alloc_specs.push(AllocVirtualSpec {
-                class,
-                template_ptr,
-                base_shape_addr,
-                final_shape_addr,
-                keys,
-                deferred_key,
-                growing_table_ptr,
-                group_key,
-            });
+                let vobj_cls = ValueClasses::input(index);
+                for (op_index, op) in ops.iter().enumerate() {
+                    if !reachable[op_index] || !can_return[op_index] {
+                        continue;
+                    }
+                    if let Step::Load(_, src, ic_index) = op.step
+                        && classes.register(op_index, src) == vobj_cls
+                    {
+                        let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                        if key == da.key {
+                            let dst_cls = classes.result(op_index, 0);
+                            if dst_cls != 0 {
+                                virtual_arrays.insert(dst_cls, da.array);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        let mut surviving_merges: Vec<(u32, VirtualSpec)> = candidates
-            .into_iter()
-            .filter(|(class, _)| {
-                !escaped.contains(class)
-                    && !virtuals.contains_key(class)
-                    && !alloc_specs.iter().any(|s| s.class == *class)
-            })
-            .collect();
-        surviving_merges.sort_unstable_by_key(|&(class, _)| class);
-        for (class, spec) in surviving_merges {
-            let group_key = spec.group_key();
-            let (growing_table_ptr, keys, template_ptr) = if spec.growing {
-                let Some((table_ptr, _, _, union_keys)) = group_tables.get(&group_key) else {
-                    continue;
-                };
-                let tpl = shape_templates
-                    .get(&spec.final_shape_addr)
-                    .copied()
-                    .unwrap_or(0);
-                (Some(*table_ptr), Rc::clone(union_keys), tpl)
-            } else {
-                let Some(&tpl) = shape_templates.get(&spec.final_shape_addr) else {
-                    continue;
-                };
-                (None, spec.keys, tpl)
-            };
-            alloc_specs.push(AllocVirtualSpec {
-                class,
-                template_ptr,
-                base_shape_addr: spec.base_shape_addr,
-                final_shape_addr: spec.final_shape_addr,
-                keys,
-                deferred_key: spec.deferred_key,
-                growing_table_ptr,
-                group_key,
-            });
-        }
-
-        let register_count = function.code().register_count as usize;
-        let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
-
-        if !alloc_specs.is_empty() {
-            let spec_idx: FxHashMap<u32, usize> = alloc_specs
+        let has_tail_call = ops.iter().any(|op| op.is_tail_call);
+        if !self.scratch_array_claimed && !has_tail_call {
+            let loops: Vec<(u32, u32)> = ops
+                .iter()
+                .filter_map(|op| op.target.filter(|&t| t <= op.pc).map(|t| (t, op.pc)))
+                .collect();
+            let in_loop = |pc: u32| loops.iter().any(|&(h, l)| h <= pc && pc <= l);
+            let returned_classes: FxHashSet<u32> = ops
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (s.class, i))
+                .filter(|(_, op)| matches!(op.step, Step::Return))
+                .map(|(idx, _)| classes.accumulator(idx))
                 .collect();
-            let n = alloc_specs.len();
-            let mut interferes: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); n];
-            let mut copy_pairs: Vec<(usize, usize)> = Vec::new();
-            let mut before_set: Vec<usize> = Vec::new();
-            let mut after_set: Vec<usize> = Vec::new();
-
-            let mark_clique = |set: &[usize], interferes: &mut [FxHashSet<usize>]| {
-                for i in 0..set.len() {
-                    let a = set[i];
-                    for &b in &set[i + 1..] {
-                        if a != b {
-                            interferes[a].insert(b);
-                            interferes[b].insert(a);
+            let mut edge_classes: FxHashSet<u32> = FxHashSet::default();
+            for actions in virtual_edges.values() {
+                for action in actions {
+                    match *action {
+                        VirtualEdgeAction::Copy { src, dst } => {
+                            edge_classes.insert(src);
+                            edge_classes.insert(dst);
+                        }
+                        VirtualEdgeAction::Materialize { src, .. } => {
+                            edge_classes.insert(src);
                         }
                     }
-                }
-            };
-
-            for (op_idx, op) in ops.iter().enumerate() {
-                if !reachable[op_idx] || !can_return[op_idx] {
-                    continue;
-                }
-                let state = classes.state(op_idx);
-                let live_regs = function.plan.live_registers(op.pc);
-                before_set.clear();
-                for (r, &cls) in state.iter().enumerate().take(register_count) {
-                    if live_regs & (1_u64 << r) != 0
-                        && let Some(&idx) = spec_idx.get(&cls)
-                    {
-                        before_set.push(idx);
-                    }
-                }
-                for slot in 0..op.depth {
-                    if let Some(&idx) = spec_idx.get(&state[MAX_REGISTERS + slot]) {
-                        before_set.push(idx);
-                    }
-                }
-                if let Some(&idx) = spec_idx.get(&state[ACCUMULATOR_LOCATION]) {
-                    before_set.push(idx);
-                }
-                mark_clique(&before_set, &mut interferes);
-
-                let after = &afters[op_idx];
-                // Any virtual produced by this op (e.g. Call/Construct) executes while
-                // live-before virtuals are active and thus interferes with all of them.
-                if matches!(op.step, Step::Call(_) | Step::Construct(_)) {
-                    let res = classes.result(op_idx, 0);
-                    if let Some(&res_idx) = spec_idx.get(&res) {
-                        for &b in &before_set {
-                            if b != res_idx {
-                                interferes[res_idx].insert(b);
-                                interferes[b].insert(res_idx);
-                            }
-                        }
-                    }
-                }
-
-                let fallthrough = op.step.falls_through().then_some(op.next);
-                for succ_pc in op.target.into_iter().chain(fallthrough) {
-                    let Some(succ_idx) = index_of(succ_pc) else {
-                        continue;
-                    };
-                    let succ_op = &ops[succ_idx];
-                    let succ_live = function.plan.live_registers(succ_pc);
-                    let succ_state = classes.state(succ_idx);
-                    after_set.clear();
-                    let mut visit_loc = |loc: usize| {
-                        let src = after[loc];
-                        let dst = succ_state[loc];
-                        if let Some(&s_idx) = spec_idx.get(&src) {
-                            after_set.push(s_idx);
-                            if src != dst
-                                && let Some(&d_idx) = spec_idx.get(&dst)
-                                && alloc_specs[s_idx].coalescable_with(&alloc_specs[d_idx])
-                            {
-                                copy_pairs.push((s_idx, d_idx));
-                            }
-                        }
-                    };
-                    for r in 0..register_count {
-                        if succ_live & (1_u64 << r) != 0 {
-                            visit_loc(r);
-                        }
-                    }
-                    for slot in 0..succ_op.depth {
-                        visit_loc(MAX_REGISTERS + slot);
-                    }
-                    visit_loc(ACCUMULATOR_LOCATION);
-                    mark_clique(&after_set, &mut interferes);
                 }
             }
 
-            let mut group_of: Vec<usize> = (0..n).collect();
-            let mut groups: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-            for (a, b) in copy_pairs {
-                let ga = group_of[a];
-                let gb = group_of[b];
-                if ga == gb || !alloc_specs[a].coalescable_with(&alloc_specs[b]) {
+            // 1. Prefer deferred `VirtualArray` inside a non-escaping `VirtualObject`
+            //    (e.g. `OrderedCollection` -> `this.elms = new Array()`).
+            let mut deferred_cands: Vec<(u32, u32, DeferredArraySpec)> = local_deferred_arrays
+                .into_iter()
+                .map(|(cls, (pc, spec))| (cls, pc, spec))
+                .collect();
+            deferred_cands.sort_unstable_by_key(|&(cls, _, _)| cls);
+            for (cls, op_pc, spec) in deferred_cands {
+                if in_loop(op_pc)
+                    || coalesced_classes.contains(&cls)
+                    || edge_classes.contains(&cls)
+                    || returned_classes.contains(&cls)
+                {
                     continue;
                 }
-                let conflicts = groups[ga]
-                    .iter()
-                    .any(|&x| groups[gb].iter().any(|&y| interferes[x].contains(&y)));
-                if !conflicts {
-                    let moved = std::mem::take(&mut groups[gb]);
-                    for &member in &moved {
-                        group_of[member] = ga;
-                    }
-                    groups[ga].extend(moved);
-                }
-            }
-
-            let zero_i8 = self.builder.ins().iconst(types::I8, 0);
-            let zero_i32 = self.builder.ins().iconst(types::I32, 0);
-            for members in groups {
-                let Some(&rep_idx) = members.first() else {
+                let Some(vobj) = virtuals.get(&cls) else {
                     continue;
                 };
-                let rep = &alloc_specs[rep_idx];
+                if vobj.deferred.is_some() || vobj.deferred_array.is_some() || vobj.states.is_some()
+                {
+                    continue;
+                }
+                let Some(field_idx) = vobj.slot_of(&spec.key) else {
+                    continue;
+                };
+                if virtual_array_escapes(
+                    function,
+                    selected,
+                    classes,
+                    opaque,
+                    &reachable,
+                    can_return,
+                    &afters,
+                    &[],
+                    Some((cls, &spec.key)),
+                    self.self_materializes,
+                    0,
+                ) {
+                    continue;
+                }
                 let id = self.next_virtual_id;
                 self.next_virtual_id += 1;
-                let fields = Rc::new(std::cell::RefCell::new(
-                    (0..rep.keys.len())
-                        .map(|_| FieldSlot::Boxed(Slot::new(self.builder, undefined)))
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice(),
-                ));
-                let field_types = Rc::new(std::cell::RefCell::new(
-                    vec![KnownType::Any; rep.keys.len()].into_boxed_slice(),
-                ));
-                let deferred = rep
-                    .deferred_key
-                    .as_ref()
-                    .and_then(|(def_key, child_shape)| {
-                        let &(child_tpl, child_len) =
-                            deferred_templates.get(&(def_key.clone(), *child_shape))?;
-                        let field_idx = rep.keys.iter().position(|k| k == def_key)?;
-                        let active = self.builder.declare_var(types::I8);
-                        self.builder.def_var(active, zero_i8);
-                        let def_fields: Rc<[Slot]> = (0..child_len)
-                            .map(|_| Slot::new(self.builder, undefined))
-                            .collect();
-                        Some(DeferredField {
-                            key: def_key.clone(),
-                            field_idx,
-                            active,
-                            template_ptr: child_tpl,
-                            child_shape_addr: *child_shape,
-                            fields: def_fields,
-                        })
-                    });
-                let states = rep.growing_table_ptr.map(|table_ptr| {
-                    let (_, ref state_keys, ref state_shape_addrs, _) =
-                        group_tables[&rep.group_key];
-                    let state_var = self.builder.declare_var(types::I32);
-                    self.builder.def_var(state_var, zero_i32);
-                    VirtualStateLayout {
-                        state_var,
-                        table_ptr,
-                        state_keys: Rc::clone(state_keys),
-                        state_shape_addrs: Rc::clone(state_shape_addrs),
-                    }
-                });
-                let vobj = VirtualObject {
+                let (base, len, active) = self.scratch_array_vars;
+                let va = VirtualArray {
                     id,
-                    template_ptr: rep.template_ptr,
-                    base_shape_addr: rep.base_shape_addr,
-                    final_shape_addr: rep.final_shape_addr,
-                    keys: Rc::clone(&rep.keys),
-                    fields,
-                    field_types,
-                    deferred,
-                    states,
+                    base,
+                    len,
+                    active,
+                    function_ptr: std::ptr::from_ref(function) as usize,
                 };
-                for idx in members {
-                    virtuals.insert(alloc_specs[idx].class, vobj.clone());
-                }
-            }
-        }
-
-        // Collect virtual edge transitions.
-        let mut virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>> =
-            FxHashMap::default();
-
-        if !virtuals.is_empty() {
-            for (pred_idx, pred_op) in ops.iter().enumerate() {
-                if !reachable[pred_idx] || !can_return[pred_idx] {
-                    continue;
-                }
-                let after = &afters[pred_idx];
-                let fallthrough = pred_op.step.falls_through().then_some(pred_op.next);
-                for succ_pc in pred_op.target.into_iter().chain(fallthrough) {
-                    let Some(succ_idx) = index_of(succ_pc) else {
+                self.scratch_array_claimed = true;
+                owned_virtual_array = Some(va);
+                virtual_deferred_arrays.insert(
+                    op_pc,
+                    (
+                        spec.array_pc,
+                        spec.ctor_field_idx,
+                        spec.array_callee_bits,
+                        va,
+                    ),
+                );
+                for (op_index, op) in ops.iter().enumerate() {
+                    if !reachable[op_index] || !can_return[op_index] {
                         continue;
-                    };
-                    let succ_op = &ops[succ_idx];
-                    let succ_live = function.plan.live_registers(succ_pc);
-                    let succ_state = classes.state(succ_idx);
-                    let mut actions = Vec::new();
-                    let mut check_loc = |loc: usize| {
-                        let src = after[loc];
-                        let dst = succ_state[loc];
-                        let src_vobj = virtuals.get(&src);
-                        let dst_vobj = virtuals.get(&dst);
-                        if let (Some(sv), Some(dv)) = (src_vobj, dst_vobj) {
-                            if sv.id != dv.id {
-                                actions.push(VirtualEdgeAction::Copy { src, dst });
+                    }
+                    if let Step::Load(_, src, ic_index) = op.step
+                        && classes.register(op_index, src) == cls
+                    {
+                        let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                        if key == spec.key {
+                            let dst_cls = classes.result(op_index, 0);
+                            if dst_cls != 0 {
+                                virtual_arrays.insert(dst_cls, va);
                             }
-                        } else if dst_vobj.is_none() && src_vobj.is_some() {
-                            actions.push(VirtualEdgeAction::Materialize { src, loc });
                         }
+                    }
+                }
+                if let Some(vobj_mut) = virtuals.get_mut(&cls) {
+                    vobj_mut.deferred_array = Some(DeferredArray {
+                        key: spec.key,
+                        field_idx,
+                        array: va,
+                    });
+                }
+                break;
+            }
+
+            // 2. Otherwise try a standalone non-escaping `[]` or `new Array()`.
+            if !self.scratch_array_claimed {
+                for (op_index, op) in ops.iter().enumerate() {
+                    if !reachable[op_index] || !can_return[op_index] || in_loop(op.pc) {
+                        continue;
+                    }
+                    let array_callee_bits = match op.step {
+                        Step::NewArray(_) => None,
+                        Step::Construct(0) => {
+                            let Some(ConstructSite::Array { callee_bits }) =
+                                selected.constructs.get(&op.pc)
+                            else {
+                                continue;
+                            };
+                            Some(*callee_bits)
+                        }
+                        _ => continue,
                     };
-                    for r in 0..register_count {
-                        if succ_live & (1_u64 << r) != 0 {
-                            check_loc(r);
-                        }
+                    let cls = classes.result(op_index, 0);
+                    if cls == 0 || virtual_arrays.contains_key(&cls) {
+                        continue;
                     }
-                    for slot in 0..succ_op.depth {
-                        check_loc(MAX_REGISTERS + slot);
+                    if virtual_array_escapes(
+                        function,
+                        selected,
+                        classes,
+                        opaque,
+                        &reachable,
+                        can_return,
+                        &afters,
+                        &[cls],
+                        None,
+                        self.self_materializes,
+                        0,
+                    ) {
+                        continue;
                     }
-                    check_loc(ACCUMULATOR_LOCATION);
-                    if !actions.is_empty() {
-                        virtual_edges.insert((pred_idx, succ_pc), actions);
-                    }
+                    let id = self.next_virtual_id;
+                    self.next_virtual_id += 1;
+                    let (base, len, active) = self.scratch_array_vars;
+                    let va = VirtualArray {
+                        id,
+                        base,
+                        len,
+                        active,
+                        function_ptr: std::ptr::from_ref(function) as usize,
+                    };
+                    self.scratch_array_claimed = true;
+                    owned_virtual_array = Some(va);
+                    virtual_arrays.insert(cls, va);
+                    virtual_array_creations.insert(op.pc, (va, array_callee_bits));
+                    break;
                 }
             }
         }
@@ -651,6 +913,10 @@ impl Emitter<'_, '_> {
             virtuals,
             virtual_constructs,
             virtual_deferred_constructs,
+            virtual_deferred_arrays,
+            virtual_arrays,
+            virtual_array_creations,
+            owned_virtual_array,
             virtual_op_states,
             virtual_edges,
         }

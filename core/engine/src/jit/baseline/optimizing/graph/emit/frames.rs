@@ -155,8 +155,11 @@ impl Frame<'_> {
 pub(super) struct CallerExit {
     pub(super) block: Block,
     /// Unique virtual objects passed into the callee as inputs; `block` takes
-    /// a `(bits, owner)` pair of parameters for each entry in order.
+    /// a word parameter for each entry in order.
     pub(super) shared_virtuals: Vec<(u32, VirtualObject)>,
+    /// Unique virtual arrays passed into the callee (directly or via `deferred_array`);
+    /// `block` takes a word parameter for each entry after `shared_virtuals`.
+    pub(super) shared_virtual_arrays: Vec<(u32, VirtualArray)>,
 }
 
 /// State carried between visits to one inlined closure call site.
@@ -179,12 +182,15 @@ pub(super) struct FrameEntry<'a> {
     pub(super) construct_miss: Option<Block>,
     pub(super) staged_init: Option<(&'a FxHashMap<u32, usize>, &'a [FieldSlot])>,
     pub(super) staged_deferred: Option<(u32, usize, usize, &'a DeferredField)>,
+    pub(super) staged_deferred_array: Option<(u32, usize, Option<u64>, VirtualArray)>,
     /// The caller's facts about each input, for an inlined call.
     pub(super) input_facts: &'a [Option<ReceiverFacts>],
     /// Static value types known about each input, for an inlined call.
     pub(super) input_types: &'a [KnownType],
     /// Scalar-replaced virtual objects passed as inputs to an inlined call.
     pub(super) input_virtuals: &'a [Option<VirtualObject>],
+    /// Non-escaping scratch-backed virtual arrays passed as inputs to an inlined call.
+    pub(super) input_virtual_arrays: &'a [Option<VirtualArray>],
     /// Constant objects passed as inputs to an inlined call.
     pub(super) input_const_objects: &'a [Option<JsObject>],
     /// Canonical alias IDs passed from the caller for each input (0 if none).
@@ -211,6 +217,12 @@ impl Frame<'_> {
         (class != 0).then(|| self.virtuals.get(&class)).flatten()
     }
 
+    pub(super) fn virtual_array_of(&self, class: u32) -> Option<VirtualArray> {
+        (class != 0)
+            .then(|| self.virtual_arrays.get(&class).copied())
+            .flatten()
+    }
+
     pub(super) fn virtual_args_of(&self, class: u32) -> Option<VirtualArguments> {
         (class != 0)
             .then(|| self.virtual_args.get(&class).copied())
@@ -227,6 +239,8 @@ impl Frame<'_> {
             SnapshotValue::VirtualClosure(vc_id)
         } else if let Some(vobj) = self.virtual_of(class) {
             vobj.to_snapshot_value()
+        } else if let Some(va) = self.virtual_array_of(class) {
+            SnapshotValue::VirtualArray(va)
         } else if let Some(vargs) = self.virtual_args_of(class) {
             SnapshotValue::VirtualArguments(vargs.id, vargs.mapped)
         } else {
@@ -443,6 +457,7 @@ pub(super) struct SnapshotVirtual {
     pub(super) template_ptr: usize,
     pub(super) fields: Rc<[FieldSlot]>,
     pub(super) deferred: Option<DeferredField>,
+    pub(super) deferred_array: Option<DeferredArray>,
     pub(super) states: Option<(Variable, usize)>,
 }
 
@@ -450,6 +465,7 @@ pub(super) struct SnapshotVirtual {
 pub(super) enum SnapshotValue {
     Concrete(Pair),
     Virtual(Box<SnapshotVirtual>),
+    VirtualArray(VirtualArray),
     VirtualArguments(u32, bool),
     VirtualClosure(u32),
 }

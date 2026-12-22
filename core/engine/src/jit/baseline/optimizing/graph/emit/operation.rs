@@ -160,6 +160,32 @@ impl Emitter<'_, '_> {
                     );
                     let argc = frame.inputs.len().saturating_sub(2) as i32;
                     reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
+                } else if let Some(va) = frame.virtual_array_of(src_class) {
+                    let name = &frame.function.code().ic[index].name;
+                    if *name == StaticJsStrings::LENGTH {
+                        let len = self.builder.use_var(va.len);
+                        let len32 = self.builder.ins().ireduce(types::I32, len);
+                        let pair = self.integer_value(len32);
+                        reg(dst).set_pair(self.builder, pair);
+                    } else {
+                        let array_shape_addr = frame
+                            .function
+                            .realm
+                            .intrinsics()
+                            .templates()
+                            .array()
+                            .shape()
+                            .jit_raw_shape(false);
+                        let method = frame.methods.get(&op.pc);
+                        let value = self.load_virtual_inherited_for_shape(
+                            frame.function,
+                            index,
+                            array_shape_addr,
+                            method,
+                            miss,
+                        );
+                        reg(dst).set_pair(self.builder, value);
+                    }
                 } else if let Some(vobj) = frame.virtual_of(src_class) {
                     let key: PropertyKey = frame.function.code().ic[index].name.clone().into();
                     if let Some(layout) = &vobj.states {
@@ -169,21 +195,30 @@ impl Emitter<'_, '_> {
                         reg(dst).set_pair(self.builder, value);
                     } else if let Some(slot_idx) = vobj.slot_of(&key) {
                         if vobj
-                            .deferred
+                            .deferred_array
                             .as_ref()
-                            .is_some_and(|d| d.field_idx == slot_idx)
+                            .is_some_and(|da| da.field_idx == slot_idx)
                         {
-                            self.ensure_deferred_materialized(vobj, miss);
-                        }
-                        let field = vobj.fields.borrow()[slot_idx];
-                        match field {
-                            FieldSlot::Boxed(slot) => {
-                                let value = slot.get(self.builder);
-                                reg(dst).set_pair(self.builder, value);
+                            let undefined = self.immediate(JsValue::undefined().jit_bits());
+                            reg(dst).set_pair(self.builder, undefined);
+                        } else {
+                            if vobj
+                                .deferred
+                                .as_ref()
+                                .is_some_and(|d| d.field_idx == slot_idx)
+                            {
+                                self.ensure_deferred_materialized(vobj, miss);
                             }
-                            FieldSlot::F64(var) => {
-                                let value = self.builder.use_var(var);
-                                reg(dst).set_f64(self.builder, value);
+                            let field = vobj.fields.borrow()[slot_idx];
+                            match field {
+                                FieldSlot::Boxed(slot) => {
+                                    let value = slot.get(self.builder);
+                                    reg(dst).set_pair(self.builder, value);
+                                }
+                                FieldSlot::F64(var) => {
+                                    let value = self.builder.use_var(var);
+                                    reg(dst).set_f64(self.builder, value);
+                                }
                             }
                         }
                     } else {
@@ -432,6 +467,11 @@ impl Emitter<'_, '_> {
                 if frame.virtual_args_of(src_class).is_some() {
                     let argc = frame.inputs.len().saturating_sub(2) as i32;
                     reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
+                } else if let Some(va) = frame.virtual_array_of(src_class) {
+                    let len = self.builder.use_var(va.len);
+                    let len32 = self.builder.ins().ireduce(types::I32, len);
+                    let pair = self.integer_value(len32);
+                    reg(dst).set_pair(self.builder, pair);
                 } else {
                     let speculate_i32 = is_speculative_length_i32(
                         self.allow_speculate_ic,
@@ -523,6 +563,9 @@ impl Emitter<'_, '_> {
                     if frame
                         .staged_deferred
                         .is_some_and(|(_, _, def_ctor_slot, _)| def_ctor_slot == ctor_slot)
+                        || frame
+                            .staged_deferred_array
+                            .is_some_and(|(_, def_ctor_slot, _, _)| def_ctor_slot == ctor_slot)
                     {
                         // Deferred child was staged directly into `def.fields` with `active = 1`.
                         self.staged_init_all_primitive = false;
@@ -796,19 +839,31 @@ impl Emitter<'_, '_> {
                 }
             }
             S::NewArray(dst) => {
-                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let owner = self.helper(
-                    self.signatures.clone,
-                    new_array as *const () as usize,
-                    &[self.activation, function],
-                );
-                self.require_nonzero(owner, miss);
-                self.invalidate_slot_cache_gc();
-                let value = self.root_value(owner);
-                reg(dst).set_pair(self.builder, value);
-                let dst_alias = self.alias_for_class(frame, frame.classes.result(op_index, 0));
-                if dst_alias != 0 {
-                    self.known_arrays.insert(dst_alias, KnownArray::Static);
+                if let Some((arr_pc, _, None, va)) = frame.staged_deferred_array
+                    && op.pc == arr_pc
+                {
+                    self.init_virtual_array(va);
+                    let undefined = self.immediate(JsValue::undefined().jit_bits());
+                    reg(dst).set_pair(self.builder, undefined);
+                } else if let Some(&(va, None)) = frame.virtual_array_creations.get(&op.pc) {
+                    self.init_virtual_array(va);
+                    let undefined = self.immediate(JsValue::undefined().jit_bits());
+                    reg(dst).set_pair(self.builder, undefined);
+                } else {
+                    let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                    let owner = self.helper(
+                        self.signatures.clone,
+                        new_array as *const () as usize,
+                        &[self.activation, function],
+                    );
+                    self.require_nonzero(owner, miss);
+                    self.invalidate_slot_cache_gc();
+                    let value = self.root_value(owner);
+                    reg(dst).set_pair(self.builder, value);
+                    let dst_alias = self.alias_for_class(frame, frame.classes.result(op_index, 0));
+                    if dst_alias != 0 {
+                        self.known_arrays.insert(dst_alias, KnownArray::Static);
+                    }
                 }
             }
             S::NewI32Array(dst, array_index, (tmp, last_val)) => {
@@ -914,6 +969,12 @@ impl Emitter<'_, '_> {
                     let index = self.read_exact_index(reg(index), idx_ty, miss);
                     let value = self.load_virtual_argument(frame, index, miss);
                     reg(dst).set_pair(self.builder, value);
+                } else if let Some(va) = frame.virtual_array_of(obj_class) {
+                    let idx_ty = reg_ty(index);
+                    let index = self.read_exact_index(reg(index), idx_ty, miss);
+                    let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
+                    let value = self.emit_load_indexed_virtual(va, index, no_gc_object, miss);
+                    reg(dst).set_pair(self.builder, value);
                 } else {
                     let obj_alias = self.alias_for_class(frame, obj_class);
                     let obj_ty = reg_ty(object);
@@ -973,59 +1034,67 @@ impl Emitter<'_, '_> {
             }
             S::StoreIndexed(object, index, src, ic_index) => {
                 let obj_class = frame.classes.register(op_index, object);
-                let obj_alias = self.alias_for_class(frame, obj_class);
-                let obj_ty = reg_ty(object);
-                let array_shape_inline = frame
-                    .function
-                    .realm
-                    .intrinsics()
-                    .templates()
-                    .array()
-                    .shape()
-                    .jit_raw_shape(true);
-                let known_inline_array = obj_ty.as_object_shape() == Some(array_shape_inline);
-                let known_array = (obj_alias != 0)
-                    .then(|| self.known_arrays.get(&obj_alias).copied())
-                    .flatten()
-                    .or(known_inline_array.then_some(KnownArray::Static));
-                let record_var = (obj_alias != 0 && known_array.is_none())
-                    .then(|| self.builder.declare_var(types::I8));
-                let idx_ty = reg_ty(index);
-                let src_ty = reg_ty(src);
-                let object = reg(object).get_pair(self.builder);
-                let index = self.read_exact_index(reg(index), idx_ty, miss);
-                let observed_kind = frame
-                    .function
-                    .code()
-                    .element_ic
-                    .get(ic_index)
-                    .and_then(crate::vm::ElementIC::indexed_kind);
-                self.store_indexed(
-                    &frame.function.realm,
-                    object,
-                    obj_ty.is_object(),
-                    known_array,
-                    record_var,
-                    index,
-                    reg(src),
-                    src_ty,
-                    observed_kind,
-                    miss,
-                );
-                if let Some(var) = record_var {
-                    self.known_arrays
-                        .insert(obj_alias, KnownArray::Guarded(var));
-                } else if known_inline_array && obj_alias != 0 {
-                    self.known_arrays
-                        .entry(obj_alias)
-                        .or_insert(KnownArray::Static);
+                if let Some(va) = frame.virtual_array_of(obj_class) {
+                    let idx_ty = reg_ty(index);
+                    let src_ty = reg_ty(src);
+                    let index = self.read_exact_index(reg(index), idx_ty, miss);
+                    let val = reg(src).get_pair(self.builder);
+                    self.emit_store_indexed_virtual(va, index, val, src_ty, miss);
+                } else {
+                    let obj_alias = self.alias_for_class(frame, obj_class);
+                    let obj_ty = reg_ty(object);
+                    let array_shape_inline = frame
+                        .function
+                        .realm
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape()
+                        .jit_raw_shape(true);
+                    let known_inline_array = obj_ty.as_object_shape() == Some(array_shape_inline);
+                    let known_array = (obj_alias != 0)
+                        .then(|| self.known_arrays.get(&obj_alias).copied())
+                        .flatten()
+                        .or(known_inline_array.then_some(KnownArray::Static));
+                    let record_var = (obj_alias != 0 && known_array.is_none())
+                        .then(|| self.builder.declare_var(types::I8));
+                    let idx_ty = reg_ty(index);
+                    let src_ty = reg_ty(src);
+                    let object = reg(object).get_pair(self.builder);
+                    let index = self.read_exact_index(reg(index), idx_ty, miss);
+                    let observed_kind = frame
+                        .function
+                        .code()
+                        .element_ic
+                        .get(ic_index)
+                        .and_then(crate::vm::ElementIC::indexed_kind);
+                    self.store_indexed(
+                        &frame.function.realm,
+                        object,
+                        obj_ty.is_object(),
+                        known_array,
+                        record_var,
+                        index,
+                        reg(src),
+                        src_ty,
+                        observed_kind,
+                        miss,
+                    );
+                    if let Some(var) = record_var {
+                        self.known_arrays
+                            .insert(obj_alias, KnownArray::Guarded(var));
+                    } else if known_inline_array && obj_alias != 0 {
+                        self.known_arrays
+                            .entry(obj_alias)
+                            .or_insert(KnownArray::Static);
+                    }
+                    self.slot_cache_mutated.record_index_or_length();
+                    self.slot_cache_allocated = true;
+                    self.downgrade_hoisted_dense_arrays();
+                    self.slot_cache.retain(|_, entry| {
+                        entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                    });
                 }
-                self.slot_cache_mutated.record_index_or_length();
-                self.slot_cache_allocated = true;
-                self.downgrade_hoisted_dense_arrays();
-                self.slot_cache.retain(|_, entry| {
-                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                });
             }
             S::Global(dst, binding, cache) | S::CaptureGlobalLocator(Some(dst), binding, cache) => {
                 let (value, const_obj) = self.load_global(frame, op.pc, binding, cache, miss);
@@ -1800,6 +1869,9 @@ impl Emitter<'_, '_> {
                     .is_some_and(|lazy| lazy.may_be_materialized[op_index])
                 {
                     self.emit_drop_lazy_vm_env_if_active(frame, false);
+                }
+                if let Some(va) = frame.owned_virtual_array {
+                    self.cleanup_virtual_array_vars(va.base, va.active);
                 }
                 self.record_return_slot_cache();
                 self.record_return_known_arrays();

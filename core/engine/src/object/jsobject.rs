@@ -2479,6 +2479,31 @@ impl<T: NativeObject> JsObject<T> {
         Ok(borrowed)
     }
 
+    /// Mutates an unborrowed object in-place for a non-GC, non-reentrant dense array grow
+    /// without bumping thread-local borrow counters.
+    ///
+    /// # Safety
+    ///
+    /// `f` must not trigger garbage collection, re-enter JS, or borrow any `GcRefCell`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) unsafe fn with_unborrowed_mut_dense_grow<R>(
+        &self,
+        f: impl FnOnce(&mut Object<T>) -> R,
+    ) -> Option<R> {
+        if !self.inner.object.is_unborrowed() {
+            return None;
+        }
+        Gc::clear_trivial_drop(&self.inner);
+        // SAFETY: `is_unborrowed()` verified no active borrow exists on this cell, and the
+        // caller guarantees `f` neither triggers GC nor re-enters any `GcRefCell` borrow.
+        Some(f(unsafe { &mut *self.inner.object.as_ptr() }))
+    }
+
     /// Checks if the garbage collected memory is the same.
     ///
     /// # Examples

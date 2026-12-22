@@ -2031,6 +2031,7 @@ impl IndexedProperties {
     /// sparse and the caller should fall back to the slow path.
     ///
     /// Handles type transitions: `DenseI32` → `DenseF64` → `DenseElement`.
+    #[inline]
     pub(crate) fn push_dense(
         &mut self,
         value: &JsValue,

@@ -11935,3 +11935,176 @@ fn f64_truthiness_and_int32_math_pow_preserve_ieee754() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 2 && stats.entries >= 100, "{stats:?}");
 }
+
+#[test]
+fn virtual_array_lifo_scratch_and_deopt_materialization() {
+    const SOURCE: &str = r#"
+        function OrderedCollection() {
+            this.elms = new Array();
+        }
+        OrderedCollection.prototype.add = function (elm) {
+            this.elms.push(elm);
+        };
+        OrderedCollection.prototype.size = function () {
+            return this.elms.length;
+        };
+        OrderedCollection.prototype.removeFirst = function () {
+            return this.elms.pop();
+        };
+        OrderedCollection.prototype.at = function (i) {
+            return this.elms[i];
+        };
+
+        function addConsuming(v, coll) {
+            var cc = v.neighbors;
+            for (var i = 0; i < cc.size(); i++) {
+                var n = cc.at(i);
+                if (n.mark === 0) {
+                    n.mark = 1;
+                    coll.add(n);
+                }
+            }
+        }
+
+        function walkGraph(root) {
+            var todo = new OrderedCollection();
+            todo.add(root);
+            var sum = 0;
+            while (todo.size() > 0) {
+                var cur = todo.removeFirst();
+                sum += cur.val;
+                addConsuming(cur, todo);
+            }
+            return sum;
+        }
+
+        function standaloneStack(n, extra) {
+            var stack = [];
+            for (var i = 0; i < n; i++) {
+                stack.push(i + 1);
+            }
+            if (extra !== undefined) {
+                stack.push(extra);
+            }
+            var total = 0;
+            var len = stack.length;
+            if (len > 0 && typeof stack[0] === "number") {
+                stack[0] = stack[0] + 10;
+            }
+            while (stack.length > 0) {
+                var v = stack.pop();
+                total += typeof v === "string" ? v.length : v;
+            }
+            var emptyPop = stack.pop();
+            return total + (emptyPop === undefined ? 0 : 1000);
+        }
+
+        function recursiveStack(depth, n) {
+            var s = new Array();
+            for (var i = 0; i < n; i++) s.push(depth * 10 + i);
+            var sub = depth > 0 ? recursiveStack(depth - 1, n) : 0;
+            var acc = sub;
+            while (s.length > 0) acc += s.pop();
+            return acc;
+        }
+
+        function makeNodes(k) {
+            var nodes = [];
+            for (var i = 0; i < k; i++) {
+                nodes.push({ val: i + 1, mark: 0, neighbors: new OrderedCollection() });
+            }
+            for (var i = 0; i + 1 < k; i++) {
+                nodes[i].neighbors.add(nodes[i + 1]);
+            }
+            return nodes;
+        }
+
+        var r1 = 0;
+        for (var iter = 0; iter < 60; iter++) {
+            var nodes = makeNodes(6);
+            nodes[0].mark = 1;
+            r1 += walkGraph(nodes[0]);
+        }
+
+        var r2 = 0;
+        for (var iter = 0; iter < 60; iter++) {
+            r2 += standaloneStack(5, iter === 0 ? 1 : undefined);
+        }
+        // Trigger non-GC-owned string push deopt & materialization mid-function.
+        var r2Str = standaloneStack(4, "hello");
+        // Trigger > SCRATCH_ARRAY_CAP (512) overflow deopt & materialization.
+        var r2Big = standaloneStack(600, undefined);
+
+        var r3 = 0;
+        for (var iter = 0; iter < 60; iter++) {
+            r3 += recursiveStack(4, 3);
+        }
+
+        // Verify GC tracing keeps objects alive when held ONLY inside scratch_slots.
+        function allocChurn() {
+            var a = { x: 1, y: 2 };
+            return a.x + a.y;
+        }
+        function gcAcrossScratch(n) {
+            var todo = new OrderedCollection();
+            for (var i = 0; i < n; i++) {
+                todo.add({ v: i + 10 });
+            }
+            var churn = 0;
+            for (var j = 0; j < 200; j++) {
+                churn += allocChurn();
+            }
+            var s = 0;
+            while (todo.size() > 0) {
+                s += todo.removeFirst().v;
+            }
+            return s + churn;
+        }
+        var rGc = 0;
+        for (var iter = 0; iter < 60; iter++) {
+            rGc += gcAcrossScratch(6);
+        }
+
+        // Verify Array.prototype setter deopt materialization.
+        var setterHits = 0;
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            set: function () { setterHits++; },
+            get: function () { return 0; }
+        });
+        var r4 = standaloneStack(2, undefined);
+        delete Array.prototype[0];
+
+        // Verify scratch stack still clean after deopts.
+        var r5 = standaloneStack(5, undefined);
+        [r1, r2, r2Str, r2Big, r3, rGc, setterHits, r4, r5].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 3 && stats.entries >= 100, "{stats:?}");
+
+    // Also run with high loop_backedges threshold so loops are NOT compiled as
+    // opaque loop kernels and VirtualArray / DeferredArray actually activate on
+    // walkGraph, standaloneStack, recursiveStack, and gcAcrossScratch.
+    let mut ctx = Context::builder().jit(true).build().expect("jit context");
+    let tier = Tier::new(8, true).expect("host optimizer");
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 100_000,
+    });
+    let actual = ctx
+        .eval(Source::from_bytes(SOURCE))
+        .expect("jit eval")
+        .to_string(&mut ctx)
+        .expect("jit str")
+        .to_std_string_escaped();
+    assert_eq!(actual, expected);
+}

@@ -362,6 +362,9 @@ impl Emitter<'_, '_> {
                             && frame
                                 .virtual_args_of(frame.classes.register(def_idx, load_src))
                                 .is_none()
+                            && frame
+                                .virtual_array_of(frame.classes.register(def_idx, load_src))
+                                .is_none()
                     }
                     Step::LoadIndexed(..)
                     | Step::Captured(..)

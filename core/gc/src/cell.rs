@@ -337,6 +337,13 @@ impl<T: ?Sized> GcRefCell<T> {
         self.cell.get()
     }
 
+    /// Returns `true` when this cell has no active shared or mutable borrows.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_unborrowed(&self) -> bool {
+        self.borrow.get().0 == UNUSED
+    }
+
     /// Immutably borrows the wrapped value.
     ///
     /// The borrow lasts until the returned `GcCellRef` exits scope.

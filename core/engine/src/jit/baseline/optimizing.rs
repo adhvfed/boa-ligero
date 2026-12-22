@@ -249,12 +249,21 @@ struct ActiveFrame {
     child_is_construct: u8,
 }
 
+/// Capacity of the LIFO scratch array stack stored inside [`ObjectRoots`].
+///
+/// Backed by primitives and uncounted `JsObject` words only (no strings/symbols/BigInts),
+/// traced by `ObjectRoots::trace` on every minor and major GC.
+const SCRATCH_ARRAY_CAP: usize = 512;
+
 /// Snapshots of object-valued slots. Generated code copies the object word
 /// into this area and publishes the initialized prefix. The area is registered
 /// once per top-level activation in `OptimizingTier::run`.
+#[repr(C)]
 struct ObjectRoots {
     len: Cell<usize>,
+    scratch_len: Cell<usize>,
     slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
+    scratch_slots: [UnsafeCell<MaybeUninit<JsValue>>; SCRATCH_ARRAY_CAP],
 }
 
 impl ObjectRoots {
@@ -441,6 +450,12 @@ unsafe impl Trace for ObjectRoots {
             let value = unsafe { (&*slot.get()).assume_init_ref() };
             let object = value.as_object_borrowed().expect("borrowed object slot");
             unsafe { Trace::trace(&*object, tracer) };
+        }
+        for slot in &self.scratch_slots[..self.scratch_len.get()] {
+            let value = unsafe { (&*slot.get()).assume_init_ref() };
+            if let Some(object) = value.as_object_borrowed() {
+                unsafe { Trace::trace(&*object, tracer) };
+            }
         }
     }
 
@@ -6058,6 +6073,7 @@ impl PreparedEntry {
         let objects: &ObjectRoots = unsafe {
             let ptr = objects_slot.as_mut_ptr();
             (&raw mut (*ptr).len).write(Cell::new(0));
+            (&raw mut (*ptr).scratch_len).write(Cell::new(0));
             objects_slot.assume_init_ref()
         };
         let mut activation_slot = ScopedActivation(MaybeUninit::<Activation>::uninit());

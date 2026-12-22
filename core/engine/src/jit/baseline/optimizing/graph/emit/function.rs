@@ -115,6 +115,7 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(cont);
     }
 
+    #[allow(clippy::large_types_passed_by_value)]
     pub(super) fn function(
         &mut self,
         function: &Gc<Function>,
@@ -132,9 +133,11 @@ impl Emitter<'_, '_> {
             construct_miss,
             staged_init,
             staged_deferred,
+            staged_deferred_array,
             input_facts,
             input_types,
             input_virtuals,
+            input_virtual_arrays,
             input_const_objects,
             input_aliases,
             return_virtual,
@@ -392,6 +395,10 @@ impl Emitter<'_, '_> {
             virtuals,
             virtual_constructs,
             virtual_deferred_constructs,
+            virtual_deferred_arrays,
+            virtual_arrays,
+            virtual_array_creations,
+            owned_virtual_array,
             virtual_op_states,
             virtual_edges,
         } = if staged_init.is_some() {
@@ -404,6 +411,7 @@ impl Emitter<'_, '_> {
                 &opaque,
                 can_return,
                 input_virtuals,
+                input_virtual_arrays,
                 return_virtual,
                 undefined,
             )
@@ -1191,6 +1199,7 @@ impl Emitter<'_, '_> {
             construct_miss,
             staged_init,
             staged_deferred,
+            staged_deferred_array,
             blocks,
             misses,
             methods,
@@ -1200,6 +1209,10 @@ impl Emitter<'_, '_> {
             types,
             input_types,
             virtuals,
+            virtual_arrays,
+            virtual_array_creations,
+            virtual_deferred_arrays,
+            owned_virtual_array,
             virtual_args,
             virtual_constructs,
             virtual_deferred_constructs,
@@ -1355,6 +1368,7 @@ impl Emitter<'_, '_> {
         ) = self.compute_loop_effects(
             function,
             selected,
+            &frame,
             &backward_targets,
             &opaque,
             &loop_sites,

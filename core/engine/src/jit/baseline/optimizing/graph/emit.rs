@@ -77,14 +77,14 @@ use super::{
     materialize_live_virtual_object_2_prim_slack, materialize_live_virtual_object_2_slack,
     materialize_live_virtual_object_3, materialize_live_virtual_object_3_prim,
     materialize_live_virtual_object_state, materialize_virtual_arguments,
-    materialize_virtual_closure, materialize_virtual_object, materialize_virtual_object_state,
-    math_pow, math_random, new_array, new_array_one, new_empty_object, new_i32_array,
-    new_i32_array_into_slot, new_object_literal, new_object_literal_2, new_object_literal_2_deopt,
-    new_object_literal_i32_array_concat3, push_array, read, read_indexed, read_unique,
-    set_private_field, string_char_at, string_char_code_at, to_string_primitive, truthy,
-    type_name_index, type_of, verify_field_reps, write, write_captured, write_dense_element_slot,
-    write_global, write_global_declarative, write_indexed, write_new_object_slot,
-    write_object_slot, write_slot,
+    materialize_virtual_array, materialize_virtual_closure, materialize_virtual_object,
+    materialize_virtual_object_state, math_pow, math_random, new_array, new_array_one,
+    new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
+    new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
+    push_array, read, read_indexed, read_unique, set_private_field, string_char_at,
+    string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, verify_field_reps,
+    write, write_captured, write_dense_element_slot, write_global, write_global_declarative,
+    write_indexed, write_new_object_slot, write_object_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -694,6 +694,14 @@ pub(in super::super) fn compile(
     };
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
+    let scratch_array_base = builder.declare_var(WORD);
+    let scratch_array_len = builder.declare_var(WORD);
+    let scratch_array_active = builder.declare_var(types::I8);
+    let scratch_zero_word = builder.ins().iconst(WORD, 0);
+    let scratch_zero_i8 = builder.ins().iconst(types::I8, 0);
+    builder.def_var(scratch_array_base, scratch_zero_word);
+    builder.def_var(scratch_array_len, scratch_zero_word);
+    builder.def_var(scratch_array_active, scratch_zero_i8);
     let dependencies = Dependencies::default();
     dependencies.field_rep_verified_gen.set(
         crate::object::shape::shared_shape::FIELD_REP_GEN
@@ -783,6 +791,8 @@ pub(in super::super) fn compile(
         pinned_const_objects: FxHashSet::default(),
         nonzero: Vec::new(),
         next_virtual_id: 0,
+        scratch_array_vars: (scratch_array_base, scratch_array_len, scratch_array_active),
+        scratch_array_claimed: false,
         next_alias: 1,
         saved_frame: ScratchSlot::default(),
         frame_state: ScratchSlot::default(),
@@ -1057,9 +1067,11 @@ pub(in super::super) fn compile(
             construct_miss: None,
             staged_init: None,
             staged_deferred: None,
+            staged_deferred_array: None,
             input_facts: &[],
             input_types: &root_input_types,
             input_virtuals: &[],
+            input_virtual_arrays: &[],
             input_const_objects: &[],
             input_aliases: &[],
             return_virtual: None,
@@ -1650,6 +1662,11 @@ struct Emitter<'a, 'b> {
     nonzero: Vec<Value>,
     /// Monotonic identity counter for scalar-replaced virtual objects.
     next_virtual_id: u32,
+    /// Pre-declared `(base, len, active)` SSA variables for the single LIFO
+    /// scratch-backed `VirtualArray` allowed per compiled function.
+    scratch_array_vars: (Variable, Variable, Variable),
+    /// Whether any frame in this compiled function has claimed `scratch_array_vars`.
+    scratch_array_claimed: bool,
     /// Monotonic canonical alias ID counter shared across inlined frames for `slot_cache`.
     next_alias: u32,
     // Exit capture copies one inlined frame before spilling the next. Its

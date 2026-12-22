@@ -271,119 +271,132 @@ impl Emitter<'_, '_> {
                 let receiver_ty = frame.types.operand(op_index, first);
                 let arg_ty = frame.types.operand(op_index, first + 2);
                 let recv_class = frame.classes.operand(op_index, first);
-                let recv_alias = self.alias_for_class(frame, recv_class);
-                let array_shape_inline = frame
-                    .function
-                    .realm
-                    .intrinsics()
-                    .templates()
-                    .array()
-                    .shape()
-                    .jit_raw_shape(true);
-                let known_inline_array = receiver_ty.as_object_shape() == Some(array_shape_inline);
-                let known_array = (recv_alias != 0)
-                    .then(|| self.known_arrays.get(&recv_alias).copied())
-                    .flatten()
-                    .or(known_inline_array.then_some(KnownArray::Static));
-                let record_var = (recv_alias != 0 && known_array.is_none())
-                    .then(|| self.builder.declare_var(types::I8));
-                let recv_facts = frame.class_facts.get(&recv_class).copied();
-                let meta = Box::new(ArrayProtoMeta::new(&frame.function.realm));
-                let fast_ptrs = meta.inline_fast_ptrs();
-                let meta_addr = std::ptr::from_ref(&*meta) as usize;
-                self.dependencies.array_proto_metas.push(meta);
-                let cached_len = (recv_alias != 0)
-                    .then(|| {
-                        self.slot_cache
-                            .get(&(recv_alias, StaticJsStrings::LENGTH))
-                            .filter(|entry| entry.non_owning)
-                            .map(|entry| entry.value.bits)
-                    })
-                    .flatten();
-                let out = self.emit_array_push(
-                    receiver,
-                    receiver_ty,
-                    known_array,
-                    record_var,
-                    recv_facts,
-                    argument,
-                    arg_ty,
-                    fast_ptrs,
-                    meta_addr,
-                    cached_len,
-                    miss,
-                );
-                if let Some(var) = record_var {
-                    self.known_arrays
-                        .insert(recv_alias, KnownArray::Guarded(var));
-                } else if known_inline_array && recv_alias != 0 {
-                    self.known_arrays
-                        .entry(recv_alias)
-                        .or_insert(KnownArray::Static);
+                if let Some(va) = frame.virtual_array_of(recv_class) {
+                    let meta = Box::new(ArrayProtoMeta::new(&frame.function.realm));
+                    let fast_ptrs = meta.inline_fast_ptrs();
+                    self.dependencies.array_proto_metas.push(meta);
+                    self.emit_array_push_virtual(va, argument, arg_ty, fast_ptrs, miss)
+                } else {
+                    let recv_alias = self.alias_for_class(frame, recv_class);
+                    let array_shape_inline = frame
+                        .function
+                        .realm
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape()
+                        .jit_raw_shape(true);
+                    let known_inline_array =
+                        receiver_ty.as_object_shape() == Some(array_shape_inline);
+                    let known_array = (recv_alias != 0)
+                        .then(|| self.known_arrays.get(&recv_alias).copied())
+                        .flatten()
+                        .or(known_inline_array.then_some(KnownArray::Static));
+                    let record_var = (recv_alias != 0 && known_array.is_none())
+                        .then(|| self.builder.declare_var(types::I8));
+                    let recv_facts = frame.class_facts.get(&recv_class).copied();
+                    let meta = Box::new(ArrayProtoMeta::new(&frame.function.realm));
+                    let fast_ptrs = meta.inline_fast_ptrs();
+                    let meta_addr = std::ptr::from_ref(&*meta) as usize;
+                    self.dependencies.array_proto_metas.push(meta);
+                    let cached_len = (recv_alias != 0)
+                        .then(|| {
+                            self.slot_cache
+                                .get(&(recv_alias, StaticJsStrings::LENGTH))
+                                .filter(|entry| entry.non_owning)
+                                .map(|entry| entry.value.bits)
+                        })
+                        .flatten();
+                    let out = self.emit_array_push(
+                        receiver,
+                        receiver_ty,
+                        known_array,
+                        record_var,
+                        recv_facts,
+                        argument,
+                        arg_ty,
+                        fast_ptrs,
+                        meta_addr,
+                        cached_len,
+                        miss,
+                    );
+                    if let Some(var) = record_var {
+                        self.known_arrays
+                            .insert(recv_alias, KnownArray::Guarded(var));
+                    } else if known_inline_array && recv_alias != 0 {
+                        self.known_arrays
+                            .entry(recv_alias)
+                            .or_insert(KnownArray::Static);
+                    }
+                    self.slot_cache_mutated.record_index_or_length();
+                    self.slot_cache_allocated = true;
+                    self.downgrade_hoisted_dense_arrays();
+                    self.slot_cache.retain(|_, entry| {
+                        entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                    });
+                    out
                 }
-                self.slot_cache_mutated.record_index_or_length();
-                self.slot_cache_allocated = true;
-                self.downgrade_hoisted_dense_arrays();
-                self.slot_cache.retain(|_, entry| {
-                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                });
-                out
             }
             Intrinsic::ArrayPop => {
                 let receiver = frame.operands[first].get(self.builder);
                 let receiver_ty = frame.types.operand(op_index, first);
                 let recv_class = frame.classes.operand(op_index, first);
-                let recv_alias = self.alias_for_class(frame, recv_class);
-                let array_shape = frame
-                    .function
-                    .realm
-                    .intrinsics()
-                    .templates()
-                    .array()
-                    .shape();
-                let array_shape_inline = array_shape.jit_raw_shape(true);
-                let known_inline_array = receiver_ty.as_object_shape() == Some(array_shape_inline);
-                let known_array = (recv_alias != 0)
-                    .then(|| self.known_arrays.get(&recv_alias).copied())
-                    .flatten()
-                    .or(known_inline_array.then_some(KnownArray::Static));
-                let record_var = (recv_alias != 0 && known_array.is_none())
-                    .then(|| self.builder.declare_var(types::I8));
-                let recv_facts = frame.class_facts.get(&recv_class).copied();
-                let array_shape_addr = array_shape.to_addr_usize();
-                let cached_len = (recv_alias != 0)
-                    .then(|| {
-                        self.slot_cache
-                            .get(&(recv_alias, StaticJsStrings::LENGTH))
-                            .filter(|entry| entry.non_owning)
-                            .map(|entry| entry.value.bits)
-                    })
-                    .flatten();
-                let out = self.emit_array_pop(
-                    receiver,
-                    receiver_ty,
-                    known_array,
-                    record_var,
-                    recv_facts,
-                    array_shape_addr,
-                    cached_len,
-                    miss,
-                );
-                if let Some(var) = record_var {
-                    self.known_arrays
-                        .insert(recv_alias, KnownArray::Guarded(var));
-                } else if known_inline_array && recv_alias != 0 {
-                    self.known_arrays
-                        .entry(recv_alias)
-                        .or_insert(KnownArray::Static);
+                if let Some(va) = frame.virtual_array_of(recv_class) {
+                    self.emit_array_pop_virtual(va, miss)
+                } else {
+                    let recv_alias = self.alias_for_class(frame, recv_class);
+                    let array_shape = frame
+                        .function
+                        .realm
+                        .intrinsics()
+                        .templates()
+                        .array()
+                        .shape();
+                    let array_shape_inline = array_shape.jit_raw_shape(true);
+                    let known_inline_array =
+                        receiver_ty.as_object_shape() == Some(array_shape_inline);
+                    let known_array = (recv_alias != 0)
+                        .then(|| self.known_arrays.get(&recv_alias).copied())
+                        .flatten()
+                        .or(known_inline_array.then_some(KnownArray::Static));
+                    let record_var = (recv_alias != 0 && known_array.is_none())
+                        .then(|| self.builder.declare_var(types::I8));
+                    let recv_facts = frame.class_facts.get(&recv_class).copied();
+                    let array_shape_addr = array_shape.to_addr_usize();
+                    let cached_len = (recv_alias != 0)
+                        .then(|| {
+                            self.slot_cache
+                                .get(&(recv_alias, StaticJsStrings::LENGTH))
+                                .filter(|entry| entry.non_owning)
+                                .map(|entry| entry.value.bits)
+                        })
+                        .flatten();
+                    let out = self.emit_array_pop(
+                        receiver,
+                        receiver_ty,
+                        known_array,
+                        record_var,
+                        recv_facts,
+                        array_shape_addr,
+                        cached_len,
+                        miss,
+                    );
+                    if let Some(var) = record_var {
+                        self.known_arrays
+                            .insert(recv_alias, KnownArray::Guarded(var));
+                    } else if known_inline_array && recv_alias != 0 {
+                        self.known_arrays
+                            .entry(recv_alias)
+                            .or_insert(KnownArray::Static);
+                    }
+                    self.slot_cache_mutated.record_index_or_length();
+                    self.slot_cache_allocated = true;
+                    self.downgrade_hoisted_dense_arrays();
+                    self.slot_cache.retain(|_, entry| {
+                        entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
+                    });
+                    out
                 }
-                self.slot_cache_mutated.record_index_or_length();
-                self.slot_cache_allocated = true;
-                self.downgrade_hoisted_dense_arrays();
-                self.slot_cache.retain(|_, entry| {
-                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                });
-                out
             }
             Intrinsic::StringCharCodeAt => {
                 let receiver = frame.operands[first].get(self.builder);
@@ -468,6 +481,7 @@ impl Emitter<'_, '_> {
         Pair { bits }
     }
 
+    #[allow(clippy::large_types_passed_by_value)]
     pub(super) fn one_call(
         &mut self,
         target: &Call,

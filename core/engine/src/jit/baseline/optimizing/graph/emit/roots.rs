@@ -316,31 +316,39 @@ impl Emitter<'_, '_> {
         let target_classes = frame.classes.state(target_idx);
         let mut slots = Vec::with_capacity(frame.registers.len() + depth + 1);
         let mut seen_virtuals: FxHashSet<u32> = FxHashSet::default();
-        let push_vobj_boxed_fields = |slots: &mut Vec<Slot>, vobj: &VirtualObject| {
-            slots.extend(vobj.fields.borrow().iter().filter_map(|f| match *f {
-                FieldSlot::Boxed(s) => Some(s),
-                FieldSlot::F64(_) => None,
-            }));
-            if let Some(ref def) = vobj.deferred {
-                slots.extend(def.fields.iter().copied());
-            }
-        };
+        let push_vobj_boxed_fields =
+            |slots: &mut Vec<Slot>, vobj: &VirtualObject| {
+                let da_idx = vobj.deferred_array.as_ref().map(|da| da.field_idx);
+                slots.extend(vobj.fields.borrow().iter().enumerate().filter_map(
+                    |(i, f)| match *f {
+                        FieldSlot::Boxed(s) if Some(i) != da_idx => Some(s),
+                        _ => None,
+                    },
+                ));
+                if let Some(ref def) = vobj.deferred {
+                    slots.extend(def.fields.iter().copied());
+                }
+            };
         for (index, slot) in frame.registers.iter().enumerate() {
             if live & (1_u64 << index) != 0 {
                 if let Some(vobj) = frame.virtual_of(target_classes[index]) {
                     if seen_virtuals.insert(vobj.id) {
                         push_vobj_boxed_fields(&mut slots, vobj);
                     }
+                } else if frame.virtual_array_of(target_classes[index]).is_some() {
+                    // Elements live in `ObjectRoots::scratch_slots`, already traced by GC.
                 } else if let RegSlot::Boxed(slot) = *slot {
                     slots.push(slot);
                 }
             }
         }
         for (slot_idx, &slot) in frame.operands[..depth].iter().enumerate() {
-            if let Some(vobj) = frame.virtual_of(target_classes[MAX_REGISTERS + slot_idx]) {
+            let cls = target_classes[MAX_REGISTERS + slot_idx];
+            if let Some(vobj) = frame.virtual_of(cls) {
                 if seen_virtuals.insert(vobj.id) {
                     push_vobj_boxed_fields(&mut slots, vobj);
                 }
+            } else if frame.virtual_array_of(cls).is_some() {
             } else {
                 slots.push(slot);
             }
@@ -349,6 +357,10 @@ impl Emitter<'_, '_> {
             if seen_virtuals.insert(vobj.id) {
                 push_vobj_boxed_fields(&mut slots, vobj);
             }
+        } else if frame
+            .virtual_array_of(target_classes[ACCUMULATOR_LOCATION])
+            .is_some()
+        {
         } else {
             slots.push(frame.accumulator);
         }

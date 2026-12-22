@@ -77,6 +77,7 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         materialize_live_virtual_object_3_prim as *const () as usize,
         materialize_live_virtual_object_state as *const () as usize,
         materialize_virtual_arguments as *const () as usize,
+        materialize_virtual_array as *const () as usize,
         write_global as *const () as usize,
         write_global_declarative as *const () as usize,
         write_captured as *const () as usize,
@@ -443,6 +444,120 @@ pub(super) fn detect_staged_deferred_child(
                 ctor_field_idx,
                 child_pc: child_op.pc,
                 child_meta,
+            });
+        }
+    }
+    None
+}
+
+/// Detects a single deferred empty `Array` (`new Array()` or `[]`) constructed
+/// inside a pure `FinalShapeInit` constructor and stored directly into `this.<key>`
+/// (e.g. `this.elms = new Array()` inside `OrderedCollection`).
+pub(super) fn detect_staged_deferred_array(
+    site: &OrdinaryConstructSite,
+) -> Option<DeferredArraySpec> {
+    if !site.pure {
+        return None;
+    }
+    let Call::Inline(ctor_fn, ctor_selected) = &site.target else {
+        return None;
+    };
+    let init = ctor_fn.plan.final_shape_init.as_ref()?;
+    let ops = &ctor_fn.plan.operations;
+    let empty_opaque = FxHashSet::default();
+    let ctor_classes = ctor_fn
+        .plan
+        .value_classes(ctor_fn.key.arguments + 2, &empty_opaque);
+
+    for (store_idx, store_op) in ops.iter().enumerate() {
+        let Step::Store(_, src, _) = store_op.step else {
+            continue;
+        };
+        let Some(&ctor_field_idx) = init.pc_to_slot.get(&store_op.pc) else {
+            continue;
+        };
+        let src_class = ctor_classes.register(store_idx, src);
+        let Some(ClassOrigin::Result(arr_idx)) = ctor_classes.origin(src_class) else {
+            continue;
+        };
+        if arr_idx >= store_idx {
+            continue;
+        }
+        if ops[arr_idx..store_idx]
+            .iter()
+            .any(|op| op.target.is_some() || matches!(op.step, Step::Return))
+        {
+            continue;
+        }
+        let arr_op = &ops[arr_idx];
+        let array_callee_bits = match arr_op.step {
+            Step::NewArray(_) => None,
+            Step::Construct(0) => {
+                let Some(ConstructSite::Array { callee_bits }) =
+                    ctor_selected.constructs.get(&arr_op.pc)
+                else {
+                    continue;
+                };
+                Some(*callee_bits)
+            }
+            _ => continue,
+        };
+        // Ensure `src_class` is not observed anywhere else inside `ctor_fn`.
+        let mut safe = true;
+        for (idx, op) in ops.iter().enumerate() {
+            if idx == arr_idx {
+                continue;
+            }
+            if idx == store_idx {
+                if let Step::Store(target, _, _) = op.step
+                    && ctor_classes.register(idx, target) == src_class
+                {
+                    safe = false;
+                    break;
+                }
+                continue;
+            }
+            match op.step {
+                Step::Push(_)
+                | Step::Pop(_)
+                | Step::Accumulator(_)
+                | Step::FromAccumulator(_)
+                | Step::Primitive(Primitive::Move(_, _)) => {}
+                Step::Return => {
+                    if ctor_classes.accumulator(idx) == src_class {
+                        safe = false;
+                        break;
+                    }
+                }
+                _ => {
+                    let state = ctor_classes.state(idx);
+                    let mut reads = op.reads;
+                    while reads != 0 {
+                        let reg = reads.trailing_zeros() as usize;
+                        reads &= reads - 1;
+                        if state[reg] == src_class {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if !safe {
+                        break;
+                    }
+                    if matches!(op.step, Step::Call(_) | Step::Construct(_))
+                        && (0..op.depth).any(|s| ctor_classes.operand(idx, s) == src_class)
+                    {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if safe {
+            return Some(DeferredArraySpec {
+                key: init.keys[ctor_field_idx].clone(),
+                ctor_field_idx,
+                array_pc: arr_op.pc,
+                array_callee_bits,
             });
         }
     }

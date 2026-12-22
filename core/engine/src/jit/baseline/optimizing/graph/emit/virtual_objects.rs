@@ -143,6 +143,41 @@ pub(super) struct DeferredField {
     pub(super) fields: Rc<[Slot]>,
 }
 
+/// Static description of a deferred nested empty `Array` constructed inside
+/// a pure constructor (e.g. `this.elms = new Array()` inside `OrderedCollection`).
+#[derive(Clone)]
+pub(super) struct DeferredArraySpec {
+    pub(super) key: PropertyKey,
+    pub(super) ctor_field_idx: usize,
+    pub(super) array_pc: u32,
+    /// `Some(callee_bits)` for `ConstructSite::Array { callee_bits }` (`argc == 0`),
+    /// `None` for `Step::NewArray(_)`.
+    pub(super) array_callee_bits: Option<u64>,
+}
+
+/// Live LIFO scratch-backed non-escaping array tracked during Cranelift lowering.
+#[derive(Clone, Copy)]
+pub(super) struct VirtualArray {
+    pub(super) id: u32,
+    /// Saved `ObjectRoots::scratch_len` when this virtual array was initialized (`WORD`).
+    pub(super) base: Variable,
+    /// Current length of this virtual array (`WORD`). While `active == 1`,
+    /// `ObjectRoots::scratch_len == base + len`.
+    pub(super) len: Variable,
+    /// `I8` flag: `1` while this scratch slice is active, `0` before creation or after cleanup.
+    pub(super) active: Variable,
+    /// Pointer to the owning `Function` for cold deopt materialization (`realm` array template).
+    pub(super) function_ptr: usize,
+}
+
+/// Live deferred nested `VirtualArray` stored inside a parent `VirtualObject`.
+#[derive(Clone)]
+pub(super) struct DeferredArray {
+    pub(super) key: PropertyKey,
+    pub(super) field_idx: usize,
+    pub(super) array: VirtualArray,
+}
+
 /// Multi-state layout for a growing virtual object that accepts post-construction
 /// own-property additions with exact per-path shapes and insertion orders.
 #[derive(Clone)]
@@ -224,6 +259,7 @@ pub(super) struct VirtualObject {
     pub(super) fields: Rc<std::cell::RefCell<Box<[FieldSlot]>>>,
     pub(super) field_types: Rc<std::cell::RefCell<Box<[KnownType]>>>,
     pub(super) deferred: Option<DeferredField>,
+    pub(super) deferred_array: Option<DeferredArray>,
     pub(super) states: Option<VirtualStateLayout>,
 }
 
@@ -252,6 +288,7 @@ impl VirtualObject {
             template_ptr: self.template_ptr,
             fields: Rc::from(self.fields.borrow().as_ref()),
             deferred: self.deferred.clone(),
+            deferred_array: self.deferred_array.clone(),
             states: self
                 .states
                 .as_ref()
@@ -274,6 +311,10 @@ pub(super) struct FrameVirtualPlan {
     pub(super) virtuals: FxHashMap<u32, VirtualObject>,
     pub(super) virtual_constructs: FxHashMap<u32, usize>,
     pub(super) virtual_deferred_constructs: FxHashMap<u32, (u32, usize, usize)>,
+    pub(super) virtual_deferred_arrays: FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)>,
+    pub(super) virtual_arrays: FxHashMap<u32, VirtualArray>,
+    pub(super) virtual_array_creations: FxHashMap<u32, (VirtualArray, Option<u64>)>,
+    pub(super) owned_virtual_array: Option<VirtualArray>,
     pub(super) virtual_op_states: FxHashMap<(usize, u32), u32>,
     pub(super) virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
 }
@@ -304,6 +345,9 @@ pub(super) struct Frame<'a> {
     /// Deferred child staged inside a pure `FinalShapeInit` constructor:
     /// `(child_construct_pc, child_meta_idx, ctor_field_idx, deferred_field)`.
     pub(super) staged_deferred: Option<(u32, usize, usize, &'a DeferredField)>,
+    /// Deferred empty `Array` staged inside a pure `FinalShapeInit` constructor:
+    /// `(array_pc, ctor_field_idx, array_callee_bits, virtual_array)`.
+    pub(super) staged_deferred_array: Option<(u32, usize, Option<u64>, VirtualArray)>,
     pub(super) blocks: FxHashMap<u32, Block>,
     pub(super) misses: FxHashMap<u32, Block>,
     pub(super) methods: FxHashMap<u32, MethodDispatch<'a>>,
@@ -314,6 +358,14 @@ pub(super) struct Frame<'a> {
     pub(super) input_types: &'a [KnownType],
     /// Scalar-replaced virtual objects mapped by `ValueClasses` id.
     pub(super) virtuals: FxHashMap<u32, VirtualObject>,
+    /// Non-escaping LIFO scratch-backed virtual arrays mapped by `ValueClasses` id.
+    pub(super) virtual_arrays: FxHashMap<u32, VirtualArray>,
+    /// Standalone virtual array creation PCs mapped to `(va, array_callee_bits)`.
+    pub(super) virtual_array_creations: FxHashMap<u32, (VirtualArray, Option<u64>)>,
+    /// Deferred nested empty `Array` metadata for a virtualized `Step::Construct` PC.
+    pub(super) virtual_deferred_arrays: FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)>,
+    /// The `VirtualArray` owned by this frame (whose scratch slice must be cleaned up on return).
+    pub(super) owned_virtual_array: Option<VirtualArray>,
     /// Non-escaping virtual `arguments` objects mapped by `ValueClasses` id.
     pub(super) virtual_args: FxHashMap<u32, VirtualArguments>,
     /// Index into `Dependencies::virtual_construct_metas` for each virtualized

@@ -27,6 +27,26 @@ impl Emitter<'_, '_> {
                         .ins()
                         .icmp_imm(IntCC::NotEqual, callee.bits, *callee_bits as i64);
                 self.check(wrong_callee, miss);
+                if argc == 0 {
+                    if let Some((arr_pc, _, Some(expected_bits), va)) = frame.staged_deferred_array
+                        && op.pc == arr_pc
+                        && expected_bits == *callee_bits
+                    {
+                        self.init_virtual_array(va);
+                        let undefined = self.immediate(JsValue::undefined().jit_bits());
+                        frame.operands[first].set(self.builder, undefined);
+                        return true;
+                    }
+                    if let Some(&(va, Some(expected_bits))) =
+                        frame.virtual_array_creations.get(&op.pc)
+                        && expected_bits == *callee_bits
+                    {
+                        self.init_virtual_array(va);
+                        let undefined = self.immediate(JsValue::undefined().jit_bits());
+                        frame.operands[first].set(self.builder, undefined);
+                        return true;
+                    }
+                }
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
                 let owner = if argc == 0 {
                     self.helper(
@@ -149,9 +169,11 @@ impl Emitter<'_, '_> {
                     construct_miss: Some(miss),
                     staged_init: Some((&init.pc_to_slot, &def_field_slots)),
                     staged_deferred: None,
+                    staged_deferred_array: None,
                     input_facts: &[],
                     input_types: &input_types,
                     input_virtuals: &[],
+                    input_virtual_arrays: &[],
                     input_const_objects: &[],
                     input_aliases: &[],
                     return_virtual: None,
@@ -243,6 +265,11 @@ impl Emitter<'_, '_> {
             } else {
                 None
             };
+            let staged_deferred_array = if vobj.deferred_array.is_some() {
+                frame.virtual_deferred_arrays.get(&op.pc).copied()
+            } else {
+                None
+            };
             let ctor_callee = match kind {
                 #[cfg(not(feature = "trace"))]
                 ConstructKind::ApplyForward { .. } => ctor_fn
@@ -285,9 +312,11 @@ impl Emitter<'_, '_> {
                     construct_miss: Some(miss),
                     staged_init: Some((&init.pc_to_slot, &staged_slots)),
                     staged_deferred,
+                    staged_deferred_array,
                     input_facts: &[],
                     input_types: &input_types,
                     input_virtuals: &[],
+                    input_virtual_arrays: &[],
                     input_const_objects: &[],
                     input_aliases: &[],
                     return_virtual: None,
@@ -482,9 +511,11 @@ impl Emitter<'_, '_> {
                     construct_miss: Some(miss),
                     staged_init: Some((&init.pc_to_slot, &staged_field_slots)),
                     staged_deferred: None,
+                    staged_deferred_array: None,
                     input_facts: &[],
                     input_types: &input_types,
                     input_virtuals: &[],
+                    input_virtual_arrays: &[],
                     input_const_objects: &[],
                     input_aliases: &[],
                     return_virtual: None,
@@ -722,6 +753,7 @@ impl Emitter<'_, '_> {
             CallerExit {
                 block,
                 shared_virtuals: Vec::new(),
+                shared_virtual_arrays: Vec::new(),
             }
         });
 
@@ -762,9 +794,11 @@ impl Emitter<'_, '_> {
                         construct_miss: inline_construct_miss,
                         staged_init: None,
                         staged_deferred: None,
+                        staged_deferred_array: None,
                         input_facts: &[],
                         input_types: &input_types,
                         input_virtuals: &[],
+                        input_virtual_arrays: &[],
                         input_const_objects: &[],
                         input_aliases: &[],
                         return_virtual: None,

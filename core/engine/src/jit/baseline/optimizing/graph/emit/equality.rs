@@ -1271,9 +1271,8 @@ impl Emitter<'_, '_> {
                 return Some((result, true));
             }
             Primitive::BooleanBranch(src, sense) => {
-                if frame
-                    .virtual_of(frame.classes.register(op_index, src))
-                    .is_some()
+                let src_cls = frame.classes.register(op_index, src);
+                if frame.virtual_of(src_cls).is_some() || frame.virtual_array_of(src_cls).is_some()
                 {
                     return Some((self.builder.ins().iconst(types::I8, i64::from(sense)), true));
                 }
@@ -1281,9 +1280,8 @@ impl Emitter<'_, '_> {
                 return Some((truth, sense));
             }
             Primitive::NullishBranch(src, include_null) => {
-                if frame
-                    .virtual_of(frame.classes.register(op_index, src))
-                    .is_some()
+                let src_cls = frame.classes.register(op_index, src);
+                if frame.virtual_of(src_cls).is_some() || frame.virtual_array_of(src_cls).is_some()
                 {
                     return Some((
                         self.builder

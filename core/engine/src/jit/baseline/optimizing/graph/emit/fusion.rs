@@ -694,6 +694,7 @@ impl Emitter<'_, '_> {
         }
         let src_class = frame.classes.register(op_index, src);
         if frame.virtual_of(src_class).is_some()
+            || frame.virtual_array_of(src_class).is_some()
             || (src_class != 0 && frame.const_objects.borrow().contains_key(&src_class))
         {
             return false;
@@ -1414,6 +1415,7 @@ impl Emitter<'_, '_> {
         if a_class == 0
             || a_class != b_class
             || frame.virtual_of(a_class).is_some()
+            || frame.virtual_array_of(a_class).is_some()
             || frame.virtual_args_of(a_class).is_some()
             || frame.methods.contains_key(&ops[a_load_idx].pc)
             || frame.methods.contains_key(&ops[b_load_idx].pc)
@@ -1950,7 +1952,9 @@ impl Emitter<'_, '_> {
                     return None;
                 }
                 let obj_class = frame.classes.register(idx_op_index, object);
-                if frame.virtual_args_of(obj_class).is_some() {
+                if frame.virtual_args_of(obj_class).is_some()
+                    || frame.virtual_array_of(obj_class).is_some()
+                {
                     return None;
                 }
             }
@@ -1962,6 +1966,10 @@ impl Emitter<'_, '_> {
                     return None;
                 }
                 if (live_after & tmp_bit) != 0 {
+                    return None;
+                }
+                let obj_class = frame.classes.register(idx_op_index, object);
+                if frame.virtual_array_of(obj_class).is_some() {
                     return None;
                 }
             }

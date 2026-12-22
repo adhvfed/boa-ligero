@@ -329,10 +329,94 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn callee_only_mutates_virtual_arrays(
+        callee: &Function,
+        callee_sel: &Selected,
+        op_index: usize,
+        first: usize,
+        argc: usize,
+        frame: &Frame<'_>,
+    ) -> bool {
+        let opaque = plan_opaque_pcs(callee, callee_sel);
+        if !opaque.is_empty() || callee_sel.materializes {
+            return false;
+        }
+        let c_classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
+        let mut c_va_classes: FxHashSet<u32> = FxHashSet::default();
+        let mut c_vobj_da: FxHashMap<u32, PropertyKey> = FxHashMap::default();
+        for input_idx in 0..(argc + 2) {
+            if input_idx == 1 {
+                continue;
+            }
+            let caller_cls = frame.classes.operand(op_index, first + input_idx);
+            if frame.virtual_array_of(caller_cls).is_some() {
+                c_va_classes.insert(ValueClasses::input(input_idx));
+            } else if let Some(vobj) = frame.virtual_of(caller_cls)
+                && let Some(ref da) = vobj.deferred_array
+            {
+                c_vobj_da.insert(ValueClasses::input(input_idx), da.key.clone());
+            }
+        }
+        if c_va_classes.is_empty() && c_vobj_da.is_empty() {
+            return false;
+        }
+        for (idx, op) in callee.plan.operations.iter().enumerate() {
+            if let Step::Load(_, src, ic_index) = op.step {
+                let src_cls = c_classes.register(idx, src);
+                if let Some(key) = c_vobj_da.get(&src_cls)
+                    && PropertyKey::from(callee.code().ic[ic_index].name.clone()) == *key
+                {
+                    let dst = c_classes.result(idx, 0);
+                    if dst != 0 {
+                        c_va_classes.insert(dst);
+                    }
+                }
+            }
+        }
+        for (idx, op) in callee.plan.operations.iter().enumerate() {
+            match op.step {
+                Step::This(_)
+                | Step::Argument(..)
+                | Step::Accumulator(_)
+                | Step::FromAccumulator(_)
+                | Step::Push(_)
+                | Step::Pop(_)
+                | Step::Load(..)
+                | Step::Length(..)
+                | Step::Primitive(_)
+                | Step::Jump
+                | Step::LoopIteration
+                | Step::CheckReturn
+                | Step::Return => {}
+                Step::StoreIndexed(obj, ..) => {
+                    if !c_va_classes.contains(&c_classes.register(idx, obj)) {
+                        return false;
+                    }
+                }
+                Step::Call(c_argc) => {
+                    let Some((_, Intrinsic::ArrayPush | Intrinsic::ArrayPop)) =
+                        callee_sel.intrinsics.get(&op.pc)
+                    else {
+                        return false;
+                    };
+                    let recv = c_classes.operand(idx, op.depth - c_argc - 2);
+                    if !c_va_classes.contains(&recv) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn step_loop_slot_mutation(
         &self,
         function: &Gc<Function>,
         selected: &Selected,
+        frame: &Frame<'_>,
+        op_index: usize,
         op: &Operation,
         loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
         mutated: &mut SlotCacheMutation,
@@ -399,8 +483,13 @@ impl Emitter<'_, '_> {
                     *clobbers_shapes = true;
                 }
             }
-            Step::StoreIndexed(..) => {
-                mutated.record_index_or_length();
+            Step::StoreIndexed(obj, ..) => {
+                if frame
+                    .virtual_array_of(frame.classes.register(op_index, obj))
+                    .is_none()
+                {
+                    mutated.record_index_or_length();
+                }
             }
             Step::StoreGlobal(_, _, Some(cache)) => {
                 if self.allow_speculate_ic
@@ -429,7 +518,8 @@ impl Emitter<'_, '_> {
                     *clobbers_shapes = true;
                 }
             }
-            Step::Call(_) => {
+            Step::Call(argc) => {
+                let first = op.depth - argc - 2;
                 if let Some(site) = selected.calls.get(&op.pc) {
                     if site.boundary || site.targets.is_empty() {
                         mutated.record_all();
@@ -438,11 +528,20 @@ impl Emitter<'_, '_> {
                     }
                     for target in &site.targets {
                         match target {
-                            Call::Inline(_, callee_sel)
+                            Call::Inline(callee, callee_sel)
                                 if callee_sel.preserves_shapes
                                     && callee_sel.written_globals.is_empty() =>
                             {
-                                mutated.record_written_properties(&callee_sel.written_properties);
+                                if site.fn_call.is_none()
+                                    && Self::callee_only_mutates_virtual_arrays(
+                                        callee, callee_sel, op_index, first, argc, frame,
+                                    )
+                                {
+                                    // Only mutates scratch-backed virtual arrays; no heap alias.
+                                } else {
+                                    mutated
+                                        .record_written_properties(&callee_sel.written_properties);
+                                }
                             }
                             Call::SelfRecursive(..)
                                 if !self.self_materializes
@@ -462,7 +561,11 @@ impl Emitter<'_, '_> {
                         }
                     }
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop)
+                        && frame
+                            .virtual_array_of(frame.classes.operand(op_index, first))
+                            .is_none()
+                    {
                         mutated.record_index_or_length();
                     }
                 } else {
@@ -645,6 +748,7 @@ impl Emitter<'_, '_> {
         &self,
         function: &Gc<Function>,
         selected: &Selected,
+        frame: &Frame<'_>,
         backward_targets: &FxHashSet<u32>,
         opaque: &FxHashSet<u32>,
         loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
@@ -783,13 +887,44 @@ impl Emitter<'_, '_> {
                     self.step_loop_slot_mutation(
                         function,
                         selected,
+                        frame,
+                        idx,
                         &ops[idx],
                         loop_sites,
                         &mut slot_mutated,
                         &mut clobbers_shapes,
                     );
-                    loop_may_allocate_gc |=
-                        Self::step_may_allocate_gc(selected, &ops[idx], loop_sites);
+                    let virtual_array_no_gc = match ops[idx].step {
+                        Step::Call(argc) => {
+                            let first = ops[idx].depth - argc - 2;
+                            if let Some((_, Intrinsic::ArrayPush | Intrinsic::ArrayPop)) =
+                                selected.intrinsics.get(&ops[idx].pc)
+                            {
+                                frame
+                                    .virtual_array_of(frame.classes.operand(idx, first))
+                                    .is_some()
+                            } else if let Some(site) = selected.calls.get(&ops[idx].pc)
+                                && !site.boundary
+                                && site.fn_call.is_none()
+                                && !site.targets.is_empty()
+                                && site.targets.iter().all(|t| {
+                                    matches!(t, Call::Inline(callee, callee_sel)
+                                    if Self::callee_only_mutates_virtual_arrays(
+                                        callee, callee_sel, idx, first, argc, frame,
+                                    ))
+                                })
+                            {
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !virtual_array_no_gc {
+                        loop_may_allocate_gc |=
+                            Self::step_may_allocate_gc(selected, &ops[idx], loop_sites);
+                    }
                 }
             }
             if allow_peel

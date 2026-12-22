@@ -317,12 +317,25 @@ impl Emitter<'_, '_> {
             self.failed();
             return;
         };
-        let mut args = Vec::with_capacity(exit.shared_virtuals.len());
+        let mut args =
+            Vec::with_capacity(exit.shared_virtuals.len() + exit.shared_virtual_arrays.len());
         for (id, vobj) in &exit.shared_virtuals {
             let pair = if let Some(&pair) = materialized.get(id) {
                 pair
             } else {
                 self.materialize_snapshot_value(&vobj.to_snapshot_value(), materialized, None)
+            };
+            args.push(pair.bits.into());
+        }
+        for (id, va) in &exit.shared_virtual_arrays {
+            let pair = if let Some(&pair) = materialized.get(id) {
+                pair
+            } else {
+                self.materialize_snapshot_value(
+                    &SnapshotValue::VirtualArray(*va),
+                    materialized,
+                    None,
+                )
             };
             args.push(pair.bits.into());
         }
@@ -348,6 +361,15 @@ impl Emitter<'_, '_> {
                 *id,
                 Pair {
                     bits: params[index],
+                },
+            );
+        }
+        let va_base = exit.shared_virtuals.len();
+        for (index, (id, _)) in exit.shared_virtual_arrays.iter().enumerate() {
+            materialized.insert(
+                *id,
+                Pair {
+                    bits: params[va_base + index],
                 },
             );
         }
@@ -566,11 +588,23 @@ impl Emitter<'_, '_> {
                     self.builder.switch_to_block(merge_block);
                     (def.field_idx, Pair::block_params(self.builder, merge_block))
                 });
+                let deferred_array_override = v.deferred_array.as_ref().map(|da| {
+                    let pair = self.materialize_snapshot_value(
+                        &SnapshotValue::VirtualArray(da.array),
+                        materialized,
+                        varg_context,
+                    );
+                    (da.field_idx, pair)
+                });
                 let count = v.fields.len();
                 let values_ptr = self.exit_fields.borrowed_values(self.builder, count);
                 for (index, slot) in v.fields.iter().enumerate() {
                     let field_val = if let Some((def_idx, pair)) = deferred_override
                         && index == def_idx
+                    {
+                        pair
+                    } else if let Some((da_idx, pair)) = deferred_array_override
+                        && index == da_idx
                     {
                         pair
                     } else {
@@ -598,6 +632,22 @@ impl Emitter<'_, '_> {
                 };
                 let pair = self.root_value(owner);
                 materialized.insert(v.id, pair);
+                pair
+            }
+            &SnapshotValue::VirtualArray(va) => {
+                if let Some(&pair) = materialized.get(&va.id) {
+                    return pair;
+                }
+                let fn_word = self.word(va.function_ptr);
+                let base = self.builder.use_var(va.base);
+                let len = self.builder.use_var(va.len);
+                let owner = self.helper(
+                    self.signatures.read,
+                    materialize_virtual_array as *const () as usize,
+                    &[self.activation, fn_word, base, len],
+                );
+                let pair = self.root_value(owner);
+                materialized.insert(va.id, pair);
                 pair
             }
             &SnapshotValue::VirtualArguments(id, mapped) => {

@@ -12708,14 +12708,20 @@ extern "C" fn array_push_dense_grow(receiver_bits: u64, bits: u64, new_len_bits:
     else {
         return JsValue::null().jit_bits();
     };
-    let Ok(mut array) = object.try_borrow_mut_dense_grow() else {
+    // SAFETY: `push_dense_indexed` and `write_slot` only mutate this object's
+    // own storage/raw-arena buffers and never trigger GC, re-enter JS, or borrow
+    // any `GcRefCell`.
+    let Some(()) = (unsafe {
+        object.with_unborrowed_mut_dense_grow(|array| {
+            let properties = array.properties_mut();
+            let pushed = properties.push_dense_indexed(value);
+            debug_assert!(pushed, "dense storage always accepts a push");
+            // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
+            properties.write_slot(0, JsValue::from_jit_primitive(new_len_bits));
+        })
+    }) else {
         return JsValue::null().jit_bits();
     };
-    let properties = array.properties_mut();
-    let pushed = properties.push_dense_indexed(value);
-    debug_assert!(pushed, "dense storage always accepts a push");
-    // SAFETY: `new_len_bits` is a JIT-encoded `i32` primitive (`len + 1`).
-    properties.write_slot(0, unsafe { JsValue::from_jit_primitive(new_len_bits) });
     new_len_bits
 }
 
@@ -15345,6 +15351,54 @@ pub(super) extern "C" fn materialize_virtual_arguments(
             )
         } else {
             crate::builtins::function::arguments::UnmappedArguments::new(&values, ctx)
+        };
+        let boxed = Box::new(JsValue::from(obj));
+        let ptr = ptr::from_ref(&*boxed);
+        unsafe {
+            (*activation).exit_virtuals.push(boxed);
+        }
+        ptr
+    })
+}
+
+/// Materializes a LIFO scratch-backed `VirtualArray` on a cold deopt path,
+/// storing the rooted `JsValue` inside `activation.exit_virtuals`.
+pub(super) extern "C" fn materialize_virtual_array(
+    activation: *mut Activation,
+    function: *const Function,
+    base: usize,
+    len: usize,
+) -> *const JsValue {
+    boa_gc::with_gc_deferred(|| {
+        // SAFETY: called only on cold deopt exit; activation, function, and
+        // `objects.scratch_slots[base..base + len]` stay live and initialized.
+        let activation_ref = unsafe { &*activation };
+        let function = unsafe { &*function };
+        let objects = unsafe { &*activation_ref.objects };
+        debug_assert!(base + len <= super::SCRATCH_ARRAY_CAP);
+        let obj = if len == 0 {
+            function
+                .realm
+                .intrinsics()
+                .templates()
+                .array()
+                .create(Array, [JsValue::new(0)])
+        } else {
+            let mut dense = crate::object::DenseElementVec::with_capacity(len);
+            for slot in &objects.scratch_slots[base..base + len] {
+                let value = unsafe { (&*slot.get()).assume_init_ref() };
+                dense.push(value.clone());
+            }
+            function
+                .realm
+                .intrinsics()
+                .templates()
+                .array()
+                .create_with_indexed_properties(
+                    Array,
+                    [JsValue::new(len as u32)],
+                    IndexedProperties::dense_element(dense),
+                )
         };
         let boxed = Box::new(JsValue::from(obj));
         let ptr = ptr::from_ref(&*boxed);

@@ -109,6 +109,13 @@ impl Emitter<'_, '_> {
         } else {
             Vec::new()
         };
+        let input_virtual_arrays: Vec<Option<VirtualArray>> = if can_virtual_input_call {
+            (first..op.depth)
+                .map(|slot| frame.virtual_array_of(frame.classes.operand(op_index, slot)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let return_virtual = can_virtual_return_call
             .then(|| frame.virtual_of(frame.classes.result(op_index, 0)).cloned())
             .flatten();
@@ -225,15 +232,31 @@ impl Emitter<'_, '_> {
         let exit_block = self.builder.create_block();
         self.builder.set_cold_block(exit_block);
         let mut shared_virtuals: Vec<(u32, VirtualObject)> = Vec::new();
+        let mut shared_virtual_arrays: Vec<(u32, VirtualArray)> = Vec::new();
         for vobj in input_virtuals.iter().flatten() {
             if !shared_virtuals.iter().any(|(id, _)| *id == vobj.id) {
                 shared_virtuals.push((vobj.id, vobj.clone()));
+                self.builder.append_block_param(exit_block, WORD);
+            }
+            if let Some(ref da) = vobj.deferred_array
+                && !shared_virtual_arrays
+                    .iter()
+                    .any(|(id, _)| *id == da.array.id)
+            {
+                shared_virtual_arrays.push((da.array.id, da.array));
+                self.builder.append_block_param(exit_block, WORD);
+            }
+        }
+        for &va in input_virtual_arrays.iter().flatten() {
+            if !shared_virtual_arrays.iter().any(|(id, _)| *id == va.id) {
+                shared_virtual_arrays.push((va.id, va));
                 self.builder.append_block_param(exit_block, WORD);
             }
         }
         let call_exit = CallerExit {
             block: exit_block,
             shared_virtuals,
+            shared_virtual_arrays,
         };
         let call_depth = frame.current_depth(self.builder);
         let entry = FrameEntry {
@@ -247,9 +270,11 @@ impl Emitter<'_, '_> {
             construct_miss: None,
             staged_init: None,
             staged_deferred: None,
+            staged_deferred_array: None,
             input_facts: &input_facts,
             input_types: &input_types,
             input_virtuals: &input_virtuals,
+            input_virtual_arrays: &input_virtual_arrays,
             input_const_objects: &input_const_objects,
             input_aliases: &input_aliases,
             return_virtual: return_virtual.as_ref(),
@@ -1324,6 +1349,7 @@ impl Emitter<'_, '_> {
         let call_exit = CallerExit {
             block: exit_block,
             shared_virtuals: Vec::new(),
+            shared_virtual_arrays: Vec::new(),
         };
 
         let cur_depth = frame.current_depth(self.builder);
@@ -1351,9 +1377,11 @@ impl Emitter<'_, '_> {
                 construct_miss: None,
                 staged_init: None,
                 staged_deferred: None,
+                staged_deferred_array: None,
                 input_facts: &[],
                 input_types: &input_types,
                 input_virtuals: &[],
+                input_virtual_arrays: &[],
                 input_const_objects: &[],
                 input_aliases: &[],
                 return_virtual: None,

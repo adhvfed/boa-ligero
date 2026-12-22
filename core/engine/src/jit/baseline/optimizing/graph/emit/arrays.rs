@@ -335,76 +335,10 @@ impl Emitter<'_, '_> {
             .icmp_imm(IntCC::NotEqual, non_ext_bits, 0);
         self.check(not_extensible, fallback);
 
-        let cached_clean = self
-            .array_proto_clean
-            .filter(|&(key, _, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))
-            .map(|(_, mask_var, bit_mask)| (mask_var, bit_mask));
-        if !(cached_clean.is_some() && self.known_valid_masks.array_proto_clean) {
-            let proto_ok = cached_clean.map(|(mask_var, bit_mask)| {
-                let verify_proto = self.builder.create_block();
-                self.builder.set_cold_block(verify_proto);
-                let ok = self.create_block();
-                let mask = self.builder.use_var(mask_var);
-                let is_clean = self.builder.ins().band_imm(mask, bit_mask as i64);
-                self.builder
-                    .ins()
-                    .brif(is_clean, ok, &[], verify_proto, &[]);
-                self.builder.switch_to_block(verify_proto);
-                (mask_var, bit_mask, ok)
-            });
-
-            let emit_proto_checks = |this: &mut Self| {
-                let valid_addr = this.word(chain_valid_ptr);
-                let valid = this
-                    .builder
-                    .ins()
-                    .load(types::I8, MemFlags::trusted(), valid_addr, 0);
-                let chain_invalid = this.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
-                this.check(chain_invalid, fallback);
-
-                for proto_addr in [array_proto_ptr, object_proto_ptr] {
-                    let proto = this.word(proto_addr);
-                    let p_raw =
-                        this.builder
-                            .ins()
-                            .load(WORD, MemFlags::trusted(), proto, INDEXED_OFFSET);
-                    let p_tag = this
-                        .builder
-                        .ins()
-                        .band_imm(p_raw, IndexedProperties::JIT_TAG_MASK);
-                    let p_not_dense = this.builder.ins().icmp_imm(
-                        IntCC::UnsignedGreaterThan,
-                        p_tag,
-                        IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-                    );
-                    this.check(p_not_dense, fallback);
-                    let p_hdr = this
-                        .builder
-                        .ins()
-                        .band_imm(p_raw, IndexedProperties::JIT_PTR_MASK);
-                    let p_len = this.builder.ins().load(
-                        WORD,
-                        MemFlags::trusted(),
-                        p_hdr,
-                        IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
-                    );
-                    let p_nonempty = this.builder.ins().icmp_imm(IntCC::NotEqual, p_len, 0);
-                    this.check(p_nonempty, fallback);
-                }
-            };
-
-            if let Some((mask_var, bit_mask, ok)) = proto_ok {
-                self.with_cold(|this| {
-                    emit_proto_checks(this);
-                    this.mark_mask_valid(mask_var, bit_mask);
-                    this.builder.ins().jump(ok, &[]);
-                });
-                self.builder.switch_to_block(ok);
-                self.known_valid_masks.array_proto_clean = true;
-            } else {
-                emit_proto_checks(self);
-            }
-        }
+        self.guard_array_proto_clean(
+            (chain_valid_ptr, array_proto_ptr, object_proto_ptr),
+            fallback,
+        );
 
         let len32 = if let Some(len_bits) = cached_len {
             if let Some(&raw_i32) = self.value_knowledge.int32.get(&len_bits) {
@@ -1813,5 +1747,287 @@ impl Emitter<'_, '_> {
             &[owner, hdr, slot, src.bits],
         );
         self.builder.ins().jump(done, &[]);
+    }
+
+    pub(super) fn guard_array_proto_clean(
+        &mut self,
+        (chain_valid_ptr, array_proto_ptr, object_proto_ptr): (usize, usize, usize),
+        fail_block: Block,
+    ) {
+        const INDEXED_OFFSET: i32 =
+            (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
+        let cached_clean = self
+            .array_proto_clean
+            .filter(|&(key, _, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))
+            .map(|(_, mask_var, bit_mask)| (mask_var, bit_mask));
+        if cached_clean.is_some() && self.known_valid_masks.array_proto_clean {
+            return;
+        }
+        let proto_ok = cached_clean.map(|(mask_var, bit_mask)| {
+            let verify_proto = self.builder.create_block();
+            self.builder.set_cold_block(verify_proto);
+            let ok = self.create_block();
+            let mask = self.builder.use_var(mask_var);
+            let is_clean = self.builder.ins().band_imm(mask, bit_mask as i64);
+            self.builder
+                .ins()
+                .brif(is_clean, ok, &[], verify_proto, &[]);
+            self.builder.switch_to_block(verify_proto);
+            (mask_var, bit_mask, ok)
+        });
+
+        let emit_proto_checks = |this: &mut Self| {
+            let valid_addr = this.word(chain_valid_ptr);
+            let valid = this
+                .builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), valid_addr, 0);
+            let chain_invalid = this.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
+            this.check(chain_invalid, fail_block);
+
+            for proto_addr in [array_proto_ptr, object_proto_ptr] {
+                let proto = this.word(proto_addr);
+                let p_raw =
+                    this.builder
+                        .ins()
+                        .load(WORD, MemFlags::trusted(), proto, INDEXED_OFFSET);
+                let p_tag = this
+                    .builder
+                    .ins()
+                    .band_imm(p_raw, IndexedProperties::JIT_TAG_MASK);
+                let p_not_dense = this.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThan,
+                    p_tag,
+                    IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                );
+                this.check(p_not_dense, fail_block);
+                let p_hdr = this
+                    .builder
+                    .ins()
+                    .band_imm(p_raw, IndexedProperties::JIT_PTR_MASK);
+                let p_len = this.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    p_hdr,
+                    IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+                );
+                let p_nonempty = this.builder.ins().icmp_imm(IntCC::NotEqual, p_len, 0);
+                this.check(p_nonempty, fail_block);
+            }
+        };
+
+        if let Some((mask_var, bit_mask, ok)) = proto_ok {
+            self.with_cold(|this| {
+                emit_proto_checks(this);
+                this.mark_mask_valid(mask_var, bit_mask);
+                this.builder.ins().jump(ok, &[]);
+            });
+            self.builder.switch_to_block(ok);
+            self.known_valid_masks.array_proto_clean = true;
+        } else {
+            emit_proto_checks(self);
+        }
+    }
+
+    pub(super) fn init_virtual_array(&mut self, va: VirtualArray) {
+        let objects = self.object_roots_ptr();
+        let base = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            objects,
+            offset_of!(ObjectRoots, scratch_len) as i32,
+        );
+        let zero = self.word(0);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder.def_var(va.base, base);
+        self.builder.def_var(va.len, zero);
+        self.builder.def_var(va.active, one);
+    }
+
+    pub(super) fn cleanup_virtual_array_vars(&mut self, base: Variable, active: Variable) {
+        let is_active = self.builder.use_var(active);
+        let reset = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.ins().brif(is_active, reset, &[], done, &[]);
+        self.builder.switch_to_block(reset);
+        let objects = self.object_roots_ptr();
+        let saved_base = self.builder.use_var(base);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            saved_base,
+            objects,
+            offset_of!(ObjectRoots, scratch_len) as i32,
+        );
+        let zero = self.builder.ins().iconst(types::I8, 0);
+        self.builder.def_var(active, zero);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+
+    fn scratch_array_slot(&mut self, index: Value) -> Value {
+        let off = self.builder.ins().ishl_imm(index, 3);
+        let objects = self.object_roots_ptr();
+        let slots = self
+            .builder
+            .ins()
+            .iadd_imm(objects, offset_of!(ObjectRoots, scratch_slots) as i64);
+        self.builder.ins().iadd(slots, off)
+    }
+
+    pub(super) fn emit_array_push_virtual(
+        &mut self,
+        va: VirtualArray,
+        argument: Pair,
+        arg_ty: KnownType,
+        fast_ptrs: Option<(usize, usize, usize, usize)>,
+        miss: Block,
+    ) -> Pair {
+        let Some((_, chain_valid_ptr, array_proto_ptr, object_proto_ptr)) = fast_ptrs else {
+            self.builder.ins().jump(miss, &[]);
+            let dead = self.builder.create_block();
+            self.builder.switch_to_block(dead);
+            return self.immediate(JsValue::undefined().jit_bits());
+        };
+        self.guard_array_proto_clean((chain_valid_ptr, array_proto_ptr, object_proto_ptr), miss);
+        if !arg_ty.is_non_owning() && !arg_ty.is_object_or_null() {
+            let fast = self.primitive_or_object(argument.bits);
+            self.require_nonzero(fast, miss);
+        }
+        let base = self.builder.use_var(va.base);
+        let len = self.builder.use_var(va.len);
+        let idx = self.builder.ins().iadd(base, len);
+        let full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            idx,
+            runtime::SCRATCH_ARRAY_CAP as i64,
+        );
+        self.check(full, miss);
+        let slot = self.scratch_array_slot(idx);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), argument.bits, slot, 0);
+        let new_len = self.builder.ins().iadd_imm(len, 1);
+        let new_scratch_len = self.builder.ins().iadd_imm(idx, 1);
+        self.builder.def_var(va.len, new_len);
+        let objects = self.object_roots_ptr();
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            new_scratch_len,
+            objects,
+            offset_of!(ObjectRoots, scratch_len) as i32,
+        );
+        let new_len32 = self.builder.ins().ireduce(types::I32, new_len);
+        self.integer_value(new_len32)
+    }
+
+    pub(super) fn emit_array_pop_virtual(&mut self, va: VirtualArray, miss: Block) -> Pair {
+        let len = self.builder.use_var(va.len);
+        let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
+        let empty = self.create_block();
+        let non_empty = self.create_block();
+        let done = self.create_block();
+        self.builder.append_block_param(done, WORD);
+        self.builder
+            .ins()
+            .brif(is_empty, empty, &[], non_empty, &[]);
+
+        self.builder.switch_to_block(empty);
+        let undef = self.immediate(JsValue::undefined().jit_bits());
+        self.builder.ins().jump(done, &[undef.bits.into()]);
+
+        self.builder.switch_to_block(non_empty);
+        let base = self.builder.use_var(va.base);
+        let new_len = self.builder.ins().iadd_imm(len, -1);
+        let idx = self.builder.ins().iadd(base, new_len);
+        let slot = self.scratch_array_slot(idx);
+        let elem_bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        if !self.no_gc {
+            let owns = is_owning(self.builder, elem_bits);
+            let root_block = self.create_block();
+            let after_root = self.create_block();
+            self.builder
+                .ins()
+                .brif(owns, root_block, &[], after_root, &[]);
+            self.builder.switch_to_block(root_block);
+            // SAFETY: `scratch_slots` only holds primitives and `JsObject`s; check capacity
+            // before decrementing `va.len` and `scratch_len` so deopt stays atomic.
+            self.borrow_object(elem_bits, miss);
+            self.builder.ins().jump(after_root, &[]);
+            self.builder.switch_to_block(after_root);
+        }
+        self.builder.def_var(va.len, new_len);
+        let objects = self.object_roots_ptr();
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            idx,
+            objects,
+            offset_of!(ObjectRoots, scratch_len) as i32,
+        );
+        self.builder.ins().jump(done, &[elem_bits.into()]);
+
+        self.builder.switch_to_block(done);
+        Pair {
+            bits: self.builder.block_params(done)[0],
+        }
+    }
+
+    pub(super) fn emit_load_indexed_virtual(
+        &mut self,
+        va: VirtualArray,
+        index: Value,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
+        let index = self.builder.ins().uextend(WORD, index);
+        let len = self.builder.use_var(va.len);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+        self.check(oob, miss);
+        let base = self.builder.use_var(va.base);
+        let idx = self.builder.ins().iadd(base, index);
+        let slot = self.scratch_array_slot(idx);
+        let elem_bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        if !self.no_gc && !no_gc_object {
+            let owns = is_owning(self.builder, elem_bits);
+            let root_block = self.create_block();
+            let after_root = self.create_block();
+            self.builder
+                .ins()
+                .brif(owns, root_block, &[], after_root, &[]);
+            self.builder.switch_to_block(root_block);
+            self.borrow_object(elem_bits, miss);
+            self.builder.ins().jump(after_root, &[]);
+            self.builder.switch_to_block(after_root);
+        }
+        Pair { bits: elem_bits }
+    }
+
+    pub(super) fn emit_store_indexed_virtual(
+        &mut self,
+        va: VirtualArray,
+        index: Value,
+        src: Pair,
+        src_ty: KnownType,
+        miss: Block,
+    ) {
+        let index = self.builder.ins().uextend(WORD, index);
+        let len = self.builder.use_var(va.len);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+        self.check(oob, miss);
+        if !src_ty.is_non_owning() && !src_ty.is_object_or_null() {
+            let fast = self.primitive_or_object(src.bits);
+            self.require_nonzero(fast, miss);
+        }
+        let base = self.builder.use_var(va.base);
+        let idx = self.builder.ins().iadd(base, index);
+        let slot = self.scratch_array_slot(idx);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), src.bits, slot, 0);
     }
 }
