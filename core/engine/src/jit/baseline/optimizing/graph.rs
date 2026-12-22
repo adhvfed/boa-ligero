@@ -340,6 +340,7 @@ pub(super) const MAX_FRAME_STACK: usize = MAX_ARGUMENTS + 2 + MAX_REGISTERS + MA
 const MAX_INLINE_BYTECODES: usize = 24;
 const MAX_MONO_INLINE_BYTECODES: usize = 50;
 const MAX_MONO_LOOP_INLINE_BYTECODES: usize = 36;
+const MAX_LOOP_ROOT_MONO_LOOP_INLINE_BYTECODES: usize = 64;
 const MAX_MONO_CTOR_INLINE_BYTECODES: usize = 96;
 const MAX_POLY_INLINE_BYTECODES: usize = 64;
 const MAX_SELF_INLINE_BYTECODES: usize = 72;
@@ -1076,6 +1077,19 @@ impl Plan {
         }
         if self.has_loop_count {
             self.bytecodes <= MAX_MONO_LOOP_INLINE_BYTECODES
+                && !self.materializes
+                && self.loops.is_empty()
+        } else {
+            self.bytecodes <= MAX_MONO_INLINE_BYTECODES
+        }
+    }
+
+    pub(super) fn loop_root_mono_inlineable(&self) -> bool {
+        if self.needs_vm_frame {
+            return false;
+        }
+        if self.has_loop_count {
+            self.bytecodes <= MAX_LOOP_ROOT_MONO_LOOP_INLINE_BYTECODES
                 && !self.materializes
                 && self.loops.is_empty()
         } else {
@@ -6745,8 +6759,11 @@ fn collect_dependencies(
                     });
                     let mono_inlineable = targets.len() == 1
                         && !is_fn_call
-                        && (callee.plan.mono_inlineable()
-                            || constructs_final_shape_init(tier, callee));
+                        && (if loop_root && function.plan.has_loop_count {
+                            callee.plan.loop_root_mono_inlineable()
+                        } else {
+                            callee.plan.mono_inlineable()
+                        } || constructs_final_shape_init(tier, callee));
                     let poly_inlineable = (2..=4).contains(&targets.len())
                         && !is_fn_call
                         && depth < 2
@@ -8530,8 +8547,11 @@ fn choose(
                     }
                     let mono_inlineable = targets.len() == 1
                         && fn_call.is_none()
-                        && (callee.plan.mono_inlineable()
-                            || constructs_final_shape_init(tier, callee));
+                        && (if loop_root && function.plan.has_loop_count {
+                            callee.plan.loop_root_mono_inlineable()
+                        } else {
+                            callee.plan.mono_inlineable()
+                        } || constructs_final_shape_init(tier, callee));
                     let poly_inlineable = (2..=4).contains(&targets.len())
                         && fn_call.is_none()
                         && ancestors.len() <= 2

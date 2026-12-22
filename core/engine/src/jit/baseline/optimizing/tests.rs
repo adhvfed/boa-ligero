@@ -11697,3 +11697,79 @@ fn clean_indexed_raw_class_zero_deref_sweep_and_invalidations() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 2 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn loop_root_inlines_mono_loop_helper_and_virtualizes_passed_object() {
+    const SOURCE: &str = r#"
+        function Box() {
+            this.elms = [];
+        }
+        Box.prototype.add = function(x) { this.elms.push(x); };
+        Box.prototype.pop = function() { return this.elms.pop(); };
+        Box.prototype.size = function() { return this.elms.length; };
+        Box.prototype.at = function(i) { return this.elms[i]; };
+
+        function NodeA(v, kids) { this.v = v; this.kids = kids; this.mark = 0; }
+        NodeA.prototype.score = function() { return this.v + 1; };
+        NodeA.prototype.active = function() { return this.v > 0; };
+
+        function NodeB(v, kids) { this.v = v; this.kids = kids; this.mark = 0; }
+        NodeB.prototype.score = function() { return this.v * 2; };
+        NodeB.prototype.active = function() { return this.v >= 0; };
+
+        function Runner() {}
+        // Monomorphic helper containing a loop (>36 bytecodes) taking a caller-allocated Box.
+        Runner.prototype.enqueueKids = function(node, skip, coll) {
+            var list = node.kids;
+            for (var i = 0; i < list.size(); i++) {
+                var c = list.at(i);
+                if (c !== skip && c.active()) {
+                    coll.add(c);
+                }
+            }
+        };
+
+        Runner.prototype.walk = function(root, mark) {
+            var todo = new Box();
+            todo.add(root);
+            var sum = 0;
+            while (todo.size() > 0) {
+                var d = todo.pop();
+                if (d.mark === mark) continue;
+                d.mark = mark;
+                sum += d.score();
+                this.enqueueKids(d, null, todo);
+            }
+            return sum;
+        };
+
+        var empty = new Box();
+        var leaf1 = new NodeA(3, empty);
+        var leaf2 = new NodeB(4, empty);
+        var midKids = new Box();
+        midKids.add(leaf1);
+        midKids.add(leaf2);
+        var root = new NodeA(5, midKids);
+
+        var runner = new Runner();
+        var acc = 0;
+        for (var r = 1; r <= 80; r++) {
+            acc += runner.walk(root, r);
+        }
+
+        // Trigger a deopt inside the inlined loop helper via an unexpected node shape.
+        var weird = { v: 10, kids: empty, mark: 0, score: function() { return 100; }, active: function() { return true; } };
+        midKids.add(weird);
+        acc += runner.walk(root, 81);
+        String(acc);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2 && stats.entries >= 60, "{stats:?}");
+}
