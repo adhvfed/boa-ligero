@@ -1149,6 +1149,35 @@ impl Emitter<'_, '_> {
         }
     }
 
+    /// Clears `bits` in both the local SSA validity mask and this artifact's
+    /// shared `ConstMaskCache` slot without bumping `Tier::const_gen`.
+    pub(super) fn clear_mask_valid(&mut self, variable: Variable, bits: u64) {
+        let local = self.builder.use_var(variable);
+        let cleared = self.builder.ins().band_imm(local, (!bits) as i64);
+        self.builder.def_var(variable, cleared);
+        let (idx, slot) = self
+            .valid_mask_slots
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, s)| s.var == variable)
+            .expect("declared validity mask");
+        let shared = bits & slot.cacheable_mask;
+        if shared != 0 {
+            debug_assert_ne!(self.const_mask_cache_addr, 0);
+            let offset = offset_of!(ConstMaskCache, masks) + idx * size_of::<u64>();
+            let cache = self.word(self.const_mask_cache_addr);
+            let previous = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), cache, offset as i32);
+            let updated = self.builder.ins().band_imm(previous, (!shared) as i64);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), updated, cache, offset as i32);
+        }
+    }
+
     /// Only a load advances the shared cache generation. A guard may still
     /// write to a stale cache after invalidation. The next load clears these
     /// entries before reading any bits or the holder pointer.

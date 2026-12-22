@@ -387,6 +387,13 @@ impl Emitter<'_, '_> {
     /// JavaScript or change an object's layout.
     pub(super) fn clobber(&mut self) {
         self.bump_const_gen();
+        self.clobber_local();
+    }
+
+    /// Forgets every local SSA object/holder/mask/captured-slot fact without
+    /// bumping `Tier::const_gen` (used at inlined virtual-closure boundaries,
+    /// where the body itself bumps `const_gen` if it performs a watched write).
+    pub(super) fn clobber_local(&mut self) {
         self.clobber_epoch = self.clobber_epoch.wrapping_add(1);
         self.invalidate_slot_cache_all();
         self.known_valid_masks = KnownValidMasks::default();

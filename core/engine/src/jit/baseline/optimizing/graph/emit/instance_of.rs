@@ -575,19 +575,14 @@ impl Emitter<'_, '_> {
             instance_of as *const () as usize,
             &[cache_word, lhs.bits, rhs.bits],
         );
-        if bit_entry.is_some() {
-            self.bump_const_gen();
+        if let Some((mask_var, bit_mask)) = bit_entry {
+            self.clear_mask_valid(mask_var, bit_mask);
         }
         let deopt = self.builder.ins().icmp_imm(IntCC::Equal, status, 2);
         let ok = self.builder.create_block();
         self.builder.set_cold_block(ok);
         self.builder.ins().brif(deopt, miss, &[], ok, &[]);
         self.builder.switch_to_block(ok);
-        if let Some((mask_var, bit_mask)) = bit_entry {
-            let cur_mask = self.builder.use_var(mask_var);
-            let cleared = self.builder.ins().band_imm(cur_mask, (!bit_mask) as i64);
-            self.builder.def_var(mask_var, cleared);
-        }
         self.builder
             .ins()
             .brif(status, true_block, &[], false_block, &[]);

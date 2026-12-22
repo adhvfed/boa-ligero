@@ -1363,7 +1363,7 @@ impl Emitter<'_, '_> {
         Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
         self.slot_cache_mutated = SlotCacheMutation::All;
         self.slot_cache_allocated = true;
-        self.clobber();
+        self.clobber_local();
 
         self.function(
             &site.callee,
@@ -1404,7 +1404,7 @@ impl Emitter<'_, '_> {
         self.slot_cache.clear();
         self.slot_cache_mutated = SlotCacheMutation::All;
         self.slot_cache_allocated = true;
-        self.clobber();
+        self.clobber_local();
         self.known_arrays = saved_known_arrays;
     }
 
