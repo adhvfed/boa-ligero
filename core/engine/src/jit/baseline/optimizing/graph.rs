@@ -65,22 +65,22 @@ pub(super) enum BindingRef {
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct InstanceOfSlot {
-    rhs_bits: u64,
-    rhs_shape: usize,
-    rhs_version_ptr: usize,
-    rhs_version: u64,
-    proto_offset: usize,
-    expected_proto_bits: u64,
-    lhs_hit_shape: usize,
-    lhs_miss_shape: usize,
-    lhs_miss_chain_valid_ptr: usize,
+pub(super) struct InstanceOfSlot {
+    pub(super) rhs_bits: u64,
+    pub(super) rhs_shape: usize,
+    pub(super) rhs_version_ptr: usize,
+    pub(super) rhs_version: u64,
+    pub(super) proto_offset: usize,
+    pub(super) expected_proto_bits: u64,
+    pub(super) lhs_hit_shape: usize,
+    pub(super) lhs_miss_shape: usize,
+    pub(super) lhs_miss_chain_valid_ptr: usize,
 }
 
 #[derive(Default, Trace, Finalize)]
-struct InstanceOfCache {
+pub(super) struct InstanceOfCache {
     #[unsafe_ignore_trace]
-    slot: Cell<InstanceOfSlot>,
+    pub(super) slot: Cell<InstanceOfSlot>,
     rhs_owner: GcRefCell<Option<JsObject>>,
     owner: GcRefCell<Option<Shape>>,
     proto_owner: GcRefCell<Option<JsObject>>,
@@ -90,9 +90,137 @@ struct InstanceOfCache {
     lhs_miss_chain: GcRefCell<Option<Rc<ChainCell>>>,
 }
 
+pub(super) struct ConstInstanceOfInfo {
+    pub(super) rhs_obj: JsObject,
+    pub(super) rhs_obj_ptr: usize,
+    pub(super) rhs_bits: u64,
+    pub(super) rhs_shape: usize,
+    pub(super) is_shared_shape: bool,
+    pub(super) rhs_shape_owner: Shape,
+    pub(super) rhs_version_ptr: usize,
+    pub(super) rhs_version: u64,
+    pub(super) proto_index: u32,
+    pub(super) expected_proto: JsObject,
+    pub(super) expected_proto_ptr: usize,
+    pub(super) expected_proto_bits: u64,
+}
+
 impl InstanceOfCache {
-    fn slot_ptr(&self) -> *const InstanceOfSlot {
+    pub(super) fn slot_ptr(&self) -> *const InstanceOfSlot {
         self.slot.as_ptr()
+    }
+
+    pub(super) fn from_const_info(
+        info: &ConstInstanceOfInfo,
+        hit: Option<(usize, SharedShape)>,
+        miss: Option<(usize, SharedShape, Rc<ChainCell>)>,
+    ) -> Self {
+        let (lhs_hit_shape, lhs_hit_owner) = match hit {
+            Some((id, shape)) => (id, Some(shape)),
+            None => (0, None),
+        };
+        let (lhs_miss_shape, lhs_miss_chain_valid_ptr, lhs_miss_owner, lhs_miss_chain) = match miss
+        {
+            Some((id, shape, cell)) => (id, cell.valid_ptr() as usize, Some(shape), Some(cell)),
+            None => (0, 0, None, None),
+        };
+        Self {
+            slot: Cell::new(InstanceOfSlot {
+                rhs_bits: info.rhs_bits,
+                rhs_shape: info.rhs_shape,
+                rhs_version_ptr: info.rhs_version_ptr,
+                rhs_version: info.rhs_version,
+                proto_offset: (info.proto_index as usize) * size_of::<JsValue>(),
+                expected_proto_bits: info.expected_proto_bits,
+                lhs_hit_shape,
+                lhs_miss_shape,
+                lhs_miss_chain_valid_ptr,
+            }),
+            rhs_owner: GcRefCell::new(Some(info.rhs_obj.clone())),
+            owner: GcRefCell::new(Some(info.rhs_shape_owner.clone())),
+            proto_owner: GcRefCell::new(Some(info.expected_proto.clone())),
+            lhs_hit_owner: GcRefCell::new(lhs_hit_owner),
+            lhs_miss_owner: GcRefCell::new(lhs_miss_owner),
+            lhs_miss_chain: GcRefCell::new(lhs_miss_chain),
+        }
+    }
+}
+
+pub(super) fn inspect_const_instanceof(rhs_obj: &JsObject) -> Option<ConstInstanceOfInfo> {
+    if !rhs_obj.is_callable()
+        || !rhs_obj.uses_ordinary_property_reads()
+        || rhs_obj.is::<BoundFunction>()
+    {
+        return None;
+    }
+    let rhs_borrow = rhs_obj.try_borrow().ok()?;
+    let shape = rhs_borrow.shape();
+    if shape
+        .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
+        .is_some()
+        || !shape.with_prototype(|holder| holder.is_some_and(has_fixed_builtin))
+    {
+        return None;
+    }
+    let proto_index = rhs_borrow
+        .properties()
+        .get_own_named_data_property_index(&PropertyKey::String(PROTOTYPE))?;
+    let proto_val = rhs_borrow.properties().storage.get(proto_index as usize)?;
+    let expected_proto = proto_val.as_object_borrowed()?.clone();
+    let expected_proto_bits = proto_val.jit_bits();
+    let expected_proto_ptr = (expected_proto_bits & JsValue::JIT_POINTER_MASK) as usize;
+    let rhs_bits = JsValue::from(rhs_obj.clone()).jit_bits();
+    let rhs_obj_ptr = (rhs_bits & JsValue::JIT_POINTER_MASK) as usize;
+    let (shape_tag, rhs_shape) = shape.jit_identity();
+    let (rhs_version_ptr, rhs_version) = shape
+        .jit_layout_version_ptr()
+        .map_or((0, 0), |ptr| (ptr as usize, shape.layout_version()));
+    Some(ConstInstanceOfInfo {
+        rhs_obj: rhs_obj.clone(),
+        rhs_obj_ptr,
+        rhs_bits,
+        rhs_shape,
+        is_shared_shape: shape_tag == Shape::JIT_SHARED_TAG,
+        rhs_shape_owner: shape.clone(),
+        rhs_version_ptr,
+        rhs_version,
+        proto_index,
+        expected_proto,
+        expected_proto_ptr,
+        expected_proto_bits,
+    })
+}
+
+pub(super) fn find_const_instanceof_miss_chain(
+    lhs_shared: &SharedShape,
+    expected: &JsObject,
+) -> Option<Rc<ChainCell>> {
+    if !lhs_shared.is_ordinary_named_reads() {
+        return None;
+    }
+    match lhs_shared.prototype() {
+        Some(first) => {
+            let mut chain_len = 0usize;
+            let mut cursor = Some(first.clone());
+            while let Some(obj) = cursor {
+                if obj == *expected {
+                    return None;
+                }
+                chain_len += 1;
+                if chain_len > 32
+                    || !ptr::eq(
+                        obj.vtable().__get_prototype_of__ as *const (),
+                        ordinary_get_prototype_of as *const (),
+                    )
+                {
+                    return None;
+                }
+                let borrow = obj.try_borrow().ok()?;
+                cursor = borrow.shape().prototype();
+            }
+            ChainCell::of_chain(&first).filter(|cell| cell.len() == chain_len)
+        }
+        None => Some(ChainCell::empty()),
     }
 }
 

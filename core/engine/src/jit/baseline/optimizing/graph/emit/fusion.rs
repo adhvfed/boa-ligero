@@ -1822,15 +1822,10 @@ impl Emitter<'_, '_> {
             }
             Step::InstanceOf(dst, left, right) => {
                 let lhs_facts = frame.receivers.get(&op.pc).copied();
+                let lhs_class = frame.classes.register(op_index, left);
                 let rhs_class = frame.classes.register(op_index, right);
-                let rhs_const_bits = (rhs_class != 0)
-                    .then(|| {
-                        frame
-                            .const_objects
-                            .borrow()
-                            .get(&rhs_class)
-                            .map(|obj| JsValue::from(obj.clone()).jit_bits())
-                    })
+                let rhs_const_obj = (rhs_class != 0)
+                    .then(|| frame.const_objects.borrow().get(&rhs_class).cloned())
                     .flatten();
                 let left_pair = frame.registers[usize::from(left)].get_pair(self.builder);
                 let lhs_known_object =
@@ -1845,10 +1840,12 @@ impl Emitter<'_, '_> {
                     self.forget(frame.result_resets.get(&fused.pc));
                 }
                 self.emit_instance_of_branch(
+                    frame,
                     left_pair,
+                    lhs_class,
                     lhs_known_object,
                     right_pair,
-                    rhs_const_bits,
+                    rhs_const_obj.as_ref(),
                     lhs_facts,
                     eq_block,
                     neq_block,

@@ -56,30 +56,30 @@ use super::{
         Value as NativeValue, WrittenGlobals, WrittenProperties,
     },
     ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache, ClassOrigin,
-    ConcatThird, ConstructKind, ConstructSite, DirectConstructMeta, DirectInitConstructMeta,
-    Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FieldRepContext,
-    FloatDemandHint, FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic, KnownType,
-    LazyEnvArgs, LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, MaterializeTemplate, ObjectLiteralMeta,
-    Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache,
-    UniqueOwnSlot, VClosureAbs, ValueClasses, ValueTypes, VirtualClosureSite,
-    VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable, VirtualTypeContext,
-    VirtualTypeTarget, array_pop, array_push, array_push_dense_grow, binding_env_poison_flag,
-    captured_slot, concat_string_range, concat_strings, concat_strings_3,
+    ConcatThird, ConstInstanceOfInfo, ConstructKind, ConstructSite, DirectConstructMeta,
+    DirectInitConstructMeta, Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT,
+    FieldRepContext, FloatDemandHint, FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic,
+    KnownType, LazyEnvArgs, LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, MaterializeTemplate,
+    ObjectLiteralMeta, Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step,
+    StoreCache, UniqueOwnCache, UniqueOwnSlot, VClosureAbs, ValueClasses, ValueTypes,
+    VirtualClosureSite, VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable,
+    VirtualTypeContext, VirtualTypeTarget, array_pop, array_push, array_push_dense_grow,
+    binding_env_poison_flag, captured_slot, concat_string_range, concat_strings, concat_strings_3,
     concat_strings_3_into_slot, construct_initialized_direct, construct_initialized_direct_2,
     construct_ordinary_receiver, def_var_binding, define_own_property, drop_lazy_vm_env, equal,
-    fetch_captured_slots_batch_cached, float_rem, frame_binding_env_poison_flag,
-    frame_captured_slot, frame_write_captured, get_function, get_private_field, global,
-    global_declarative_slot, in_private, init_frame_binding, init_frame_bindings_batch,
-    instance_of, is_speculative_length_i32, is_speculative_store_ic, is_tail_return_after_call,
-    length, materialize_lazy_vm_env, materialize_live_virtual_object,
-    materialize_live_virtual_object_1, materialize_live_virtual_object_2,
-    materialize_live_virtual_object_2_any, materialize_live_virtual_object_2_prim,
-    materialize_live_virtual_object_2_prim_slack, materialize_live_virtual_object_2_slack,
-    materialize_live_virtual_object_3, materialize_live_virtual_object_3_prim,
-    materialize_live_virtual_object_state, materialize_virtual_arguments,
-    materialize_virtual_array, materialize_virtual_closure, materialize_virtual_object,
-    materialize_virtual_object_state, math_pow, math_random, new_array, new_array_one,
-    new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
+    fetch_captured_slots_batch_cached, find_const_instanceof_miss_chain, float_rem,
+    frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function,
+    get_private_field, global, global_declarative_slot, in_private, init_frame_binding,
+    init_frame_bindings_batch, inspect_const_instanceof, instance_of, is_speculative_length_i32,
+    is_speculative_store_ic, is_tail_return_after_call, length, materialize_lazy_vm_env,
+    materialize_live_virtual_object, materialize_live_virtual_object_1,
+    materialize_live_virtual_object_2, materialize_live_virtual_object_2_any,
+    materialize_live_virtual_object_2_prim, materialize_live_virtual_object_2_prim_slack,
+    materialize_live_virtual_object_2_slack, materialize_live_virtual_object_3,
+    materialize_live_virtual_object_3_prim, materialize_live_virtual_object_state,
+    materialize_virtual_arguments, materialize_virtual_array, materialize_virtual_closure,
+    materialize_virtual_object, materialize_virtual_object_state, math_pow, math_random, new_array,
+    new_array_one, new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
     new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
     push_array, read, read_indexed, read_unique, set_private_field, string_char_at,
     string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
@@ -183,6 +183,7 @@ enum ConstDepKey {
     Inherited(usize, u32, u64, usize),
     VConstruct(VConstructGuardKey),
     ArrayProtoClean(usize, usize, usize),
+    InstanceOf(usize),
 }
 
 /// Checks that a fixed holder object (`global` or `prototype`) still has its
@@ -321,6 +322,62 @@ fn array_proto_clean_is_valid(
     is_empty_dense(array_proto) && is_empty_dense(object_proto)
 }
 
+#[allow(clippy::cast_ptr_alignment)]
+fn instanceof_dep_is_valid(
+    rhs_obj_ptr: usize,
+    rhs_shape: usize,
+    rhs_version_ptr: usize,
+    rhs_version: u64,
+    proto_index: u32,
+    expected_proto_bits: u64,
+    cache_ptr: usize,
+) -> bool {
+    // SAFETY: `rhs_obj_ptr`, `rhs_version_ptr`, and `cache_ptr` are kept live by
+    // the owning `Artifact`'s `Dependencies::instanceof_caches`.
+    unsafe {
+        let rhs = rhs_obj_ptr as *const u8;
+        let raw_shape = *rhs
+            .add(
+                JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, shape)
+                    + Shape::JIT_SHARED_POINTER_OFFSET,
+            )
+            .cast::<usize>();
+        if (raw_shape & !Shape::JIT_INLINE_STORAGE_BIT) != rhs_shape {
+            return false;
+        }
+        if rhs_version_ptr != 0 && *(rhs_version_ptr as *const u64) != rhs_version {
+            return false;
+        }
+        let storage_len = *rhs
+            .add(
+                JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, storage)
+                    + ObjectStorage::LENGTH_OFFSET,
+            )
+            .cast::<u32>();
+        if proto_index >= storage_len {
+            return false;
+        }
+        let data = *rhs
+            .add(
+                JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, storage)
+                    + ObjectStorage::DATA_OFFSET,
+            )
+            .cast::<*const u64>();
+        if *data.add(proto_index as usize) != expected_proto_bits {
+            return false;
+        }
+        let cache = &*(cache_ptr as *const InstanceOfCache);
+        let miss_chain_ptr = cache.slot.get().lhs_miss_chain_valid_ptr;
+        if miss_chain_ptr != 0 && *(miss_chain_ptr as *const u8) == 0 {
+            return false;
+        }
+        true
+    }
+}
+
 /// A compile-time constant assumption guarded by `Tier::const_gen` (re-verified
 /// lazily via `verify_const_deps` only when `const_gen` advances).
 #[derive(Trace, Finalize)]
@@ -350,6 +407,22 @@ pub(in super::super) enum ConstDep {
         array_proto: JsObject,
         object_proto: JsObject,
     },
+    InstanceOf {
+        #[unsafe_ignore_trace]
+        rhs_obj_ptr: usize,
+        #[unsafe_ignore_trace]
+        rhs_shape: usize,
+        #[unsafe_ignore_trace]
+        rhs_version_ptr: usize,
+        #[unsafe_ignore_trace]
+        rhs_version: u64,
+        #[unsafe_ignore_trace]
+        proto_index: u32,
+        #[unsafe_ignore_trace]
+        expected_proto_bits: u64,
+        #[unsafe_ignore_trace]
+        cache_ptr: usize,
+    },
 }
 
 impl ConstDep {
@@ -373,6 +446,23 @@ impl ConstDep {
                 array_proto,
                 object_proto,
             } => array_proto_clean_is_valid(chain_cell, array_proto, object_proto),
+            Self::InstanceOf {
+                rhs_obj_ptr,
+                rhs_shape,
+                rhs_version_ptr,
+                rhs_version,
+                proto_index,
+                expected_proto_bits,
+                cache_ptr,
+            } => instanceof_dep_is_valid(
+                *rhs_obj_ptr,
+                *rhs_shape,
+                *rhs_version_ptr,
+                *rhs_version,
+                *proto_index,
+                *expected_proto_bits,
+                *cache_ptr,
+            ),
         }
     }
 
@@ -381,6 +471,11 @@ impl ConstDep {
             Self::ConstGlobal {
                 object_ptr, field, ..
             } => Some((*object_ptr, field.index)),
+            Self::InstanceOf {
+                rhs_obj_ptr,
+                proto_index,
+                ..
+            } => Some((*rhs_obj_ptr, *proto_index)),
             Self::Inherited { .. } | Self::VConstruct(_) | Self::ArrayProtoClean { .. } => None,
         }
     }
@@ -980,6 +1075,7 @@ pub(in super::super) fn compile(
         inherited_epoch_keys: FxHashSet::default(),
         vconstruct_epoch_keys: FxHashSet::default(),
         array_proto_epoch: None,
+        instanceof_epoch_bits: FxHashSet::default(),
         profiling: tier.profile.is_some(),
         preemption_checks: tier.preemption_checks,
         // A loop that runs longer than the root areas have room for would
@@ -1228,7 +1324,15 @@ pub(in super::super) fn compile(
         allow_epoch_const_deps,
         &mut new_const_global_slots,
     );
-    emitter.predeclare_instanceof_valid(function, selected);
+    emitter.predeclare_instanceof_valid(
+        function,
+        selected,
+        allow_epoch_const_deps,
+        &tier.written_shared_shapes,
+        &tier.written_global_slots,
+        &mut new_const_shared_shapes,
+        &mut new_const_global_slots,
+    );
     let vconstruct_slots = emitter.predeclare_vconstruct_valid(
         function,
         selected,
@@ -1242,7 +1346,8 @@ pub(in super::super) fn compile(
     emitter.has_potential_const_deps = !emitter.const_global_epoch_keys.is_empty()
         || !emitter.inherited_epoch_keys.is_empty()
         || !emitter.vconstruct_epoch_keys.is_empty()
-        || emitter.array_proto_epoch.is_some();
+        || emitter.array_proto_epoch.is_some()
+        || !emitter.instanceof_epoch_bits.is_empty();
 
     let mut const_global_cacheable_mask = 0u64;
     let mut inherited_cacheable_mask = 0u64;
@@ -2088,6 +2193,8 @@ struct Emitter<'a, 'b> {
     vconstruct_epoch_keys: FxHashSet<VConstructGuardKey>,
     /// Epoch-verified clean `Array.prototype` / `Object.prototype` metadata.
     array_proto_epoch: Option<ArrayProtoEpoch>,
+    /// Epoch-verified constant `instanceof` RHS `JsValue` bits.
+    instanceof_epoch_bits: FxHashSet<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -2426,5 +2533,27 @@ impl Emitter<'_, '_> {
                 });
         }
         true
+    }
+
+    pub(super) fn register_epoch_instanceof(
+        &mut self,
+        info: &ConstInstanceOfInfo,
+        cache_ptr: usize,
+    ) {
+        let dep_key = ConstDepKey::InstanceOf(cache_ptr);
+        if self.const_dep_keys.insert(dep_key) {
+            self.dependencies
+                .const_deps
+                .deps
+                .push(ConstDep::InstanceOf {
+                    rhs_obj_ptr: info.rhs_obj_ptr,
+                    rhs_shape: info.rhs_shape,
+                    rhs_version_ptr: info.rhs_version_ptr,
+                    rhs_version: info.rhs_version,
+                    proto_index: info.proto_index,
+                    expected_proto_bits: info.expected_proto_bits,
+                    cache_ptr,
+                });
+        }
     }
 }

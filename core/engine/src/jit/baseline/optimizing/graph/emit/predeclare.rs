@@ -1321,34 +1321,220 @@ impl Emitter<'_, '_> {
         self.array_proto_clean = Some((key, mask_var, bit_mask));
     }
 
-    pub(super) fn predeclare_instanceof_valid(&mut self, function: &Function, selected: &Selected) {
-        fn count_instanceof(function: &Function, selected: &Selected) -> usize {
-            let mut count = function
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn predeclare_instanceof_valid(
+        &mut self,
+        function: &Function,
+        selected: &Selected,
+        allow_epoch: bool,
+        written_shared_shapes: &FxHashSet<usize>,
+        written_global_slots: &FxHashSet<(usize, u32)>,
+        new_const_shared_shapes: &mut Vec<usize>,
+        new_const_global_slots: &mut Vec<(usize, u32)>,
+    ) {
+        #[allow(clippy::too_many_arguments)]
+        fn collect_instanceof(
+            function: &Function,
+            selected: &Selected,
+            skip_const_globals: &FxHashSet<(usize, u32)>,
+            self_written_globals: &WrittenGlobals,
+            stored_names: &FxHashSet<JsString>,
+            input_const_objects: &[Option<JsObject>],
+            allow_epoch: bool,
+            written_shared_shapes: &FxHashSet<usize>,
+            written_global_slots: &FxHashSet<(usize, u32)>,
+            epoch_bits: &mut FxHashSet<u64>,
+            new_const_shared_shapes: &mut Vec<usize>,
+            new_const_global_slots: &mut Vec<(usize, u32)>,
+            non_epoch_count: &mut usize,
+        ) {
+            let empty_opaque = FxHashSet::default();
+            let classes = function
                 .plan
-                .operations
-                .iter()
-                .filter(|op| matches!(op.step, Step::InstanceOf(..)))
-                .count();
-            for site in selected.calls.values() {
-                for call in &site.targets {
-                    if let Call::Inline(callee, callee_selected) = call {
-                        count = count.saturating_add(count_instanceof(callee, callee_selected));
+                .value_classes(function.key.arguments + 2, &empty_opaque);
+            let mut const_objs: FxHashMap<u32, JsObject> = FxHashMap::default();
+            for (idx, opt) in input_const_objects.iter().enumerate() {
+                if let Some(obj) = opt {
+                    const_objs.insert(ValueClasses::input(idx), obj.clone());
+                }
+            }
+            let is_self_written = |obj: usize, idx: u32| {
+                matches!(
+                    self_written_globals,
+                    WrittenGlobals::Slots(slots) if slots.contains(&(obj, idx))
+                )
+            };
+            for (op_index, op) in function.plan.operations.iter().enumerate() {
+                match op.step {
+                    Step::Global(_, _, Some(cache)) => {
+                        if let Some((access, Some(val))) = function.global_slot_with_snapshot(cache)
+                            && !skip_const_globals.contains(&(access.object, access.field.index))
+                            && !is_self_written(access.object, access.field.index)
+                            && let Some(obj) = val.as_object()
+                        {
+                            let dst_class = classes.result(op_index, 0);
+                            if dst_class != 0 {
+                                const_objs.insert(dst_class, obj);
+                            }
+                        }
                     }
+                    Step::Load(_, src, index) => {
+                        let src_class = classes.register(op_index, src);
+                        if let Some(recv_obj) = const_objs.get(&src_class).cloned() {
+                            let name = &function.code().ic[index].name;
+                            let prop_key: PropertyKey = name.clone().into();
+                            if !stored_names.contains(name)
+                                && let Some((access, ConstSlotValue::Snapshot(val))) =
+                                    function.const_object_slot(&recv_obj, &prop_key)
+                                && !skip_const_globals
+                                    .contains(&(access.object, access.field.index))
+                                && !is_self_written(access.object, access.field.index)
+                                && let Some(val_obj) = val.as_object()
+                            {
+                                let dst_class = classes.result(op_index, 0);
+                                if dst_class != 0 {
+                                    const_objs.insert(dst_class, val_obj);
+                                }
+                            }
+                        }
+                    }
+                    Step::InstanceOf(_, _, right) => {
+                        let rhs_class = classes.register(op_index, right);
+                        let promoted = allow_epoch
+                            && rhs_class != 0
+                            && const_objs.get(&rhs_class).is_some_and(|rhs_obj| {
+                                let Some(info) = inspect_const_instanceof(rhs_obj) else {
+                                    return false;
+                                };
+                                if written_global_slots
+                                    .contains(&(info.rhs_obj_ptr, info.proto_index))
+                                    || (info.is_shared_shape
+                                        && written_shared_shapes.contains(&info.rhs_shape))
+                                {
+                                    return false;
+                                }
+                                if epoch_bits.insert(info.rhs_bits) {
+                                    new_const_global_slots
+                                        .push((info.rhs_obj_ptr, info.proto_index));
+                                    if info.is_shared_shape {
+                                        new_const_shared_shapes.push(info.rhs_shape);
+                                    }
+                                }
+                                true
+                            });
+                        if !promoted {
+                            *non_epoch_count = non_epoch_count.saturating_add(1);
+                        }
+                    }
+                    Step::Call(argc) => {
+                        if let Some(site) = selected.calls.get(&op.pc) {
+                            let first = op.depth - argc - 2;
+                            let callee_inputs: Vec<Option<JsObject>> = if site.fn_call.is_some() {
+                                let mut v = Vec::with_capacity(argc.saturating_sub(1) + 2);
+                                if argc >= 1 {
+                                    let c = classes.operand(op_index, first + 2);
+                                    v.push(const_objs.get(&c).cloned());
+                                } else {
+                                    v.push(None);
+                                }
+                                v.push(None);
+                                if argc >= 2 {
+                                    for slot in (first + 3)..op.depth {
+                                        let c = classes.operand(op_index, slot);
+                                        v.push(const_objs.get(&c).cloned());
+                                    }
+                                }
+                                v
+                            } else {
+                                (first..op.depth)
+                                    .map(|slot| {
+                                        let c = classes.operand(op_index, slot);
+                                        const_objs.get(&c).cloned()
+                                    })
+                                    .collect()
+                            };
+                            for call in &site.targets {
+                                if let Call::Inline(callee, callee_selected) = call {
+                                    collect_instanceof(
+                                        callee,
+                                        callee_selected,
+                                        skip_const_globals,
+                                        self_written_globals,
+                                        stored_names,
+                                        &callee_inputs,
+                                        allow_epoch,
+                                        written_shared_shapes,
+                                        written_global_slots,
+                                        epoch_bits,
+                                        new_const_shared_shapes,
+                                        new_const_global_slots,
+                                        non_epoch_count,
+                                    );
+                                }
+                            }
+                        } else if let Some(site) = selected.virtual_closures.get(&op.pc) {
+                            collect_instanceof(
+                                &site.callee,
+                                &site.selected,
+                                skip_const_globals,
+                                self_written_globals,
+                                stored_names,
+                                &[],
+                                allow_epoch,
+                                written_shared_shapes,
+                                written_global_slots,
+                                epoch_bits,
+                                new_const_shared_shapes,
+                                new_const_global_slots,
+                                non_epoch_count,
+                            );
+                        }
+                    }
+                    Step::Construct(_) => {
+                        if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
+                            && let Call::Inline(callee, callee_selected) = &site.target
+                        {
+                            collect_instanceof(
+                                callee,
+                                callee_selected,
+                                skip_const_globals,
+                                self_written_globals,
+                                stored_names,
+                                &[],
+                                allow_epoch,
+                                written_shared_shapes,
+                                written_global_slots,
+                                epoch_bits,
+                                new_const_shared_shapes,
+                                new_const_global_slots,
+                                non_epoch_count,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
-            for site in selected.constructs.values() {
-                if let ConstructSite::Ordinary(site) = site
-                    && let Call::Inline(callee, callee_selected) = &site.target
-                {
-                    count = count.saturating_add(count_instanceof(callee, callee_selected));
-                }
-            }
-            for site in selected.virtual_closures.values() {
-                count = count.saturating_add(count_instanceof(&site.callee, &site.selected));
-            }
-            count
         }
-        let count = count_instanceof(function, selected).min(64);
+        let allow_epoch = allow_epoch && !self.self_stored_names.contains(&PROTOTYPE);
+        let mut epoch_bits = FxHashSet::default();
+        let mut non_epoch_count = 0usize;
+        collect_instanceof(
+            function,
+            selected,
+            &self.skip_const_globals,
+            &self.self_written_globals,
+            &self.self_stored_names,
+            &[],
+            allow_epoch,
+            written_shared_shapes,
+            written_global_slots,
+            &mut epoch_bits,
+            new_const_shared_shapes,
+            new_const_global_slots,
+            &mut non_epoch_count,
+        );
+        self.instanceof_epoch_bits = epoch_bits;
+        let count = non_epoch_count.min(64);
         if count == 0 {
             return;
         }

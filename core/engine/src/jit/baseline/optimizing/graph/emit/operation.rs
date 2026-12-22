@@ -1489,23 +1489,20 @@ impl Emitter<'_, '_> {
             S::InstanceOf(dst, left, right) => {
                 let lhs_facts = frame.receivers.get(&op.pc).copied();
                 let lhs_known_object = reg_ty(left).is_object();
+                let lhs_class = frame.classes.register(op_index, left);
                 let rhs_class = frame.classes.register(op_index, right);
-                let rhs_const_bits = (rhs_class != 0)
-                    .then(|| {
-                        frame
-                            .const_objects
-                            .borrow()
-                            .get(&rhs_class)
-                            .map(|obj| JsValue::from(obj.clone()).jit_bits())
-                    })
+                let rhs_const_obj = (rhs_class != 0)
+                    .then(|| frame.const_objects.borrow().get(&rhs_class).cloned())
                     .flatten();
                 let left = reg(left).get_pair(self.builder);
                 let right = reg(right).get_pair(self.builder);
                 let result = self.emit_instance_of_bool(
+                    frame,
                     left,
+                    lhs_class,
                     lhs_known_object,
                     right,
-                    rhs_const_bits,
+                    rhs_const_obj.as_ref(),
                     lhs_facts,
                     miss,
                 );

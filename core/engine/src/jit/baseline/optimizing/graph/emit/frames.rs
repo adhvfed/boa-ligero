@@ -498,4 +498,12 @@ pub(super) enum CallClobber<'a> {
     TargetShapePreserving(&'a ShapeTarget),
 }
 
-pub(super) type ConstInstanceOfCacheEntry = (usize, usize, Option<(Variable, u64)>);
+#[derive(Clone, Copy)]
+pub(super) struct ConstInstanceOfCacheEntry {
+    pub(super) cache_ptr: usize,
+    pub(super) slot_ptr: usize,
+    pub(super) bit_entry: Option<(Variable, u64)>,
+    pub(super) epoch_expected_proto_ptr: Option<usize>,
+    pub(super) compile_hit_shape: usize,
+    pub(super) compile_miss_shape: usize,
+}

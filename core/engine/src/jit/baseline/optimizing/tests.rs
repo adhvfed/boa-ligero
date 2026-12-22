@@ -2321,7 +2321,77 @@ fn instance_of_fast_path_handles_ordinary_builtin_deep_chain_and_polymorphic_cto
         [hits, afterMut, afterNew].join('|');
     "#;
     let stats = differential(SOURCE, "240|0|1");
-    assert!(stats.entries >= 100 && stats.exits == 0, "{stats:?}");
+    // `Base.prototype = {}` invalidates the epoch-verified `ConstDep::InstanceOf` once.
+    assert!(stats.entries >= 100 && stats.exits <= 1, "{stats:?}");
+}
+
+#[test]
+fn epoch_instanceof_invalidation_and_recompilation() {
+    const SOURCE: &str = r#"
+        function Pair(a, b) {
+            this.car = a;
+            this.cdr = b;
+        }
+        function Sym(name) {
+            this.name = name;
+        }
+        function SubPair(a, b) {
+            this.car = a;
+            this.cdr = b;
+        }
+        SubPair.prototype = Object.create(Pair.prototype);
+
+        function inspect(x) {
+            if (x instanceof Pair) {
+                return x.car + x.cdr;
+            }
+            return -1;
+        }
+
+        const p = new Pair(3, 4);
+        const sp = new SubPair(5, 6);
+        const s = new Sym('x');
+        let sum = 0;
+        for (let i = 0; i < 60; ++i) {
+            sum += inspect(p);
+            sum += inspect(sp);
+            sum += inspect(s);
+            sum += inspect(null);
+            sum += inspect(42);
+        }
+
+        // 1) Mutate `Sym.prototype`'s prototype chain to inherit from `Pair.prototype`:
+        //    must invalidate `lhs_miss_chain_valid_ptr` inside `ConstDep::InstanceOf`.
+        Object.setPrototypeOf(Sym.prototype, Pair.prototype);
+        s.car = 10;
+        s.cdr = 20;
+        let afterChain = 0;
+        for (let i = 0; i < 40; ++i) {
+            afterChain += inspect(s);
+        }
+
+        // 2) Mutate `Pair.prototype` to a fresh object:
+        //    must invalidate `expected_proto_bits` inside `ConstDep::InstanceOf`.
+        const oldP = p;
+        Pair.prototype = {};
+        const newP = new Pair(100, 200);
+        let afterProto = 0;
+        for (let i = 0; i < 40; ++i) {
+            afterProto += inspect(oldP) + inspect(newP);
+        }
+
+        // 3) Define custom `Symbol.hasInstance` on `Pair`:
+        //    must invalidate `rhs_shape` inside `ConstDep::InstanceOf`.
+        Object.defineProperty(Pair, Symbol.hasInstance, {
+            value(v) { return v === 999; }
+        });
+        const customHit = inspect(999);
+        const customMiss = inspect(newP);
+
+        [sum, afterChain, afterProto, customHit, customMiss].join('|');
+    "#;
+    let stats = differential(SOURCE, "900|1200|11960|NaN|-1");
+    assert!(stats.entries >= 100 && stats.exits >= 2, "{stats:?}");
 }
 
 #[test]
