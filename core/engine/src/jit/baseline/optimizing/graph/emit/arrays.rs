@@ -1766,6 +1766,9 @@ impl Emitter<'_, '_> {
     ) {
         const INDEXED_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
+        if self.try_epoch_array_proto_clean((chain_valid_ptr, array_proto_ptr, object_proto_ptr)) {
+            return;
+        }
         let cached_clean = self
             .array_proto_clean
             .filter(|&(key, _, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))

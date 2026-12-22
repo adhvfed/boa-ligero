@@ -815,9 +815,7 @@ impl Emitter<'_, '_> {
 
         let ic = &frame.function.code().ic[direct.ic_index];
         let inherited = ic.native_inherited_slots();
-        let mask_var = self
-            .inherited_valid_mask
-            .expect("direct method dispatch requires inherited_valid_mask");
+        let mask_var = self.inherited_valid_mask;
         let known_shape_info = match direct.receiver_ty {
             KnownType::ObjectShape(raw) => Some((raw, false)),
             KnownType::ObjectShapeOrNull(raw) => Some((raw, true)),
@@ -853,27 +851,31 @@ impl Emitter<'_, '_> {
                 .expect("direct method dispatch verified target match");
             let entry_bits = entry.value_bits();
             let elide_callee = method.elided_target(target_idx, entry_bits);
-            let bit_mask = self.inherited_values[&inherited_value_key(entry)];
             let mut used_fallback = None;
-            if (self.known_valid_masks.inherited & bit_mask) == 0 {
-                let fb = self.builder.create_block();
-                self.builder.set_cold_block(fb);
-                used_fallback = Some(fb);
-                let verified = self.create_block();
-                let verify = self.builder.create_block();
-                self.builder.set_cold_block(verify);
-                let mask = self.builder.use_var(mask_var);
-                let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
-                self.builder.ins().brif(valid, verified, &[], verify, &[]);
+            if !self.try_epoch_inherited(entry) {
+                let mask_var = mask_var
+                    .expect("non-epoch direct method dispatch requires inherited_valid_mask");
+                let bit_mask = self.inherited_values[&inherited_value_key(entry)];
+                if (self.known_valid_masks.inherited & bit_mask) == 0 {
+                    let fb = self.builder.create_block();
+                    self.builder.set_cold_block(fb);
+                    used_fallback = Some(fb);
+                    let verified = self.create_block();
+                    let verify = self.builder.create_block();
+                    self.builder.set_cold_block(verify);
+                    let mask = self.builder.use_var(mask_var);
+                    let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+                    self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
-                self.builder.switch_to_block(verify);
-                self.verify_inherited_value(entry, fb, fb);
-                self.mark_mask_valid(mask_var, bit_mask);
-                self.builder.ins().jump(verified, &[]);
+                    self.builder.switch_to_block(verify);
+                    self.verify_inherited_value(entry, fb, fb);
+                    self.mark_mask_valid(mask_var, bit_mask);
+                    self.builder.ins().jump(verified, &[]);
 
-                self.builder.seal_block(verified);
-                self.builder.switch_to_block(verified);
-                self.known_valid_masks.inherited |= bit_mask;
+                    self.builder.seal_block(verified);
+                    self.builder.switch_to_block(verified);
+                    self.known_valid_masks.inherited |= bit_mask;
+                }
             }
             let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
             if known_inline && let Some(f) = direct.facts {
@@ -1036,25 +1038,29 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(hit);
             let entry_bits = entry.value_bits();
             let elide_callee = method.elided_target(target_idx, entry_bits);
-            let bit_mask = self.inherited_values[&inherited_value_key(entry)];
-            if (self.known_valid_masks.inherited & bit_mask) == 0 {
-                if inherited.len() == 1 {
-                    single_inherited_bit = Some(bit_mask);
+            if !self.try_epoch_inherited(entry) {
+                let mask_var = mask_var
+                    .expect("non-epoch direct method dispatch requires inherited_valid_mask");
+                let bit_mask = self.inherited_values[&inherited_value_key(entry)];
+                if (self.known_valid_masks.inherited & bit_mask) == 0 {
+                    if inherited.len() == 1 {
+                        single_inherited_bit = Some(bit_mask);
+                    }
+                    let verified = self.create_block();
+                    let verify = self.builder.create_block();
+                    self.builder.set_cold_block(verify);
+                    let mask = self.builder.use_var(mask_var);
+                    let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+                    self.builder.ins().brif(valid, verified, &[], verify, &[]);
+
+                    self.builder.switch_to_block(verify);
+                    self.verify_inherited_value(entry, fallback, fallback);
+                    self.mark_mask_valid(mask_var, bit_mask);
+                    self.builder.ins().jump(verified, &[]);
+
+                    self.builder.seal_block(verified);
+                    self.builder.switch_to_block(verified);
                 }
-                let verified = self.create_block();
-                let verify = self.builder.create_block();
-                self.builder.set_cold_block(verify);
-                let mask = self.builder.use_var(mask_var);
-                let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
-                self.builder.ins().brif(valid, verified, &[], verify, &[]);
-
-                self.builder.switch_to_block(verify);
-                self.verify_inherited_value(entry, fallback, fallback);
-                self.mark_mask_valid(mask_var, bit_mask);
-                self.builder.ins().jump(verified, &[]);
-
-                self.builder.seal_block(verified);
-                self.builder.switch_to_block(verified);
             }
             self.event(7);
             if !elide_callee {

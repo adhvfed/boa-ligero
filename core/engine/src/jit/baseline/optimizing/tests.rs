@@ -12516,3 +12516,121 @@ fn local_var_update_no_overflow_for_loops_and_unboxed_phis() {
         .to_std_string_escaped();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn epoch_const_deps_invalidation_and_recompilation() {
+    const SOURCE: &str = r#"
+        globalThis.FACTOR = 3;
+        globalThis.UNRELATED = 1;
+        globalThis.CFG = { bias: 5 };
+
+        function A(v) { this.v = v; }
+        A.prototype.score = function () { return this.v * FACTOR + CFG.bias; };
+        function B(v) { this.v = v; }
+        B.prototype.score = function () { return this.v + 10; };
+
+        function Pt(x, y) { this.x = x; this.y = y; }
+        Pt.prototype.tag = 1;
+
+        function computePoly(arr, deadFlag) {
+            var s = 0;
+            for (var i = 0; i < arr.length; i++) {
+                s += arr[i].score();
+            }
+            if (deadFlag) {
+                s += arr[0].score();
+            }
+            return s;
+        }
+
+        function sumPoints(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) {
+                var p = new Pt(i, i + 1);
+                s += p.x + p.y + p.tag;
+            }
+            return s;
+        }
+
+        function pushAll(n) {
+            var a = [];
+            for (var i = 0; i < n; i++) {
+                a.push(i);
+            }
+            return a.length;
+        }
+
+        function recHelper(n, obj) {
+            if (n <= 0) return obj.score();
+            return recHelper(n - 1, obj) + 1;
+        }
+
+        function callCallee(n, obj) {
+            var s = 0;
+            for (var i = 0; i < 4; i++) {
+                s += recHelper(n, obj);
+            }
+            return s;
+        }
+
+        const arr = [new A(1), new B(2), new A(3), new B(4)];
+        const aObj = new A(7);
+        for (let i = 0; i < 40; i++) {
+            computePoly(arr, false);
+            sumPoints(6);
+            pushAll(6);
+            callCallee(3, aObj);
+        }
+
+        // 1. Unrelated global mutation bumps const_gen; verify_const_deps succeeds without deopt.
+        globalThis.UNRELATED = 99;
+        const rUnrelated = [computePoly(arr, false), sumPoints(6), pushAll(6), callCallee(3, aObj)].join(",");
+
+        // 2. Mutate const global and const object property; must deopt & recompile cleanly.
+        globalThis.FACTOR = 4;
+        globalThis.CFG.bias = 2;
+        for (let i = 0; i < 15; i++) {
+            computePoly(arr, false);
+            callCallee(3, aObj);
+        }
+        const rGlobalMut = [computePoly(arr, false), callCallee(3, aObj)].join(",");
+
+        // 3. Replace prototype method in place (no shape change); must invalidate & recompile cleanly.
+        A.prototype.score = function () { return this.v * 10; };
+        for (let i = 0; i < 15; i++) {
+            computePoly(arr, false);
+            callCallee(3, aObj);
+        }
+        const rMethodMut = [computePoly(arr, false), callCallee(3, aObj)].join(",");
+
+        // 4. Mutate constructor prototype; must invalidate vconstruct ConstDep.
+        Pt.prototype = { tag: 100 };
+        for (let i = 0; i < 15; i++) {
+            sumPoints(6);
+        }
+        const rVConstructMut = sumPoints(6);
+
+        // 5. Define setter on Array.prototype[0]; must invalidate ArrayProtoClean ConstDep.
+        let setterHits = 0;
+        Object.defineProperty(Array.prototype, 0, {
+            configurable: true,
+            set() { setterHits++; },
+            get() { return 0; },
+        });
+        const rPushLen = pushAll(4);
+        delete Array.prototype[0];
+
+        [rUnrelated, rGlobalMut, rMethodMut, rVConstructMut, rPushLen, setterHits].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 4 && stats.entries >= 80, "{stats:?}");
+}

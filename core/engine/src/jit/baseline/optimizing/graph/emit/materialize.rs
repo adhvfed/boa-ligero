@@ -490,6 +490,7 @@ impl Emitter<'_, '_> {
         }
         if frame.construct_miss.is_none() {
             self.flush_field_rep_dirty(frame.misses[&succ_pc]);
+            self.flush_const_deps_dirty(frame.misses[&succ_pc]);
         }
     }
 }

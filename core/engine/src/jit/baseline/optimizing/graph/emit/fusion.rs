@@ -262,6 +262,7 @@ impl Emitter<'_, '_> {
         self.emit_edge_actions(frame, fusion.end_index, end_op.next, miss);
         if frame.construct_miss.is_none() {
             self.flush_field_rep_dirty(frame.misses[&end_op.next]);
+            self.flush_const_deps_dirty(frame.misses[&end_op.next]);
         }
         self.builder.ins().jump(next, &[]);
         true
@@ -456,10 +457,11 @@ impl Emitter<'_, '_> {
             cold_misses.push((deferred_miss, frame.misses[&step_op.pc], false));
             debug_assert!(fell, "straight-line deferred literal op must fall through");
             self.builder.switch_to_block(step_next);
-            if !self.field_rep_dirty.is_none() {
+            if !self.field_rep_dirty.is_none() || self.const_deps_dirty {
                 let post_miss = self.builder.create_block();
                 self.builder.set_cold_block(post_miss);
                 self.flush_field_rep_dirty(post_miss);
+                self.flush_const_deps_dirty(post_miss);
                 cold_misses.push((post_miss, frame.misses[&step_op.next], false));
             }
         }
@@ -494,10 +496,11 @@ impl Emitter<'_, '_> {
             cold_misses.push((deferred_miss, frame.misses[&step_op.pc], true));
             debug_assert!(fell, "straight-line deferred literal op must fall through");
             self.builder.switch_to_block(step_next);
-            if !self.field_rep_dirty.is_none() {
+            if !self.field_rep_dirty.is_none() || self.const_deps_dirty {
                 let post_miss = self.builder.create_block();
                 self.builder.set_cold_block(post_miss);
                 self.flush_field_rep_dirty(post_miss);
+                self.flush_const_deps_dirty(post_miss);
                 cold_misses.push((post_miss, frame.misses[&step_op.next], true));
             }
         }
@@ -542,6 +545,7 @@ impl Emitter<'_, '_> {
             frame.misses[&def1_op.pc],
         );
         self.flush_field_rep_dirty(frame.misses[&def1_op.next]);
+        self.flush_const_deps_dirty(frame.misses[&def1_op.next]);
         self.builder.ins().jump(next, &[]);
 
         // Emit cold deopt materializers; each has a single dominating predecessor.
@@ -683,12 +687,15 @@ impl Emitter<'_, '_> {
     ) -> bool {
         // A single inlined target needs no selector once its prototype
         // check has moved to frame entry. Keep the usual load otherwise.
+        let allow_epoch_mono = matches!(method.targets, [Call::Inline(..)] | [_, _, ..]);
         let eligible = match method.targets {
             [Call::Inline(..)] => stable_methods & self.known_valid_masks.inherited,
             [_, _, ..] => u64::MAX,
             _ => 0,
         };
-        if eligible == 0 || u32::from(dst) == u32::from(src) || self.inherited_valid_mask.is_none()
+        if u32::from(dst) == u32::from(src)
+            || (!allow_epoch_mono && eligible == 0)
+            || (self.inherited_valid_mask.is_none() && self.inherited_epoch_keys.is_empty())
         {
             return false;
         }
@@ -722,9 +729,23 @@ impl Emitter<'_, '_> {
             if !matches_target {
                 return false;
             }
-            self.inherited_values
-                .get(&inherited_value_key(entry))
-                .is_some_and(|bit| eligible & bit != 0)
+            let key = inherited_value_key(entry);
+            if allow_epoch_mono
+                && self.inherited_epoch_keys.contains(&key)
+                && slot_dep_is_valid(
+                    entry.prototype,
+                    &entry.field,
+                    entry.value_bits(),
+                    entry.chain_cell.as_ref(),
+                )
+            {
+                return true;
+            }
+            self.inherited_valid_mask.is_some()
+                && self
+                    .inherited_values
+                    .get(&key)
+                    .is_some_and(|bit| eligible & bit != 0)
         })
     }
 
@@ -882,6 +903,7 @@ impl Emitter<'_, '_> {
         };
         if frame.construct_miss.is_none() {
             self.field_rep_dirty = FieldRepDirty::None;
+            self.const_deps_dirty = false;
         }
         let ok = self.call_inner(
             frame,
@@ -902,6 +924,7 @@ impl Emitter<'_, '_> {
         self.emit_edge_actions(frame, call_index, call_op.next, call_miss);
         if frame.construct_miss.is_none() {
             self.flush_field_rep_dirty(frame.misses[&call_op.next]);
+            self.flush_const_deps_dirty(frame.misses[&call_op.next]);
         }
         self.builder.ins().jump(next, &[]);
         true
@@ -2142,6 +2165,7 @@ impl Emitter<'_, '_> {
         self.emit_edge_actions(frame, fusion.idx_op_index, idx_op.next, next_miss);
         if frame.construct_miss.is_none() {
             self.flush_field_rep_dirty(frame.misses[&idx_op.next]);
+            self.flush_const_deps_dirty(frame.misses[&idx_op.next]);
         }
         self.builder.ins().jump(next, &[]);
 

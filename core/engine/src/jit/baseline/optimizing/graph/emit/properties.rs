@@ -60,8 +60,10 @@ impl Emitter<'_, '_> {
         };
         let hkey = holder_key(obj_addr, &access.field, 0);
         let const_bit = self.const_global_bit(hkey, slot_idx);
-        if let Some((_, bit_mask)) = const_bit
-            && (self.known_valid_masks.const_global & bit_mask) != 0
+        let epoch_ok = self.try_epoch_const_global(hkey, obj_addr, &access.field, expected_bits);
+        if epoch_ok
+            || (const_bit
+                .is_some_and(|(_, bit_mask)| (self.known_valid_masks.const_global & bit_mask) != 0))
         {
             if let Some(method) = method {
                 if let Some(idx) = method_index {
@@ -465,68 +467,76 @@ impl Emitter<'_, '_> {
                 .into_iter()
                 .find(|e| e.receiver_shape() == known_clean && e.is_ordinary_named_reads())
                 && let entry_bits = entry.value_bits()
-                && let (Some(mask_var), Some(bit_mask)) = (
-                    self.inherited_valid_mask,
-                    self.inherited_values
-                        .get(&inherited_value_key(&entry))
-                        .copied(),
-                )
             {
-                let method_index = method.and_then(|method| {
-                    method.targets.iter().position(|target| {
-                        runtime::Key::from_value(&entry.value, target.function().key.arguments)
-                            == Some(target.function().key)
-                    })
+                let epoch_ok = self.try_epoch_inherited(&entry);
+                let mask_entry = (!epoch_ok).then(|| {
+                    self.inherited_valid_mask.zip(
+                        self.inherited_values
+                            .get(&inherited_value_key(&entry))
+                            .copied(),
+                    )
                 });
-                if method.is_none() || method_index.is_some() {
-                    if needs_null_check && !self.value_knowledge.non_null.contains(&receiver.bits) {
-                        let is_null = self.builder.ins().icmp_imm(
-                            IntCC::Equal,
-                            receiver.bits,
-                            JsValue::JIT_NULL_BITS.cast_signed(),
-                        );
-                        self.check(is_null, miss);
-                        self.value_knowledge.non_null.insert(receiver.bits);
-                    }
-                    if (self.known_valid_masks.inherited & bit_mask) == 0 {
-                        let verified = self.create_block();
-                        let verify = self.builder.create_block();
-                        self.builder.set_cold_block(verify);
-                        let mask = self.builder.use_var(mask_var);
-                        let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
-                        self.builder.ins().brif(valid, verified, &[], verify, &[]);
+                if epoch_ok || mask_entry.flatten().is_some() {
+                    let method_index = method.and_then(|method| {
+                        method.targets.iter().position(|target| {
+                            runtime::Key::from_value(&entry.value, target.function().key.arguments)
+                                == Some(target.function().key)
+                        })
+                    });
+                    if method.is_none() || method_index.is_some() {
+                        if needs_null_check
+                            && !self.value_knowledge.non_null.contains(&receiver.bits)
+                        {
+                            let is_null = self.builder.ins().icmp_imm(
+                                IntCC::Equal,
+                                receiver.bits,
+                                JsValue::JIT_NULL_BITS.cast_signed(),
+                            );
+                            self.check(is_null, miss);
+                            self.value_knowledge.non_null.insert(receiver.bits);
+                        }
+                        if let Some((mask_var, bit_mask)) = mask_entry.flatten()
+                            && (self.known_valid_masks.inherited & bit_mask) == 0
+                        {
+                            let verified = self.create_block();
+                            let verify = self.builder.create_block();
+                            self.builder.set_cold_block(verify);
+                            let mask = self.builder.use_var(mask_var);
+                            let valid = self.builder.ins().band_imm(mask, bit_mask as i64);
+                            self.builder.ins().brif(valid, verified, &[], verify, &[]);
 
-                        self.builder.switch_to_block(verify);
-                        self.verify_inherited_value(&entry, miss, miss);
-                        self.mark_mask_valid(mask_var, bit_mask);
-                        self.builder.ins().jump(verified, &[]);
+                            self.builder.switch_to_block(verify);
+                            self.verify_inherited_value(&entry, miss, miss);
+                            self.mark_mask_valid(mask_var, bit_mask);
+                            self.builder.ins().jump(verified, &[]);
 
-                        self.builder.seal_block(verified);
-                        self.builder.switch_to_block(verified);
-                        self.known_valid_masks.inherited |= bit_mask;
+                            self.builder.seal_block(verified);
+                            self.builder.switch_to_block(verified);
+                            self.known_valid_masks.inherited |= bit_mask;
+                        }
+                        let mut elide_callee = false;
+                        if let (Some(method), Some(idx)) = (method, method_index) {
+                            let selector = self.word(idx + 1);
+                            self.builder.def_var(method.selector, selector);
+                            self.event(7);
+                            method.all_paths_selected.set(true);
+                            method
+                                .verified_ordinary_writes
+                                .set(entry.is_ordinary_vtable());
+                            elide_callee = method.elided_target(idx, entry_bits);
+                        }
+                        let inh_non_owning =
+                            (entry_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG;
+                        let inh_obj_or_null = entry.value.is_object() || entry.value.is_null();
+                        self.dependencies.inherited_slots.push(entry);
+                        self.event(6);
+                        let expected = if elide_callee {
+                            self.word(0)
+                        } else {
+                            self.word(entry_bits as usize)
+                        };
+                        return (Pair { bits: expected }, inh_non_owning, inh_obj_or_null);
                     }
-                    let mut elide_callee = false;
-                    if let (Some(method), Some(idx)) = (method, method_index) {
-                        let selector = self.word(idx + 1);
-                        self.builder.def_var(method.selector, selector);
-                        self.event(7);
-                        method.all_paths_selected.set(true);
-                        method
-                            .verified_ordinary_writes
-                            .set(entry.is_ordinary_vtable());
-                        elide_callee = method.elided_target(idx, entry_bits);
-                    }
-                    let inh_non_owning =
-                        (entry_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG;
-                    let inh_obj_or_null = entry.value.is_object() || entry.value.is_null();
-                    self.dependencies.inherited_slots.push(entry);
-                    self.event(6);
-                    let expected = if elide_callee {
-                        self.word(0)
-                    } else {
-                        self.word(entry_bits as usize)
-                    };
-                    return (Pair { bits: expected }, inh_non_owning, inh_obj_or_null);
                 }
             }
         }
@@ -774,7 +784,22 @@ impl Emitter<'_, '_> {
                 .inherited_values
                 .get(&inherited_value_key(entry))
                 .copied();
-            if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
+            if self.try_epoch_inherited(entry) {
+                self.event(6);
+                if let (Some(method), Some(index)) = (method, method_index) {
+                    let selector = self.word(index + 1);
+                    self.builder.def_var(method.selector, selector);
+                    self.event(7);
+                }
+                if elide_callee {
+                    let zero = self.word(0);
+                    self.builder.ins().jump(joined, &[zero.into()]);
+                } else {
+                    let expected = self.word(entry_bits as usize);
+                    self.builder.ins().jump(joined, &[expected.into()]);
+                }
+            } else if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit)
+            {
                 if (self.known_valid_masks.inherited & bit_mask) != 0 {
                     if let (Some(method), Some(index)) = (method, method_index) {
                         let selector = self.word(index + 1);
@@ -1227,6 +1252,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn emit_virtual_construct_guard(&mut self, meta_idx: usize, miss: Block) {
+        if self.try_epoch_vconstruct(meta_idx) {
+            return;
+        }
         let guard_key =
             vconstruct_guard_key(&self.dependencies.virtual_construct_metas[meta_idx].guard);
         if let (Some(mask_var), Some(&bit_mask)) = (
@@ -1479,7 +1507,21 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
-        if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
+        if (method_index.is_some() || entry_owning) && self.try_epoch_inherited(&entry) {
+            self.event(6);
+            if let (Some(method), Some(target_index)) = (method, method_index) {
+                let selector = self.word(target_index + 1);
+                self.builder.def_var(method.selector, selector);
+                self.event(7);
+            }
+            if elide_callee {
+                let zero = self.word(0);
+                self.builder.ins().jump(joined, &[zero.into()]);
+            } else {
+                let expected = self.word(entry_bits as usize);
+                self.builder.ins().jump(joined, &[expected.into()]);
+            }
+        } else if let (Some(mask_var), Some(bit_mask)) = (self.inherited_valid_mask, cached_bit) {
             if (self.known_valid_masks.inherited & bit_mask) != 0 {
                 if let (Some(method), Some(target_index)) = (method, method_index) {
                     let selector = self.word(target_index + 1);

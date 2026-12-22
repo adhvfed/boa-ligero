@@ -288,6 +288,15 @@ impl ArrayProtoMeta {
         }
     }
 
+    pub(super) fn fast_chain_parts(&self) -> Option<(Rc<ChainCell>, JsObject, JsObject)> {
+        let chain = self.fast_chain.as_ref()?;
+        Some((
+            Rc::clone(&chain.chain_cell),
+            chain.array_proto.clone(),
+            chain.object_proto.clone(),
+        ))
+    }
+
     pub(super) fn inline_fast_ptrs(&self) -> Option<(usize, usize, usize, usize)> {
         let chain = self.fast_chain.as_ref()?;
         let array_proto_ptr = (JsValue::from(chain.array_proto.clone()).jit_bits()
@@ -11008,6 +11017,37 @@ pub(super) extern "C" fn verify_field_reps(
     1
 }
 
+/// Re-verifies every compile-time [`emit::ConstDep`] assumption for an artifact
+/// after `Tier::const_gen` advances. Returns `1` if all dependencies still hold
+/// (updating `deps.verified_gen`), or `0` to deopt (recording `mutated_global`
+/// and setting `deps.failed` so the artifact retires and recompiles).
+#[cold]
+#[inline(never)]
+pub(super) extern "C" fn verify_const_deps(
+    activation: *mut Activation,
+    deps_ptr: *const emit::ConstDeps,
+    const_gen_ptr: *const u64,
+) -> u8 {
+    // SAFETY: `deps_ptr` is owned by the live `Artifact`'s `Dependencies`;
+    // `const_gen_ptr` points to `Tier::const_gen`; `activation` is live for this call.
+    let deps = unsafe { &*deps_ptr };
+    let cur_gen = unsafe { *const_gen_ptr };
+    for dep in &deps.deps {
+        if !dep.is_valid() {
+            deps.failed.set(true);
+            if let Some((obj_addr, slot_idx)) = dep.mutated_global() {
+                unsafe {
+                    (*activation).mutated_global_object = obj_addr;
+                    (*activation).mutated_global_index = slot_idx as usize;
+                }
+            }
+            return 0;
+        }
+    }
+    deps.verified_gen.set(cur_gen);
+    1
+}
+
 pub(super) fn binding_env_unpoisoned_ref(
     callee: *const JsValue,
     global_env: &Gc<DeclarativeEnvironment>,
@@ -13686,7 +13726,7 @@ impl MaterializeTemplate {
 
 /// Guard metadata for validating an allocation-elided `FinalShapeInit`
 /// construction inline in Cranelift without any runtime helper call.
-#[derive(Finalize, Trace)]
+#[derive(Clone, Finalize, Trace)]
 pub(super) enum VirtualConstructGuard {
     Direct {
         #[unsafe_ignore_trace]

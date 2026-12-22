@@ -711,6 +711,7 @@ impl Emitter<'_, '_> {
                 );
                 self.restore_remaining_stack(saved_remaining);
                 self.mark_field_rep_dirty_any();
+                self.mark_const_deps_dirty();
                 self.builder.ins().store(
                     MemFlags::trusted(),
                     prev,

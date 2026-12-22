@@ -214,6 +214,7 @@ impl Emitter<'_, '_> {
                 }
             }
             self.emit_field_rep_check_point(frame.misses[&first_exit], &FieldRepDirty::Any);
+            self.emit_const_deps_check_point(frame.misses[&first_exit]);
             self.builder.ins().jump(frame.blocks[&first_exit], &[]);
 
             self.builder.switch_to_block(slow_dispatch);
@@ -286,6 +287,7 @@ impl Emitter<'_, '_> {
         let deopt_dispatch = self.builder.create_block();
         self.builder.set_cold_block(deopt_dispatch);
         self.emit_field_rep_check_point(deopt_dispatch, &FieldRepDirty::Any);
+        self.emit_const_deps_check_point(deopt_dispatch);
         dispatch.emit(self.builder, resume, interpret);
 
         self.builder.switch_to_block(deopt_dispatch);

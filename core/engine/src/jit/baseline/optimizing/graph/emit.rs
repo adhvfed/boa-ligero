@@ -31,7 +31,7 @@ use crate::{
             VTABLE_MASK_BORROW_OR_NOT_READS_ALL, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
             VTABLE_TAG_ARRAY, VTABLE_TAG_ORDINARY_CONSTRUCTOR, VTABLE_TAG_ORDINARY_FUNCTION,
         },
-        shape::{Shape, SharedShape},
+        shape::{Shape, SharedShape, chain::ChainCell},
     },
     property::PropertyKey,
     string::StaticJsStrings,
@@ -82,9 +82,9 @@ use super::{
     new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
     new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
     push_array, read, read_indexed, read_unique, set_private_field, string_char_at,
-    string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, verify_field_reps,
-    write, write_captured, write_dense_element_slot, write_global, write_global_declarative,
-    write_indexed, write_new_object_slot, write_object_slot, write_slot,
+    string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
+    verify_field_reps, write, write_captured, write_dense_element_slot, write_global,
+    write_global_declarative, write_indexed, write_new_object_slot, write_object_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -168,6 +168,234 @@ struct ValidMaskSlot {
     used_bits: u32,
     all_bits: u64,
     cacheable_mask: u64,
+}
+
+struct ArrayProtoEpoch {
+    key: (usize, usize, usize),
+    chain_cell: Rc<ChainCell>,
+    array_proto: JsObject,
+    object_proto: JsObject,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ConstDepKey {
+    ConstGlobal(usize, u32, u64),
+    Inherited(usize, u32, u64, usize),
+    VConstruct(VConstructGuardKey),
+    ArrayProtoClean(usize, usize, usize),
+}
+
+/// Checks that a fixed holder object (`global` or `prototype`) still has its
+/// expected shape, layout version, prototype chain validity, and exact slot bits.
+#[allow(clippy::cast_ptr_alignment)]
+fn slot_dep_is_valid(
+    holder_ptr: usize,
+    field: &NativeNamedSlot,
+    expected_bits: u64,
+    chain_cell: Option<&Rc<ChainCell>>,
+) -> bool {
+    if let Some(cell) = chain_cell
+        && !cell.is_valid()
+    {
+        return false;
+    }
+    let (_tag, expected_shape_id) = field.shape.jit_identity();
+    // SAFETY: `holder_ptr` and `field.shape` are kept live by the owning `Artifact`'s `Dependencies`.
+    unsafe {
+        let holder = holder_ptr as *const u8;
+        let raw_shape = *holder
+            .add(
+                JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, shape)
+                    + Shape::JIT_SHARED_POINTER_OFFSET,
+            )
+            .cast::<usize>();
+        let clean_shape = raw_shape & !Shape::JIT_INLINE_STORAGE_BIT;
+        if clean_shape != expected_shape_id {
+            return false;
+        }
+        if let Some(vptr) = field.shape.jit_layout_version_ptr()
+            && *vptr != field.version
+        {
+            return false;
+        }
+        let storage_len = *holder
+            .add(
+                JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, storage)
+                    + ObjectStorage::LENGTH_OFFSET,
+            )
+            .cast::<u32>();
+        if field.index >= storage_len {
+            return false;
+        }
+        let data = *holder
+            .add(
+                JsObject::JIT_PROPERTIES_OFFSET
+                    + offset_of!(PropertyMap, storage)
+                    + ObjectStorage::DATA_OFFSET,
+            )
+            .cast::<*const u64>();
+        *data.add(field.index as usize) == expected_bits
+    }
+}
+
+#[allow(clippy::cast_ptr_alignment)]
+fn vconstruct_guard_is_valid(guard: &VirtualConstructGuard) -> bool {
+    match guard {
+        VirtualConstructGuard::Direct {
+            ctor_obj_ptr,
+            ctor_proto_field,
+            expected_proto_bits,
+            chain_cell,
+            ..
+        } => slot_dep_is_valid(
+            *ctor_obj_ptr,
+            ctor_proto_field,
+            *expected_proto_bits,
+            Some(chain_cell),
+        ),
+        #[cfg(not(feature = "trace"))]
+        VirtualConstructGuard::ApplyForward {
+            wrapper_obj_ptr,
+            wrapper_proto_field,
+            expected_proto_bits,
+            proto_obj_ptr,
+            proto_target_field,
+            expected_target_bits,
+            target_obj_ptr,
+            target_shape_addr,
+            fn_proto_obj_ptr,
+            fn_proto_apply_field,
+            expected_apply_bits,
+            chain_cell,
+            fn_proto_chain,
+            ..
+        } => {
+            if !slot_dep_is_valid(
+                *wrapper_obj_ptr,
+                wrapper_proto_field,
+                *expected_proto_bits,
+                Some(chain_cell),
+            ) || !slot_dep_is_valid(
+                *proto_obj_ptr,
+                proto_target_field,
+                *expected_target_bits,
+                None,
+            ) || !slot_dep_is_valid(
+                *fn_proto_obj_ptr,
+                fn_proto_apply_field,
+                *expected_apply_bits,
+                Some(fn_proto_chain),
+            ) {
+                return false;
+            }
+            // SAFETY: `target_obj_ptr` is kept live by `_expected_target` inside `guard`.
+            unsafe {
+                let target = *target_obj_ptr as *const u8;
+                let raw_shape = *target
+                    .add(
+                        JsObject::JIT_PROPERTIES_OFFSET
+                            + offset_of!(PropertyMap, shape)
+                            + Shape::JIT_SHARED_POINTER_OFFSET,
+                    )
+                    .cast::<usize>();
+                (raw_shape & !Shape::JIT_INLINE_STORAGE_BIT) == *target_shape_addr
+            }
+        }
+    }
+}
+
+fn array_proto_clean_is_valid(
+    chain_cell: &Rc<ChainCell>,
+    array_proto: &JsObject,
+    object_proto: &JsObject,
+) -> bool {
+    if !chain_cell.is_valid() {
+        return false;
+    }
+    let is_empty_dense = |obj: &JsObject| -> bool {
+        obj.try_borrow()
+            .is_ok_and(|b| b.properties().indexed_properties().is_known_empty())
+    };
+    is_empty_dense(array_proto) && is_empty_dense(object_proto)
+}
+
+/// A compile-time constant assumption guarded by `Tier::const_gen` (re-verified
+/// lazily via `verify_const_deps` only when `const_gen` advances).
+#[derive(Trace, Finalize)]
+pub(in super::super) enum ConstDep {
+    ConstGlobal {
+        #[unsafe_ignore_trace]
+        object_ptr: usize,
+        field: NativeNamedSlot,
+        #[unsafe_ignore_trace]
+        expected_bits: u64,
+    },
+    Inherited {
+        #[unsafe_ignore_trace]
+        prototype_ptr: usize,
+        field: NativeNamedSlot,
+        #[unsafe_ignore_trace]
+        expected_bits: u64,
+        #[unsafe_ignore_trace]
+        chain_cell: Option<Rc<ChainCell>>,
+        _receiver: SharedShape,
+        _value: Box<JsValue>,
+    },
+    VConstruct(Box<VirtualConstructGuard>),
+    ArrayProtoClean {
+        #[unsafe_ignore_trace]
+        chain_cell: Rc<ChainCell>,
+        array_proto: JsObject,
+        object_proto: JsObject,
+    },
+}
+
+impl ConstDep {
+    pub(super) fn is_valid(&self) -> bool {
+        match self {
+            Self::ConstGlobal {
+                object_ptr,
+                field,
+                expected_bits,
+            } => slot_dep_is_valid(*object_ptr, field, *expected_bits, None),
+            Self::Inherited {
+                prototype_ptr,
+                field,
+                expected_bits,
+                chain_cell,
+                ..
+            } => slot_dep_is_valid(*prototype_ptr, field, *expected_bits, chain_cell.as_ref()),
+            Self::VConstruct(guard) => vconstruct_guard_is_valid(guard),
+            Self::ArrayProtoClean {
+                chain_cell,
+                array_proto,
+                object_proto,
+            } => array_proto_clean_is_valid(chain_cell, array_proto, object_proto),
+        }
+    }
+
+    pub(super) const fn mutated_global(&self) -> Option<(usize, u32)> {
+        match self {
+            Self::ConstGlobal {
+                object_ptr, field, ..
+            } => Some((*object_ptr, field.index)),
+            Self::Inherited { .. } | Self::VConstruct(_) | Self::ArrayProtoClean { .. } => None,
+        }
+    }
+}
+
+/// Heap-pinned epoch-verified constant dependencies of a compiled artifact.
+/// `verified_gen` sits at offset 0 for zero-displacement loads in generated code.
+#[repr(C)]
+#[derive(Default, Trace, Finalize)]
+pub(in super::super) struct ConstDeps {
+    #[unsafe_ignore_trace]
+    pub(super) verified_gen: Cell<u64>,
+    #[unsafe_ignore_trace]
+    pub(super) failed: Cell<bool>,
+    pub(super) deps: Vec<ConstDep>,
 }
 
 /// A compiled artifact's assumption that slot `index` of a [`SharedShape`]
@@ -429,6 +657,7 @@ pub(in super::super) struct Dependencies {
     field_reps: Box<Vec<FieldRepDep>>,
     #[unsafe_ignore_trace]
     field_rep_verified_gen: Box<Cell<u64>>,
+    const_deps: Box<ConstDeps>,
 }
 
 impl Dependencies {
@@ -462,6 +691,13 @@ impl Dependencies {
                 .any(|target| !target.is_no_gc_active())
             || self.shape_targets.iter().any(|target| !target.is_active())
             || self.has_invalid_field_reps()
+            || self.has_invalid_const_deps()
+    }
+
+    /// Returns `true` if any epoch-verified [`ConstDep`] assumption embedded in
+    /// this artifact failed runtime re-verification.
+    pub(in super::super) fn has_invalid_const_deps(&self) -> bool {
+        !self.const_deps.deps.is_empty() && self.const_deps.failed.get()
     }
 
     /// Returns `true` if any [`SharedShape`] slot-representation assumption
@@ -707,6 +943,11 @@ pub(in super::super) fn compile(
         crate::object::shape::shared_shape::FIELD_REP_GEN
             .load(std::sync::atomic::Ordering::Relaxed),
     );
+    // SAFETY: `const_gen_addr` points to `Tier`'s live `const_gen` cell.
+    dependencies
+        .const_deps
+        .verified_gen
+        .set(unsafe { *(const_gen_addr as *const u64) });
     let mut emitter = Emitter {
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,
@@ -732,6 +973,13 @@ pub(in super::super) fn compile(
         potential_field_rep_shapes: Vec::new(),
         has_stability_deps: false,
         field_rep_dirty: FieldRepDirty::None,
+        has_potential_const_deps: false,
+        const_deps_dirty: false,
+        const_dep_keys: FxHashSet::default(),
+        const_global_epoch_keys: FxHashSet::default(),
+        inherited_epoch_keys: FxHashSet::default(),
+        vconstruct_epoch_keys: FxHashSet::default(),
+        array_proto_epoch: None,
         profiling: tier.profile.is_some(),
         preemption_checks: tier.preemption_checks,
         // A loop that runs longer than the root areas have room for would
@@ -823,7 +1071,18 @@ pub(in super::super) fn compile(
         vclosure_targets: FxHashMap::default(),
         deferred_literal_exit: None,
     };
-    emitter.predeclare_global_values(function, selected);
+    let mut new_const_shared_shapes: Vec<usize> = Vec::new();
+    let mut new_const_global_slots: Vec<(usize, u32)> = Vec::new();
+    let allow_epoch_const_deps = emitter.allow_speculate_ic;
+    emitter.predeclare_global_values(
+        function,
+        selected,
+        allow_epoch_const_deps,
+        &tier.written_shared_shapes,
+        &tier.written_global_slots,
+        &mut new_const_shared_shapes,
+        &mut new_const_global_slots,
+    );
     emitter.predeclare_field_reps(function, selected);
     let root_input_types: Vec<KnownType> = if !observed_inputs.is_empty()
         && function
@@ -954,17 +1213,40 @@ pub(in super::super) fn compile(
         }
     };
     emitter.self_return_type = self_return_type;
-    emitter.predeclare_inherited_values(function, selected);
-    emitter.predeclare_array_proto_clean(function, selected);
+    emitter.predeclare_inherited_values(
+        function,
+        selected,
+        allow_epoch_const_deps,
+        &tier.written_shared_shapes,
+        &tier.written_global_slots,
+        &mut new_const_shared_shapes,
+        &mut new_const_global_slots,
+    );
+    emitter.predeclare_array_proto_clean(
+        function,
+        selected,
+        allow_epoch_const_deps,
+        &mut new_const_global_slots,
+    );
     emitter.predeclare_instanceof_valid(function, selected);
-    let vconstruct_slots = emitter.predeclare_vconstruct_valid(function, selected);
+    let vconstruct_slots = emitter.predeclare_vconstruct_valid(
+        function,
+        selected,
+        allow_epoch_const_deps,
+        &tier.written_shared_shapes,
+        &tier.written_global_slots,
+        &mut new_const_shared_shapes,
+        &mut new_const_global_slots,
+    );
     emitter.predeclare_primary_holder(function, selected);
+    emitter.has_potential_const_deps = !emitter.const_global_epoch_keys.is_empty()
+        || !emitter.inherited_epoch_keys.is_empty()
+        || !emitter.vconstruct_epoch_keys.is_empty()
+        || emitter.array_proto_epoch.is_some();
 
     let mut const_global_cacheable_mask = 0u64;
     let mut inherited_cacheable_mask = 0u64;
     let mut vconstruct_cacheable_mask = 0u64;
-    let mut new_const_shared_shapes: Vec<usize> = Vec::new();
-    let mut new_const_global_slots: Vec<(usize, u32)> = Vec::new();
     for (&(hkey, slot_index), &bit_mask) in &emitter.const_global_bits {
         if (hkey.1 != Shape::JIT_SHARED_TAG || !tier.written_shared_shapes.contains(&hkey.2))
             && !tier.written_global_slots.contains(&(hkey.0, slot_index))
@@ -1155,6 +1437,7 @@ pub(in super::super) fn compile(
                 &valid_mask_cacheables,
                 has_primary_holder,
                 check_field_reps && !dependencies.field_reps.is_empty(),
+                !dependencies.const_deps.deps.is_empty(),
                 &dependencies,
             )?;
             code_bytes += wrapper_bytes;
@@ -1237,6 +1520,7 @@ fn compile_lean_external_entry(
     valid_mask_cacheables: &[u64],
     has_primary_holder: bool,
     check_field_reps: bool,
+    check_const_deps: bool,
     dependencies: &Dependencies,
 ) -> Option<(cranelift_module::FuncId, usize)> {
     let mut ctx = module.make_context();
@@ -1357,6 +1641,43 @@ fn compile_lean_external_entry(
         let call = builder
             .ins()
             .call_indirect(sig_ref, helper, &[deps_word, cache_addr]);
+        let ok = builder.inst_results(call)[0];
+        builder.ins().brif(ok, cont_blk, &[], miss, &[]);
+        builder.switch_to_block(cont_blk);
+    }
+
+    // 5b. Verify epoch-guarded constant dependencies (`Tier::const_gen`).
+    if check_const_deps {
+        let gen_addr = builder.ins().iconst(WORD, const_gen_addr as i64);
+        let cur_gen = builder.ins().load(WORD, MemFlags::trusted(), gen_addr, 0);
+        let deps_ptr = std::ptr::from_ref(&*dependencies.const_deps) as usize;
+        let deps_addr = builder.ins().iconst(WORD, deps_ptr as i64);
+        let verified_gen = builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            deps_addr,
+            offset_of!(ConstDeps, verified_gen) as i32,
+        );
+        let changed = builder.ins().icmp(IntCC::NotEqual, cur_gen, verified_gen);
+        let verify_blk = builder.create_block();
+        builder.set_cold_block(verify_blk);
+        let cont_blk = builder.create_block();
+        builder.ins().brif(changed, verify_blk, &[], cont_blk, &[]);
+        builder.switch_to_block(verify_blk);
+        let mut sig = module.make_signature();
+        sig.params.extend([
+            AbiParam::new(WORD),
+            AbiParam::new(WORD),
+            AbiParam::new(WORD),
+        ]);
+        sig.returns.push(AbiParam::new(types::I8));
+        let sig_ref = builder.import_signature(sig);
+        let helper = builder
+            .ins()
+            .iconst(WORD, verify_const_deps as *const () as usize as i64);
+        let call = builder
+            .ins()
+            .call_indirect(sig_ref, helper, &[activation, deps_addr, gen_addr]);
         let ok = builder.inst_results(call)[0];
         builder.ins().brif(ok, cont_blk, &[], miss, &[]);
         builder.switch_to_block(cont_blk);
@@ -1753,6 +2074,20 @@ struct Emitter<'a, 'b> {
     /// operation so the enclosing op emits a `FIELD_REP_GEN` check before
     /// continuing to `op.next`.
     field_rep_dirty: FieldRepDirty,
+    /// True if any compile-time constant guard was promoted to epoch-verified `ConstDeps`.
+    has_potential_const_deps: bool,
+    /// True if the current operation may have bumped `Tier::const_gen`.
+    const_deps_dirty: bool,
+    /// Deduplication keys for entries recorded in `dependencies.const_deps`.
+    const_dep_keys: FxHashSet<ConstDepKey>,
+    /// Epoch-verified constant-global `(holder_key, slot_index)` keys.
+    const_global_epoch_keys: FxHashSet<GlobalValueKey>,
+    /// Epoch-verified inherited prototype `(holder_key, slot_index, expected_bits)` keys.
+    inherited_epoch_keys: FxHashSet<InheritedValueKey>,
+    /// Epoch-verified virtual-constructor guard keys.
+    vconstruct_epoch_keys: FxHashSet<VConstructGuardKey>,
+    /// Epoch-verified clean `Array.prototype` / `Object.prototype` metadata.
+    array_proto_epoch: Option<ArrayProtoEpoch>,
 }
 
 #[derive(Clone, Default)]
@@ -1928,5 +2263,168 @@ impl Emitter<'_, '_> {
         );
         self.builder.ins().brif(ok, cont_blk, &[], miss, &[]);
         self.builder.switch_to_block(cont_blk);
+    }
+
+    pub(super) fn mark_const_deps_dirty(&mut self) {
+        if self.has_potential_const_deps {
+            self.const_deps_dirty = true;
+        }
+    }
+
+    pub(super) fn flush_const_deps_dirty(&mut self, miss: Block) {
+        if self.const_deps_dirty {
+            self.const_deps_dirty = false;
+            self.emit_const_deps_check_point(miss);
+        }
+    }
+
+    pub(super) fn emit_const_deps_check_point(&mut self, miss: Block) {
+        if !self.has_potential_const_deps {
+            return;
+        }
+        let gen_addr = self.word(self.const_gen_addr);
+        let cur_gen = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gen_addr, 0);
+        let deps_ptr = std::ptr::from_ref(&*self.dependencies.const_deps) as usize;
+        let deps_addr = self.word(deps_ptr);
+        let verified_gen = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            deps_addr,
+            offset_of!(ConstDeps, verified_gen) as i32,
+        );
+        let changed = self
+            .builder
+            .ins()
+            .icmp(IntCC::NotEqual, cur_gen, verified_gen);
+        let verify_blk = self.builder.create_block();
+        self.builder.set_cold_block(verify_blk);
+        let cont_blk = self.create_block();
+        self.builder
+            .ins()
+            .brif(changed, verify_blk, &[], cont_blk, &[]);
+        self.builder.switch_to_block(verify_blk);
+        let ok = self.helper(
+            self.signatures.verify_const_deps,
+            verify_const_deps as *const () as usize,
+            &[self.activation, deps_addr, gen_addr],
+        );
+        self.builder.ins().brif(ok, cont_blk, &[], miss, &[]);
+        self.builder.switch_to_block(cont_blk);
+    }
+
+    pub(super) fn try_epoch_const_global(
+        &mut self,
+        hkey: HolderKey,
+        object_ptr: usize,
+        field: &NativeNamedSlot,
+        expected_bits: u64,
+    ) -> bool {
+        if !self.const_global_epoch_keys.contains(&(hkey, field.index)) {
+            return false;
+        }
+        if !slot_dep_is_valid(object_ptr, field, expected_bits, None) {
+            return false;
+        }
+        let key = ConstDepKey::ConstGlobal(object_ptr, field.index, expected_bits);
+        if self.const_dep_keys.insert(key) {
+            self.dependencies
+                .const_deps
+                .deps
+                .push(ConstDep::ConstGlobal {
+                    object_ptr,
+                    field: field.clone(),
+                    expected_bits,
+                });
+        }
+        self.dependencies
+            .const_globals
+            .push((object_ptr, field.index));
+        true
+    }
+
+    pub(super) fn try_epoch_inherited(&mut self, entry: &NativeInheritedSlot) -> bool {
+        let key_val = inherited_value_key(entry);
+        if !self.inherited_epoch_keys.contains(&key_val) {
+            return false;
+        }
+        let expected_bits = entry.value_bits();
+        if !slot_dep_is_valid(
+            entry.prototype,
+            &entry.field,
+            expected_bits,
+            entry.chain_cell.as_ref(),
+        ) {
+            return false;
+        }
+        let chain_ptr = entry
+            .chain_cell
+            .as_ref()
+            .map_or(0, |c| c.valid_ptr() as usize);
+        let dep_key =
+            ConstDepKey::Inherited(entry.prototype, entry.field.index, expected_bits, chain_ptr);
+        if self.const_dep_keys.insert(dep_key) {
+            self.dependencies.const_deps.deps.push(ConstDep::Inherited {
+                prototype_ptr: entry.prototype,
+                field: entry.field.clone(),
+                expected_bits,
+                chain_cell: entry.chain_cell.clone(),
+                _receiver: entry.receiver_shared_shape().clone(),
+                _value: Box::new((*entry.value).clone()),
+            });
+        }
+        true
+    }
+
+    pub(super) fn try_epoch_vconstruct(&mut self, meta_idx: usize) -> bool {
+        let guard = &self.dependencies.virtual_construct_metas[meta_idx].guard;
+        let guard_key = vconstruct_guard_key(guard);
+        if !self.vconstruct_epoch_keys.contains(&guard_key) {
+            return false;
+        }
+        if !vconstruct_guard_is_valid(guard) {
+            return false;
+        }
+        let dep_key = ConstDepKey::VConstruct(guard_key);
+        if self.const_dep_keys.insert(dep_key) {
+            let cloned = guard.clone();
+            self.dependencies
+                .const_deps
+                .deps
+                .push(ConstDep::VConstruct(Box::new(cloned)));
+        }
+        true
+    }
+
+    pub(super) fn try_epoch_array_proto_clean(&mut self, key: (usize, usize, usize)) -> bool {
+        let Some(ref epoch) = self.array_proto_epoch else {
+            return false;
+        };
+        if epoch.key != key
+            || !array_proto_clean_is_valid(
+                &epoch.chain_cell,
+                &epoch.array_proto,
+                &epoch.object_proto,
+            )
+        {
+            return false;
+        }
+        let dep_key = ConstDepKey::ArrayProtoClean(key.0, key.1, key.2);
+        if self.const_dep_keys.insert(dep_key) {
+            let chain_cell = Rc::clone(&epoch.chain_cell);
+            let array_proto = epoch.array_proto.clone();
+            let object_proto = epoch.object_proto.clone();
+            self.dependencies
+                .const_deps
+                .deps
+                .push(ConstDep::ArrayProtoClean {
+                    chain_cell,
+                    array_proto,
+                    object_proto,
+                });
+        }
+        true
     }
 }

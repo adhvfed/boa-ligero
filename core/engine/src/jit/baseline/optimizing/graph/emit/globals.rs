@@ -315,6 +315,10 @@ impl Emitter<'_, '_> {
             if let Some(poison_flag) = poison_flag {
                 self.guard_binding_env(poison_flag, miss);
             }
+            if self.try_epoch_const_global(hkey, access.object, &access.field, expected_bits) {
+                self.event(8);
+                return (self.immediate(expected_bits), None);
+            }
             if let Some((_, bit_mask)) = const_bit
                 && (self.known_valid_masks.const_global & bit_mask) != 0
             {
@@ -439,6 +443,15 @@ impl Emitter<'_, '_> {
                 self.dependencies.const_globals.push((obj_addr, slot_idx));
                 if let Some(poison_flag) = poison_flag {
                     self.guard_binding_env(poison_flag, miss);
+                }
+                if self.try_epoch_const_global(hkey, obj_addr, &access.field, expected_bits) {
+                    self.event(8);
+                    return (
+                        Pair {
+                            bits: self.word(expected_bits as usize),
+                        },
+                        const_obj,
+                    );
                 }
                 if let Some((_, bit_mask)) = const_bit
                     && (self.known_valid_masks.const_global & bit_mask) != 0

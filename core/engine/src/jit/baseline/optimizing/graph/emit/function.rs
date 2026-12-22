@@ -992,6 +992,7 @@ impl Emitter<'_, '_> {
                     self.check(overflow, misses[&0]);
                 }
                 self.emit_field_rep_check_point(misses[&0], &FieldRepDirty::Any);
+                self.emit_const_deps_check_point(misses[&0]);
             }
         }
         let mut backward_targets: FxHashSet<u32> = function
@@ -2046,6 +2047,7 @@ impl Emitter<'_, '_> {
                     self.builder.switch_to_block(peel_next);
                     if frame.construct_miss.is_none() {
                         self.flush_field_rep_dirty(frame.misses[&peel_op.next]);
+                        self.flush_const_deps_dirty(frame.misses[&peel_op.next]);
                     }
                 }
                 if ok {

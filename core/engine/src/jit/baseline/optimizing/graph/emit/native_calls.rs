@@ -211,6 +211,7 @@ impl Emitter<'_, '_> {
             debug_assert_eq!(inputs.len(), self.self_arguments + 2);
             self.check_stack_floor(miss);
             self.flush_field_rep_dirty(miss);
+            self.flush_const_deps_dirty(miss);
             let saved_rem = self.builder.ins().load(
                 WORD,
                 MemFlags::trusted(),
@@ -298,6 +299,7 @@ impl Emitter<'_, '_> {
         };
         self.restore_remaining_stack(saved_remaining);
         self.mark_field_rep_dirty_any();
+        self.mark_const_deps_dirty();
         match clobber {
             CallClobber::Full => {
                 self.clobber_after_native_call_full(pre_call_gen);

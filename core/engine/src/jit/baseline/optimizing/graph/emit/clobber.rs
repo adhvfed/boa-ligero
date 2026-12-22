@@ -625,6 +625,7 @@ impl Emitter<'_, '_> {
     /// Clobbers local facts, holders, and global/inherited/instanceof masks
     /// after a const-invalidating `graph::write` (which already bumped `const_gen`).
     pub(super) fn clobber_after_dirty_write(&mut self) {
+        self.mark_const_deps_dirty();
         self.clobber_local_global_values();
         if !self.facts.is_empty() || !self.holders.is_empty() {
             let zero = self.builder.ins().iconst(WORD, 0);

@@ -5463,7 +5463,8 @@ impl Tier {
             if let Some(other_artifact) = &other.artifact
                 && other_artifact.enabled.get() != 0
                 && (other_artifact.dependencies.has_retired_shape_target()
-                    || other_artifact.dependencies.has_invalid_field_reps())
+                    || other_artifact.dependencies.has_invalid_field_reps()
+                    || other_artifact.dependencies.has_invalid_const_deps())
             {
                 other_artifact.refresh_call_targets();
                 other.dependency_refresh = true;
@@ -5509,6 +5510,7 @@ impl Tier {
             || artifact.dependencies.has_allocating_no_gc_target()
             || artifact.dependencies.has_retired_shape_target()
             || artifact.dependencies.has_invalid_field_reps()
+            || artifact.dependencies.has_invalid_const_deps()
         {
             return false;
         }
@@ -5674,6 +5676,10 @@ impl Tier {
             self.handle_invalid_field_reps(entry.key, artifact, from_loop);
             return;
         }
+        if artifact.dependencies.has_invalid_const_deps() {
+            self.handle_invalid_const_deps(entry.key, artifact, from_loop);
+            return;
+        }
         if let Some((deopt_key, ref actual_inputs)) = run.deopted_input
             && self.handle_input_guard_deopt(
                 deopt_key,
@@ -5721,6 +5727,38 @@ impl Tier {
                 let host = slot.as_ref()?;
                 let art = host.artifact.as_ref()?;
                 (art.enabled.get() != 0 && art.dependencies.has_invalid_field_reps())
+                    .then_some(host_key)
+            })
+            .collect();
+        if !hosts.contains(&entry) {
+            hosts.push(entry);
+        }
+        for host_key in hosts {
+            if let Some(Some(candidate)) = self.functions.get_mut(&host_key) {
+                if let Some(art) = &candidate.artifact {
+                    art.refresh_call_targets();
+                }
+                if host_key == entry {
+                    artifact.refresh_call_targets();
+                }
+                candidate.allow_feedback_refresh();
+                candidate.next_compile = candidate.calls.saturating_add(1);
+                if from_loop || candidate.function.plan.has_loop_count {
+                    candidate.loop_refresh = true;
+                }
+            }
+        }
+    }
+
+    fn handle_invalid_const_deps(&mut self, entry: Key, artifact: &Artifact, from_loop: bool) {
+        self.stats.exits += 1;
+        let mut hosts: Vec<Key> = self
+            .functions
+            .iter()
+            .filter_map(|(&host_key, slot)| {
+                let host = slot.as_ref()?;
+                let art = host.artifact.as_ref()?;
+                (art.enabled.get() != 0 && art.dependencies.has_invalid_const_deps())
                     .then_some(host_key)
             })
             .collect();
@@ -5952,6 +5990,14 @@ impl Tier {
         artifact.samples.set(samples);
         if let Some(mutated) = mutated_global {
             self.handle_mutated_global(mutated, key, artifact, false);
+            return;
+        }
+        if artifact.dependencies.has_invalid_field_reps() {
+            self.handle_invalid_field_reps(key, artifact, false);
+            return;
+        }
+        if artifact.dependencies.has_invalid_const_deps() {
+            self.handle_invalid_const_deps(key, artifact, false);
             return;
         }
         if let Some((deopt_key, actual_inputs)) = deopted_input

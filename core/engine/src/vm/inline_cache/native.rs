@@ -250,7 +250,7 @@ impl NativeWriteTransition {
 
 /// A fixed data slot guarded by its layout. Unique layouts also carry a
 /// revision because they can be edited in place.
-#[derive(Trace, Finalize)]
+#[derive(Clone, Trace, Finalize)]
 pub(crate) struct NativeNamedSlot {
     pub(crate) shape: Shape,
     #[unsafe_ignore_trace]

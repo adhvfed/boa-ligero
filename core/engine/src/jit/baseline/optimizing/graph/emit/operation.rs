@@ -88,6 +88,7 @@ impl Emitter<'_, '_> {
         let mut skip_result_reset = false;
         if frame.construct_miss.is_none() {
             self.field_rep_dirty = FieldRepDirty::None;
+            self.const_deps_dirty = false;
         }
         match op.step {
             S::This(dst) => {
@@ -1890,6 +1891,7 @@ impl Emitter<'_, '_> {
                 self.emit_edge_actions(frame, op_index, op.next, miss);
                 if next_override.is_none() && frame.construct_miss.is_none() {
                     self.flush_field_rep_dirty(frame.misses[&op.next]);
+                    self.flush_const_deps_dirty(frame.misses[&op.next]);
                 }
             }
             self.builder.ins().jump(next, &[]);

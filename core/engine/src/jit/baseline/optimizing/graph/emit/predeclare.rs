@@ -137,7 +137,17 @@ impl Emitter<'_, '_> {
     /// Pre-declares cached global and constant-object slot variables for slots
     /// loaded more than once or inside a loop body, so every `clobber()` /
     /// store / loop backedge sees and invalidates them uniformly.
-    pub(super) fn predeclare_global_values(&mut self, function: &Function, selected: &Selected) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn predeclare_global_values(
+        &mut self,
+        function: &Function,
+        selected: &Selected,
+        allow_epoch: bool,
+        written_shared_shapes: &FxHashSet<usize>,
+        written_global_slots: &FxHashSet<(usize, u32)>,
+        new_const_shared_shapes: &mut Vec<usize>,
+        new_const_global_slots: &mut Vec<(usize, u32)>,
+    ) {
         const MAX_CACHED_GLOBALS: usize = 48;
         const MAX_CACHED_CONST_GLOBALS: usize = 64;
         fn collect_writes(
@@ -411,7 +421,20 @@ impl Emitter<'_, '_> {
                 continue;
             }
             if always_const {
-                const_chosen.push((key, count, in_loop, name));
+                let (hkey, slot_index) = key;
+                let epoch_ok = allow_epoch
+                    && (hkey.1 != Shape::JIT_SHARED_TAG
+                        || !written_shared_shapes.contains(&hkey.2))
+                    && !written_global_slots.contains(&(hkey.0, slot_index));
+                if epoch_ok {
+                    self.const_global_epoch_keys.insert(key);
+                    new_const_global_slots.push((hkey.0, slot_index));
+                    if hkey.1 == Shape::JIT_SHARED_TAG {
+                        new_const_shared_shapes.push(hkey.2);
+                    }
+                } else {
+                    const_chosen.push((key, count, in_loop, name));
+                }
             } else {
                 mut_chosen.push((key, count, in_loop));
             }
@@ -476,7 +499,17 @@ impl Emitter<'_, '_> {
     /// Pre-declares a single 64-bit validity bitmask for inherited prototype
     /// slots loaded inside loops or multiple times, so repeated method lookups
     /// skip prototype holder checks and slot value loads/comparisons once verified.
-    pub(super) fn predeclare_inherited_values(&mut self, function: &Function, selected: &Selected) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn predeclare_inherited_values(
+        &mut self,
+        function: &Function,
+        selected: &Selected,
+        allow_epoch: bool,
+        written_shared_shapes: &FxHashSet<usize>,
+        written_global_slots: &FxHashSet<(usize, u32)>,
+        new_const_shared_shapes: &mut Vec<usize>,
+        new_const_global_slots: &mut Vec<(usize, u32)>,
+    ) {
         const MAX_CACHED_INHERITED: usize = 64;
         fn collect(
             function: &Function,
@@ -539,7 +572,22 @@ impl Emitter<'_, '_> {
 
         let mut counts = FxHashMap::default();
         collect(function, selected, false, &mut counts);
-        let mut chosen: Vec<_> = counts.into_iter().collect();
+        let mut chosen: Vec<_> = Vec::new();
+        for (key, val) in counts {
+            let (hkey, slot_index, _) = key;
+            let epoch_ok = allow_epoch
+                && (hkey.1 != Shape::JIT_SHARED_TAG || !written_shared_shapes.contains(&hkey.2))
+                && !written_global_slots.contains(&(hkey.0, slot_index));
+            if epoch_ok {
+                self.inherited_epoch_keys.insert(key);
+                new_const_global_slots.push((hkey.0, slot_index));
+                if hkey.1 == Shape::JIT_SHARED_TAG {
+                    new_const_shared_shapes.push(hkey.2);
+                }
+            } else {
+                chosen.push((key, val));
+            }
+        }
         chosen.sort_unstable_by_key(|(key, (count, in_loop, _))| {
             (std::cmp::Reverse(*in_loop), std::cmp::Reverse(*count), *key)
         });
@@ -951,6 +999,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn bump_const_gen(&mut self) {
+        self.mark_const_deps_dirty();
         let gen_ptr = self.word(self.const_gen_addr);
         let cur_gen = self
             .builder
@@ -1184,47 +1233,61 @@ impl Emitter<'_, '_> {
         &mut self,
         function: &Function,
         selected: &Selected,
+        allow_epoch: bool,
+        new_const_global_slots: &mut Vec<(usize, u32)>,
     ) {
-        fn find_push_key(
-            function: &Function,
-            selected: &Selected,
-        ) -> Option<(usize, usize, usize)> {
+        fn find_push_meta(function: &Function, selected: &Selected) -> Option<ArrayProtoEpoch> {
             if selected
                 .intrinsics
                 .values()
                 .any(|&(_, kind)| kind == Intrinsic::ArrayPush)
-                && let Some((_, chain, array_proto, object_proto)) =
-                    ArrayProtoMeta::new(&function.realm).inline_fast_ptrs()
             {
-                return Some((chain, array_proto, object_proto));
+                let meta = ArrayProtoMeta::new(&function.realm);
+                if let Some((_, chain, array_proto_ptr, object_proto_ptr)) = meta.inline_fast_ptrs()
+                    && let Some((chain_cell, array_proto, object_proto)) = meta.fast_chain_parts()
+                {
+                    return Some(ArrayProtoEpoch {
+                        key: (chain, array_proto_ptr, object_proto_ptr),
+                        chain_cell,
+                        array_proto,
+                        object_proto,
+                    });
+                }
             }
             for site in selected.calls.values() {
                 for call in &site.targets {
                     if let Call::Inline(callee, callee_selected) = call
-                        && let Some(key) = find_push_key(callee, callee_selected)
+                        && let Some(found) = find_push_meta(callee, callee_selected)
                     {
-                        return Some(key);
+                        return Some(found);
                     }
                 }
             }
             for site in selected.constructs.values() {
                 if let ConstructSite::Ordinary(site) = site
                     && let Call::Inline(callee, callee_selected) = &site.target
-                    && let Some(key) = find_push_key(callee, callee_selected)
+                    && let Some(found) = find_push_meta(callee, callee_selected)
                 {
-                    return Some(key);
+                    return Some(found);
                 }
             }
             for site in selected.virtual_closures.values() {
-                if let Some(key) = find_push_key(&site.callee, &site.selected) {
-                    return Some(key);
+                if let Some(found) = find_push_meta(&site.callee, &site.selected) {
+                    return Some(found);
                 }
             }
             None
         }
-        let Some(key) = find_push_key(function, selected) else {
+        let Some(epoch) = find_push_meta(function, selected) else {
             return;
         };
+        let key = epoch.key;
+        if allow_epoch {
+            new_const_global_slots.push((key.1, u32::MAX));
+            new_const_global_slots.push((key.2, u32::MAX));
+            self.array_proto_epoch = Some(epoch);
+            return;
+        }
         let (mask_var, _, bit_mask) = self.alloc_valid_mask_range(1);
         self.array_proto_clean = Some((key, mask_var, bit_mask));
     }
@@ -1267,11 +1330,16 @@ impl Emitter<'_, '_> {
         self.instanceof_bit_limit = (base_bit + count as u32) as u8;
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn predeclare_vconstruct_valid(
         &mut self,
         function: &Function,
         selected: &Selected,
+        allow_epoch: bool,
+        written_shared_shapes: &FxHashSet<usize>,
+        written_global_slots: &FxHashSet<(usize, u32)>,
+        new_const_shared_shapes: &mut Vec<usize>,
+        new_const_global_slots: &mut Vec<(usize, u32)>,
     ) -> Vec<(u64, Vec<(HolderKey, u32)>)> {
         const MAX_CACHED_VCONSTRUCT: usize = 64;
         fn collect(
@@ -1326,7 +1394,25 @@ impl Emitter<'_, '_> {
 
         let mut counts = FxHashMap::default();
         collect(function, selected, false, &mut counts);
-        let mut chosen: Vec<_> = counts.into_iter().collect();
+        let mut chosen: Vec<_> = Vec::new();
+        for (key, (count, in_loop, watches)) in counts {
+            let epoch_ok = allow_epoch
+                && watches.iter().all(|&(hkey, slot_index, _)| {
+                    (hkey.1 != Shape::JIT_SHARED_TAG || !written_shared_shapes.contains(&hkey.2))
+                        && !written_global_slots.contains(&(hkey.0, slot_index))
+                });
+            if epoch_ok {
+                self.vconstruct_epoch_keys.insert(key);
+                for (hkey, slot_index, _) in watches {
+                    new_const_global_slots.push((hkey.0, slot_index));
+                    if hkey.1 == Shape::JIT_SHARED_TAG {
+                        new_const_shared_shapes.push(hkey.2);
+                    }
+                }
+            } else {
+                chosen.push((key, (count, in_loop, watches)));
+            }
+        }
         chosen.sort_unstable_by(|(ka, (ca, la, _)), (kb, (cb, lb, _))| {
             lb.cmp(la).then_with(|| cb.cmp(ca)).then_with(|| ka.cmp(kb))
         });
@@ -1373,6 +1459,7 @@ impl Emitter<'_, '_> {
             function: &Function,
             selected: &Selected,
             const_global_bits: &FxHashMap<GlobalValueKey, u64>,
+            const_global_epoch_keys: &FxHashSet<GlobalValueKey>,
         ) -> Option<HolderKey> {
             for op in &function.plan.operations {
                 match op.step {
@@ -1380,7 +1467,9 @@ impl Emitter<'_, '_> {
                     | Step::CaptureGlobalLocator(Some(_), _, Some(cache)) => {
                         if let Some(access) = function.global_slot(cache) {
                             let hkey = holder_key(access.object, &access.field, 0);
-                            if !const_global_bits.contains_key(&(hkey, access.field.index)) {
+                            if !const_global_bits.contains_key(&(hkey, access.field.index))
+                                && !const_global_epoch_keys.contains(&(hkey, access.field.index))
+                            {
                                 return Some(hkey);
                             }
                         }
@@ -1401,8 +1490,12 @@ impl Emitter<'_, '_> {
             for site in selected.calls.values() {
                 for call in &site.targets {
                     if let Call::Inline(callee, callee_selected) = call
-                        && let Some(hkey) =
-                            find_primary_holder(callee, callee_selected, const_global_bits)
+                        && let Some(hkey) = find_primary_holder(
+                            callee,
+                            callee_selected,
+                            const_global_bits,
+                            const_global_epoch_keys,
+                        )
                     {
                         return Some(hkey);
                     }
@@ -1411,22 +1504,34 @@ impl Emitter<'_, '_> {
             for site in selected.constructs.values() {
                 if let ConstructSite::Ordinary(site) = site
                     && let Call::Inline(callee, callee_selected) = &site.target
-                    && let Some(hkey) =
-                        find_primary_holder(callee, callee_selected, const_global_bits)
+                    && let Some(hkey) = find_primary_holder(
+                        callee,
+                        callee_selected,
+                        const_global_bits,
+                        const_global_epoch_keys,
+                    )
                 {
                     return Some(hkey);
                 }
             }
             for site in selected.virtual_closures.values() {
-                if let Some(hkey) =
-                    find_primary_holder(&site.callee, &site.selected, const_global_bits)
-                {
+                if let Some(hkey) = find_primary_holder(
+                    &site.callee,
+                    &site.selected,
+                    const_global_bits,
+                    const_global_epoch_keys,
+                ) {
                     return Some(hkey);
                 }
             }
             None
         }
-        let Some(hkey) = find_primary_holder(function, selected, &self.const_global_bits) else {
+        let Some(hkey) = find_primary_holder(
+            function,
+            selected,
+            &self.const_global_bits,
+            &self.const_global_epoch_keys,
+        ) else {
             return;
         };
         let zero = self.builder.ins().iconst(WORD, 0);
