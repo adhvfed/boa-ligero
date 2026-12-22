@@ -11147,3 +11147,136 @@ fn observed_root_input_type_specialization_deopt_and_convergence() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn eager_sealing_non_null_and_type_name_equality_soundness() {
+    let source = r#"
+        function Node(id, state, next) {
+            this.id = id;
+            this.state = state;
+            this.next = next;
+        }
+        Node.prototype.isSkip = function () {
+            return (this.state & 4) != 0 || this.state == 2;
+        };
+        Node.prototype.step = function () {
+            if (this.state == 3) {
+                this.state = 1;
+            }
+            return this.next;
+        };
+
+        function Runner(head) {
+            this.head = head;
+            this.cur = null;
+            this.lastId = 0;
+        }
+        // Exercises NullishBranch (`!= null`) -> ValueKnowledge::non_null across
+        // eagerly-sealed forward blocks and inlined method calls, plus null TypeError
+        // on non-dominated reads.
+        Runner.prototype.run = function () {
+            let sum = 0;
+            this.cur = this.head;
+            while (this.cur != null) {
+                if (this.cur.isSkip()) {
+                    this.cur = this.cur.next;
+                } else {
+                    this.lastId = this.cur.id;
+                    sum += this.cur.id;
+                    this.cur = this.cur.step();
+                }
+            }
+            return sum + this.lastId;
+        };
+        Runner.prototype.strictCheck = function (n, useLooseUndef) {
+            let acc = 0;
+            this.cur = n;
+            if (useLooseUndef) {
+                if (this.cur != undefined) {
+                    acc += this.cur.id;
+                    acc += this.cur.isSkip() ? 10 : 20;
+                    this.cur.state = this.cur.state | 1;
+                }
+            } else {
+                if (this.cur !== null) {
+                    acc += this.cur.id;
+                    acc += this.cur.isSkip() ? 10 : 20;
+                }
+            }
+            return acc;
+        };
+        Runner.prototype.unguardedNullThrow = function (n) {
+            this.cur = n;
+            return this.cur.id;
+        };
+
+        // Exercises `typeof x === "number"` (value and fused branch) with
+        // `KnownType::TypeName` preserved across eager block sealing.
+        function isNumVal(x) {
+            return typeof x === "number";
+        }
+        function classifyTypeName(x) {
+            let score = 0;
+            if (isNumVal(x)) score += 1;
+            if (typeof x === "number") score += 2;
+            if (typeof x !== "string") score += 4;
+            if (typeof x == "object") score += 8;
+            if (typeof x === "boolean") score += 16;
+            if (typeof x === "undefined") score += 32;
+            if (typeof x === "function") score += 64;
+            return score;
+        }
+
+        const n3 = new Node(3, 3, null);
+        const n2 = new Node(2, 2, n3);
+        const n1 = new Node(1, 0, n2);
+        const runner = new Runner(n1);
+
+        let out = [];
+        let runAcc = 0;
+        for (let i = 0; i < 60; i++) {
+            n3.state = 3;
+            runAcc += runner.run();
+            runAcc += runner.strictCheck(n1, false);
+            runAcc += runner.strictCheck(null, false);
+            runAcc += runner.strictCheck(n2, true);
+            runAcc += runner.strictCheck(null, true);
+            runAcc += runner.unguardedNullThrow(n1);
+        }
+        out.push(runAcc);
+
+        let threw = 0;
+        try {
+            runner.unguardedNullThrow(null);
+        } catch (e) {
+            if (e instanceof TypeError) threw = 1;
+        }
+        out.push(threw);
+
+        const samples = [0, 1.5, NaN, "number", "x", null, undefined, true, false, n1, isNumVal];
+        let clsAcc = 0;
+        for (let i = 0; i < 60; i++) {
+            for (let j = 0; j < samples.length; j++) {
+                clsAcc += classifyTypeName(samples[j]);
+            }
+        }
+        out.push(clsAcc);
+        out.join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

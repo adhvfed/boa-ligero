@@ -1719,7 +1719,7 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         check_preemption: bool,
         loop_site: Option<&runtime::loops::Site>,
-    ) -> Option<EqKey> {
+    ) -> (Option<EqKey>, Option<Value>) {
         let ops = &frame.function.plan.operations;
         let op = &ops[op_index];
         let branch_op = &ops[branch_idx];
@@ -1749,28 +1749,48 @@ impl Emitter<'_, '_> {
         } else {
             (target_block, fallthrough_block)
         };
-        let (dst, const_key) = match op.step {
+        let (dst, const_key, null_checked_bits) = match op.step {
             Step::Equal(dst, left, right, mode, _) => {
                 for fused in &ops[op_index..=branch_idx] {
                     self.forget(frame.result_resets.get(&fused.pc));
                 }
+                let left_ty = frame.reg_type(op_index, left);
+                let right_ty = frame.reg_type(op_index, right);
+                let left_slot = frame.registers[usize::from(left)];
+                let right_slot = frame.registers[usize::from(right)];
+                let is_null_side = |t: KnownType| match mode {
+                    Equality::Strict => t.is_null_const(),
+                    Equality::Loose => t.is_nullish(),
+                    Equality::Value => false,
+                };
+                let null_checked_bits = if is_null_side(right_ty)
+                    && let RegSlot::Boxed(slot) = left_slot
+                {
+                    Some(slot.get(self.builder).bits)
+                } else if is_null_side(left_ty)
+                    && let RegSlot::Boxed(slot) = right_slot
+                {
+                    Some(slot.get(self.builder).bits)
+                } else {
+                    None
+                };
                 let left_alias =
                     self.alias_for_class(frame, frame.classes.register(op_index, left));
                 let right_alias =
                     self.alias_for_class(frame, frame.classes.register(op_index, right));
                 let key = self.branch_equality_typed(
-                    frame.registers[usize::from(left)],
-                    frame.reg_type(op_index, left),
+                    left_slot,
+                    left_ty,
                     left_alias,
-                    frame.registers[usize::from(right)],
-                    frame.reg_type(op_index, right),
+                    right_slot,
+                    right_ty,
                     right_alias,
                     mode,
                     eq_block,
                     neq_block,
                     miss,
                 );
-                (dst, key)
+                (dst, key, null_checked_bits)
             }
             Step::InstanceOf(dst, left, right) => {
                 let lhs_facts = frame.receivers.get(&op.pc).copied();
@@ -1800,7 +1820,7 @@ impl Emitter<'_, '_> {
                     neq_block,
                     miss,
                 );
-                (dst, None)
+                (dst, None, None)
             }
             Step::Not(dst) => {
                 for fused in &ops[op_index..=branch_idx] {
@@ -1820,7 +1840,7 @@ impl Emitter<'_, '_> {
                         .ins()
                         .brif(truth, eq_block, &[], neq_block, &[]);
                 }
-                (dst, None)
+                (dst, None, None)
             }
             _ => unreachable!(
                 "branch fusion starts with Step::Equal, Step::InstanceOf, or Step::Not"
@@ -1838,7 +1858,7 @@ impl Emitter<'_, '_> {
             frame.registers[usize::from(dst)].set_bool(self.builder, constant);
             self.builder.ins().jump(fallthrough_dest, &[]);
         }
-        const_key
+        (const_key, null_checked_bits)
     }
 
     /// Detects `Binary(tmp, lhs, rhs, Add|Sub)` immediately followed by

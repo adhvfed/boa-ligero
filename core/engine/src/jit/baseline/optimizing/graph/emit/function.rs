@@ -1434,7 +1434,11 @@ impl Emitter<'_, '_> {
             if op_index < skip_until {
                 continue;
             }
-            self.builder.switch_to_block(frame.blocks[&operation.pc]);
+            let op_block = frame.blocks[&operation.pc];
+            if !backward_targets.contains(&operation.pc) && !opaque.contains(&operation.pc) {
+                self.builder.seal_block(op_block);
+            }
+            self.builder.switch_to_block(op_block);
             if backward_targets.contains(&operation.pc) {
                 frame.header_roots_emitted.borrow_mut().insert(
                     operation.pc,
@@ -1854,6 +1858,7 @@ impl Emitter<'_, '_> {
                 None
             };
             let mut equal_branch_const_refinement: Option<(EqKey, bool)> = None;
+            let mut equal_branch_non_null: Option<(Value, bool)> = None;
             let mut peel_body_known_arrays: Option<FxHashMap<u32, KnownArray>> = None;
             let (end_index, end_op, jumped_target, fell_through) = if init_count >= 2 {
                 skip_until = batch_end;
@@ -1939,7 +1944,7 @@ impl Emitter<'_, '_> {
                 {
                     pred_count[final_idx] = pred_count[final_idx].saturating_add(1);
                 }
-                if let Some(key) = self.emit_equal_branch_fusion(
+                let (eq_key, null_bits) = self.emit_equal_branch_fusion(
                     &frame,
                     op_index,
                     branch_idx,
@@ -1950,8 +1955,12 @@ impl Emitter<'_, '_> {
                     callers,
                     check_preemption,
                     loop_site,
-                ) {
+                );
+                if let Some(key) = eq_key {
                     equal_branch_const_refinement = Some((key, jump_on_neq));
+                }
+                if let Some(bits) = null_bits {
+                    equal_branch_non_null = Some((bits, jump_on_neq));
                 }
                 (branch_idx, &ops[branch_idx], Some(target_pc), true)
             } else if let Some(fusion) = indexed_arith_fusion {
@@ -1990,6 +1999,7 @@ impl Emitter<'_, '_> {
                         ok = false;
                         break;
                     }
+                    self.builder.seal_block(peel_next);
                     self.builder.switch_to_block(peel_next);
                     if frame.construct_miss.is_none() {
                         self.flush_field_rep_dirty(frame.misses[&peel_op.next]);
@@ -1997,6 +2007,15 @@ impl Emitter<'_, '_> {
                 }
                 if ok {
                     let peel_body_entry = self.builder.create_block();
+                    let peel_nullish_non_null =
+                        if let Step::Primitive(Primitive::NullishBranch(src, true)) =
+                            ops[peel.branch_idx].step
+                            && let RegSlot::Boxed(slot) = frame.registers[usize::from(src)]
+                        {
+                            Some(slot.get(self.builder).bits)
+                        } else {
+                            None
+                        };
                     let (jt, ft) = self.operation_with_next(
                         &frame,
                         peel.branch_idx,
@@ -2008,7 +2027,11 @@ impl Emitter<'_, '_> {
                     );
                     let peel_emitted_roots =
                         (self.object_roots_emitted, self.owned_roots_emitted) != pre_peel_roots;
+                    self.builder.seal_block(peel_body_entry);
                     self.builder.switch_to_block(peel_body_entry);
+                    if let Some(bits) = peel_nullish_non_null {
+                        self.value_knowledge.non_null.insert(bits);
+                    }
                     let mut body_known_arrays = self.known_arrays.clone();
                     if let Some(kind) = peel.hoist_indexed_kind
                         && !body_known_arrays.is_empty()
@@ -2074,6 +2097,11 @@ impl Emitter<'_, '_> {
                     (op_index, operation, None, false)
                 }
             } else {
+                if let Step::Primitive(Primitive::NullishBranch(src, true)) = operation.step
+                    && let RegSlot::Boxed(slot) = frame.registers[usize::from(src)]
+                {
+                    equal_branch_non_null = Some((slot.get(self.builder).bits, false));
+                }
                 let (jt, ft) = self.operation(
                     &frame,
                     op_index,
@@ -2219,12 +2247,19 @@ impl Emitter<'_, '_> {
                  succ_pc: u32,
                  owned: Option<ValueKnowledge>,
                  vk_ref: Option<&ValueKnowledge>,
-                 refine: Option<(EqKey, bool)>| {
+                 refine: Option<(EqKey, bool)>,
+                 non_null_bits: Option<Value>| {
                     let clear = frame.virtual_edges.contains_key(&(end_index, succ_pc));
                     let refined_buf;
-                    let (owned, vk_ref) = if !clear && let Some((key, truth)) = refine {
+                    let (owned, vk_ref) = if !clear && (refine.is_some() || non_null_bits.is_some())
+                    {
                         let mut vk = owned.or_else(|| vk_ref.cloned()).unwrap_or_default();
-                        vk.eq.insert(key, KnownBool::constant(truth));
+                        if let Some((key, truth)) = refine {
+                            vk.eq.insert(key, KnownBool::constant(truth));
+                        }
+                        if let Some(bits) = non_null_bits {
+                            vk.non_null.insert(bits);
+                        }
                         refined_buf = vk;
                         (None, Some(&refined_buf))
                     } else {
@@ -2253,6 +2288,10 @@ impl Emitter<'_, '_> {
             let target_vk_refine =
                 equal_branch_const_refinement.map(|(key, jump_on_neq)| (key, !jump_on_neq));
             let next_vk_refine = equal_branch_const_refinement;
+            let target_non_null =
+                equal_branch_non_null.and_then(|(bits, jump_on_neq)| jump_on_neq.then_some(bits));
+            let next_non_null = equal_branch_non_null
+                .and_then(|(bits, jump_on_neq)| (!jump_on_neq).then_some(bits));
             match (target_pc, next_pc) {
                 (Some(t_pc), Some(n_pc)) => {
                     push_cache(
@@ -2287,6 +2326,7 @@ impl Emitter<'_, '_> {
                         None,
                         Some(&self.value_knowledge),
                         target_vk_refine,
+                        target_non_null,
                     );
                     let owned_vk = std::mem::take(&mut self.value_knowledge);
                     push_value_knowledge(
@@ -2295,6 +2335,7 @@ impl Emitter<'_, '_> {
                         Some(owned_vk),
                         None,
                         next_vk_refine,
+                        next_non_null,
                     );
                 }
                 (Some(t_pc), None) => {
@@ -2315,6 +2356,7 @@ impl Emitter<'_, '_> {
                         Some(owned_vk),
                         None,
                         target_vk_refine,
+                        target_non_null,
                     );
                 }
                 (None, Some(n_pc)) => {
@@ -2335,6 +2377,7 @@ impl Emitter<'_, '_> {
                         Some(owned_vk),
                         None,
                         next_vk_refine,
+                        next_non_null,
                     );
                 }
                 (None, None) => {

@@ -22,10 +22,12 @@ impl Emitter<'_, '_> {
                 } = self.builder.func.dfg.insts[inst]
             {
                 let const_bits = imm.bits() as u64;
-                return (
-                    Some(EqOperand::ConstBits(const_bits)),
-                    KnownType::Const(const_bits),
-                );
+                let refined_ty = if ty == KnownType::TypeName {
+                    ty
+                } else {
+                    KnownType::Const(const_bits)
+                };
+                return (Some(EqOperand::ConstBits(const_bits)), refined_ty);
             }
             if alias != 0 {
                 return (Some(EqOperand::Alias(alias)), ty);
@@ -282,6 +284,13 @@ impl Emitter<'_, '_> {
                 self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
                 return Some(key);
             }
+        }
+        if left_ty == KnownType::TypeName && right_ty == KnownType::TypeName {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            let eq = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+            self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
+            return const_key;
         }
         if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
             if left_ty.is_int32() && right_ty.is_int32() {

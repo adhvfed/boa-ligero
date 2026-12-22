@@ -524,6 +524,7 @@ impl Emitter<'_, '_> {
         let call_epoch = self.clobber_epoch;
         for arm in dispatch_arms {
             let target = &targets[arm.target_idx];
+            self.builder.seal_block(arm.block);
             self.builder.switch_to_block(arm.block);
             if targets.len() > 1 {
                 self.event(4);
@@ -703,6 +704,7 @@ impl Emitter<'_, '_> {
             let result = frame.operands[first].get(self.builder);
             self.builder.ins().jump(returned, &[result.bits.into()]);
         }
+        self.builder.seal_block(returned);
         self.builder.switch_to_block(returned);
         saved_mutated.merge(&any_mutated);
         self.slot_cache_mutated = saved_mutated;
@@ -806,13 +808,19 @@ impl Emitter<'_, '_> {
                 .iter()
                 .find(|e| e.is_ordinary_named_reads() && e.receiver_shape() == known_clean)
         {
-            if needs_null_check {
+            if needs_null_check
+                && !self
+                    .value_knowledge
+                    .non_null
+                    .contains(&direct.receiver.bits)
+            {
                 let is_null = self.builder.ins().icmp_imm(
                     IntCC::Equal,
                     direct.receiver.bits,
                     JsValue::JIT_NULL_BITS.cast_signed(),
                 );
                 self.check(is_null, direct.load_miss);
+                self.value_knowledge.non_null.insert(direct.receiver.bits);
             }
             let target_idx = method
                 .targets
@@ -842,6 +850,7 @@ impl Emitter<'_, '_> {
                 self.mark_mask_valid(mask_var, bit_mask);
                 self.builder.ins().jump(verified, &[]);
 
+                self.builder.seal_block(verified);
                 self.builder.switch_to_block(verified);
                 self.known_valid_masks.inherited |= bit_mask;
             }
@@ -1023,6 +1032,7 @@ impl Emitter<'_, '_> {
                 self.mark_mask_valid(mask_var, bit_mask);
                 self.builder.ins().jump(verified, &[]);
 
+                self.builder.seal_block(verified);
                 self.builder.switch_to_block(verified);
             }
             self.event(7);
@@ -1354,6 +1364,7 @@ impl Emitter<'_, '_> {
         );
         self.emit_caller_exit_block(frame, &call_exit, &saved, frame.caller_exit);
 
+        self.builder.seal_block(returned);
         self.builder.switch_to_block(returned);
         let value = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, value);

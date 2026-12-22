@@ -285,13 +285,14 @@ impl Emitter<'_, '_> {
             if let Some((entry_shape, entry_index, entry_inline_storage, entry_ord_vtable)) =
                 resolved_own
             {
-                if needs_null_check {
+                if needs_null_check && !self.value_knowledge.non_null.contains(&receiver.bits) {
                     let is_null = self.builder.ins().icmp_imm(
                         IntCC::Equal,
                         receiver.bits,
                         JsValue::JIT_NULL_BITS.cast_signed(),
                     );
                     self.check(is_null, miss);
+                    self.value_knowledge.non_null.insert(receiver.bits);
                 }
                 let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
                 let object = self.verified_object_ptr(receiver.bits, true);
@@ -470,13 +471,14 @@ impl Emitter<'_, '_> {
                     })
                 });
                 if method.is_none() || method_index.is_some() {
-                    if needs_null_check {
+                    if needs_null_check && !self.value_knowledge.non_null.contains(&receiver.bits) {
                         let is_null = self.builder.ins().icmp_imm(
                             IntCC::Equal,
                             receiver.bits,
                             JsValue::JIT_NULL_BITS.cast_signed(),
                         );
                         self.check(is_null, miss);
+                        self.value_knowledge.non_null.insert(receiver.bits);
                     }
                     if (self.known_valid_masks.inherited & bit_mask) == 0 {
                         let verified = self.create_block();
@@ -491,6 +493,7 @@ impl Emitter<'_, '_> {
                         self.mark_mask_valid(mask_var, bit_mask);
                         self.builder.ins().jump(verified, &[]);
 
+                        self.builder.seal_block(verified);
                         self.builder.switch_to_block(verified);
                         self.known_valid_masks.inherited |= bit_mask;
                     }
@@ -2242,13 +2245,14 @@ impl Emitter<'_, '_> {
             if let Some((entry_shape, entry_index, entry_inline_storage, entry_from_cold)) =
                 resolved_own
             {
-                if needs_null_check {
+                if needs_null_check && !self.value_knowledge.non_null.contains(&target.bits) {
                     let is_null = self.builder.ins().icmp_imm(
                         IntCC::Equal,
                         target.bits,
                         JsValue::JIT_NULL_BITS.cast_signed(),
                     );
                     self.check(is_null, miss);
+                    self.value_knowledge.non_null.insert(target.bits);
                 }
                 let known_inline = (known_raw & Shape::JIT_INLINE_STORAGE_BIT) != 0;
                 let object = self.verified_object_ptr(target.bits, true);

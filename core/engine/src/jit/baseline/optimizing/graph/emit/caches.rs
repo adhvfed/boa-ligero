@@ -98,23 +98,27 @@ pub(super) fn canonical_eq_key(a: EqOperand, b: EqOperand, mode: Equality) -> Eq
 pub(super) struct ValueKnowledge {
     /// Boxed `JsValue` `bits` (`I64`) known to hold `JIT_INT32_TAG` -> unboxed `I32`.
     pub(super) int32: FxHashMap<Value, Value>,
+    /// Boxed `JsValue` `bits` (`I64`) proven not equal to `JIT_NULL_BITS`.
+    pub(super) non_null: FxHashSet<Value>,
     /// Pure `(lhs, rhs, mode)` equality result (`Strict` or `Loose`).
     pub(super) eq: FxHashMap<EqKey, KnownBool>,
 }
 
 impl ValueKnowledge {
     pub(super) fn is_empty(&self) -> bool {
-        self.int32.is_empty() && self.eq.is_empty()
+        self.int32.is_empty() && self.non_null.is_empty() && self.eq.is_empty()
     }
 
     pub(super) fn clear(&mut self) {
         self.int32.clear();
+        self.non_null.clear();
         self.eq.clear();
     }
 
     pub(super) fn intersect(&mut self, other: &Self) {
         self.int32
             .retain(|bits, val| other.int32.get(bits) == Some(val));
+        self.non_null.retain(|bits| other.non_null.contains(bits));
         self.eq.retain(|key, kb| other.eq.get(key) == Some(kb));
     }
 
@@ -122,6 +126,7 @@ impl ValueKnowledge {
         for (bits, val) in other.int32 {
             self.int32.entry(bits).or_insert(val);
         }
+        self.non_null.extend(other.non_null);
         for (key, kb) in other.eq {
             self.eq.entry(key).or_insert(kb);
         }

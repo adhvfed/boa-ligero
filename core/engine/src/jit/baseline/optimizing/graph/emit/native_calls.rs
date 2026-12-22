@@ -486,6 +486,7 @@ impl Emitter<'_, '_> {
     pub(super) fn check(&mut self, failed: Value, miss: Block) {
         let passed = self.create_block();
         self.builder.ins().brif(failed, miss, &[], passed, &[]);
+        self.builder.seal_block(passed);
         self.builder.switch_to_block(passed);
     }
 
