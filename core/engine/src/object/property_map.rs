@@ -541,8 +541,80 @@ impl IndexedProperties {
         }
     }
 
-    /// Drops non-GC integer indexed storage (`TAG_DENSE_I32` or `TAG_SHARED_I32`) inline during
-    /// fused sweep, returning `true` if handled.
+    /// Returns the `boa_gc::raw` size class (`MIN_SIZE_CLASS..=MAX_SIZE_CLASS`) if this storage
+    /// is a non-empty arena-backed `DenseI32Vec` or a heap-owned, non-GC-owned-free
+    /// `DenseElementVec`, or `0` otherwise.
+    #[inline]
+    pub(super) fn clean_arena_raw_class(&self) -> usize {
+        if self.is_empty_dense_i32() || self.tag() == TAG_SHARED_I32 {
+            return 0;
+        }
+        self.clean_arena_raw_class_non_empty()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clean_arena_raw_class_non_empty(&self) -> usize {
+        match self.tag() {
+            TAG_DENSE_I32 => {
+                // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec`.
+                let vec: ManuallyDrop<DenseI32Vec> = unsafe { std::mem::transmute(self.raw) };
+                vec.clean_arena_raw_class()
+            }
+            TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                // SAFETY: Tag 2/3 guarantees `untagged_ptr()` is a live `DenseElementVec`.
+                let vec: ManuallyDrop<DenseElementVec> =
+                    unsafe { std::mem::transmute(self.untagged_ptr()) };
+                vec.clean_arena_raw_class()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Zero-dereference sweep deallocation for a clean arena-backed `DenseI32Vec` or
+    /// `DenseElementVec` whose `boa_gc::raw` size class was cached on `ObjectStorage`.
+    ///
+    /// Kept `#[inline(never)]` so `finalize_and_drop_extended_in_sweep` stays a lean leaf-like
+    /// fast path for ordinary objects with empty `indexed_properties` and tail-calls here when
+    /// `clean_class != 0`.
+    ///
+    /// # Safety
+    ///
+    /// `class` must match `self.clean_arena_raw_class()`, `!boa_gc::finalizer_safe()`, and
+    /// `self` must not be used or dropped afterwards.
+    #[cfg(not(feature = "trace"))]
+    #[inline(never)]
+    pub(super) unsafe fn deallocate_clean_raw_in_sweep(
+        &mut self,
+        class: usize,
+    ) -> boa_gc::DropStorage {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(!self.is_empty_dense_i32());
+            match self.tag() {
+                TAG_DENSE_I32 => {
+                    let vec: ManuallyDrop<DenseI32Vec> = unsafe { std::mem::transmute(self.raw) };
+                    vec.debug_assert_clean_arena_raw_class(class);
+                }
+                TAG_DENSE_ELEMENT | TAG_DENSE_READONLY_ELEMENT => {
+                    let vec: ManuallyDrop<DenseElementVec> =
+                        unsafe { std::mem::transmute(self.untagged_ptr()) };
+                    vec.debug_assert_clean_arena_raw_class(class);
+                }
+                other => {
+                    panic!("unexpected indexed_properties tag {other} with clean class {class}")
+                }
+            }
+        }
+        // SAFETY: Caller's invariant guarantees `untagged_ptr()` is a live `boa_gc::raw` slot of
+        // `class` with no counted edges or non-GC-owned elements to drop.
+        unsafe { boa_gc::raw::deallocate_class(self.untagged_ptr(), class) };
+        boa_gc::DropStorage::Release
+    }
+
+    /// Drops non-GC shared integer indexed storage (`TAG_SHARED_I32`) inline during fused sweep,
+    /// returning `true` if handled. (Arena-backed `DenseI32` is handled by the zero-dereference
+    /// `deallocate_clean_raw_in_sweep` tail-call path.)
     ///
     /// # Safety
     ///
@@ -550,18 +622,12 @@ impl IndexedProperties {
     #[cfg(not(feature = "trace"))]
     #[inline]
     pub(super) unsafe fn try_drop_i32_in_sweep_fast(&mut self) -> bool {
-        match self.tag() {
-            TAG_DENSE_I32 => {
-                // SAFETY: Tag 0 guarantees `self.raw` is an untagged `DenseI32Vec` with no GC refs.
-                unsafe { ptr::drop_in_place(ptr::from_mut(self).cast::<DenseI32Vec>()) };
-                true
-            }
-            TAG_SHARED_I32 => {
-                // SAFETY: `TAG_SHARED_I32` owns one `Rc<SharedI32>` ref with no GC refs.
-                unsafe { self.drop_shared_i32() };
-                true
-            }
-            _ => false,
+        if self.tag() == TAG_SHARED_I32 {
+            // SAFETY: `TAG_SHARED_I32` owns one `Rc<SharedI32>` ref with no GC refs.
+            unsafe { self.drop_shared_i32() };
+            true
+        } else {
+            false
         }
     }
 
@@ -1958,11 +2024,17 @@ impl IndexedProperties {
 
     /// Pushes a value to the end of the dense indexed properties.
     ///
-    /// Returns `true` if the push succeeded (storage is dense), `false` if
-    /// the storage is sparse and the caller should fall back to the slow path.
+    /// Returns `Some(clean_raw_class)` if the push succeeded (storage is dense), where
+    /// `clean_raw_class` is the updated [`Self::clean_arena_raw_class`] computed without
+    /// re-reading a freshly allocated cold header from memory; returns `None` if the storage is
+    /// sparse and the caller should fall back to the slow path.
     ///
     /// Handles type transitions: `DenseI32` → `DenseF64` → `DenseElement`.
-    pub(crate) fn push_dense(&mut self, value: &JsValue, owner: Option<NonNull<u8>>) -> bool {
+    pub(crate) fn push_dense(
+        &mut self,
+        value: &JsValue,
+        owner: Option<NonNull<u8>>,
+    ) -> Option<usize> {
         enum Widen {
             I32ToF64(u32, f64),
             EmptyI32ToElement,
@@ -1973,7 +2045,7 @@ impl IndexedProperties {
             IndexedPropertiesMut::DenseI32(vec) => {
                 if let Some(i) = value.as_i32() {
                     vec.push(i);
-                    return true;
+                    return Some(vec.clean_arena_raw_class());
                 } else if let Some(n) = value.as_number() {
                     Widen::I32ToF64(vec.len() as u32, n)
                 } else if vec.is_empty() {
@@ -1985,22 +2057,23 @@ impl IndexedProperties {
             IndexedPropertiesMut::DenseF64(mut vec) => {
                 if let Some(n) = value.as_number() {
                     vec.push(n);
-                    return true;
+                    return Some(0);
                 }
                 Widen::F64ToElement(vec.len() as u32)
             }
             IndexedPropertiesMut::DenseElement(mut vec) => {
                 vec.push_element_cloned(value, owner);
-                return true;
+                return Some(vec.clean_arena_raw_class());
             }
             IndexedPropertiesMut::DenseReadOnlyElement(_)
             | IndexedPropertiesMut::HoleyElement(_)
             | IndexedPropertiesMut::SparseElement(_)
-            | IndexedPropertiesMut::SparseProperty(_) => return false,
+            | IndexedPropertiesMut::SparseProperty(_) => return None,
         };
-        match widen {
+        let clean_class = match widen {
             Widen::I32ToF64(len, n) => {
                 self.widen_i32_to_f64_insert(len, n);
+                0
             }
             Widen::EmptyI32ToElement => {
                 let new_vec = DenseElementVec::with_capacity_and_one_cloned_owned(4, value, owner);
@@ -2011,15 +2084,22 @@ impl IndexedProperties {
                     }
                     ptr::write(self, Self::dense_element(new_vec));
                 }
+                if owner.is_some() && !value.is_non_gc_owned() {
+                    const { DenseElementVec::arena_raw_class_for_cap(4) }
+                } else {
+                    0
+                }
             }
             Widen::I32ToElement(len) => {
                 self.widen_i32_to_element_insert(len, value, owner);
+                self.clean_arena_raw_class()
             }
             Widen::F64ToElement(len) => {
                 self.widen_f64_to_element_insert(len, value, owner);
+                self.clean_arena_raw_class()
             }
-        }
-        true
+        };
+        Some(clean_class)
     }
 
     /// Sets the elements `start..end` of writable dense storage to `value`, and
@@ -2236,7 +2316,11 @@ impl<'a> IntoIterator for &'a IndexedProperties {
 #[derive(Default, Debug)]
 pub struct PropertyMap {
     /// Properties stored with integers as keys.
-    pub(crate) indexed_properties: IndexedProperties,
+    ///
+    /// Restricted to `crate::object` so all external mutations either go through tracked
+    /// `PropertyMap` mutators or [`Self::indexed_properties_mut`], keeping
+    /// `storage.clean_indexed_raw_class()` sound.
+    pub(super) indexed_properties: IndexedProperties,
 
     pub(crate) shape: ObjectShape,
     pub(crate) storage: ObjectStorage,
@@ -2280,6 +2364,15 @@ unsafe impl Trace for PropertyMap {
 }
 
 impl PropertyMap {
+    /// Byte offset of `indexed_properties` inside [`PropertyMap`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const INDEXED_PROPERTIES_OFFSET: usize =
+        std::mem::offset_of!(Self, indexed_properties);
+
     /// Byte offset of `Object::properties` inside every `GcBox<VTableObject<T>>`.
     const OFFSET_IN_GC_BOX: usize = boa_gc::GcBox::<super::ErasedVTableObject>::VALUE_OFFSET
         + std::mem::offset_of!(super::ErasedVTableObject, object)
@@ -2493,7 +2586,9 @@ impl PropertyMap {
     ) -> bool {
         if let PropertyKey::Index(index) = key {
             let owner = self.owner_gc_box();
-            return self.indexed_properties.insert(index.get(), property, owner);
+            let replaced = self.indexed_properties.insert(index.get(), property, owner);
+            self.sync_clean_indexed_raw_class();
+            return replaced;
         }
 
         let attributes = property.to_slot_attributes();
@@ -2621,7 +2716,9 @@ impl PropertyMap {
     pub fn remove(&mut self, key: &PropertyKey) -> bool {
         if let PropertyKey::Index(index) = key {
             let owner = self.owner_gc_box();
-            return self.indexed_properties.remove(index.get(), owner);
+            let removed = self.indexed_properties.remove(index.get(), owner);
+            self.sync_clean_indexed_raw_class();
+            return removed;
         }
         if let Some(slot) = self.shape.lookup(key) {
             // shift all elements when removing.
@@ -2638,12 +2735,59 @@ impl PropertyMap {
         false
     }
 
+    /// Immutable access to indexed properties.
+    #[inline]
+    pub(crate) const fn indexed_properties(&self) -> &IndexedProperties {
+        &self.indexed_properties
+    }
+
+    /// Mutable access to indexed properties. Clears the cached `clean_indexed_raw_class` hint so
+    /// arbitrary mutations (growth, widening, non-GC-owned writes) cannot leave a stale size class.
+    #[inline]
+    pub(crate) fn indexed_properties_mut(&mut self) -> &mut IndexedProperties {
+        self.storage.clear_clean_indexed_raw_class();
+        &mut self.indexed_properties
+    }
+
+    /// Synchronizes `storage.clean_indexed_raw_class()` with the current `indexed_properties`.
+    #[inline]
+    pub(crate) fn sync_clean_indexed_raw_class(&mut self) {
+        self.storage
+            .set_clean_indexed_raw_class(self.indexed_properties.clean_arena_raw_class());
+    }
+
+    /// Pops the last element from dense indexed storage without invalidating
+    /// `clean_indexed_raw_class` (popping never reallocates or adds non-GC-owned values).
+    #[inline]
+    pub(crate) fn pop_dense_indexed(&mut self) -> Option<JsValue> {
+        self.indexed_properties.pop_dense()
+    }
+
+    /// Overwrites an existing `DenseI32` element in place without invalidating
+    /// `clean_indexed_raw_class`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn replace_dense_i32_element(&mut self, index: usize, value: i32) -> bool {
+        if let Some(values) = self.indexed_properties.as_dense_i32_mut()
+            && let Some(slot) = values.get_mut(index)
+        {
+            *slot = value;
+            return true;
+        }
+        false
+    }
+
     /// Overrides all the indexed properties, setting it to dense storage.
     pub(crate) fn override_indexed_properties(&mut self, properties: DenseElementVec) {
         let owner = self.owner_gc_box();
         self.indexed_properties = IndexedProperties::dense_element(properties);
         self.indexed_properties
             .adopt_into_gc_box_with_barrier(owner);
+        self.sync_clean_indexed_raw_class();
     }
 
     /// Replaces `indexed_properties`, adopting any `DenseElement` / `DenseReadOnlyElement` storage
@@ -2653,6 +2797,7 @@ impl PropertyMap {
         self.indexed_properties = indexed;
         self.indexed_properties
             .adopt_into_gc_box_with_barrier(owner);
+        self.sync_clean_indexed_raw_class();
     }
 
     /// Pushes `value` to dense indexed storage, maintaining heap-owned uncounted-`JsObject`
@@ -2660,7 +2805,12 @@ impl PropertyMap {
     #[inline]
     pub(crate) fn push_dense_indexed(&mut self, value: &JsValue) -> bool {
         let owner = self.owner_gc_box();
-        self.indexed_properties.push_dense(value, owner)
+        if let Some(clean_class) = self.indexed_properties.push_dense(value, owner) {
+            self.storage.set_clean_indexed_raw_class(clean_class);
+            true
+        } else {
+            false
+        }
     }
 
     /// Sets `start..end` of writable dense indexed storage to `value`.
@@ -2672,15 +2822,20 @@ impl PropertyMap {
         value: &JsValue,
     ) -> bool {
         let owner = self.owner_gc_box();
-        self.indexed_properties
-            .fill_dense_range(start, end, value, owner)
+        let filled = self
+            .indexed_properties
+            .fill_dense_range(start, end, value, owner);
+        self.sync_clean_indexed_raw_class();
+        filled
     }
 
     /// Truncates indexed properties to `len`, adopting any normalized dense storage into the GC box.
     #[inline]
     pub(crate) fn truncate_indexed(&mut self, len: u32) -> Result<(), u32> {
         let owner = self.owner_gc_box();
-        self.indexed_properties.truncate(len, owner)
+        let res = self.indexed_properties.truncate(len, owner);
+        self.sync_clean_indexed_raw_class();
+        res
     }
 
     /// Get an own indexed data property's value without materializing its full
@@ -2861,8 +3016,12 @@ impl PropertyMap {
     #[inline]
     pub(crate) fn replace_element(&mut self, index: u32, value: &JsValue) -> bool {
         let owner = self.owner_gc_box();
-        self.indexed_properties.replace_dense(index, value, owner)
-            || self.indexed_properties.replace_other(index, value)
+        let replaced = self.indexed_properties.replace_dense(index, value, owner)
+            || self.indexed_properties.replace_other(index, value);
+        if replaced {
+            self.sync_clean_indexed_raw_class();
+        }
+        replaced
     }
 
     /// Returns the vec of dense indexed properties if they exist.

@@ -171,7 +171,7 @@ impl ArrayIterator {
         );
         let value = if index < len && !matches!(kind, PropertyNameKind::Key) {
             properties
-                .indexed_properties
+                .indexed_properties()
                 .get_simple_value(u32::try_from(index).expect("index is below array length"))
                 .flatten()
         } else {

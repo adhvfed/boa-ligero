@@ -59,7 +59,7 @@ impl HoleyElements {
                 present[index / WORD_BITS] |= 1 << (index % WORD_BITS);
             }
             let pushed = elements.push_dense(value.unwrap_or(&zero), None);
-            debug_assert!(pushed, "new storage remains dense");
+            debug_assert!(pushed.is_some(), "new storage remains dense");
         }
         if holes == 0 {
             return Ok(elements);

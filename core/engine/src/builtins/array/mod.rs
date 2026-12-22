@@ -368,7 +368,7 @@ impl Array {
         // requested length. For pop and shift the last index is already gone,
         // even when the storage is sparse.
         if f64::from(len) < old_len
-            && !properties.indexed_properties.try_truncate_dense(len)
+            && !properties.indexed_properties_mut().try_truncate_dense(len)
             && (old_len > f64::from(len) + 1.0 || properties.contains_key(&len.into()))
         {
             return false;
@@ -1171,7 +1171,7 @@ impl Array {
                 .filter(|bytes| bytes.len() <= NATIVE_WORK_CHUNK)
             && let Ok(object) = o.try_borrow()
         {
-            let joined = match object.properties().indexed_properties.as_ref() {
+            let joined = match object.properties().indexed_properties().as_ref() {
                 IndexedPropertiesRef::DenseI32(numbers) => numbers.get(..len).map(|numbers| {
                     Self::join_numbers(
                         numbers.iter().copied(),
@@ -1485,7 +1485,7 @@ impl Array {
         // slot-based dense property maps.
         if o.is_array() {
             let mut o_borrow = o.borrow_mut();
-            let shifted = match o_borrow.properties_mut().indexed_properties.as_mut() {
+            let shifted = match o_borrow.properties_mut().indexed_properties_mut().as_mut() {
                 crate::object::IndexedPropertiesMut::DenseI32(dense)
                     if len <= dense.len() as u64 =>
                 {
@@ -2448,7 +2448,7 @@ impl Array {
         if start >= end || !o.is_array() {
             return Ok(false);
         }
-        let Some(dense_len) = o.borrow().properties().indexed_properties.dense_len() else {
+        let Some(dense_len) = o.borrow().properties().indexed_properties().dense_len() else {
             return Ok(false);
         };
         // An array has fewer than 2^32 elements.
@@ -2654,7 +2654,7 @@ impl Array {
             return Ok(None);
         }
         let elements = source.borrow();
-        let indexed = &elements.properties().indexed_properties;
+        let indexed = elements.properties().indexed_properties();
         let packed = indexed.dense_len().is_some_and(|len| end <= len);
         if (!packed
             && (matches!(indexed.as_ref(), IndexedPropertiesRef::SparseProperty(_))
@@ -2689,7 +2689,7 @@ impl Array {
             object
                 .borrow()
                 .properties()
-                .indexed_properties
+                .indexed_properties()
                 .is_known_empty()
         };
         source.prototype().as_ref() == Some(&array_prototype)
@@ -3209,7 +3209,7 @@ impl Array {
             && let Ok(array) = obj.try_borrow()
             && array
                 .properties()
-                .indexed_properties
+                .indexed_properties()
                 .dense_len()
                 .is_some_and(|dense_len| length as usize <= dense_len)
         {
@@ -3335,7 +3335,7 @@ impl Array {
         };
         let properties = array.properties_mut();
         if properties
-            .indexed_properties
+            .indexed_properties()
             .dense_len()
             .is_none_or(|len| len < sorted.len())
         {
@@ -3410,7 +3410,10 @@ impl Array {
             }
             for value in chunk {
                 let pushed = indexed.push_dense(value, None);
-                debug_assert!(pushed, "the result storage remains dense and writable");
+                debug_assert!(
+                    pushed.is_some(),
+                    "the result storage remains dense and writable"
+                );
             }
         }
         arr.borrow_mut()

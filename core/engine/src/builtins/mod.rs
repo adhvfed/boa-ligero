@@ -389,7 +389,7 @@ pub(crate) fn set_default_global_bindings(context: &mut Context) -> JsResult<()>
         let obj = global_object.borrow();
         obj.extensible()
             && obj.properties().storage.is_empty()
-            && obj.properties().indexed_properties.is_known_empty()
+            && obj.properties().indexed_properties().is_known_empty()
     };
 
     let global_this_desc = PropertyDescriptor::builder()

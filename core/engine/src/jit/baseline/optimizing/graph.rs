@@ -10877,6 +10877,12 @@ extern "C" fn write_dense_element_slot(
         let is_obj = src.is_object();
         if src.is_non_gc_owned() {
             crate::object::DenseElementVec::set_has_non_gc_owned_raw(hdr);
+            // SAFETY: `owner_gc_box` is the live 8-byte-aligned enclosing `GcBox` for `hdr`.
+            #[allow(clippy::cast_ptr_alignment)]
+            let cap = owner_gc_box
+                .add(JsObject::JIT_STORAGE_CAPACITY_OFFSET)
+                .cast::<u32>();
+            *cap &= !ObjectStorage::JIT_CLEAN_INDEXED_CLASS_MASK;
         }
         let new_slot = src.clone_uncounted_object_slot();
         let slot_md = slot.cast::<std::mem::ManuallyDrop<JsValue>>();
@@ -12254,7 +12260,7 @@ extern "C" fn read_indexed(
         return 0;
     };
     let idx = index as usize;
-    match object.properties().indexed_properties.as_ref() {
+    match object.properties().indexed_properties().as_ref() {
         crate::object::IndexedPropertiesRef::DenseI32(values) => {
             let Some(&value) = values.get(idx) else {
                 return 0;
@@ -12317,10 +12323,10 @@ extern "C" fn write_indexed(
         return 0;
     };
     if bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG
-        && let Some(values) = array.properties_mut().indexed_properties.as_dense_i32_mut()
-        && let Some(slot) = values.get_mut(index as usize)
+        && array
+            .properties_mut()
+            .replace_dense_i32_element(index as usize, bits as i32)
     {
-        *slot = bits as i32;
         return 1;
     }
     // SAFETY: the source is live throughout the store. Clone before mutating
@@ -12339,7 +12345,7 @@ extern "C" fn write_indexed(
     let key = PropertyKey::from(index);
     let dense_append = array
         .properties()
-        .indexed_properties
+        .indexed_properties()
         .dense_len()
         .is_some_and(|len| len == index as usize);
     let (length_slot_index, grows) = {
@@ -12362,22 +12368,22 @@ extern "C" fn write_indexed(
                     chain
                         .array_proto
                         .try_borrow_unguarded()
-                        .is_some_and(|p| p.properties().indexed_properties.is_known_empty())
+                        .is_some_and(|p| p.properties().indexed_properties().is_known_empty())
                         && chain
                             .object_proto
                             .try_borrow_unguarded()
-                            .is_some_and(|p| p.properties().indexed_properties.is_known_empty())
+                            .is_some_and(|p| p.properties().indexed_properties().is_known_empty())
                 }
                 #[cfg(feature = "trace")]
                 {
                     chain
                         .array_proto
                         .try_borrow()
-                        .is_ok_and(|p| p.properties().indexed_properties.is_known_empty())
+                        .is_ok_and(|p| p.properties().indexed_properties().is_known_empty())
                         && chain
                             .object_proto
                             .try_borrow()
-                            .is_ok_and(|p| p.properties().indexed_properties.is_known_empty())
+                            .is_ok_and(|p| p.properties().indexed_properties().is_known_empty())
                 }
             } else {
                 unshadowed_index(&properties.shape, &key, 4)
@@ -12548,7 +12554,7 @@ fn chain_has_no_elements(array: &ErasedObject) -> bool {
         let Ok(borrowed) = prototype.try_borrow() else {
             return false;
         };
-        if !borrowed.properties().indexed_properties.is_known_empty() {
+        if !borrowed.properties().indexed_properties().is_known_empty() {
             return false;
         }
         next = borrowed.shape().prototype();
@@ -12561,7 +12567,7 @@ fn plain_dense_array_length(array: &ErasedObject, array_shape: usize) -> Option<
         return None;
     }
     let length = usize::try_from(array.properties().storage[0].as_i32()?).ok()?;
-    (array.properties().indexed_properties.dense_len()? == length).then_some(length)
+    (array.properties().indexed_properties().dense_len()? == length).then_some(length)
 }
 
 extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoMeta) -> u64 {
@@ -12601,22 +12607,22 @@ extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoM
             chain
                 .array_proto
                 .try_borrow_unguarded()
-                .is_some_and(|p| p.properties().indexed_properties.is_known_empty())
+                .is_some_and(|p| p.properties().indexed_properties().is_known_empty())
                 && chain
                     .object_proto
                     .try_borrow_unguarded()
-                    .is_some_and(|p| p.properties().indexed_properties.is_known_empty())
+                    .is_some_and(|p| p.properties().indexed_properties().is_known_empty())
         }
         #[cfg(feature = "trace")]
         {
             chain
                 .array_proto
                 .try_borrow()
-                .is_ok_and(|p| p.properties().indexed_properties.is_known_empty())
+                .is_ok_and(|p| p.properties().indexed_properties().is_known_empty())
                 && chain
                     .object_proto
                     .try_borrow()
-                    .is_ok_and(|p| p.properties().indexed_properties.is_known_empty())
+                    .is_ok_and(|p| p.properties().indexed_properties().is_known_empty())
         }
     } else {
         chain_has_no_elements(&array)
@@ -12690,14 +12696,14 @@ extern "C" fn array_pop(
     // Check root capacity before mutating the array when the popped element may
     // require a root slot (non-primitive heap value in DenseElement).
     let needs_root = matches!(
-        array.properties().indexed_properties.as_ref(),
+        array.properties().indexed_properties().as_ref(),
         crate::object::IndexedPropertiesRef::DenseElement(_)
     );
     if needs_root && unsafe { (*activation).roots.is_full() || (*activation).objects_is_full() } {
         return 0;
     }
     let properties = array.properties_mut();
-    let Some(element) = properties.indexed_properties.pop_dense() else {
+    let Some(element) = properties.pop_dense_indexed() else {
         return 0;
     };
     properties.write_slot(0, JsValue::new(length as i32 - 1));

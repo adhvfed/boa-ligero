@@ -25,7 +25,11 @@ use crate::JsValue;
 ///   `JsBigInt` is written; when clear, sweep and drop skip scanning slots entirely.
 /// - Bit 27 (`HEAP_OWNED_TAG`): set once installed inside a `GcBox<VTableObject<T>>`, meaning
 ///   `JsObject` slots are uncounted GC-graph edges guarded by the generational write barrier.
-/// - Bits 0..27 (`CAPACITY_MASK`):
+/// - Bits 21..27 (`CLEAN_INDEXED_CLASS_MASK`): 6-bit cached `boa_gc::raw` size class (`encoded + 1`
+///   when nonzero, covering all raw classes `2..=64`) of the owning object's `indexed_properties`
+///   when it is a non-empty arena-backed `DenseI32Vec` or a heap-owned, non-GC-owned-free
+///   `DenseElementVec`. Enables zero-dereference deallocation during GC sweep.
+/// - Bits 0..21 (`CAPACITY_MASK`):
 ///   - 0: no block.
 ///   - With `INLINE_TAG` (`1..=MAX_INLINE_VALUES`): inline trailing slots.
 ///   - Without `INLINE_TAG` (`1..=ARENA_VALUES`): a raw slot of the collector's arena (`boa_gc::raw`).
@@ -77,6 +81,12 @@ impl ObjectStorage {
         target_pointer_width = "64",
         not(feature = "jsvalue-enum")
     ))]
+    pub(crate) const JIT_CLEAN_INDEXED_CLASS_MASK: u32 = Self::CLEAN_INDEXED_CLASS_MASK;
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
     pub(crate) const JIT_CAPACITY_MASK: u32 = Self::CAPACITY_MASK;
 
     /// Byte offset of `PropertyMap::storage` inside every `GcBox<VTableObject<T>>`.
@@ -122,10 +132,15 @@ impl ObjectStorage {
     const HAS_PRIVATE_ELEMENTS_TAG: u32 = 1 << 29;
     const HAS_NON_GC_OWNED_TAG: u32 = 1 << 28;
     const HEAP_OWNED_TAG: u32 = 1 << 27;
+    const CLEAN_INDEXED_CLASS_SHIFT: u32 = 21;
+    const CLEAN_INDEXED_CLASS_BITS: u32 = 0x3F;
+    const CLEAN_INDEXED_CLASS_MASK: u32 =
+        Self::CLEAN_INDEXED_CLASS_BITS << Self::CLEAN_INDEXED_CLASS_SHIFT;
     const OBJECT_FLAGS_MASK: u32 = Self::NON_EXTENSIBLE_TAG
         | Self::HAS_PRIVATE_ELEMENTS_TAG
         | Self::HAS_NON_GC_OWNED_TAG
-        | Self::HEAP_OWNED_TAG;
+        | Self::HEAP_OWNED_TAG
+        | Self::CLEAN_INDEXED_CLASS_MASK;
     const CAPACITY_MASK: u32 = !(Self::INLINE_TAG | Self::OBJECT_FLAGS_MASK);
 
     #[inline]
@@ -175,6 +190,42 @@ impl ObjectStorage {
     #[inline]
     pub(crate) const fn is_heap_owned(&self) -> bool {
         (self.capacity & Self::HEAP_OWNED_TAG) != 0
+    }
+
+    /// Returns the cached `boa_gc::raw` size class (`MIN_SIZE_CLASS..=MAX_SIZE_CLASS`) for a
+    /// clean arena-backed `DenseElementVec` or `DenseI32Vec`, or `0` when the slow path is needed.
+    #[cfg(not(feature = "trace"))]
+    #[inline]
+    pub(crate) const fn clean_indexed_raw_class(&self) -> usize {
+        let encoded =
+            (self.capacity >> Self::CLEAN_INDEXED_CLASS_SHIFT) & Self::CLEAN_INDEXED_CLASS_BITS;
+        if encoded == 0 {
+            0
+        } else {
+            (encoded as usize) + 1
+        }
+    }
+
+    /// Updates the cached `boa_gc::raw` size class (`0` to clear, or `MIN_SIZE_CLASS..=MAX_SIZE_CLASS`).
+    #[inline]
+    pub(crate) fn set_clean_indexed_raw_class(&mut self, class: usize) {
+        let encoded = if class == 0 {
+            0
+        } else {
+            debug_assert!(
+                (boa_gc::raw::MIN_SIZE_CLASS..=boa_gc::raw::MAX_SIZE_CLASS).contains(&class)
+            );
+            let e = class - 1;
+            debug_assert!(e <= Self::CLEAN_INDEXED_CLASS_BITS as usize);
+            e as u32
+        };
+        self.capacity = (self.capacity & !Self::CLEAN_INDEXED_CLASS_MASK)
+            | (encoded << Self::CLEAN_INDEXED_CLASS_SHIFT);
+    }
+
+    #[inline]
+    pub(crate) fn clear_clean_indexed_raw_class(&mut self) {
+        self.capacity &= !Self::CLEAN_INDEXED_CLASS_MASK;
     }
 
     /// Fires the generational write barrier on the enclosing `GcBox<VTableObject<T>>` when this
@@ -230,18 +281,23 @@ impl ObjectStorage {
     }
 
     /// Replaces the backing storage with `new_storage` while preserving object-level flags
-    /// (`NON_EXTENSIBLE_TAG`, `HAS_PRIVATE_ELEMENTS_TAG`, `HEAP_OWNED_TAG`) and maintaining
-    /// uncounted-object and write-barrier invariants.
+    /// (`NON_EXTENSIBLE_TAG`, `HAS_PRIVATE_ELEMENTS_TAG`, `HEAP_OWNED_TAG`,
+    /// `CLEAN_INDEXED_CLASS_MASK`) and maintaining uncounted-object and write-barrier invariants.
     pub(crate) fn replace_storage(&mut self, mut new_storage: Self) {
         let keep_flags = self.capacity
-            & (Self::NON_EXTENSIBLE_TAG | Self::HAS_PRIVATE_ELEMENTS_TAG | Self::HEAP_OWNED_TAG);
+            & (Self::NON_EXTENSIBLE_TAG
+                | Self::HAS_PRIVATE_ELEMENTS_TAG
+                | Self::HEAP_OWNED_TAG
+                | Self::CLEAN_INDEXED_CLASS_MASK);
         let saw_object = if self.is_heap_owned() {
             new_storage.adopt_into_gc_box()
         } else {
             false
         };
         new_storage.capacity = (new_storage.capacity
-            & !(Self::NON_EXTENSIBLE_TAG | Self::HAS_PRIVATE_ELEMENTS_TAG))
+            & !(Self::NON_EXTENSIBLE_TAG
+                | Self::HAS_PRIVATE_ELEMENTS_TAG
+                | Self::CLEAN_INDEXED_CLASS_MASK))
             | keep_flags;
         let _old = std::mem::replace(self, new_storage);
         if saw_object {

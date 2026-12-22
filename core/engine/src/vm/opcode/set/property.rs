@@ -245,7 +245,7 @@ impl SetPropertyByValue {
         {
             if context.collects_jit_feedback()
                 && let Some(kind) =
-                    indexed_properties_write_kind(&target.properties().indexed_properties)
+                    indexed_properties_write_kind(target.properties().indexed_properties())
             {
                 drop(target);
                 let ic = &context.vm.frame().code_block().element_ic[usize::from(ic_index)];

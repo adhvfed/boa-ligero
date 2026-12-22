@@ -1325,7 +1325,7 @@ fn read_dense_array_string(
         let Some(erased) = (unsafe { arr.try_borrow_unguarded() }) else {
             return false;
         };
-        let elem = match erased.properties().indexed_properties.as_ref() {
+        let elem = match erased.properties().indexed_properties().as_ref() {
             crate::object::IndexedPropertiesRef::DenseElement(elements)
             | crate::object::IndexedPropertiesRef::DenseReadOnlyElement(elements) => {
                 elements.get(index as usize)
@@ -1752,7 +1752,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                         // SAFETY: `arr` is rooted in a live environment or register;
                         // no JS, GC, or mutable borrows run inside this block.
                         let erased = unsafe { arr.try_borrow_unguarded() }?;
-                        match erased.properties().indexed_properties.as_ref() {
+                        match erased.properties().indexed_properties().as_ref() {
                             crate::object::IndexedPropertiesRef::DenseElement(elems)
                             | crate::object::IndexedPropertiesRef::DenseReadOnlyElement(elems) => {
                                 Some((elems.as_ptr(), elems.len()))

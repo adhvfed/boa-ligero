@@ -251,7 +251,7 @@ fn get_by_value<const PUSH_KEY: bool>(
                     // Seed the element IC so the next execution of this site
                     // can hit the fast path above, skipping base_class/to_property_key.
                     let kind = indexed_properties_read_kind(
-                        &object_borrowed.properties().indexed_properties,
+                        object_borrowed.properties().indexed_properties(),
                     );
                     let shape = object_borrowed.shape().clone();
                     drop(object_borrowed);

@@ -123,6 +123,49 @@ impl DenseElementVec {
         (self.raw_cap() & HAS_NON_GC_OWNED_BIT) != 0
     }
 
+    /// Returns the `boa_gc::raw` size class for an arena-backed `DenseElementVec` with `min_cap`
+    /// (`1..=ARENA_MAX_CAP`), or `0` if `min_cap` exceeds `ARENA_MAX_CAP`.
+    #[inline]
+    pub(crate) const fn arena_raw_class_for_cap(min_cap: usize) -> usize {
+        if min_cap == 0 || min_cap > ARENA_MAX_CAP {
+            0
+        } else {
+            boa_gc::raw::size_class(HEADER_SIZE + min_cap * size_of::<JsValue>())
+        }
+    }
+
+    /// Returns the `boa_gc::raw` size class if this vector is a non-empty arena-backed,
+    /// heap-owned `DenseElementVec` with no non-GC-owned elements, or `0` otherwise.
+    #[inline]
+    pub(crate) fn clean_arena_raw_class(&self) -> usize {
+        let raw = self.raw_cap();
+        if (raw & FLAGS_MASK) != HEAP_OWNED_BIT {
+            return 0;
+        }
+        let cap = raw & CAP_MASK;
+        if cap == 0 || cap > ARENA_MAX_CAP {
+            return 0;
+        }
+        boa_gc::raw::size_class(HEADER_SIZE + cap * size_of::<JsValue>())
+    }
+
+    #[cfg(all(debug_assertions, not(feature = "trace")))]
+    pub(crate) fn debug_assert_clean_arena_raw_class(&self, class: usize) {
+        let raw = self.raw_cap();
+        debug_assert_eq!(
+            raw & FLAGS_MASK,
+            HEAP_OWNED_BIT,
+            "clean_indexed_raw_class set on non-heap-owned or non-GC-owned DenseElementVec"
+        );
+        let cap = raw & CAP_MASK;
+        debug_assert!(cap > 0 && cap <= ARENA_MAX_CAP);
+        debug_assert_eq!(
+            boa_gc::raw::size_class(HEADER_SIZE + cap * size_of::<JsValue>()),
+            class,
+            "clean_indexed_raw_class mismatch for DenseElementVec"
+        );
+    }
+
     /// Converts a stack-owned (counted) `DenseElementVec` into heap-owned uncounted-`JsObject`
     /// storage once attached to a live `GcBox<VTableObject<T>>`. Returns `true` if any existing
     /// slot holds a `JsObject`.

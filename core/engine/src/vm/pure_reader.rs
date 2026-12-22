@@ -2446,7 +2446,7 @@ impl PureIndexedReaderLoopPlan {
             // the current storage and require own data for the entire cycle.
             let array = array.borrow();
             let crate::object::IndexedPropertiesRef::DenseElement(elements) =
-                array.properties().indexed_properties.as_ref()
+                array.properties().indexed_properties().as_ref()
             else {
                 return self.suppress_for_frame(context);
             };

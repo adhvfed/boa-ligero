@@ -549,6 +549,7 @@ impl<T> Object<T> {
         storage.set_extensible(extensible);
         storage.adopt_into_gc_box();
         indexed_properties.adopt_into_gc_box();
+        storage.set_clean_indexed_raw_class(indexed_properties.clean_arena_raw_class());
         // SAFETY: Caller guarantees `dst` is valid for writes of `Object<T>`.
         unsafe {
             let props = &raw mut (*dst).properties;
@@ -708,11 +709,19 @@ impl<T: ?Sized> Object<T> {
                 this.data.finalize_and_drop_in_sweep_in_place(cascade);
                 if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
                 {
-                    finalize_and_drop_rare(
-                        &mut this.properties.indexed_properties,
-                        private_key,
-                        cascade,
-                    );
+                    let clean_class = this.properties.storage.clean_indexed_raw_class();
+                    if clean_class != 0 && private_key.is_none() {
+                        let _ = this
+                            .properties
+                            .indexed_properties
+                            .deallocate_clean_raw_in_sweep(clean_class);
+                    } else {
+                        finalize_and_drop_rare(
+                            &mut this.properties.indexed_properties,
+                            private_key,
+                            cascade,
+                        );
+                    }
                 }
             }
         }
@@ -767,6 +776,16 @@ impl<T: ?Sized> Object<T> {
             self.data.finalize_and_drop_in_sweep_in_place(cascade);
         }
         if !self.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some() {
+            let clean_class = self.properties.storage.clean_indexed_raw_class();
+            if clean_class != 0 && private_key.is_none() {
+                // SAFETY: Zero-dereference sweep for clean arena-backed `DenseElementVec` / `DenseI32Vec`.
+                let _ = unsafe {
+                    self.properties
+                        .indexed_properties
+                        .deallocate_clean_raw_in_sweep(clean_class)
+                };
+                return;
+            }
             // SAFETY: Forwarded to caller's contract.
             unsafe {
                 finalize_and_drop_rare(
@@ -848,11 +867,19 @@ impl<T: ?Sized> Object<T> {
                 this.data.finalize_and_drop_in_sweep_in_place(cascade);
                 if !this.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some()
                 {
-                    let _ = finalize_and_drop_rare(
-                        &mut this.properties.indexed_properties,
-                        private_key,
-                        cascade,
-                    );
+                    let clean_class = this.properties.storage.clean_indexed_raw_class();
+                    if clean_class != 0 && private_key.is_none() {
+                        let _ = this
+                            .properties
+                            .indexed_properties
+                            .deallocate_clean_raw_in_sweep(clean_class);
+                    } else {
+                        let _ = finalize_and_drop_rare(
+                            &mut this.properties.indexed_properties,
+                            private_key,
+                            cascade,
+                        );
+                    }
                 }
                 boa_gc::release_dropped_head_from_payload(own_payload)
             }
@@ -883,6 +910,16 @@ impl<T: ?Sized> Object<T> {
             self.data.finalize_and_drop_in_sweep_in_place(cascade);
         }
         if !self.properties.indexed_properties.is_empty_dense_i32() || private_key.is_some() {
+            let clean_class = self.properties.storage.clean_indexed_raw_class();
+            if clean_class != 0 && private_key.is_none() {
+                // SAFETY: Tail-call zero-dereference sweep for clean arena-backed
+                // `DenseElementVec` / `DenseI32Vec`.
+                return unsafe {
+                    self.properties
+                        .indexed_properties
+                        .deallocate_clean_raw_in_sweep(clean_class)
+                };
+            }
             if private_key.is_none()
                 && unsafe {
                     self.properties

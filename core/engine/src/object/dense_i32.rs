@@ -57,6 +57,30 @@ impl DenseI32Vec {
         (&raw const EMPTY_HEADER).cast()
     }
 
+    /// Returns the `boa_gc::raw` size class if this vector is a non-empty arena-backed
+    /// `DenseI32Vec`, or `0` otherwise.
+    #[inline]
+    pub(crate) fn clean_arena_raw_class(&self) -> usize {
+        // SAFETY: `self.ptr` always points to an initialized `Header`.
+        let cap = unsafe { (*self.ptr.as_ptr()).cap };
+        if cap == 0 || cap > ARENA_MAX_CAP {
+            return 0;
+        }
+        boa_gc::raw::size_class(HEADER_SIZE + cap * size_of::<i32>())
+    }
+
+    #[cfg(all(debug_assertions, not(feature = "trace")))]
+    pub(crate) fn debug_assert_clean_arena_raw_class(&self, class: usize) {
+        // SAFETY: `self.ptr` always points to an initialized `Header`.
+        let cap = unsafe { (*self.ptr.as_ptr()).cap };
+        debug_assert!(cap > 0 && cap <= ARENA_MAX_CAP);
+        debug_assert_eq!(
+            boa_gc::raw::size_class(HEADER_SIZE + cap * size_of::<i32>()),
+            class,
+            "clean_indexed_raw_class mismatch for DenseI32Vec"
+        );
+    }
+
     /// Allocates a header + element buffer holding at least `min_cap` `i32` elements,
     /// returning `(header_ptr, actual_cap)`.
     #[inline]

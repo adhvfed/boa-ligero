@@ -96,7 +96,7 @@ impl PushElisionToArray {
         o.set(StaticJsStrings::LENGTH, len + 1, true, context)?;
         o.borrow_mut()
             .properties_mut()
-            .indexed_properties
+            .indexed_properties_mut()
             .transform_to_sparse();
         Ok(())
     }

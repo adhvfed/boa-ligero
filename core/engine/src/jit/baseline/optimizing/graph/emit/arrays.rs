@@ -234,7 +234,7 @@ impl Emitter<'_, '_> {
         const STORAGE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, storage)) as i32;
         const INDEXED_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+            (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
         const THIN_VEC_CAP_OFFSET: i32 = size_of::<usize>() as i32;
 
         let Some((array_shape_addr, chain_valid_ptr, array_proto_ptr, object_proto_ptr)) =
@@ -654,7 +654,7 @@ impl Emitter<'_, '_> {
         const SHAPE_OFFSET: i32 =
             (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
         const INDEXED_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+            (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
         const ROOTS_LEN_OFFSET: i32 =
             (offset_of!(Activation, roots) + offset_of!(RootSlots, len)) as i32;
         const ROOTS_SLOTS_OFFSET: i64 =
@@ -979,7 +979,7 @@ impl Emitter<'_, '_> {
         fallback: Block,
     ) -> (Value, Value, Value, Value) {
         const INDEXED_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+            (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
 
         let obj_ptr = self.guard_array_access::<READ>(
             object,
@@ -1049,7 +1049,7 @@ impl Emitter<'_, '_> {
     ) -> (Value, Value, Value) {
         use crate::vm::IndexedKind;
         const INDEXED_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+            (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
         const {
             assert!(IndexedProperties::JIT_TAG_MASK == 7);
             assert!(IndexedProperties::JIT_DENSE_ELEMENT_TAG == 2);
@@ -1141,7 +1141,7 @@ impl Emitter<'_, '_> {
     ) -> KnownArray {
         use crate::vm::IndexedKind;
         const INDEXED_OFFSET: i32 =
-            (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, indexed_properties)) as i32;
+            (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
 
         let is_array = match known {
             KnownArray::Static => None,

@@ -30,7 +30,7 @@ fn chain_has_no_elements(array: &ErasedObject) -> bool {
         let Ok(borrowed) = prototype.try_borrow() else {
             return false;
         };
-        if !borrowed.properties().indexed_properties.is_known_empty() {
+        if !borrowed.properties().indexed_properties().is_known_empty() {
             return false;
         }
         next = borrowed.shape().prototype();
@@ -53,7 +53,7 @@ fn plain_dense_length(array: &ErasedObject, context: &Context) -> Option<usize> 
         return None;
     }
     let length = usize::try_from(array.properties().storage[0].as_i32()?).ok()?;
-    (array.properties().indexed_properties.dense_len()? == length).then_some(length)
+    (array.properties().indexed_properties().dense_len()? == length).then_some(length)
 }
 
 fn push(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
@@ -88,7 +88,7 @@ fn pop(this: &JsValue, _: &[JsValue], context: &Context) -> Option<JsValue> {
         return Some(JsValue::undefined());
     }
     let properties = array.properties_mut();
-    let element = properties.indexed_properties.pop_dense()?;
+    let element = properties.pop_dense_indexed()?;
     properties.write_slot(0, JsValue::new(length as i32 - 1));
     Some(element)
 }

@@ -11599,3 +11599,101 @@ fn array_proto_clean_const_mask_and_push_pop_cached_length() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 2 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn clean_indexed_raw_class_zero_deref_sweep_and_invalidations() {
+    const SOURCE: &str = r#"
+        function storeIdx(arr, i, v) {
+            arr[i] = v;
+            return arr[i];
+        }
+
+        function pushPop(arr, v) {
+            arr.push(v);
+            return arr.length;
+        }
+
+        function runCycle(k) {
+            var sum = 0;
+
+            // 1. Clean DenseElementVec (cap=4 -> 8 -> 16 -> >ARENA_MAX_CAP)
+            var objs = [];
+            for (var i = 0; i < 6; i++) {
+                pushPop(objs, { x: i + k });
+            }
+            sum += objs.pop().x;
+
+            var big = [];
+            for (var i = 0; i < 70; i++) {
+                pushPop(big, { x: i });
+            }
+            sum += big[69].x;
+
+            // 2. Clean DenseElementVec invalidated by JIT StoreIndexed writing a heap String / Symbol
+            var strOverwrite = [];
+            pushPop(strOverwrite, { x: 1 });
+            pushPop(strOverwrite, { x: 2 });
+            var s = "heap-str-" + k + "-".repeat(16);
+            storeIdx(strOverwrite, 0, s);
+            sum += strOverwrite[0].length;
+
+            var symOverwrite = [];
+            pushPop(symOverwrite, { x: 3 });
+            storeIdx(symOverwrite, 0, Symbol("s" + k));
+            sum += typeof symOverwrite[0] === "symbol" ? 1 : 0;
+
+            // 3. Clean DenseElementVec invalidated by JIT ArrayPush of heap String
+            var pushStr = [];
+            pushPop(pushStr, { x: 4 });
+            pushPop(pushStr, "pushed-str-" + k + "-".repeat(16));
+            sum += pushStr[1].length;
+
+            // 4. Clean DenseI32Vec -> ObjectStorage growth -> pop -> shift -> widen to f64 -> holey
+            var ints = [];
+            for (var i = 0; i < 6; i++) {
+                pushPop(ints, i + k);
+            }
+            // Grow ObjectStorage beyond inline slots while keeping clean_indexed_raw_class
+            ints.p0 = 1; ints.p1 = 2; ints.p2 = 3; ints.p3 = 4;
+            ints.p4 = 5; ints.p5 = 6; ints.p6 = 7; ints.p7 = 8; ints.p8 = 9;
+            sum += ints.pop() + ints.shift() + ints.p8;
+
+            var widenF64 = [];
+            pushPop(widenF64, 1);
+            pushPop(widenF64, 2.5);
+            sum += widenF64[1];
+
+            var holey = [];
+            pushPop(holey, { x: 10 });
+            pushPop(holey, { x: 20 });
+            delete holey[0];
+            sum += holey[1].x;
+
+            var trunc = [];
+            pushPop(trunc, { x: 30 });
+            pushPop(trunc, { x: 40 });
+            trunc.length = 1;
+            sum += trunc[0].x;
+
+            return sum;
+        }
+
+        var total = 0;
+        for (var r = 0; r < 80; r++) {
+            total += runCycle(r);
+            if ((r & 15) === 15) collect();
+        }
+        collect();
+        String(total);
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 2 && stats.entries >= 60, "{stats:?}");
+}

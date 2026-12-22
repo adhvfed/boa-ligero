@@ -244,7 +244,8 @@ mod system {
 /// The link replaces the vtable. Header accesses during sweep must remain disjoint (A4).
 pub(crate) const LINK_OFFSET: usize = std::mem::offset_of!(GcBox<NonTraceable>, vtable);
 /// The smallest raw class: a free slot holds its link at `LINK_OFFSET`.
-const MIN_RAW_CLASS: usize = (LINK_OFFSET + size_of::<Option<Slot>>()).div_ceil(BOX_ALIGNMENT);
+pub(crate) const MIN_RAW_CLASS: usize =
+    (LINK_OFFSET + size_of::<Option<Slot>>()).div_ceil(BOX_ALIGNMENT);
 /// The largest raw slot, in bytes.
 pub(crate) const MAX_RAW_SIZE: usize = MAX_BOX_SIZE;
 
@@ -696,12 +697,8 @@ pub(crate) enum RawBatch {
         spare_end: *mut u8,
         cached: usize,
     },
-    /// A linked list of `cached` recycled free-list slots.
-    FreeList {
-        first: Slot,
-        head: Option<Slot>,
-        cached: usize,
-    },
+    /// `cached` recycled free-list slots were pushed directly into the caller's stack.
+    Pushed { first: Slot, cached: usize },
 }
 
 /// Per-class fast allocation cursor for the current page.
@@ -1979,8 +1976,14 @@ impl Arena {
     }
 
     /// Reserves one raw slot immediately plus up to `max_slots - 1` additional spare slots
-    /// from the same page in O(1) for bump pages or in a tight loop for free-list pages.
-    pub(crate) fn reserve_raw_batch(&mut self, class: usize, max_slots: usize) -> RawBatch {
+    /// from the same page in O(1) for bump pages, or pushes recycled free-list slots directly
+    /// into `out` without re-linking them.
+    pub(crate) fn reserve_raw_batch(
+        &mut self,
+        class: usize,
+        max_slots: usize,
+        out: &mut Vec<Slot>,
+    ) -> RawBatch {
         debug_assert!((MIN_RAW_CLASS..CLASSES).contains(&class));
         debug_assert!(max_slots >= 1);
         let first = self.reserve_raw(class);
@@ -2010,28 +2013,26 @@ impl Arena {
                 cached: take,
             };
         }
-        let mut head: Option<Slot> = None;
         let mut cached = 0usize;
         if alloc.end.is_null() {
+            out.reserve(max_slots - 1);
             while cached < max_slots - 1 {
                 let Some(slot) = NonNull::new(alloc.ptr) else {
                     break;
                 };
                 // SAFETY: `slot` is the head of this class's free list.
-                alloc.ptr =
-                    unsafe { next_free(slot) }.map_or(std::ptr::null_mut(), NonNull::as_ptr);
-                // SAFETY: `slot` is unused and holds room for the intrusive link.
-                unsafe { set_next_free(slot, head) };
-                head = Some(slot);
+                let next = unsafe { next_free(slot) };
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                if let Some(next_slot) = next {
+                    crate::prefetch_read(next_slot.as_ptr());
+                }
+                alloc.ptr = next.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+                out.push(slot);
                 cached += 1;
             }
             self.raw_live += cached;
         }
-        RawBatch::FreeList {
-            first,
-            head,
-            cached,
-        }
+        RawBatch::Pushed { first, cached }
     }
 
     /// The fast allocation cursors of boxes or of raw slots.

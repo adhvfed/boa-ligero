@@ -7441,9 +7441,8 @@ impl<'a> Emitter<'a, '_> {
 
         let array_count = self.layout.arrays.len();
         if array_count > 0 {
-            const INDEXED_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
-                + offset_of!(PropertyMap, indexed_properties))
-                as i32;
+            const INDEXED_OFFSET: i32 =
+                (JsObject::JIT_PROPERTIES_OFFSET + PropertyMap::INDEXED_PROPERTIES_OFFSET) as i32;
 
             // Layout assigns a single view per input, including repeated loads.
             for array in &self.layout.arrays {

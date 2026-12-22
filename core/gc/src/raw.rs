@@ -4,7 +4,11 @@
 //! Raw slots instead live in the arena's pages, which go back with their chunks. See A10 in
 //! `arena`.
 
-use std::{cell::Cell, ptr::NonNull};
+use std::{
+    cell::{Cell, UnsafeCell},
+    mem::ManuallyDrop,
+    ptr::NonNull,
+};
 
 use crate::{
     arena::{self, Arena, CLASSES, RawBatch, ReleaseBatch, Slot},
@@ -13,6 +17,12 @@ use crate::{
 
 /// The largest size that [`allocate`] serves, in bytes.
 pub const MAX_BYTES: usize = arena::MAX_RAW_SIZE;
+
+/// The smallest valid size class returned by [`size_class`].
+pub const MIN_SIZE_CLASS: usize = arena::MIN_RAW_CLASS;
+
+/// The largest valid size class returned by [`size_class`].
+pub const MAX_SIZE_CLASS: usize = CLASSES - 1;
 
 /// The slots that a cache miss takes from the arena at once.
 const BATCH: usize = 256;
@@ -26,18 +36,17 @@ const KEEP_BYTES_AUTO: usize = 16 * 1024 * 1024;
 
 /// Free raw slots of this thread, by class (A10). They are reserved in the arena, so the arena
 /// is not needed to hand them out or to take them back, which also works while the collector
-/// sweeps and holds the arena. It has no destructor, so it stays usable while the thread's
-/// other thread-locals are destroyed.
+/// sweeps and holds the arena. Free slots are stored in non-intrusive per-class stacks so neither
+/// `deallocate` nor `allocate` dereferences cold recycled slots. `ManuallyDrop` keeps `Cache`
+/// destructor-free (A10), while `heap_is_gone` / `trim(_, 0)` release the stack buffers.
 struct Cache {
-    /// The free slots of each class, linked through the slots at `LINK_OFFSET`.
-    lists: [Cell<Option<Slot>>; CLASSES],
-    /// The length of each free list.
-    counts: [Cell<usize>; CLASSES],
+    /// Non-intrusive LIFO stacks of free slots per class.
+    stacks: [UnsafeCell<ManuallyDrop<Vec<Slot>>>; CLASSES],
     /// Contiguous bump cursor of unlinked spare slots reserved from the arena.
     bump_ptr: [Cell<*mut u8>; CLASSES],
     /// End of each class's contiguous bump slice.
     bump_end: [Cell<*mut u8>; CLASSES],
-    /// Total bytes currently held across all free lists and bump slices in this cache.
+    /// Total bytes currently held across all free stacks and bump slices in this cache.
     cached_bytes: Cell<usize>,
     /// The bytes of the slots that owners hold, for [`crate::stats`].
     in_use: Cell<usize>,
@@ -50,8 +59,7 @@ struct Cache {
 thread_local! {
     static CACHE: Cache = const {
         Cache {
-            lists: [const { Cell::new(None) }; CLASSES],
-            counts: [const { Cell::new(0) }; CLASSES],
+            stacks: [const { UnsafeCell::new(ManuallyDrop::new(Vec::new())) }; CLASSES],
             bump_ptr: [const { Cell::new(std::ptr::null_mut()) }; CLASSES],
             bump_end: [const { Cell::new(std::ptr::null_mut()) }; CLASSES],
             cached_bytes: Cell::new(0),
@@ -157,6 +165,14 @@ pub const fn slot_size(bytes: usize) -> usize {
     Arena::raw_class(bytes) * arena::BOX_ALIGNMENT
 }
 
+/// The raw size class for an allocation of `bytes` (`1..=MAX_BYTES`), in
+/// `MIN_SIZE_CLASS..=MAX_SIZE_CLASS`.
+#[must_use]
+#[inline]
+pub const fn size_class(bytes: usize) -> usize {
+    Arena::raw_class(bytes)
+}
+
 /// Returns uninitialized memory of [`slot_size`]`(bytes)` bytes, aligned to 8. It never starts a
 /// collection, so it is safe while a `GcRefCell` is borrowed.
 ///
@@ -174,15 +190,18 @@ pub fn allocate(bytes: usize) -> NonNull<u8> {
     let class = Arena::raw_class(bytes);
     with_cache(move |cache| {
         let slot_bytes = class * arena::BOX_ALIGNMENT;
-        let slot = if let Some(slot) = cache.lists[class].get() {
-            // SAFETY: A slot in the cache is free and holds its link.
-            let next = unsafe { arena::next_free(slot) };
+        // SAFETY: `Cache` is thread-local and `pop` does not re-enter `CACHE`.
+        let stack = unsafe { &mut *cache.stacks[class].get() };
+        let popped = stack.pop();
+        let slot = if let Some(slot) = popped {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
-            if let Some(next_slot) = next {
-                crate::prefetch_read(next_slot.as_ptr());
+            {
+                let rem = stack.len();
+                if rem >= 4 {
+                    // SAFETY: `rem >= 4` guarantees `rem - 4 < stack.len()`.
+                    crate::prefetch_read(unsafe { *stack.get_unchecked(rem - 4) }.as_ptr());
+                }
             }
-            cache.lists[class].set(next);
-            cache.counts[class].set(cache.counts[class].get() - 1);
             cache
                 .cached_bytes
                 .set(cache.cached_bytes.get() - slot_bytes);
@@ -220,7 +239,9 @@ fn refill(cache: &Cache, class: usize) -> Slot {
             .try_borrow_mut()
             .expect("raw memory was requested while the collector runs");
         let slot_bytes = class * arena::BOX_ALIGNMENT;
-        match gc.arena.reserve_raw_batch(class, BATCH) {
+        // SAFETY: `Cache` is thread-local and `reserve_raw_batch` does not access `CACHE`.
+        let stack = unsafe { &mut *cache.stacks[class].get() };
+        match gc.arena.reserve_raw_batch(class, BATCH, stack) {
             RawBatch::Bump {
                 first,
                 spare_ptr,
@@ -236,15 +257,8 @@ fn refill(cache: &Cache, class: usize) -> Slot {
                 }
                 first
             }
-            RawBatch::FreeList {
-                first,
-                head,
-                cached,
-            } => {
+            RawBatch::Pushed { first, cached } => {
                 if cached > 0 {
-                    debug_assert!(cache.lists[class].get().is_none());
-                    cache.lists[class].set(head);
-                    cache.counts[class].set(cache.counts[class].get() + cached);
                     cache
                         .cached_bytes
                         .set(cache.cached_bytes.get() + cached * slot_bytes);
@@ -265,25 +279,34 @@ fn refill(cache: &Cache, class: usize) -> Slot {
 #[inline]
 pub unsafe fn deallocate(slot: NonNull<u8>, bytes: usize) {
     let class = Arena::raw_class(bytes);
-    with_cache(move |cache| {
-        cache
-            .in_use
-            .set(cache.in_use.get() - class * arena::BOX_ALIGNMENT);
-        // A10: after the heap is gone, the slot stays in the cache, in a chunk that stays mapped.
-        push(cache, class, slot);
-    });
+    // SAFETY: Forwarded to caller's contract.
+    unsafe { deallocate_class(slot, class) };
 }
 
+/// Gives back memory from [`allocate`] with a precomputed [`size_class`].
+///
+/// # Safety
+///
+/// `slot` must come from [`allocate`] on this thread with size class `class`
+/// (`MIN_SIZE_CLASS..=MAX_SIZE_CLASS`). Each slot is given back once, and nothing may use it
+/// afterwards.
 #[inline]
-fn push(cache: &Cache, class: usize, slot: Slot) {
-    // SAFETY: Nothing else uses the slot, and a raw slot has room for the link
-    // (`Arena::raw_class`).
-    unsafe { arena::set_next_free(slot, cache.lists[class].get()) };
-    cache.lists[class].set(Some(slot));
-    cache.counts[class].set(cache.counts[class].get() + 1);
-    cache
-        .cached_bytes
-        .set(cache.cached_bytes.get() + class * arena::BOX_ALIGNMENT);
+pub unsafe fn deallocate_class(slot: NonNull<u8>, class: usize) {
+    debug_assert!((MIN_SIZE_CLASS..=MAX_SIZE_CLASS).contains(&class));
+    with_cache(move |cache| {
+        let slot_bytes = class * arena::BOX_ALIGNMENT;
+        cache.in_use.set(cache.in_use.get() - slot_bytes);
+        if cache.gone.get() {
+            // A10: after the heap is gone, the chunk stays mapped and no further allocations can
+            // happen on this thread; avoid growing stack buffers after teardown.
+            return;
+        }
+        // SAFETY: `Cache` is thread-local and `Vec::push` does not re-enter `CACHE`.
+        unsafe { (&mut *cache.stacks[class].get()).push(slot) };
+        cache
+            .cached_bytes
+            .set(cache.cached_bytes.get() + slot_bytes);
+    });
 }
 
 /// Queues a box slot for release, including when called during sweep.
@@ -323,7 +346,9 @@ pub(crate) fn trim(arena: &mut Arena, keep: usize) {
             for class in 1..CLASSES {
                 let slot_bytes = class * arena::BOX_ALIGNMENT;
                 let max_keep = keep / slot_bytes;
-                let mut count = cache.counts[class].get();
+                // SAFETY: `Cache` is thread-local and `trim` does not re-enter `CACHE`.
+                let stack = unsafe { &mut *cache.stacks[class].get() };
+                let mut count = stack.len();
                 let mut bptr = cache.bump_ptr[class].get();
                 let bend = cache.bump_end[class].get();
                 let mut bump_count = (bend.addr() - bptr.addr()) / slot_bytes;
@@ -331,23 +356,18 @@ pub(crate) fn trim(arena: &mut Arena, keep: usize) {
                     continue;
                 }
                 if count > max_keep {
-                    let mut head = cache.lists[class].get();
                     let to_release = count - max_keep;
-                    while count > max_keep {
-                        let slot = head.expect("the count matches the list");
-                        // SAFETY: A slot in the cache is free and holds its link.
-                        head = unsafe { arena::next_free(slot) };
-                        #[cfg(all(target_arch = "x86_64", not(miri)))]
-                        if let Some(next_slot) = head {
-                            crate::prefetch_read(next_slot.as_ptr());
-                        }
-                        count -= 1;
+                    for slot in stack.drain(max_keep..) {
                         // SAFETY: The slot came from this arena (`refill`), and the cache held it once.
                         unsafe { batch.release_raw(arena, slot) };
                     }
-                    cache.lists[class].set(head);
-                    cache.counts[class].set(count);
+                    count = max_keep;
                     released_bytes += to_release * slot_bytes;
+                }
+                if keep <= KEEP_BYTES_FORCE
+                    && stack.capacity() > max_keep.saturating_mul(2).max(256)
+                {
+                    stack.shrink_to(max_keep.max(256));
                 }
                 let allowed_bump = max_keep.saturating_sub(count);
                 if bump_count > allowed_bump {
@@ -393,7 +413,21 @@ pub(crate) fn bytes_in_use() -> usize {
     with_cache(|cache| cache.in_use.get())
 }
 
-/// Marks the heap of the thread as gone (A10): a cache miss then panics.
+/// Marks the heap of the thread as gone (A10): a cache miss then panics, and all per-class
+/// stack buffers are released so thread exit leaks no heap memory.
 pub(crate) fn heap_is_gone() {
-    with_cache(|cache| cache.gone.set(true));
+    with_cache(|cache| {
+        cache.gone.set(true);
+        cache.cached_bytes.set(0);
+        for class in 0..CLASSES {
+            cache.bump_ptr[class].set(std::ptr::null_mut());
+            cache.bump_end[class].set(std::ptr::null_mut());
+            // SAFETY: `Cache` is thread-local and `heap_is_gone` runs once during teardown.
+            unsafe {
+                let slot = &mut *cache.stacks[class].get();
+                ManuallyDrop::drop(slot);
+                *slot = ManuallyDrop::new(Vec::new());
+            }
+        }
+    });
 }

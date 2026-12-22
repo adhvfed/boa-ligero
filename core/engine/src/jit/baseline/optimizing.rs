@@ -860,7 +860,7 @@ impl Function {
             return false;
         }
         let props = borrowed.properties();
-        if !props.indexed_properties.is_known_empty() || props.storage.len() > 64 {
+        if !props.indexed_properties().is_known_empty() || props.storage.len() > 64 {
             return false;
         }
         // Only treat plain namespace objects (e.g. `Flog.RayTracer`, `Direction`) as constant

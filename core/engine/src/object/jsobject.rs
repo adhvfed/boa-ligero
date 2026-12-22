@@ -643,6 +643,7 @@ impl<T: NativeObject> VTableObject<T> {
             let props = &mut (*gc.object.as_ptr()).properties;
             props.storage.adopt_into_gc_box();
             props.indexed_properties.adopt_into_gc_box();
+            props.sync_clean_indexed_raw_class();
             let is_plain_shared = Self::is_plain_zst() && props.shape.is_shared();
             let no_counted = is_plain_shared
                 && !props.indexed_properties.is_non_dense_traced()

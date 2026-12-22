@@ -1081,7 +1081,7 @@ fn a_compact_window_of_sparse_elements_regains_dense_storage() {
         .as_object()
         .unwrap();
     assert!(matches!(
-        packed.borrow().properties().indexed_properties.as_ref(),
+        packed.borrow().properties().indexed_properties().as_ref(),
         IndexedPropertiesRef::DenseI32(values) if values.len() == 112
     ));
 
@@ -1091,7 +1091,7 @@ fn a_compact_window_of_sparse_elements_regains_dense_storage() {
         .as_object()
         .unwrap();
     assert!(matches!(
-        holey.borrow().properties().indexed_properties.as_ref(),
+        holey.borrow().properties().indexed_properties().as_ref(),
         IndexedPropertiesRef::HoleyElement(_)
     ));
 }
