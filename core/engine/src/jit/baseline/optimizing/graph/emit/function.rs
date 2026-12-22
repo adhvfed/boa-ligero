@@ -1218,6 +1218,7 @@ impl Emitter<'_, '_> {
             loop_iterations,
             root_bases,
             loop_max_pc: FxHashMap::default(),
+            no_overflow_updates: FxHashSet::default(),
             header_roots_emitted: std::cell::RefCell::new(FxHashMap::default()),
             poison_flag,
             depth,
@@ -1391,6 +1392,7 @@ impl Emitter<'_, '_> {
             for_loop_entries,
             for_loop_peels,
             reducible_loops,
+            no_overflow_updates,
         ) = self.compute_loop_effects(
             function,
             selected,
@@ -1405,6 +1407,7 @@ impl Emitter<'_, '_> {
             construct_miss.is_none(),
         );
         frame.loop_max_pc = loop_max_pc;
+        frame.no_overflow_updates = no_overflow_updates;
         let mut peeled_loop_state: FxHashMap<u32, PeeledLoopState> = FxHashMap::default();
         // An entry guard can reach every backedge, even a for-loop update
         // skipped by the first trip. Require stability across the entire frame,

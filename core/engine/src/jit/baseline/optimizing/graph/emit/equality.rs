@@ -1170,12 +1170,18 @@ impl Emitter<'_, '_> {
                 }
             }
             Primitive::Update(dst, src, delta) => {
+                let op_pc = frame.function.plan.operations[op_index].pc;
                 let src_class = frame.classes.register(op_index, src);
                 let src = self.read_i32(reg(src), reg_ty(src), miss);
                 self.mark_slot_cache_non_owning(frame, src_class);
-                let delta = self.builder.ins().iconst(types::I32, i64::from(delta));
-                let (result, failed) = self.builder.ins().sadd_overflow(src, delta);
-                self.check(failed, miss);
+                let result = if frame.no_overflow_updates.contains(&op_pc) {
+                    self.builder.ins().iadd_imm(src, i64::from(delta))
+                } else {
+                    let delta = self.builder.ins().iconst(types::I32, i64::from(delta));
+                    let (result, failed) = self.builder.ins().sadd_overflow(src, delta);
+                    self.check(failed, miss);
+                    result
+                };
                 reg(dst).set_i32(self.builder, result);
             }
             Primitive::Binary(dst, lhs, rhs, operation) => {

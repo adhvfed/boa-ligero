@@ -84,9 +84,8 @@ impl ByteCompiler<'_> {
                 // Inc(local, local) works because Inc writes new to dst AFTER old to src,
                 // so when dst==src the new value wins.
                 //
-                // Skip for const bindings — they must fall through to emit ThrowMutateImmutable.
-                if is_lexical
-                    && let BindingKind::Local(local_reg) = &index
+                // Skip for immutable bindings — they must fall through to emit ThrowMutateImmutable / Silent.
+                if let BindingKind::Local(local_reg) = &index
                     && compiler
                         .lexical_scope
                         .set_mutable_binding(name.clone())

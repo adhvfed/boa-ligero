@@ -1295,3 +1295,399 @@ pub(super) fn prune_dead_and_trivial_block_params(func: &mut cranelift_codegen::
         }
     }
 }
+
+/// Unboxes hot `WORD` block parameters whose non-self incoming edges all carry
+/// canonically boxed `i32` or `bool` values (or matching constants) and whose
+/// non-cold uses consume only the unboxed primitive, sinking NaN-boxing to cold
+/// deopt blocks. Returns `true` if any block parameter was unboxed.
+pub(super) fn unbox_boxed_block_params(func: &mut cranelift_codegen::ir::Function) -> bool {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::immediates::Imm64;
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Opcode, ValueDef};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UnboxKind {
+        I32,
+        Bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ParamUse {
+        block: Block,
+        inst: cranelift_codegen::ir::Inst,
+        block_arg: Option<(Block, usize)>,
+    }
+
+    struct UnboxCandidate {
+        block: Block,
+        p_idx: usize,
+        param: Value,
+        kind: UnboxKind,
+        hot_insts: Vec<cranelift_codegen::ir::Inst>,
+        cold_blocks: Vec<Block>,
+    }
+
+    let Some(entry) = func.layout.entry_block() else {
+        return false;
+    };
+    let num_blocks = func.dfg.num_blocks();
+    let num_values = func.dfg.num_values();
+    let false_bits = JsValue::from(false).jit_bits();
+    let true_bits = JsValue::from(true).jit_bits();
+
+    let incoming_kind = |func: &cranelift_codegen::ir::Function,
+                         v: Value|
+     -> Option<(UnboxKind, Option<Value>, i64)> {
+        let ValueDef::Result(inst, 0) = func.dfg.value_def(v) else {
+            return None;
+        };
+        if let Some(src) = canonical_boxed_source(func, inst) {
+            return match src {
+                BoxedSource::I32(raw) => Some((UnboxKind::I32, Some(raw), 0)),
+                BoxedSource::Bool(raw) => Some((UnboxKind::Bool, Some(raw), 0)),
+                BoxedSource::F64(_) => None,
+            };
+        }
+        let InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } = func.dfg.insts[inst]
+        else {
+            return None;
+        };
+        let bits = imm.bits() as u64;
+        if (bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_INT32_TAG {
+            Some((UnboxKind::I32, None, i64::from(bits as i32)))
+        } else if bits == false_bits {
+            Some((UnboxKind::Bool, None, 0))
+        } else if bits == true_bits {
+            Some((UnboxKind::Bool, None, 1))
+        } else {
+            None
+        }
+    };
+
+    let mut all_blocks = Vec::new();
+    let mut incoming_terms: Vec<Vec<(Block, cranelift_codegen::ir::Inst)>> =
+        vec![Vec::new(); num_blocks];
+    let mut uses: Vec<Vec<ParamUse>> = vec![Vec::new(); num_values];
+
+    for block in func.layout.blocks() {
+        all_blocks.push(block);
+        for inst in func.layout.block_insts(block) {
+            for &raw_v in func.dfg.inst_args(inst) {
+                let v = func.dfg.resolve_aliases(raw_v);
+                uses[v.as_u32() as usize].push(ParamUse {
+                    block,
+                    inst,
+                    block_arg: None,
+                });
+            }
+            for call in func.dfg.insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let target = call.block(&func.dfg.value_lists);
+                if target != entry {
+                    let list = &mut incoming_terms[target.as_u32() as usize];
+                    if list.last() != Some(&(block, inst)) {
+                        list.push((block, inst));
+                    }
+                }
+                for (arg_idx, arg) in call.args(&func.dfg.value_lists).enumerate() {
+                    if let BlockArg::Value(raw_v) = arg {
+                        let v = func.dfg.resolve_aliases(raw_v);
+                        uses[v.as_u32() as usize].push(ParamUse {
+                            block,
+                            inst,
+                            block_arg: Some((target, arg_idx)),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<UnboxCandidate> = Vec::new();
+
+    for &block in &all_blocks {
+        if block == entry || func.layout.is_cold(block) {
+            continue;
+        }
+        let terms = &incoming_terms[block.as_u32() as usize];
+        if terms.is_empty() {
+            continue;
+        }
+        for (p_idx, &param) in func.dfg.block_params(block).iter().enumerate() {
+            if func.dfg.value_type(param) != WORD {
+                continue;
+            }
+            let param_uses = &uses[param.as_u32() as usize];
+            if param_uses.is_empty() {
+                continue;
+            }
+            let mut kind_opt: Option<UnboxKind> = None;
+            let mut incoming_ok = true;
+            'check_in: for &(_, term) in terms {
+                for call in func.dfg.insts[term]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    if call.block(&func.dfg.value_lists) != block {
+                        continue;
+                    }
+                    let Some(BlockArg::Value(arg_v)) = call.args(&func.dfg.value_lists).nth(p_idx)
+                    else {
+                        incoming_ok = false;
+                        break 'check_in;
+                    };
+                    let resolved = func.dfg.resolve_aliases(arg_v);
+                    if resolved == param {
+                        continue;
+                    }
+                    let Some((k, _, _)) = incoming_kind(func, resolved) else {
+                        incoming_ok = false;
+                        break 'check_in;
+                    };
+                    match kind_opt {
+                        None => kind_opt = Some(k),
+                        Some(prev) if prev == k => {}
+                        Some(_) => {
+                            incoming_ok = false;
+                            break 'check_in;
+                        }
+                    }
+                }
+            }
+            let Some(kind) = kind_opt.filter(|_| incoming_ok) else {
+                continue;
+            };
+
+            let mut hot_insts = Vec::new();
+            let mut cold_blocks = Vec::new();
+            let mut uses_ok = true;
+            for &ParamUse {
+                block: use_block,
+                inst: use_inst,
+                block_arg,
+            } in param_uses
+            {
+                if let Some((target, arg_idx)) = block_arg {
+                    if target == block && arg_idx == p_idx {
+                        continue;
+                    }
+                    if func.layout.is_cold(use_block) {
+                        if !cold_blocks.contains(&use_block) {
+                            cold_blocks.push(use_block);
+                        }
+                        continue;
+                    }
+                    uses_ok = false;
+                    break;
+                }
+                if func.layout.is_cold(use_block) {
+                    if !cold_blocks.contains(&use_block) {
+                        cold_blocks.push(use_block);
+                    }
+                    continue;
+                }
+                let ok = match (kind, func.dfg.insts[use_inst]) {
+                    (
+                        UnboxKind::I32,
+                        InstructionData::Unary {
+                            opcode: Opcode::Ireduce,
+                            ..
+                        },
+                    ) => {
+                        let res = func.dfg.first_result(use_inst);
+                        func.dfg.value_type(res) == types::I32
+                    }
+                    (
+                        UnboxKind::Bool,
+                        InstructionData::Unary {
+                            opcode: Opcode::Ireduce,
+                            ..
+                        },
+                    ) => {
+                        let res = func.dfg.first_result(use_inst);
+                        func.dfg.value_type(res) == types::I8
+                    }
+                    (
+                        UnboxKind::Bool,
+                        InstructionData::IntCompareImm {
+                            opcode: Opcode::IcmpImm,
+                            cond: IntCC::Equal | IntCC::NotEqual,
+                            imm,
+                            ..
+                        },
+                    ) => {
+                        let bits = imm.bits() as u64;
+                        bits == false_bits || bits == true_bits
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    uses_ok = false;
+                    break;
+                }
+                if !hot_insts.contains(&use_inst) {
+                    hot_insts.push(use_inst);
+                }
+            }
+            if uses_ok && (!hot_insts.is_empty() || !cold_blocks.is_empty()) {
+                candidates.push(UnboxCandidate {
+                    block,
+                    p_idx,
+                    param,
+                    kind,
+                    hot_insts,
+                    cold_blocks,
+                });
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut cold_sinks: FxHashMap<Block, Vec<(Value, Value, UnboxKind)>> = FxHashMap::default();
+
+    for UnboxCandidate {
+        block,
+        p_idx,
+        param,
+        kind,
+        hot_insts,
+        cold_blocks,
+    } in candidates
+    {
+        let raw_ty = match kind {
+            UnboxKind::I32 => types::I32,
+            UnboxKind::Bool => types::I8,
+        };
+        let raw_param = func.dfg.append_block_param(block, raw_ty);
+
+        for &(_pred_block, term) in &incoming_terms[block.as_u32() as usize] {
+            let mut per_call: Vec<(usize, Value)> = Vec::new();
+            let call_count = func.dfg.insts[term]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                .len();
+            for call_idx in 0..call_count {
+                let target_and_arg = {
+                    let call = &func.dfg.insts[term]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        [call_idx];
+                    if call.block(&func.dfg.value_lists) == block {
+                        call.args(&func.dfg.value_lists)
+                            .nth(p_idx)
+                            .and_then(|a| a.as_value())
+                    } else {
+                        None
+                    }
+                };
+                let Some(arg_v) = target_and_arg else {
+                    continue;
+                };
+                let resolved = func.dfg.resolve_aliases(arg_v);
+                let raw_arg = if resolved == param {
+                    raw_param
+                } else {
+                    let (_, opt_raw, imm_val) =
+                        incoming_kind(func, resolved).expect("verified boxed incoming arg");
+                    if let Some(raw) = opt_raw {
+                        raw
+                    } else {
+                        let mut cursor = FuncCursor::new(func);
+                        cursor.goto_inst(term);
+                        cursor.ins().iconst(raw_ty, imm_val)
+                    }
+                };
+                per_call.push((call_idx, raw_arg));
+            }
+            for (call_idx, raw_arg) in per_call {
+                let dfg = &mut func.dfg;
+                let call = &mut dfg.insts[term]
+                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                    [call_idx];
+                call.append_argument(BlockArg::Value(raw_arg), &mut dfg.value_lists);
+            }
+        }
+
+        for use_inst in hot_insts {
+            match func.dfg.insts[use_inst] {
+                InstructionData::Unary {
+                    opcode: Opcode::Ireduce,
+                    ..
+                } => {
+                    let res = func.dfg.first_result(use_inst);
+                    func.dfg.detach_inst_results(use_inst);
+                    func.dfg.change_to_alias(res, raw_param);
+                    func.layout.remove_inst(use_inst);
+                }
+                InstructionData::IntCompareImm {
+                    opcode: Opcode::IcmpImm,
+                    cond,
+                    imm,
+                    ..
+                } => {
+                    let imm_bool = i64::from(imm.bits() as u64 == true_bits);
+                    func.dfg.insts[use_inst] = InstructionData::IntCompareImm {
+                        opcode: Opcode::IcmpImm,
+                        cond,
+                        arg: raw_param,
+                        imm: Imm64::new(imm_bool),
+                    };
+                }
+                _ => unreachable!("verified hot use"),
+            }
+        }
+
+        for cold_block in cold_blocks {
+            cold_sinks
+                .entry(cold_block)
+                .or_default()
+                .push((param, raw_param, kind));
+        }
+    }
+
+    for (cold_block, entries) in cold_sinks {
+        let mut replacements: FxHashMap<Value, Value> = FxHashMap::default();
+        let first_existing = func.layout.first_inst(cold_block);
+        {
+            let mut cursor = FuncCursor::new(func);
+            cursor.goto_first_inst(cold_block);
+            for (old_param, raw_param, kind) in entries {
+                let ext = cursor.ins().uextend(WORD, raw_param);
+                let tag = match kind {
+                    UnboxKind::I32 => JsValue::JIT_INT32_TAG as i64,
+                    UnboxKind::Bool => false_bits as i64,
+                };
+                let boxed = cursor.ins().bor_imm(ext, tag);
+                replacements.insert(old_param, boxed);
+            }
+        }
+        let mut cur = first_existing;
+        while let Some(inst) = cur {
+            let next = func.layout.next_inst(inst);
+            let mut changed_inst = false;
+            let mapped: Vec<Value> = func
+                .dfg
+                .inst_values(inst)
+                .map(|v| {
+                    let resolved = func.dfg.resolve_aliases(v);
+                    if let Some(&rep) = replacements.get(&resolved) {
+                        changed_inst = true;
+                        rep
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            if changed_inst {
+                func.dfg.overwrite_inst_values(inst, mapped.into_iter());
+            }
+            cur = next;
+        }
+    }
+
+    true
+}

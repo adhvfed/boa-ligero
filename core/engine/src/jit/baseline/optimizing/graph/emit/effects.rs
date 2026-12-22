@@ -764,6 +764,7 @@ impl Emitter<'_, '_> {
         FxHashMap<u32, u32>,
         FxHashMap<usize, ForLoopPeel>,
         FxHashSet<u32>,
+        FxHashSet<u32>,
     ) {
         let mut masks_result = FxHashMap::default();
         let mut slots_result = FxHashMap::default();
@@ -771,6 +772,7 @@ impl Emitter<'_, '_> {
         let mut for_loop_entries = FxHashMap::default();
         let mut for_loop_peels = FxHashMap::default();
         let mut reducible_loops = FxHashSet::default();
+        let mut no_overflow_updates = FxHashSet::default();
         if backward_targets.is_empty() {
             return (
                 masks_result,
@@ -779,6 +781,7 @@ impl Emitter<'_, '_> {
                 for_loop_entries,
                 for_loop_peels,
                 reducible_loops,
+                no_overflow_updates,
             );
         }
         let ops = &function.plan.operations;
@@ -1053,6 +1056,74 @@ impl Emitter<'_, '_> {
                     );
                 }
             }
+            if let Some(cond_idx) = cond_idx_opt
+                && !opaque.contains(&header_pc)
+                && ops[header_idx].next == ops[cond_idx].pc
+                && let Step::Primitive(Primitive::Update(r_i, r_i_src, delta)) =
+                    ops[header_idx].step
+                && u32::from(r_i) == u32::from(r_i_src)
+                && (delta == 1 || delta == -1)
+                && u32::from(r_i) < 64
+                && preds[header_idx].iter().all(|&p| visited[p])
+                && preds[cond_idx]
+                    .iter()
+                    .all(|&p| p == header_idx || Some(p) == for_entry_idx)
+            {
+                let r_i_num = u32::from(r_i);
+                let reg_bit = 1_u64 << r_i_num;
+                let i_invariant_in_body = visited.iter().enumerate().all(|(idx, &in_loop)| {
+                    !in_loop
+                        || idx == header_idx
+                        || ((ops[idx].writes & reg_bit) == 0
+                            && !loop_sites.contains_key(&ops[idx].pc))
+                });
+                if i_invariant_in_body {
+                    let limit = (cond_idx + 16).min(ops.len());
+                    for k in cond_idx..limit {
+                        let op = &ops[k];
+                        if opaque.contains(&op.pc)
+                            || backward_targets.contains(&op.pc)
+                            || loop_sites.contains_key(&op.pc)
+                            || (k > cond_idx && preds[k].len() != 1)
+                            || (k > cond_idx && ops[k - 1].next != op.pc)
+                        {
+                            break;
+                        }
+                        if let Step::Primitive(Primitive::IntegerBranch(lhs, rhs, cc)) = op.step {
+                            if let Some(exit_pc) = op.target
+                                && let Ok(exit_idx) = ops.binary_search_by_key(&exit_pc, |o| o.pc)
+                                && !visited[exit_idx]
+                                && let Ok(body_idx) = ops.binary_search_by_key(&op.next, |o| o.pc)
+                                && visited[body_idx]
+                                && frame.reg_type(k, lhs).is_int32()
+                                && frame.reg_type(k, rhs).is_int32()
+                            {
+                                // `IntegerBranch(lhs, rhs, cc)` exits to `exit_pc` when `cc(lhs, rhs)`
+                                // holds and enters the loop body when `!cc(lhs, rhs)` holds:
+                                // - `JumpIfNotLessThan` (`cc = SignedGreaterThanOrEqual`): body has `lhs < rhs`
+                                // - `JumpIfNotGreaterThan` (`cc = SignedLessThanOrEqual`): body has `lhs > rhs`
+                                let bounded = (delta == 1
+                                    && ((cc == IntCC::SignedGreaterThanOrEqual
+                                        && u32::from(lhs) == r_i_num)
+                                        || (cc == IntCC::SignedLessThanOrEqual
+                                            && u32::from(rhs) == r_i_num)))
+                                    || (delta == -1
+                                        && ((cc == IntCC::SignedLessThanOrEqual
+                                            && u32::from(lhs) == r_i_num)
+                                            || (cc == IntCC::SignedGreaterThanOrEqual
+                                                && u32::from(rhs) == r_i_num)));
+                                if bounded {
+                                    no_overflow_updates.insert(header_pc);
+                                }
+                            }
+                            break;
+                        }
+                        if op.target.is_some() || !op.step.falls_through() {
+                            break;
+                        }
+                    }
+                }
+            }
             reducible_loops.insert(header_pc);
             masks_result.insert(header_pc, clobbered);
             slots_result.insert(
@@ -1068,6 +1139,7 @@ impl Emitter<'_, '_> {
             for_loop_entries,
             for_loop_peels,
             reducible_loops,
+            no_overflow_updates,
         )
     }
 

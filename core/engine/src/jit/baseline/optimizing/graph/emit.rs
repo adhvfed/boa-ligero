@@ -1105,6 +1105,9 @@ pub(in super::super) fn compile(
     fold_known_branches(&mut context.func, &nonzero);
     elide_boxing_roundtrips(&mut context.func);
     prune_dead_and_trivial_block_params(&mut context.func);
+    if unbox_boxed_block_params(&mut context.func) {
+        prune_dead_and_trivial_block_params(&mut context.func);
+    }
     sink_cold_only_boxing(&mut context.func);
 
     let work: usize = context

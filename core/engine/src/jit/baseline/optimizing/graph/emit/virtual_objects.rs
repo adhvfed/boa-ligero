@@ -336,6 +336,7 @@ pub(super) struct Frame<'a> {
     pub(super) loop_iterations: Option<Variable>,
     pub(super) root_bases: Option<RootBases>,
     pub(super) loop_max_pc: FxHashMap<u32, u32>,
+    pub(super) no_overflow_updates: FxHashSet<u32>,
     pub(super) header_roots_emitted: std::cell::RefCell<FxHashMap<u32, (u32, u32)>>,
     pub(super) poison_flag: Option<BindingEnvGuard>,
     pub(super) depth: Value,

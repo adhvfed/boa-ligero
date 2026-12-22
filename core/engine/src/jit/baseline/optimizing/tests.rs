@@ -12372,3 +12372,147 @@ fn lazy_snapshot_boxing_phi_pruning_and_o1_call_roots() {
         .to_std_string_escaped();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn local_var_update_no_overflow_for_loops_and_unboxed_phis() {
+    const SOURCE: &str = r#"
+        // 1. ES5 `var i` bounded for-loops (< with i++, > with i--) and <= i32::MAX overflow guard.
+        function sumUp(arr) {
+            var acc = 0;
+            for (var i = 0; i < arr.length; i++) {
+                acc += arr[i];
+            }
+            return acc + i;
+        }
+        function sumDown(arr) {
+            var acc = 0;
+            for (var i = arr.length; i > 0; i--) {
+                acc += arr[i - 1];
+            }
+            return acc + i;
+        }
+        function paramUpdate(n) {
+            var acc = 0;
+            while (n > 0) {
+                acc += n--;
+            }
+            return acc + n;
+        }
+        function prePostVar(x) {
+            var a = x;
+            var r1 = a++;
+            var r2 = ++a;
+            var r3 = a--;
+            var r4 = --a;
+            return [r1, r2, r3, r4, a].join(":");
+        }
+        // `<=` with i32::MAX MUST still detect overflow and promote to 2147483648.
+        function boundedLeOverflow(start, end) {
+            var count = 0;
+            for (var i = start; i <= end; i++) {
+                count++;
+                if (count > 5) break;
+            }
+            return i + ":" + count;
+        }
+        // `>=` with i32::MIN MUST still detect underflow and promote to -2147483649.
+        function boundedGeUnderflow(start, end) {
+            var count = 0;
+            for (var i = start; i >= end; i--) {
+                count++;
+                if (count > 5) break;
+            }
+            return i + ":" + count;
+        }
+        // Custom valueOf() side effects and immutable named function expression bindings.
+        function customUpdate(obj) {
+            var v = obj;
+            var old = v++;
+            return old + ":" + v;
+        }
+        var nfeSloppy = function selfFn() {
+            selfFn++;
+            return typeof selfFn;
+        };
+        var nfeStrict = (function() {
+            "use strict";
+            return function strictSelf() {
+                try {
+                    strictSelf++;
+                    return "no-throw";
+                } catch (e) {
+                    return e.name;
+                }
+            };
+        })();
+
+        // 2. Polymorphic bool return merge + unboxed i32 phi with mid-loop deopt.
+        function T1(f) { this.f = f; }
+        T1.prototype.ok = function() { return this.f; };
+        function T2(v) { this.v = v; }
+        T2.prototype.ok = function() { return this.v > 0; };
+        function countOk(items, trigger) {
+            var hits = 0;
+            for (var i = 0; i < items.length; i++) {
+                var item = items[i];
+                if (item.ok()) {
+                    hits++;
+                }
+                if (trigger && i === 2) {
+                    items[i] = { ok() { return true; } };
+                }
+            }
+            return hits + ":" + i;
+        }
+
+        const arr = [1, 2, 3, 4, 5, 6];
+        const items = [new T1(true), new T2(3), new T1(false), new T2(0), new T1(true)];
+        let rUp = 0, rDown = 0, rParam = 0, rPrePost = "", rOk = "";
+        for (let t = 0; t < 40; t++) {
+            rUp = sumUp(arr);
+            rDown = sumDown(arr);
+            rParam = paramUpdate(10);
+            rPrePost = prePostVar(t);
+            rOk = countOk(items, false);
+            boundedLeOverflow(2147483640, 2147483642);
+            boundedGeUnderflow(-2147483640, -2147483642);
+        }
+        const rLeOv = boundedLeOverflow(2147483646, 2147483647);
+        const rGeUn = boundedGeUnderflow(-2147483647, -2147483648);
+        let side = 0;
+        const rCustom = customUpdate({ valueOf() { side++; return 41; } });
+        const rOkDeopt = countOk(items, true);
+
+        [
+            rUp, rDown, rParam, rPrePost, rLeOv, rGeUn,
+            rCustom, side, nfeSloppy(), nfeStrict(), rOk, rOkDeopt
+        ].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 5 && stats.entries >= 100, "{stats:?}");
+
+    let mut ctx = Context::builder().jit(true).build().expect("jit context");
+    let tier = Tier::new(8, true).expect("host optimizer");
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 100_000,
+    });
+    let actual = ctx
+        .eval(Source::from_bytes(SOURCE))
+        .expect("jit eval")
+        .to_string(&mut ctx)
+        .expect("jit str")
+        .to_std_string_escaped();
+    assert_eq!(actual, expected);
+}
