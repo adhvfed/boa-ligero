@@ -3872,24 +3872,29 @@ impl Plan {
                         && let Some(ref mut fr) = field_reps
                         && fr.allow_speculate_ic
                         && let Some(ic) = function.code().ic.get(ic_index)
-                        && !ic.megamorphic.get()
-                        && !ic.has_observed_inherited()
-                        && !fr
-                            .ic_fallback_sites
-                            .contains(&(function.code().debug_id, op.pc))
                     {
                         let recv_clean = state[reg(src)]
                             .as_object_shape_or_null()
                             .map(|r| r & !Shape::JIT_INLINE_STORAGE_BIT);
                         let all_own = ic.native_own_snapshots();
                         let filtered_own: Vec<_> = if let Some(rc) = recv_clean {
-                            all_own.iter().filter(|e| e.shape() == rc).collect()
+                            all_own
+                                .iter()
+                                .filter(|e| e.shape() == rc && e.is_ordinary_named_reads())
+                                .collect()
                         } else {
                             Vec::new()
                         };
+                        let ic_speculative = !ic.megamorphic.get()
+                            && !ic.has_observed_inherited()
+                            && !fr
+                                .ic_fallback_sites
+                                .contains(&(function.code().debug_id, op.pc));
                         let own: Vec<_> = if !filtered_own.is_empty() {
                             filtered_own
-                        } else if !all_own.is_empty()
+                        } else if recv_clean.is_none()
+                            && ic_speculative
+                            && !all_own.is_empty()
                             && (all_own.len() == 1 || !all_own.is_full())
                             && ic.native_inherited_slots().is_empty()
                         {

@@ -21,24 +21,13 @@ impl Emitter<'_, '_> {
             out: &mut Vec<usize>,
             has_stability: &mut bool,
         ) {
-            let debug_id = function.code().debug_id;
             for op in &function.plan.operations {
                 match op.step {
                     Step::Load(_, _, index) => {
-                        if ic_fallback_sites.contains(&(debug_id, op.pc)) {
-                            continue;
-                        }
                         let ic = &function.code().ic[index];
-                        if ic.megamorphic.get() {
-                            continue;
-                        }
                         let own = ic.native_own_snapshots();
-                        let inherited = ic.native_inherited_slots();
-                        if own.is_empty() || own.len() + inherited.len() >= own.capacity() {
-                            continue;
-                        }
-                        if own.iter().all(|e| e.slot_rep() != SlotRep::Any) {
-                            for entry in &own {
+                        for entry in &own {
+                            if entry.slot_rep() != SlotRep::Any {
                                 push_addr(out, entry.shared_shape().to_addr_usize());
                                 if entry.stable_slot_shape().is_some() {
                                     *has_stability = true;
@@ -47,16 +36,15 @@ impl Emitter<'_, '_> {
                         }
                     }
                     Step::Store(_, _, index) => {
-                        if !is_speculative_store_ic(ic_fallback_sites, function, op.pc, index) {
-                            continue;
-                        }
                         let ic = &function.code().ic[index];
                         for entry in ic.native_own_snapshots() {
                             if entry.writable && entry.slot_rep() != SlotRep::Any {
                                 push_addr(out, entry.shared_shape().to_addr_usize());
                             }
                         }
-                        if !ic.megamorphic.get() {
+                        if is_speculative_store_ic(ic_fallback_sites, function, op.pc, index)
+                            && !ic.megamorphic.get()
+                        {
                             for tr in ic.native_write_transitions() {
                                 if tr.after_slot_rep() != SlotRep::Any {
                                     push_addr(out, tr.after_shared_shape().to_addr_usize());

@@ -11280,3 +11280,129 @@ fn eager_sealing_non_null_and_type_name_equality_soundness() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn canonical_f64_writeback_and_known_shape_load_through_fallback_ic() {
+    let source = r#"
+        function Holder(s) {
+            this.state = s;
+        }
+        Holder.prototype.setOr = function (mask) {
+            this.state = this.state | mask;
+        };
+        Holder.prototype.setXor = function (mask) {
+            this.state = this.state ^ mask;
+        };
+        Holder.prototype.readBits = function () {
+            return (this.state & 4) !== 0 || this.state === 2;
+        };
+
+        // Trigger baseline native.rs F64 mode on `setOr`/`setXor` before optimizing.
+        const h = new Holder(2);
+        let bitHits = 0;
+        for (let i = 0; i < 80; i++) {
+            h.setOr(1);
+            h.setXor(1);
+            if (h.readBits()) bitHits++;
+        }
+        // Widen `Holder.state` to float / -0.0 / out-of-i32-range after warmup.
+        h.state = -0.0;
+        const isNegZero = Object.is(h.state, -0);
+        h.state = 2147483648;
+        const bigNum = h.state;
+        h.state = 1.5;
+        const frac = h.state;
+        const afterWiden = h.readBits();
+
+        // Also test native.rs F64 preservation of -0.0 and NaN through return/store.
+        function negZeroThroughF64(x) {
+            const z = (x | 0) * -0.0;
+            const o = { v: z };
+            return o.v;
+        }
+        let negZeroOk = 0;
+        for (let i = 0; i < 60; i++) {
+            if (Object.is(negZeroThroughF64(i), -0)) negZeroOk++;
+        }
+
+        // Polymorphic/megamorphic shared method `output()` returning known-shape `Var`.
+        function Var(v) { this.value = v; }
+        function Base() {}
+        Base.prototype.output = function () { return this.dir === 1 ? this.v2 : this.v1; };
+        Base.prototype.input = function () { return this.dir === 1 ? this.v1 : this.v2; };
+
+        function C1(a, b) { this.v1 = a; this.v2 = b; this.dir = 1; }
+        C1.prototype = Object.create(Base.prototype);
+        C1.prototype.exec = function () { this.output().value = this.input().value; };
+
+        function C2(a, b) { this.pad = 1; this.v1 = a; this.v2 = b; this.dir = 2; }
+        C2.prototype = Object.create(Base.prototype);
+        function C3(a, b) { this.p1 = 1; this.p2 = 2; this.v1 = a; this.v2 = b; this.dir = 1; }
+        C3.prototype = Object.create(Base.prototype);
+        function C4(a, b) { this.p1 = 1; this.p2 = 2; this.p3 = 3; this.v1 = a; this.v2 = b; this.dir = 2; }
+        C4.prototype = Object.create(Base.prototype);
+        function C5(a, b) { this.p1 = 1; this.p2 = 2; this.p3 = 3; this.p4 = 4; this.v1 = a; this.v2 = b; this.dir = 1; }
+        C5.prototype = Object.create(Base.prototype);
+
+        const va = new Var(7);
+        const vb = new Var(0);
+        const c1 = new C1(va, vb);
+        // Make Base.prototype.output's `this.v1`/`this.v2` ICs megamorphic (5 shapes).
+        const others = [new C2(va, vb), new C3(va, vb), new C4(va, vb), new C5(va, vb)];
+        for (let i = 0; i < 40; i++) {
+            for (let j = 0; j < others.length; j++) {
+                others[j].output();
+            }
+        }
+        function runExec(c) {
+            let sum = 0;
+            for (let i = 0; i < 40; i++) {
+                c.v1.value = i;
+                c.exec();
+                sum += c.v2.value;
+            }
+            return sum;
+        }
+        let execSum = 0;
+        for (let i = 0; i < 20; i++) {
+            execSum += runExec(c1);
+        }
+
+        // Now widen C1.v2 to an accessor-bearing object and verify invalidation.
+        let setterCalls = 0;
+        const custom = {
+            _v: 0,
+            set value(x) { setterCalls++; this._v = x * 2; },
+            get value() { return this._v; }
+        };
+        c1.v2 = custom;
+        const afterAccessor = runExec(c1);
+
+        // And widen to null to verify TypeError is thrown on store.
+        c1.v2 = null;
+        let threw = 0;
+        try {
+            c1.exec();
+        } catch (e) {
+            if (e instanceof TypeError) threw = 1;
+        }
+
+        [bitHits, isNegZero, bigNum, frac, afterWiden, negZeroOk, execSum, setterCalls, afterAccessor, threw].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval");
+
+    let mut jit = Context::builder().jit(true).build().expect("jit");
+    let tier = Tier::new(4, true).expect("optimizer");
+    jit.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    jit.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
+    assert_eq!(actual, expected);
+}

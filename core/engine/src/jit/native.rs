@@ -7790,12 +7790,25 @@ extern "C" fn jit_store_i32(context: *mut Context, register: u32, value: i32) ->
     0
 }
 
+/// Canonicalizes exact non-`-0.0` `i32` doubles back to `Integer32` so
+/// `NativeMode::F64` writebacks do not widen `SharedShape` `SlotRep::Int32`
+/// slots to `SlotRep::Number`.
+#[inline]
+fn js_value_from_f64_canonical(value: f64) -> JsValue {
+    let int = value as i32;
+    if f64::from(int).to_bits() == value.to_bits() {
+        JsValue::new(int)
+    } else {
+        JsValue::new(value)
+    }
+}
+
 extern "C" fn jit_store_f64(context: *mut Context, register: u32, value: f64) -> u64 {
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
     context
         .vm
-        .set_register(register as usize, JsValue::new(value));
+        .set_register(register as usize, js_value_from_f64_canonical(value));
     0
 }
 
@@ -7835,7 +7848,7 @@ extern "C" fn jit_store_f64_if_defined(
     let context = unsafe { &mut *context };
     context
         .vm
-        .set_register(register as usize, JsValue::new(value));
+        .set_register(register as usize, js_value_from_f64_canonical(value));
     0
 }
 
@@ -7883,7 +7896,7 @@ extern "C" fn jit_push_i32(context: *mut Context, value: i32) -> u64 {
 extern "C" fn jit_push_f64(context: *mut Context, value: f64) -> u64 {
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
-    context.vm.stack.push(JsValue::new(value));
+    context.vm.stack.push(js_value_from_f64_canonical(value));
     0
 }
 
@@ -7926,7 +7939,9 @@ extern "C" fn jit_set_return_i32(context: *mut Context, value: i32) -> u64 {
 extern "C" fn jit_set_return_f64(context: *mut Context, value: f64) -> u64 {
     // SAFETY: generated code receives an exclusively borrowed live context.
     let context = unsafe { &mut *context };
-    context.vm.set_return_value(JsValue::new(value));
+    context
+        .vm
+        .set_return_value(js_value_from_f64_canonical(value));
     0
 }
 
