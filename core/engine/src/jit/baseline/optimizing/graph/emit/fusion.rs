@@ -1470,6 +1470,7 @@ impl Emitter<'_, '_> {
             && let Some(cached) = self.slot_cache.get(&(src_alias, name.clone())).copied()
         {
             let direct_ok = cached.non_owning
+                || (cached.object_or_null && (self.no_gc || no_gc_object))
                 || match cached.kind {
                     SlotCacheKind::Rooted => true,
                     SlotCacheKind::NoGcObject => no_gc_object,
@@ -1494,13 +1495,14 @@ impl Emitter<'_, '_> {
                     is_index_or_length: cached.is_index_or_length,
                     source_facts: cached.source_facts,
                     non_owning: cached.non_owning,
+                    object_or_null: cached.object_or_null,
                     dst_alias: cached.dst_alias,
                 },
             );
             return upgraded;
         }
         let facts = frame.receivers.get(&op.pc).copied();
-        let (value, load_non_owning) = self.load(
+        let (value, load_non_owning, load_object_or_null) = self.load(
             frame.function,
             Some(op.pc),
             ic_index,
@@ -1537,6 +1539,7 @@ impl Emitter<'_, '_> {
                     is_index_or_length,
                     source_facts: None,
                     non_owning: load_non_owning,
+                    object_or_null: load_object_or_null,
                     dst_alias,
                 },
             );
@@ -1719,7 +1722,7 @@ impl Emitter<'_, '_> {
         callers: &[&Snapshot],
         check_preemption: bool,
         loop_site: Option<&runtime::loops::Site>,
-    ) -> (Option<EqKey>, Option<Value>) {
+    ) -> (Option<EqKey>, Option<(Value, bool)>) {
         let ops = &frame.function.plan.operations;
         let op = &ops[op_index];
         let branch_op = &ops[branch_idx];
@@ -1766,11 +1769,11 @@ impl Emitter<'_, '_> {
                 let null_checked_bits = if is_null_side(right_ty)
                     && let RegSlot::Boxed(slot) = left_slot
                 {
-                    Some(slot.get(self.builder).bits)
+                    Some((slot.get(self.builder).bits, jump_on_neq))
                 } else if is_null_side(left_ty)
                     && let RegSlot::Boxed(slot) = right_slot
                 {
-                    Some(slot.get(self.builder).bits)
+                    Some((slot.get(self.builder).bits, jump_on_neq))
                 } else {
                     None
                 };
@@ -1794,7 +1797,6 @@ impl Emitter<'_, '_> {
             }
             Step::InstanceOf(dst, left, right) => {
                 let lhs_facts = frame.receivers.get(&op.pc).copied();
-                let lhs_known_object = frame.reg_type(op_index, left).is_object();
                 let rhs_class = frame.classes.register(op_index, right);
                 let rhs_const_bits = (rhs_class != 0)
                     .then(|| {
@@ -1806,6 +1808,13 @@ impl Emitter<'_, '_> {
                     })
                     .flatten();
                 let left_pair = frame.registers[usize::from(left)].get_pair(self.builder);
+                let lhs_known_object =
+                    self.is_known_object(frame.reg_type(op_index, left), left_pair.bits);
+                let non_null_info = if let RegSlot::Boxed(_) = frame.registers[usize::from(left)] {
+                    Some((left_pair.bits, !jump_on_neq))
+                } else {
+                    None
+                };
                 let right_pair = frame.registers[usize::from(right)].get_pair(self.builder);
                 for fused in &ops[op_index..=branch_idx] {
                     self.forget(frame.result_resets.get(&fused.pc));
@@ -1820,9 +1829,15 @@ impl Emitter<'_, '_> {
                     neq_block,
                     miss,
                 );
-                (dst, None, None)
+                (dst, None, non_null_info)
             }
             Step::Not(dst) => {
+                let non_null_info = if let RegSlot::Boxed(slot) = frame.registers[usize::from(dst)]
+                {
+                    Some((slot.get(self.builder).bits, !jump_on_neq))
+                } else {
+                    None
+                };
                 for fused in &ops[op_index..=branch_idx] {
                     self.forget(frame.result_resets.get(&fused.pc));
                 }
@@ -1840,7 +1855,7 @@ impl Emitter<'_, '_> {
                         .ins()
                         .brif(truth, eq_block, &[], neq_block, &[]);
                 }
-                (dst, None, None)
+                (dst, None, non_null_info)
             }
             _ => unreachable!(
                 "branch fusion starts with Step::Equal, Step::InstanceOf, or Step::Not"

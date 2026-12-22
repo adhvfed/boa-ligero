@@ -932,7 +932,7 @@ impl Emitter<'_, '_> {
                 || method.targets.iter().any(|target| {
                     matches!(target, Call::Inline(f, _) if f.plan.reads_this || f.plan.writes_this)
                 }));
-        let known_object = direct.receiver_ty.is_object();
+        let known_object = self.is_known_object(direct.receiver_ty, direct.receiver.bits);
         let shape = if needs_data && !all_inline {
             self.read_receiver(
                 fallback,

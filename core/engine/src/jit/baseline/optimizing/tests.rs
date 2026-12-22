@@ -11406,3 +11406,132 @@ fn canonical_f64_writeback_and_known_shape_load_through_fallback_ic() {
     let actual = jit.eval(Source::from_bytes(source)).expect("jit eval");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn inherited_slot_type_inference_boolean_non_null_and_object_or_null_cache() {
+    // Exercises Pass J18:
+    // 1. Combined `own` (`SlotRep::ObjectOrNull`) + constant `inherited` (`null`)
+    //    type inference in `Step::Load` (like `SplayTree.Node.prototype.left = null`),
+    // 2. `BooleanBranch` / `Not + BooleanBranch` / `InstanceOf + BooleanBranch`
+    //    `value_knowledge.non_null` propagation eliminating `is_object` checks on
+    //    subsequent `slot_cache`-hit property accesses (`if (!cur.left) break; cur.left.key`),
+    // 3. `CachedSlot::object_or_null` skipping `retain_cached_pair` on `no_gc_object`
+    //    loads while preserving exact GC safety and string cloning on widening,
+    // 4. Sound deoptimization when `Node.prototype.left` is mutated to an `Int32` or
+    //    `String`, when `Node.prototype.flag` (pure inherited primitive) is mutated,
+    //    and when an own `left` slot widens to a `String`.
+    const SOURCE: &str = r#"
+        function Node(key, val) {
+            this.key = key;
+            this.val = val;
+        }
+        Node.prototype.left = null;
+        Node.prototype.right = null;
+        Node.prototype.flag = false;
+
+        function walkLeft(root) {
+            var dummy = new Node(0, 0);
+            var cur = root;
+            var acc = 0;
+            while (cur) {
+                if (!cur.left) {
+                    acc += cur.key;
+                    break;
+                }
+                var tmp = cur.left;
+                acc += cur.left.key + tmp.val;
+                if (cur.left instanceof Node) {
+                    acc += cur.left.val;
+                }
+                if (cur.right) {
+                    acc += cur.right.key;
+                }
+                if (cur.flag) {
+                    acc += 1000;
+                }
+                cur = tmp;
+            }
+            return acc + dummy.key;
+        }
+
+        function checkPureInherited(n) {
+            return n.flag ? 10 : 1;
+        }
+
+        // Build three distinct shapes matching SplayTree.Node:
+        // {key,val}, {key,val,left,right}, and {key,val,right,left}.
+        var leaf = new Node(5, 1);
+        var mid = new Node(10, 2);
+        mid.right = new Node(15, 3);
+        mid.left = leaf;
+        var root = new Node(20, 4);
+        root.left = mid;
+        root.right = new Node(25, 5);
+
+        var warmSum = 0;
+        for (var i = 0; i < 80; i++) {
+            warmSum += walkLeft(root) + checkPureInherited(leaf);
+            if (i === 40) collect();
+        }
+
+        // 1. Mutate prototype `flag` from false -> true, then to a non-owning/owning string.
+        Node.prototype.flag = true;
+        var afterFlagTrue = walkLeft(root) + checkPureInherited(leaf);
+        Node.prototype.flag = "truthy-string-" + String(warmSum);
+        var afterFlagStr = walkLeft(root) + checkPureInherited(leaf);
+        Node.prototype.flag = false;
+
+        // 2. Mutate prototype `left` from null -> Int32 (non-null truthy primitive!).
+        // `leaf.left` must deopt and NOT treat `42` as a JsObject!
+        Node.prototype.left = 42;
+        var afterProtoInt = 0;
+        try {
+            afterProtoInt = walkLeft(leaf);
+        } catch (e) {
+            afterProtoInt = -1;
+        }
+
+        // 3. Mutate prototype `left` to an owning heap String and verify GC safety.
+        Node.prototype.left = "proto-left-".repeat(4);
+        var afterProtoStr = walkLeft(leaf);
+        Node.prototype.left = null;
+        collect();
+
+        // 4. Widen own `left` slot to a heap String so `SlotRep::ObjectOrNull` widens to `Any`.
+        var widened = new Node(7, 8);
+        widened.left = "own-string-".repeat(4);
+        widened.right = null;
+        var afterOwnStr = walkLeft(widened);
+        collect();
+
+        // 5. Verify null receiver still throws TypeError cleanly.
+        var threwNull = 0;
+        try {
+            walkLeft(null);
+            // Accessing a property directly on null must throw:
+            checkPureInherited(null);
+        } catch (e) {
+            if (e instanceof TypeError) threwNull = 1;
+        }
+
+        [
+            warmSum,
+            afterFlagTrue,
+            afterFlagStr,
+            afterProtoInt,
+            afterProtoStr,
+            afterOwnStr,
+            threwNull,
+        ].join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    install_collector(&mut interp);
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential_with_setup(SOURCE, &expected, install_collector);
+    assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
+}

@@ -185,7 +185,7 @@ impl Emitter<'_, '_> {
                 .brif(missing, fallback, &[], joined, &[bits.into()]);
             self.builder.switch_to_block(fallback);
             let prev_cold = std::mem::replace(&mut self.cold, true);
-            let (value, _) = self.load(
+            let (value, _, _) = self.load(
                 function,
                 None,
                 index,

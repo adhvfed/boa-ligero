@@ -421,6 +421,8 @@ pub(super) struct CachedSlot {
     pub(super) source_facts: Option<ReceiverFacts>,
     /// True if the slot currently holds a non-owning primitive (int32/f64/bool/null/undefined).
     pub(super) non_owning: bool,
+    /// True if the slot currently holds a `JsObject` or `null` (never String/Symbol/BigInt).
+    pub(super) object_or_null: bool,
     /// Canonical cross-frame alias ID of the loaded/stored value (or 0).
     pub(super) dst_alias: u32,
 }

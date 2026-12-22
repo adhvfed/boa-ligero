@@ -3198,6 +3198,24 @@ impl KnownType {
         matches!(self.kind(), Self::Nullish)
     }
 
+    pub(super) fn inherited_value_known_type(value: &JsValue) -> Self {
+        if value.is_null() {
+            Self::Const(JsValue::JIT_NULL_BITS)
+        } else if value.is_undefined() {
+            Self::Const(JsValue::undefined().jit_bits())
+        } else if value.is_boolean() {
+            Self::Bool
+        } else if value.as_integer32().is_some() {
+            Self::Int32
+        } else if value.is_number() {
+            Self::Float
+        } else if value.is_object() {
+            Self::Object
+        } else {
+            Self::Any
+        }
+    }
+
     pub(super) fn is_null_const(self) -> bool {
         matches!(self, Self::Const(bits) if bits == JsValue::null().jit_bits())
     }
@@ -3885,28 +3903,40 @@ impl Plan {
                         } else {
                             Vec::new()
                         };
+                        let all_inherited = ic.native_inherited_slots();
+                        let inherited_ready =
+                            !all_inherited.is_empty() || !ic.has_observed_inherited();
                         let ic_speculative = !ic.megamorphic.get()
-                            && !ic.has_observed_inherited()
+                            && inherited_ready
+                            && !all_own.is_full()
+                            && !all_inherited.is_full()
+                            && all_own.len() + all_inherited.len() < all_own.capacity()
                             && !fr
                                 .ic_fallback_sites
                                 .contains(&(function.code().debug_id, op.pc));
-                        let own: Vec<_> = if !filtered_own.is_empty() {
-                            filtered_own
-                        } else if recv_clean.is_none()
-                            && ic_speculative
-                            && !all_own.is_empty()
-                            && (all_own.len() == 1 || !all_own.is_full())
-                            && ic.native_inherited_slots().is_empty()
-                        {
-                            all_own.iter().collect()
-                        } else {
-                            Vec::new()
-                        };
+                        let (own, inherited_ty): (Vec<_>, Option<KnownType>) =
+                            if !filtered_own.is_empty() {
+                                (filtered_own, None)
+                            } else if recv_clean.is_none()
+                                && ic_speculative
+                                && (!all_own.is_empty() || !all_inherited.is_empty())
+                            {
+                                let inh_ty = (!all_inherited.is_empty()).then(|| {
+                                    all_inherited.iter().fold(KnownType::Bottom, |acc, e| {
+                                        acc.join(KnownType::inherited_value_known_type(&e.value))
+                                    })
+                                });
+                                (all_own.iter().collect(), inh_ty)
+                            } else {
+                                (Vec::new(), None)
+                            };
                         if !own.is_empty() {
                             let rep = own[1..]
                                 .iter()
                                 .fold(own[0].slot_rep(), |acc, e| acc.join(e.slot_rep()));
-                            if rep != crate::object::shape::shared_shape::SlotRep::Any {
+                            if rep != crate::object::shape::shared_shape::SlotRep::Any
+                                && inherited_ty != Some(KnownType::Any)
+                            {
                                 let agreed_slot_shape = if matches!(
                                     rep,
                                     crate::object::shape::shared_shape::SlotRep::Object
@@ -3927,35 +3957,14 @@ impl Plan {
                                 } else {
                                     None
                                 };
-                                if let Some((ref target_shape, merged_raw)) = agreed_slot_shape {
-                                    for entry in &own {
-                                        let entry_raw = entry.raw_slot_shape();
-                                        emit::record_field_rep_slot_shape_dep(
-                                            fr.deps,
-                                            entry.shared_shape(),
-                                            entry.index,
-                                            rep,
-                                            target_shape,
-                                            entry_raw,
-                                        );
-                                    }
-                                    loaded = if rep
-                                        == crate::object::shape::shared_shape::SlotRep::Object
-                                    {
+                                let own_ty = if let Some((_, merged_raw)) = agreed_slot_shape {
+                                    if rep == crate::object::shape::shared_shape::SlotRep::Object {
                                         KnownType::ObjectShape(merged_raw)
                                     } else {
                                         KnownType::ObjectShapeOrNull(merged_raw)
-                                    };
-                                } else {
-                                    for entry in &own {
-                                        emit::record_field_rep_dep(
-                                            fr.deps,
-                                            entry.shared_shape(),
-                                            entry.index,
-                                            rep,
-                                        );
                                     }
-                                    loaded = match rep {
+                                } else {
+                                    match rep {
                                         crate::object::shape::shared_shape::SlotRep::Int32 => {
                                             KnownType::Int32
                                         }
@@ -3977,9 +3986,44 @@ impl Plan {
                                         crate::object::shape::shared_shape::SlotRep::Any => {
                                             KnownType::Any
                                         }
-                                    };
+                                    }
+                                };
+                                let combined = match inherited_ty {
+                                    Some(inh_ty) => own_ty.join(inh_ty),
+                                    None => own_ty,
+                                };
+                                if combined != KnownType::Any {
+                                    if combined.as_object_shape_or_null().is_some()
+                                        && let Some((ref target_shape, _)) = agreed_slot_shape
+                                    {
+                                        for entry in &own {
+                                            let entry_raw = entry.raw_slot_shape();
+                                            emit::record_field_rep_slot_shape_dep(
+                                                fr.deps,
+                                                entry.shared_shape(),
+                                                entry.index,
+                                                rep,
+                                                target_shape,
+                                                entry_raw,
+                                            );
+                                        }
+                                    } else {
+                                        for entry in &own {
+                                            emit::record_field_rep_dep(
+                                                fr.deps,
+                                                entry.shared_shape(),
+                                                entry.index,
+                                                rep,
+                                            );
+                                        }
+                                    }
+                                    loaded = combined;
                                 }
                             }
+                        } else if let Some(inh_ty) = inherited_ty
+                            && inh_ty != KnownType::Any
+                        {
+                            loaded = inh_ty;
                         } else if let Some(rc) = recv_clean
                             && let Some(recv_shape) = emit::lookup_known_shape(fr.deps, rc).cloned()
                             && recv_shape.is_stable()

@@ -142,7 +142,7 @@ impl Emitter<'_, '_> {
             self.emit_ic_deopt(function, pc, method.is_some(), miss);
         } else {
             let prev_cold = std::mem::replace(&mut self.cold, true);
-            let (slow_val, _) = self.load(
+            let (slow_val, _, _) = self.load(
                 function,
                 None,
                 index,
@@ -226,6 +226,14 @@ impl Emitter<'_, '_> {
         })
     }
 
+    #[inline]
+    pub(super) fn is_known_object(&self, ty: KnownType, bits: Value) -> bool {
+        ty.is_object()
+            || (ty.is_object_or_null()
+                && !ty.is_null_const()
+                && self.value_knowledge.non_null.contains(&bits))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub(super) fn load(
         &mut self,
@@ -240,8 +248,8 @@ impl Emitter<'_, '_> {
         transient_shared: bool,
         no_gc_object: bool,
         miss: Block,
-    ) -> (Pair, bool) {
-        let known_object = receiver_ty.is_object();
+    ) -> (Pair, bool, bool) {
+        let known_object = self.is_known_object(receiver_ty, receiver.bits);
         let known_shape_info = match receiver_ty {
             KnownType::ObjectShape(raw) => Some((raw, false)),
             KnownType::ObjectShapeOrNull(raw) => Some((raw, true)),
@@ -433,7 +441,7 @@ impl Emitter<'_, '_> {
                         entry_index,
                         crate::object::shape::shared_shape::SlotRep::Object,
                     );
-                } else if is_obj_or_null && !transient && (self.no_gc || no_gc_object) {
+                } else if is_obj_or_null {
                     self.record_field_rep(&entry_shape, entry_index, rep);
                 }
                 let skip_retain = is_non_owning || (is_obj_or_null && (self.no_gc || no_gc_object));
@@ -441,16 +449,16 @@ impl Emitter<'_, '_> {
                     if is_object {
                         self.borrow_object(bits, miss);
                         self.event(5);
-                        return (Pair { bits }, false);
+                        return (Pair { bits }, false, true);
                     }
                     let retain_done = self.create_block();
                     self.builder.append_block_param(retain_done, WORD);
                     self.retain_loaded_bits_no_gc(bits, no_gc_object, retain_done, miss);
                     self.builder.switch_to_block(retain_done);
                     let retained = self.builder.block_params(retain_done)[0];
-                    return (Pair { bits: retained }, false);
+                    return (Pair { bits: retained }, false, is_obj_or_null);
                 }
-                return (Pair { bits }, is_non_owning);
+                return (Pair { bits }, is_non_owning, is_obj_or_null);
             }
             let inherited = ic.native_inherited_slots();
             if let Some(entry) = inherited
@@ -508,6 +516,9 @@ impl Emitter<'_, '_> {
                             .set(entry.is_ordinary_vtable());
                         elide_callee = method.elided_target(idx, entry_bits);
                     }
+                    let inh_non_owning =
+                        (entry_bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG;
+                    let inh_obj_or_null = entry.value.is_object() || entry.value.is_null();
                     self.dependencies.inherited_slots.push(entry);
                     self.event(6);
                     let expected = if elide_callee {
@@ -515,7 +526,7 @@ impl Emitter<'_, '_> {
                     } else {
                         self.word(entry_bits as usize)
                     };
-                    return (Pair { bits: expected }, false);
+                    return (Pair { bits: expected }, inh_non_owning, inh_obj_or_null);
                 }
             }
         }
@@ -601,6 +612,15 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(slots_blk, &[slot.into()]);
             self.builder.switch_to_block(object_path);
         }
+        let speculate_inherited_values = speculate_ic
+            && !has_string_proto
+            && !inherited.is_empty()
+            && !own.is_full()
+            && !inherited.is_full()
+            && own.len() + inherited.len() < own.capacity()
+            && inherited
+                .iter()
+                .all(|e| KnownType::inherited_value_known_type(&e.value) != KnownType::Any);
         let method_all_selected = method.is_some_and(|method| {
             speculate_ic
                 && own.is_empty()
@@ -792,7 +812,7 @@ impl Emitter<'_, '_> {
                     self.builder.ins().jump(verified, &[]);
 
                     self.builder.switch_to_block(replaced);
-                    if method_all_selected {
+                    if method_all_selected || speculate_inherited_values {
                         self.builder.ins().jump(fallback, &[]);
                     } else {
                         let slots_blk = self.ensure_word_block(&mut slots);
@@ -826,7 +846,7 @@ impl Emitter<'_, '_> {
                     }),
                 );
                 self.event(6);
-                if method_index.is_some() || entry_owning {
+                if method_index.is_some() || entry_owning || speculate_inherited_values {
                     // Shapes fix the location of the property, while this guard
                     // verifies its value. Using the GC-rooted snapshot skips
                     // pushing the object into `Activation.objects`.
@@ -850,7 +870,7 @@ impl Emitter<'_, '_> {
                         self.builder.ins().jump(joined, &[bits.into()]);
                     }
                     self.builder.switch_to_block(replaced);
-                    if method_all_selected {
+                    if method_all_selected || speculate_inherited_values {
                         self.builder.ins().jump(fallback, &[]);
                     } else {
                         let slots_blk = self.ensure_word_block(&mut slots);
@@ -884,9 +904,29 @@ impl Emitter<'_, '_> {
                         | crate::object::shape::shared_shape::SlotRep::ObjectOrNull
                 )
             });
+        let inherited_all_non_owning = inherited.is_empty()
+            || (speculate_inherited_values
+                && inherited.iter().all(|e| {
+                    (e.value_bits() & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
+                }));
+        let inherited_all_object_or_null = inherited.is_empty()
+            || (speculate_inherited_values
+                && inherited
+                    .iter()
+                    .all(|e| e.value.is_object() || e.value.is_null()));
         let all_own_non_owning = own_entries_non_owning && inherited.is_empty();
         let all_own_object = own_entries_object && inherited.is_empty();
         let all_own_object_or_null = own_entries_object_or_null && inherited.is_empty();
+        let all_load_non_owning = speculate_ic
+            && !has_string_proto
+            && (own.is_empty() || own_entries_non_owning)
+            && inherited_all_non_owning
+            && (!own.is_empty() || !inherited.is_empty());
+        let all_load_object_or_null = speculate_ic
+            && !has_string_proto
+            && (own.is_empty() || own_entries_object_or_null)
+            && inherited_all_object_or_null
+            && (!own.is_empty() || !inherited.is_empty());
         if own_entries_non_owning {
             for entry in &own {
                 self.record_field_rep(
@@ -895,7 +935,7 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::NonOwning,
                 );
             }
-        } else if own_entries_object && !transient {
+        } else if own_entries_object && (!transient || all_load_object_or_null) {
             for entry in &own {
                 self.record_field_rep(
                     entry.shared_shape(),
@@ -903,7 +943,9 @@ impl Emitter<'_, '_> {
                     crate::object::shape::shared_shape::SlotRep::Object,
                 );
             }
-        } else if own_entries_object_or_null && !transient && (self.no_gc || no_gc_object) {
+        } else if own_entries_object_or_null
+            && (all_load_object_or_null || (!transient && (self.no_gc || no_gc_object)))
+        {
             for entry in &own {
                 self.record_field_rep(
                     entry.shared_shape(),
@@ -1174,7 +1216,14 @@ impl Emitter<'_, '_> {
                 self.builder.def_var(ws, shape_const);
             }
         }
-        (Pair::block_params(self.builder, joined), all_own_non_owning)
+        if speculate_ic && !has_string_proto && !known_object {
+            self.value_knowledge.non_null.insert(receiver.bits);
+        }
+        (
+            Pair::block_params(self.builder, joined),
+            all_load_non_owning,
+            all_load_object_or_null,
+        )
     }
 
     pub(super) fn emit_virtual_construct_guard(&mut self, meta_idx: usize, miss: Block) {
@@ -2138,7 +2187,8 @@ impl Emitter<'_, '_> {
             }
             return;
         }
-        let ok_blk = (allow_null && !src_ty.is_object()).then(|| {
+        let src_known_object = self.is_known_object(src_ty, src_bits);
+        let ok_blk = (allow_null && !src_known_object).then(|| {
             let is_null = self.builder.ins().icmp_imm(
                 IntCC::Equal,
                 src_bits,
@@ -2150,7 +2200,7 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(check_obj);
             ok
         });
-        let obj = if src_ty.is_object() || (allow_null && src_ty.is_object_or_null()) {
+        let obj = if src_known_object || (allow_null && src_ty.is_object_or_null()) {
             self.verified_object_ptr(src_bits, true)
         } else {
             let obj = self
@@ -2202,7 +2252,7 @@ impl Emitter<'_, '_> {
         facts: Option<ReceiverFacts>,
         miss: Block,
     ) -> bool {
-        let known_object = target_ty.is_object();
+        let known_object = self.is_known_object(target_ty, target.bits);
         let known_shape_info = match target_ty {
             KnownType::ObjectShape(raw) => Some((raw, false)),
             KnownType::ObjectShapeOrNull(raw) => Some((raw, true)),

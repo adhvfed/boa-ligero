@@ -283,6 +283,7 @@ impl Emitter<'_, '_> {
                     if let Some(cached) = cached_hit {
                         let direct_ok = is_unboxed_primitive
                             || cached.non_owning
+                            || (cached.object_or_null && (self.no_gc || no_gc_object))
                             || match cached.kind {
                                 SlotCacheKind::Rooted => true,
                                 SlotCacheKind::NoGcObject => no_gc_object,
@@ -353,6 +354,7 @@ impl Emitter<'_, '_> {
                                 is_index_or_length: cached.is_index_or_length,
                                 source_facts: next_source_facts,
                                 non_owning: cached.non_owning || is_unboxed_primitive,
+                                object_or_null: cached.object_or_null,
                                 dst_alias,
                             };
                             self.slot_cache
@@ -361,7 +363,7 @@ impl Emitter<'_, '_> {
                     } else {
                         let receiver = reg(src).get_pair(self.builder);
                         let facts = frame.receivers.get(&op.pc).copied();
-                        let (value, load_non_owning) = self.load(
+                        let (value, load_non_owning, load_object_or_null) = self.load(
                             frame.function,
                             Some(op.pc),
                             index,
@@ -417,6 +419,7 @@ impl Emitter<'_, '_> {
                                     is_index_or_length,
                                     source_facts: dst_facts,
                                     non_owning: dst_non_owning,
+                                    object_or_null: load_object_or_null,
                                     dst_alias,
                                 },
                             );
@@ -479,7 +482,7 @@ impl Emitter<'_, '_> {
                             op.pc,
                             index,
                             receiver,
-                            src_ty.is_object(),
+                            self.is_known_object(src_ty, receiver.bits),
                             known_array,
                             known_inline_array,
                             record_var,
@@ -506,6 +509,7 @@ impl Emitter<'_, '_> {
                                     is_index_or_length: true,
                                     source_facts: None,
                                     non_owning: true,
+                                    object_or_null: false,
                                     dst_alias,
                                 },
                             );
@@ -706,6 +710,7 @@ impl Emitter<'_, '_> {
                                 is_index_or_length,
                                 source_facts,
                                 non_owning: src_non_owning,
+                                object_or_null: src_ty.is_object_or_null(),
                                 dst_alias,
                             },
                         );

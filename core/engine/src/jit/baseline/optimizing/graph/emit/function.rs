@@ -1959,8 +1959,8 @@ impl Emitter<'_, '_> {
                 if let Some(key) = eq_key {
                     equal_branch_const_refinement = Some((key, jump_on_neq));
                 }
-                if let Some(bits) = null_bits {
-                    equal_branch_non_null = Some((bits, jump_on_neq));
+                if let Some(non_null_info) = null_bits {
+                    equal_branch_non_null = Some(non_null_info);
                 }
                 (branch_idx, &ops[branch_idx], Some(target_pc), true)
             } else if let Some(fusion) = indexed_arith_fusion {
@@ -2007,15 +2007,19 @@ impl Emitter<'_, '_> {
                 }
                 if ok {
                     let peel_body_entry = self.builder.create_block();
-                    let peel_nullish_non_null =
-                        if let Step::Primitive(Primitive::NullishBranch(src, true)) =
-                            ops[peel.branch_idx].step
-                            && let RegSlot::Boxed(slot) = frame.registers[usize::from(src)]
-                        {
-                            Some(slot.get(self.builder).bits)
-                        } else {
-                            None
-                        };
+                    let peel_nullish_non_null = match ops[peel.branch_idx].step {
+                        Step::Primitive(
+                            Primitive::NullishBranch(src, true)
+                            | Primitive::BooleanBranch(src, false),
+                        ) => {
+                            if let RegSlot::Boxed(slot) = frame.registers[usize::from(src)] {
+                                Some(slot.get(self.builder).bits)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
                     let (jt, ft) = self.operation_with_next(
                         &frame,
                         peel.branch_idx,
@@ -2097,10 +2101,18 @@ impl Emitter<'_, '_> {
                     (op_index, operation, None, false)
                 }
             } else {
-                if let Step::Primitive(Primitive::NullishBranch(src, true)) = operation.step
-                    && let RegSlot::Boxed(slot) = frame.registers[usize::from(src)]
-                {
-                    equal_branch_non_null = Some((slot.get(self.builder).bits, false));
+                match operation.step {
+                    Step::Primitive(Primitive::NullishBranch(src, true)) => {
+                        if let RegSlot::Boxed(slot) = frame.registers[usize::from(src)] {
+                            equal_branch_non_null = Some((slot.get(self.builder).bits, false));
+                        }
+                    }
+                    Step::Primitive(Primitive::BooleanBranch(src, sense)) => {
+                        if let RegSlot::Boxed(slot) = frame.registers[usize::from(src)] {
+                            equal_branch_non_null = Some((slot.get(self.builder).bits, sense));
+                        }
+                    }
+                    _ => {}
                 }
                 let (jt, ft) = self.operation(
                     &frame,

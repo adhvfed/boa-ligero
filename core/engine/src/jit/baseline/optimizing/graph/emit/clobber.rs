@@ -285,6 +285,7 @@ impl Emitter<'_, '_> {
                 return false;
             };
             let both_non_owning = prev.non_owning && cur.non_owning;
+            let both_object_or_null = prev.object_or_null && cur.object_or_null;
             if cur.value.bits != prev.value.bits {
                 return false;
             }
@@ -293,6 +294,7 @@ impl Emitter<'_, '_> {
             };
             prev.kind = kind;
             prev.non_owning = both_non_owning;
+            prev.object_or_null = both_object_or_null;
             if prev.dst_alias != cur.dst_alias {
                 prev.dst_alias = 0;
             }
