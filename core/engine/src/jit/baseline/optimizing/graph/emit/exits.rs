@@ -384,8 +384,11 @@ impl Emitter<'_, '_> {
         {
             let undef = self.word(JsValue::undefined().jit_bits() as usize);
             let (a, b) = if def.has_v0 {
-                let v0 = match saved.state[def.obj_reg as usize] {
+                let v0 = match &saved.state[def.obj_reg as usize] {
                     Some(SnapshotValue::Concrete(pair)) => pair.bits,
+                    Some(SnapshotValue::I32(raw)) => Self::box_i32_value(self.builder, *raw).bits,
+                    Some(SnapshotValue::F64(raw)) => Self::box_f64_value(self.builder, *raw).bits,
+                    Some(SnapshotValue::Bool(raw)) => Self::box_bool_value(self.builder, *raw).bits,
                     _ => unreachable!("deferred literal register must be concrete"),
                 };
                 if def.slot0 == 0 {
@@ -529,6 +532,30 @@ impl Emitter<'_, '_> {
         }
     }
 
+    pub(super) fn box_i32_value(builder: &mut FunctionBuilder<'_>, value: Value) -> Pair {
+        let payload = builder.ins().uextend(WORD, value);
+        let bits = builder
+            .ins()
+            .bor_imm(payload, JsValue::JIT_INT32_TAG as i64);
+        Pair { bits }
+    }
+
+    pub(super) fn box_f64_value(builder: &mut FunctionBuilder<'_>, value: Value) -> Pair {
+        let nan = builder.ins().fcmp(FloatCC::Unordered, value, value);
+        let raw = builder.ins().bitcast(WORD, MemFlags::new(), value);
+        let canonical = builder.ins().iconst(WORD, JsValue::nan().jit_bits() as i64);
+        let bits = builder.ins().select(nan, canonical, raw);
+        Pair { bits }
+    }
+
+    pub(super) fn box_bool_value(builder: &mut FunctionBuilder<'_>, value: Value) -> Pair {
+        let ext = builder.ins().uextend(WORD, value);
+        let bits = builder
+            .ins()
+            .bor_imm(ext, JsValue::from(false).jit_bits() as i64);
+        Pair { bits }
+    }
+
     pub(super) fn materialize_snapshot_value(
         &mut self,
         value: &SnapshotValue,
@@ -537,6 +564,9 @@ impl Emitter<'_, '_> {
     ) -> Pair {
         match value {
             SnapshotValue::Concrete(pair) => *pair,
+            &SnapshotValue::I32(raw) => Self::box_i32_value(self.builder, raw),
+            &SnapshotValue::F64(raw) => Self::box_f64_value(self.builder, raw),
+            &SnapshotValue::Bool(raw) => Self::box_bool_value(self.builder, raw),
             SnapshotValue::Virtual(v) => {
                 if let Some(&pair) = materialized.get(&v.id) {
                     return pair;

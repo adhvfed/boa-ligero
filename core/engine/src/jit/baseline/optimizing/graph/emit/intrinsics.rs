@@ -579,25 +579,32 @@ impl Emitter<'_, '_> {
             Call::Native(function, target, callee_materializes, shape_target, callee_no_gc) => {
                 self.dependencies.functions.push(Gc::clone(function));
                 self.dependencies.targets.push(Rc::clone(target));
-                let (entry_slot, clobber) = if let Some(st) = shape_target {
+                let (entry_slot, clobber, guarded_no_gc) = if let Some(st) = shape_target {
                     self.dependencies.shape_targets.push(Rc::clone(st));
                     (
                         self.word(st.entry_ptr() as usize),
                         CallClobber::TargetShapePreserving(st.as_ref()),
+                        false,
                     )
                 } else if *callee_materializes {
-                    (self.word(target.entry_ptr() as usize), CallClobber::Full)
+                    (
+                        self.word(target.entry_ptr() as usize),
+                        CallClobber::Full,
+                        false,
+                    )
                 } else if *callee_no_gc {
                     self.dependencies.no_gc_targets.push(Rc::clone(target));
                     (
                         self.word(target.no_gc_entry_ptr() as usize),
                         CallClobber::Full,
+                        true,
                     )
                 } else {
                     self.dependencies.pure_targets.push(Rc::clone(target));
                     (
                         self.word(target.pure_entry_ptr() as usize),
                         CallClobber::Full,
+                        false,
                     )
                 };
                 let callee_entry =
@@ -612,10 +619,15 @@ impl Emitter<'_, '_> {
                         || !target.is_active()
                         || saved.has_loop_count
                         || function.plan.has_loop_count);
+                let return_ty = shape_target
+                    .as_ref()
+                    .map_or(KnownType::Any, |st| st.return_type.get());
                 self.emit_native_call(
                     Some(callee_entry),
                     *callee_materializes,
                     reclaim_roots,
+                    guarded_no_gc,
+                    return_ty,
                     clobber,
                     inputs,
                     caller_depth,
@@ -638,6 +650,8 @@ impl Emitter<'_, '_> {
                     None,
                     self.self_materializes,
                     !self.no_gc,
+                    self.no_gc,
+                    self.self_return_type,
                     clobber,
                     inputs,
                     caller_depth,
@@ -733,7 +747,8 @@ impl Emitter<'_, '_> {
                 self.builder.switch_to_block(complete);
                 self.clobber_after_native_call_full(pre_call_gen);
                 let value = Pair::load(self.builder, result, 0);
-                let value = self.release_call_roots(value, object_base, owned_base);
+                let value =
+                    self.release_call_roots(value, Some(object_base), owned_base, KnownType::Any);
                 self.builder.ins().jump(returns, &[value.bits.into()]);
             }
         }

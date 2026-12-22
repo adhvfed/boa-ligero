@@ -1102,9 +1102,10 @@ pub(in super::super) fn compile(
     builder.ins().return_(&[value.bits]);
     builder.seal_all_blocks();
     builder.finalize();
-    if fold_known_branches(&mut context.func, &nonzero) {
-        elide_f64_boxing_roundtrips(&mut context.func);
-    }
+    fold_known_branches(&mut context.func, &nonzero);
+    elide_boxing_roundtrips(&mut context.func);
+    prune_dead_and_trivial_block_params(&mut context.func);
+    sink_cold_only_boxing(&mut context.func);
 
     let work: usize = context
         .func

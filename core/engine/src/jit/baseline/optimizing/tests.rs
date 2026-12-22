@@ -12278,3 +12278,97 @@ fn virtual_no_gc_promotion_array_pop_and_known_array_preservation() {
         .to_std_string_escaped();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn lazy_snapshot_boxing_phi_pruning_and_o1_call_roots() {
+    const SOURCE: &str = r#"
+        // 1. Polymorphic void inlined calls (dead return phi) + cold-sunk i32/f64/bool deopt snapshots.
+        function A(v) { this.v = v; }
+        A.prototype.exec = function(x) { this.v = this.v + x; };
+        function B(v) { this.v = v; }
+        B.prototype.exec = function(x) { this.v = this.v - x; };
+        function C(v) { this.v = v; }
+        C.prototype.exec = function(x) { this.v = this.v + (x * 2); };
+
+        function at(arr, idx) { return arr[idx]; }
+        function runPlan(list, n, triggerFloat, triggerFlag) {
+            let f = 1.5;
+            let flag = true;
+            for (let i = 0; i < n; i++) {
+                let item = at(list, i);
+                item.exec(i);
+                f = f + 0.5;
+                flag = !flag;
+                if (triggerFloat && i === 3) {
+                    // Force mid-loop deopt with live unboxed i32, f64, and bool registers.
+                    item.exec("deopt");
+                }
+                if (triggerFlag && i === 2) {
+                    list[i] = { v: 100, exec(x) { this.v += x; } };
+                }
+            }
+            return f + ":" + flag + ":" + list[0].v + ":" + list[list.length - 1].v;
+        }
+
+        const list = [];
+        for (let i = 0; i < 6; i++) {
+            list.push(i % 3 === 0 ? new A(i) : (i % 3 === 1 ? new B(i) : new C(i)));
+        }
+        let rWarm = "";
+        for (let t = 0; t < 40; t++) {
+            rWarm = runPlan(list, list.length, false, false);
+        }
+        const rDeopt1 = runPlan(list, list.length, true, false);
+        const rDeopt2 = runPlan(list, list.length, false, true);
+
+        // 2. O(1) ObjectRoots reclamation across deep recursive calls returning objects vs primitives.
+        function makePairs(depth, returnObj) {
+            if (depth <= 0) {
+                const leaf = { a: 1, b: 2 };
+                return returnObj ? leaf : 42;
+            }
+            const l = makePairs(depth - 1, returnObj);
+            const r = makePairs(depth - 1, returnObj);
+            if (returnObj) {
+                return { left: l, right: r };
+            }
+            return l + r;
+        }
+        let objSum = 0;
+        let primSum = 0;
+        for (let t = 0; t < 30; t++) {
+            const tree = makePairs(5, true);
+            objSum += tree.left.left.left.left.left.a + tree.right.right.right.right.right.b;
+            primSum += makePairs(5, false);
+        }
+
+        [rWarm, rDeopt1, rDeopt2, objSum, primSum].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 3 && stats.entries >= 50, "{stats:?}");
+
+    let mut ctx = Context::builder().jit(true).build().expect("jit context");
+    let tier = Tier::new(8, true).expect("host optimizer");
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 100_000,
+    });
+    let actual = ctx
+        .eval(Source::from_bytes(SOURCE))
+        .expect("jit eval")
+        .to_string(&mut ctx)
+        .expect("jit str")
+        .to_std_string_escaped();
+    assert_eq!(actual, expected);
+}

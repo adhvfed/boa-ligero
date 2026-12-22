@@ -243,7 +243,7 @@ impl Emitter<'_, '_> {
                 frame
                     .registers
                     .iter()
-                    .map(|slot| Some(SnapshotValue::Concrete(slot.get_pair(self.builder)))),
+                    .map(|slot| Some(slot.snapshot_value(self.builder))),
             );
             state.push(Some(SnapshotValue::Concrete(
                 frame.accumulator.get(self.builder),

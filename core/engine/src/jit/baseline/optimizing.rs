@@ -699,14 +699,22 @@ extern "C" fn release_call_roots(
     let objects = unsafe { &*activation.objects };
     let obj_count = objects.len.get();
     if obj_count > object_base {
-        let kept = if kind == JsValue::JIT_FIRST_POINTER_TAG {
+        if kind == JsValue::JIT_FIRST_POINTER_TAG {
+            // SAFETY: `object_base < obj_count <= MAX_ROOTS`, and `ObjectRoots` stores
+            // raw uncounted `JsObject` words with no `Drop`, so writing `result_bits`
+            // directly preserves the returned object in O(1) without scanning the suffix.
             unsafe {
-                retain_returned_root_bits(&objects.slots[object_base..obj_count], result_bits)
+                objects
+                    .slots
+                    .get_unchecked(object_base)
+                    .get()
+                    .cast::<u64>()
+                    .write(result_bits);
             }
+            objects.len.set(object_base + 1);
         } else {
-            0
-        };
-        objects.len.set(object_base + kept);
+            objects.len.set(object_base);
+        }
     }
     let roots = &activation.roots;
     let owned_count = roots.len.get();

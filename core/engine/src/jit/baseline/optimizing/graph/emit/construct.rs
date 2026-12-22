@@ -934,7 +934,12 @@ impl Emitter<'_, '_> {
             this_pair
         };
         let constructed = if native_dispatch.is_some() {
-            self.release_call_roots(constructed, object_base, owned_base)
+            self.release_call_roots(
+                constructed,
+                Some(object_base),
+                owned_base,
+                KnownType::Object,
+            )
         } else {
             constructed
         };

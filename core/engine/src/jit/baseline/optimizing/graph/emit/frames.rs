@@ -233,7 +233,7 @@ impl Frame<'_> {
         &self,
         class: u32,
         vclosure_abs: VClosureAbs,
-        concrete: impl FnOnce() -> Pair,
+        concrete: impl FnOnce() -> SnapshotValue,
     ) -> SnapshotValue {
         if let Some(vc_id) = vclosure_abs.closure_id() {
             SnapshotValue::VirtualClosure(vc_id)
@@ -244,7 +244,7 @@ impl Frame<'_> {
         } else if let Some(vargs) = self.virtual_args_of(class) {
             SnapshotValue::VirtualArguments(vargs.id, vargs.mapped)
         } else {
-            SnapshotValue::Concrete(concrete())
+            concrete()
         }
     }
 
@@ -266,14 +266,14 @@ impl Frame<'_> {
         state.extend(self.registers.iter().enumerate().map(|(index, slot)| {
             (live & (1_u64 << index) != 0).then(|| {
                 let vc_abs = vc_state.map_or(VClosureAbs::Other, |s| s.regs[index]);
-                self.snapshot_location(class_state[index], vc_abs, || slot.get_pair(builder))
+                self.snapshot_location(class_state[index], vc_abs, || slot.snapshot_value(builder))
             })
         }));
         state.extend((0..operands).map(|slot| {
             let vc_abs = vc_state.map_or(VClosureAbs::Other, |s| s.ops[slot]);
             Some(
                 self.snapshot_location(class_state[MAX_REGISTERS + slot], vc_abs, || {
-                    self.operands[slot].get(builder)
+                    SnapshotValue::Concrete(self.operands[slot].get(builder))
                 }),
             )
         }));
@@ -281,7 +281,7 @@ impl Frame<'_> {
         state.push(Some(self.snapshot_location(
             class_state[ACCUMULATOR_LOCATION],
             acc_vc_abs,
-            || self.accumulator.get(builder),
+            || SnapshotValue::Concrete(self.accumulator.get(builder)),
         )));
         let inputs = self.input_ptr.map_or_else(
             || {
@@ -464,6 +464,9 @@ pub(super) struct SnapshotVirtual {
 #[derive(Clone)]
 pub(super) enum SnapshotValue {
     Concrete(Pair),
+    I32(Value),
+    F64(Value),
+    Bool(Value),
     Virtual(Box<SnapshotVirtual>),
     VirtualArray(VirtualArray),
     VirtualArguments(u32, bool),

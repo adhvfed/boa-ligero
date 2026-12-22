@@ -35,10 +35,14 @@ impl Emitter<'_, '_> {
                 SnapshotInputs::Ssa(values) => {
                     let address = slots.inputs.values(self.builder, values.len());
                     for (slot, value) in values.iter().enumerate() {
-                        let SnapshotValue::Concrete(pair) = value else {
-                            unreachable!(
+                        let pair = match value {
+                            SnapshotValue::Concrete(pair) => *pair,
+                            &SnapshotValue::I32(raw) => Self::box_i32_value(self.builder, raw),
+                            &SnapshotValue::F64(raw) => Self::box_f64_value(self.builder, raw),
+                            &SnapshotValue::Bool(raw) => Self::box_bool_value(self.builder, raw),
+                            _ => unreachable!(
                                 "escape analysis forbids virtual inputs across materializing calls"
-                            );
+                            ),
                         };
                         pair.store(self.builder, address, slot);
                     }
@@ -184,6 +188,8 @@ impl Emitter<'_, '_> {
         indirect_entry: Option<Value>,
         push_active_frame: bool,
         reclaim_roots: bool,
+        callee_no_gc: bool,
+        return_ty: KnownType,
         clobber: CallClobber<'_>,
         inputs: &[Pair],
         caller_depth: Value,
@@ -248,8 +254,11 @@ impl Emitter<'_, '_> {
         };
         let prev_active =
             push_active_frame.then(|| self.push_active_frames(callers, saved, caller_depth, false));
-        let root_bases =
-            reclaim_roots.then(|| (self.root_count::<true>(), self.root_count::<false>()));
+        let root_bases = reclaim_roots.then(|| {
+            let obj_base = (!callee_no_gc).then(|| self.root_count::<true>());
+            let own_base = self.root_count::<false>();
+            (obj_base, own_base)
+        });
         let first = inputs.get(2).map_or_else(
             || self.word(JsValue::undefined().jit_bits() as usize),
             |value| value.bits,
@@ -275,7 +284,9 @@ impl Emitter<'_, '_> {
         });
         let saved_remaining =
             saved_remaining.unwrap_or_else(|| self.subtract_remaining_stack(caller_stack));
-        self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+        if !callee_no_gc {
+            self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
+        }
         self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
         let call = if let Some(address) = indirect_entry {
             self.builder
@@ -371,7 +382,7 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(complete);
         let value = Pair { bits: returned };
         let value = if let Some((object_base, owned_base)) = root_bases {
-            self.release_call_roots(value, object_base, owned_base)
+            self.release_call_roots(value, object_base, owned_base, return_ty)
         } else {
             value
         };
@@ -381,8 +392,9 @@ impl Emitter<'_, '_> {
     pub(super) fn release_call_roots(
         &mut self,
         value: Pair,
-        object_base: Value,
+        object_base: Option<Value>,
         owned_base: Value,
+        return_ty: KnownType,
     ) -> Pair {
         // Reclaim in batches on the way out of a call tree. A small
         // callee can leave its roots to an enclosing caller until either
@@ -391,16 +403,80 @@ impl Emitter<'_, '_> {
         const BATCH: usize = 32;
         const HIGH: usize = runtime::MAX_ROOTS / 2;
         const _: () = assert!(HIGH.is_power_of_two() && BATCH.is_power_of_two() && HIGH >= BATCH);
+        let shift = i64::from((HIGH / BATCH).ilog2());
+
+        let Some(object_base) = object_base else {
+            // `callee_no_gc` never pushes to `ObjectRoots`; check only `OwnedRoots`.
+            let owned_count = self.root_count::<false>();
+            let owned = self.builder.ins().isub(owned_count, owned_base);
+            let scaled = self.builder.ins().ushr_imm(owned_count, shift);
+            let combined = self.builder.ins().bor(owned, scaled);
+            let any_high = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                combined,
+                BATCH as i64,
+            );
+            let done = self.builder.create_block();
+            let check_reclaim = self.builder.create_block();
+            self.builder.set_cold_block(check_reclaim);
+            self.builder
+                .ins()
+                .brif(any_high, check_reclaim, &[], done, &[]);
+
+            self.builder.switch_to_block(check_reclaim);
+            let obj_cur = self.root_count::<true>();
+            self.invoke(
+                self.signatures.release_call_roots,
+                runtime::release_call_roots as *const () as usize,
+                &[self.activation, obj_cur, owned_base, value.bits],
+            );
+            self.builder.ins().jump(done, &[]);
+
+            self.builder.switch_to_block(done);
+            return value;
+        };
+
+        if return_ty.is_non_owning() {
+            // Non-owning return values can never reference any object pushed by
+            // the callee, so resetting `objects.len = object_base` unconditionally
+            // reclaims all callee `ObjectRoots` in one store without a branch or
+            // helper call, leaving only the `OwnedRoots` check.
+            self.set_object_count(object_base);
+            let owned_count = self.root_count::<false>();
+            let owned = self.builder.ins().isub(owned_count, owned_base);
+            let scaled = self.builder.ins().ushr_imm(owned_count, shift);
+            let combined = self.builder.ins().bor(owned, scaled);
+            let any_high = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                combined,
+                BATCH as i64,
+            );
+            let done = self.builder.create_block();
+            let slow_reclaim = self.builder.create_block();
+            self.builder.set_cold_block(slow_reclaim);
+            self.builder
+                .ins()
+                .brif(any_high, slow_reclaim, &[], done, &[]);
+
+            self.builder.switch_to_block(slow_reclaim);
+            self.invoke(
+                self.signatures.release_call_roots,
+                runtime::release_call_roots as *const () as usize,
+                &[self.activation, object_base, owned_base, value.bits],
+            );
+            self.builder.ins().jump(done, &[]);
+
+            self.builder.switch_to_block(done);
+            return value;
+        }
+
         let object_count = self.root_count::<true>();
         let owned_count = self.root_count::<false>();
         let objects = self.builder.ins().isub(object_count, object_base);
         let owned = self.builder.ins().isub(owned_count, owned_base);
         let growth = self.builder.ins().bor(objects, owned);
         let counts = self.builder.ins().bor(object_count, owned_count);
-        let scaled = self
-            .builder
-            .ins()
-            .ushr_imm(counts, i64::from((HIGH / BATCH).ilog2()));
+        let scaled = self.builder.ins().ushr_imm(counts, shift);
         let combined = self.builder.ins().bor(growth, scaled);
         let any_high =
             self.builder

@@ -241,6 +241,15 @@ impl RegSlot {
         }
     }
 
+    pub(super) fn snapshot_value(self, builder: &mut FunctionBuilder<'_>) -> SnapshotValue {
+        match self {
+            Self::Boxed(slot) => SnapshotValue::Concrete(slot.get(builder)),
+            Self::I32(var) => SnapshotValue::I32(builder.use_var(var)),
+            Self::F64(var) => SnapshotValue::F64(builder.use_var(var)),
+            Self::Bool(var) => SnapshotValue::Bool(builder.use_var(var)),
+        }
+    }
+
     pub(super) fn get_pair(self, builder: &mut FunctionBuilder<'_>) -> Pair {
         match self {
             Self::Boxed(slot) => slot.get(builder),

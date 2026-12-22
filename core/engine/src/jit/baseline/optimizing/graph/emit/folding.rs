@@ -648,10 +648,96 @@ fn canonical_f64_source(
         .then_some(raw_f64)
 }
 
-/// Elides redundant `f64 -> NaN-canonicalized WORD -> bitcast.f64` round-trips
-/// in finalized SSA IR so Cranelift's DCE eliminates dead `vmovq + vucomisd +
-/// cmovp + vmovq` sequences between back-to-back floating-point operations.
-pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Function) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxedSource {
+    F64(Value),
+    I32(Value),
+    Bool(Value),
+}
+
+impl BoxedSource {
+    const fn raw(self) -> Value {
+        match self {
+            Self::F64(v) | Self::I32(v) | Self::Bool(v) => v,
+        }
+    }
+}
+
+/// Returns the originating unboxed primitive SSA value if `inst` is a canonical
+/// NaN-boxing operation (`f64`, `i32`, or `bool`).
+fn canonical_boxed_source(
+    func: &cranelift_codegen::ir::Function,
+    inst: cranelift_codegen::ir::Inst,
+) -> Option<BoxedSource> {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+
+    if let Some(raw_f64) = canonical_f64_source(func, inst) {
+        return Some(BoxedSource::F64(raw_f64));
+    }
+    let (payload, tag_bits) = match func.dfg.insts[inst] {
+        InstructionData::BinaryImm64 {
+            opcode: Opcode::BorImm,
+            arg,
+            imm,
+        } => (func.dfg.resolve_aliases(arg), imm.bits()),
+        InstructionData::Binary {
+            opcode: Opcode::Bor,
+            args: [a, b],
+        } => {
+            let a = func.dfg.resolve_aliases(a);
+            let b = func.dfg.resolve_aliases(b);
+            let const_of = |v: Value| match func.dfg.value_def(v) {
+                ValueDef::Result(i, 0) => match func.dfg.insts[i] {
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } => Some(imm.bits()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(c) = const_of(b) {
+                (a, c)
+            } else {
+                let c = const_of(a)?;
+                (b, c)
+            }
+        }
+        _ => return None,
+    };
+    let ValueDef::Result(uext_inst, 0) = func.dfg.value_def(payload) else {
+        return None;
+    };
+    let InstructionData::Unary {
+        opcode: Opcode::Uextend,
+        arg: src,
+    } = func.dfg.insts[uext_inst]
+    else {
+        return None;
+    };
+    let src = func.dfg.resolve_aliases(src);
+    let src_ty = func.dfg.value_type(src);
+    if tag_bits == JsValue::JIT_INT32_TAG as i64 && src_ty == types::I32 {
+        Some(BoxedSource::I32(src))
+    } else if tag_bits == JsValue::from(false).jit_bits() as i64 && src_ty == types::I8 {
+        Some(BoxedSource::Bool(src))
+    } else {
+        None
+    }
+}
+
+fn value_def_block(func: &cranelift_codegen::ir::Function, val: Value) -> Option<Block> {
+    use cranelift_codegen::ir::ValueDef;
+    match func.dfg.value_def(func.dfg.resolve_aliases(val)) {
+        ValueDef::Result(inst, _) => func.layout.inst_block(inst),
+        ValueDef::Param(block, _) => Some(block),
+        ValueDef::Union(..) => None,
+    }
+}
+
+/// Elides redundant primitive boxing round-trips (`f64`, `i32`, `bool`) in
+/// finalized SSA IR.
+pub(super) fn elide_boxing_roundtrips(func: &mut cranelift_codegen::ir::Function) {
     use cranelift_codegen::ir::{BlockArg, BlockCall, InstructionData, Opcode};
 
     let Some(entry) = func.layout.entry_block() else {
@@ -660,15 +746,15 @@ pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Func
     let num_values = func.dfg.num_values();
     let num_blocks = func.dfg.num_blocks();
 
-    let mut boxed_to_f64: Vec<Option<Value>> = vec![None; num_values];
+    let mut boxed_source: Vec<Option<BoxedSource>> = vec![None; num_values];
     let mut incoming: Vec<Vec<BlockCall>> = vec![Vec::new(); num_blocks];
     let mut found_any = false;
 
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            if let Some(raw_f64) = canonical_f64_source(func, inst) {
+            if let Some(src) = canonical_boxed_source(func, inst) {
                 let res = func.dfg.first_result(inst);
-                boxed_to_f64[res.as_u32() as usize] = Some(raw_f64);
+                boxed_source[res.as_u32() as usize] = Some(src);
                 found_any = true;
             }
         }
@@ -688,7 +774,7 @@ pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Func
     }
 
     // Propagate through block parameters whose incoming edges all supply the
-    // exact same originating `F64` SSA value (guaranteeing dominance).
+    // exact same originating unboxed SSA value (guaranteeing dominance).
     let mut changed = true;
     while changed {
         changed = false;
@@ -700,10 +786,10 @@ pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Func
             let params = func.dfg.block_params(block);
             for (p_idx, &param) in params.iter().enumerate() {
                 let p_val = param.as_u32() as usize;
-                if boxed_to_f64[p_val].is_some() || func.dfg.value_type(param) != WORD {
+                if boxed_source[p_val].is_some() || func.dfg.value_type(param) != WORD {
                     continue;
                 }
-                let mut common: Option<Value> = None;
+                let mut common: Option<BoxedSource> = None;
                 let mut ok = true;
                 for &call in calls {
                     let Some(BlockArg::Value(arg_v)) = call.args(&func.dfg.value_lists).nth(p_idx)
@@ -712,21 +798,24 @@ pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Func
                         break;
                     };
                     let arg_v = func.dfg.resolve_aliases(arg_v);
-                    let Some(src_f64) = boxed_to_f64[arg_v.as_u32() as usize] else {
+                    if arg_v == param {
+                        continue;
+                    }
+                    let Some(src) = boxed_source[arg_v.as_u32() as usize] else {
                         ok = false;
                         break;
                     };
                     match common {
-                        None => common = Some(src_f64),
-                        Some(prev) if prev == src_f64 => {}
+                        None => common = Some(src),
+                        Some(prev) if prev == src => {}
                         Some(_) => {
                             ok = false;
                             break;
                         }
                     }
                 }
-                if ok && let Some(src_f64) = common {
-                    boxed_to_f64[p_val] = Some(src_f64);
+                if ok && let Some(src) = common {
+                    boxed_source[p_val] = Some(src);
                     changed = true;
                 }
             }
@@ -736,26 +825,473 @@ pub(super) fn elide_f64_boxing_roundtrips(func: &mut cranelift_codegen::ir::Func
     let mut to_rewrite: Vec<(cranelift_codegen::ir::Inst, Value, Value)> = Vec::new();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
-            if let InstructionData::LoadNoOffset {
-                opcode: Opcode::Bitcast,
-                arg,
-                ..
-            } = func.dfg.insts[inst]
-            {
+            match func.dfg.insts[inst] {
+                InstructionData::LoadNoOffset {
+                    opcode: Opcode::Bitcast,
+                    arg,
+                    ..
+                } => {
+                    let res = func.dfg.first_result(inst);
+                    let arg_v = func.dfg.resolve_aliases(arg);
+                    if func.dfg.value_type(res) == types::F64
+                        && func.dfg.value_type(arg_v) == WORD
+                        && let Some(BoxedSource::F64(orig_f64)) =
+                            boxed_source[arg_v.as_u32() as usize]
+                    {
+                        to_rewrite.push((inst, res, orig_f64));
+                    }
+                }
+                InstructionData::Unary {
+                    opcode: Opcode::Ireduce,
+                    arg,
+                } => {
+                    let res = func.dfg.first_result(inst);
+                    let res_ty = func.dfg.value_type(res);
+                    let arg_v = func.dfg.resolve_aliases(arg);
+                    if func.dfg.value_type(arg_v) == WORD {
+                        match (res_ty, boxed_source[arg_v.as_u32() as usize]) {
+                            (types::I32, Some(BoxedSource::I32(orig_i32))) => {
+                                to_rewrite.push((inst, res, orig_i32));
+                            }
+                            (types::I8, Some(BoxedSource::Bool(orig_bool))) => {
+                                to_rewrite.push((inst, res, orig_bool));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (inst, res, orig) in to_rewrite {
+        func.dfg.detach_inst_results(inst);
+        func.dfg.change_to_alias(res, orig);
+        func.layout.remove_inst(inst);
+    }
+}
+
+/// Sinks hot-block primitive boxing operations whose remaining uses all reside
+/// inside cold blocks (e.g. boxed `i32`/`f64`/`bool` values kept alive only by
+/// cold deopt snapshots after round-trip unboxing and dead block parameters
+/// were removed).
+pub(super) fn sink_cold_only_boxing(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+
+    let num_values = func.dfg.num_values();
+    let mut hot_boxes: Vec<(Value, BoxedSource)> = Vec::new();
+    for block in func.layout.blocks() {
+        if func.layout.is_cold(block) {
+            continue;
+        }
+        for inst in func.layout.block_insts(block) {
+            if let Some(src) = canonical_boxed_source(func, inst) {
                 let res = func.dfg.first_result(inst);
-                let arg_v = func.dfg.resolve_aliases(arg);
-                if func.dfg.value_type(res) == types::F64
-                    && func.dfg.value_type(arg_v) == WORD
-                    && let Some(orig_f64) = boxed_to_f64[arg_v.as_u32() as usize]
-                {
-                    to_rewrite.push((inst, res, orig_f64));
+                hot_boxes.push((res, src));
+            }
+        }
+    }
+    if hot_boxes.is_empty() {
+        return;
+    }
+
+    let mut box_idx_by_val = vec![u32::MAX; num_values];
+    for (idx, &(res, _)) in hot_boxes.iter().enumerate() {
+        box_idx_by_val[res.as_u32() as usize] = idx as u32;
+    }
+    let mut has_hot_use = vec![false; hot_boxes.len()];
+    let mut cold_use_blocks: Vec<Vec<Block>> = vec![Vec::new(); hot_boxes.len()];
+
+    for block in func.layout.blocks() {
+        let is_cold = func.layout.is_cold(block);
+        for inst in func.layout.block_insts(block) {
+            for raw_v in func.dfg.inst_values(inst) {
+                let v = func.dfg.resolve_aliases(raw_v);
+                let idx = box_idx_by_val[v.as_u32() as usize];
+                if idx == u32::MAX {
+                    continue;
+                }
+                let idx = idx as usize;
+                if !is_cold {
+                    has_hot_use[idx] = true;
+                } else if !cold_use_blocks[idx].contains(&block) {
+                    cold_use_blocks[idx].push(block);
                 }
             }
         }
     }
-    for (inst, res, orig_f64) in to_rewrite {
-        func.dfg.detach_inst_results(inst);
-        func.dfg.change_to_alias(res, orig_f64);
-        func.layout.remove_inst(inst);
+
+    let mut sink_map: FxHashMap<Block, Vec<(Value, BoxedSource)>> = FxHashMap::default();
+    for (idx, &(res, src)) in hot_boxes.iter().enumerate() {
+        if has_hot_use[idx] || cold_use_blocks[idx].is_empty() {
+            continue;
+        }
+        let orig_def_block = value_def_block(func, src.raw());
+        if cold_use_blocks[idx]
+            .iter()
+            .any(|&b| Some(b) == orig_def_block)
+        {
+            continue;
+        }
+        for &cold_block in &cold_use_blocks[idx] {
+            sink_map.entry(cold_block).or_default().push((res, src));
+        }
+    }
+
+    for (cold_block, entries) in sink_map {
+        let mut replacements: FxHashMap<Value, Value> = FxHashMap::default();
+        let first_existing = func.layout.first_inst(cold_block);
+        {
+            let mut cursor = FuncCursor::new(func);
+            cursor.goto_first_inst(cold_block);
+            for (old_res, src) in entries {
+                let new_res = match src {
+                    BoxedSource::I32(raw) => {
+                        let ext = cursor.ins().uextend(WORD, raw);
+                        cursor.ins().bor_imm(ext, JsValue::JIT_INT32_TAG as i64)
+                    }
+                    BoxedSource::Bool(raw) => {
+                        let ext = cursor.ins().uextend(WORD, raw);
+                        cursor
+                            .ins()
+                            .bor_imm(ext, JsValue::from(false).jit_bits() as i64)
+                    }
+                    BoxedSource::F64(raw) => {
+                        let nan = cursor.ins().fcmp(FloatCC::Unordered, raw, raw);
+                        let bits = cursor.ins().bitcast(WORD, MemFlags::new(), raw);
+                        let canonical = cursor.ins().iconst(WORD, JsValue::nan().jit_bits() as i64);
+                        cursor.ins().select(nan, canonical, bits)
+                    }
+                };
+                replacements.insert(old_res, new_res);
+            }
+        }
+        let mut cur = first_existing;
+        while let Some(inst) = cur {
+            let next = func.layout.next_inst(inst);
+            let mut changed_inst = false;
+            let mapped: Vec<Value> = func
+                .dfg
+                .inst_values(inst)
+                .map(|v| {
+                    let resolved = func.dfg.resolve_aliases(v);
+                    if let Some(&rep) = replacements.get(&resolved) {
+                        changed_inst = true;
+                        rep
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            if changed_inst {
+                func.dfg.overwrite_inst_values(inst, mapped.into_iter());
+            }
+            cur = next;
+        }
+    }
+}
+
+fn inst_has_side_effect(
+    func: &cranelift_codegen::ir::Function,
+    inst: cranelift_codegen::ir::Inst,
+) -> bool {
+    use cranelift_codegen::ir::InstructionData;
+    let data = &func.dfg.insts[inst];
+    let opcode = data.opcode();
+    if opcode.is_call()
+        || opcode.is_branch()
+        || opcode.is_terminator()
+        || opcode.is_return()
+        || opcode.can_trap()
+        || opcode.other_side_effects()
+        || opcode.can_store()
+    {
+        return true;
+    }
+    if opcode.can_load() {
+        return match *data {
+            InstructionData::StackLoad { .. } => false,
+            InstructionData::Load { flags, .. } => !flags.notrap(),
+            _ => true,
+        };
+    }
+    false
+}
+
+/// Removes dead block parameters, dead pure instructions, and trivial/uniform
+/// block parameters (where every non-self incoming edge supplies the same SSA
+/// value) from finalized SSA IR.
+pub(super) fn prune_dead_and_trivial_block_params(func: &mut cranelift_codegen::ir::Function) {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::{BlockArg, InstructionData, Opcode, ValueDef};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TrivialArg {
+        Value(Value),
+        Const(Type, i64),
+    }
+
+    let const_of = |func: &cranelift_codegen::ir::Function, v: Value| -> Option<(Type, i64)> {
+        let ValueDef::Result(inst, 0) = func.dfg.value_def(v) else {
+            return None;
+        };
+        let InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } = func.dfg.insts[inst]
+        else {
+            return None;
+        };
+        Some((func.dfg.value_type(v), imm.bits()))
+    };
+
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+
+    loop {
+        let num_blocks = func.dfg.num_blocks();
+        let num_values = func.dfg.num_values();
+        let num_insts = func.dfg.num_insts();
+
+        // Map each target block to its incoming terminator instructions.
+        let mut incoming_terms: Vec<Vec<cranelift_codegen::ir::Inst>> =
+            vec![Vec::new(); num_blocks];
+        let mut all_blocks = Vec::new();
+        for block in func.layout.blocks() {
+            all_blocks.push(block);
+            if let Some(last) = func.layout.last_inst(block) {
+                for call in func.dfg.insts[last]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    let target = call.block(&func.dfg.value_lists);
+                    if target != entry {
+                        let list = &mut incoming_terms[target.as_u32() as usize];
+                        if list.last() != Some(&last) {
+                            list.push(last);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 1: Backward liveness (ADCE) over instructions and block parameters.
+        let mut live_inst = vec![false; num_insts];
+        let mut live_param = vec![false; num_values];
+        let mut inst_worklist = Vec::new();
+        let mut param_worklist: Vec<(Block, usize)> = Vec::new();
+
+        let mark_value = |func: &cranelift_codegen::ir::Function,
+                          raw_v: Value,
+                          live_inst: &mut [bool],
+                          live_param: &mut [bool],
+                          inst_worklist: &mut Vec<cranelift_codegen::ir::Inst>,
+                          param_worklist: &mut Vec<(Block, usize)>| {
+            let v = func.dfg.resolve_aliases(raw_v);
+            match func.dfg.value_def(v) {
+                ValueDef::Result(def_inst, _) => {
+                    let idx = def_inst.as_u32() as usize;
+                    if !live_inst[idx] {
+                        live_inst[idx] = true;
+                        inst_worklist.push(def_inst);
+                    }
+                }
+                ValueDef::Param(def_block, p_idx) => {
+                    if def_block != entry {
+                        let v_idx = v.as_u32() as usize;
+                        if !live_param[v_idx] {
+                            live_param[v_idx] = true;
+                            param_worklist.push((def_block, p_idx));
+                        }
+                    }
+                }
+                ValueDef::Union(..) => {}
+            }
+        };
+
+        for &block in &all_blocks {
+            for inst in func.layout.block_insts(block) {
+                if inst_has_side_effect(func, inst) {
+                    let idx = inst.as_u32() as usize;
+                    if !live_inst[idx] {
+                        live_inst[idx] = true;
+                        inst_worklist.push(inst);
+                    }
+                }
+            }
+        }
+
+        while !inst_worklist.is_empty() || !param_worklist.is_empty() {
+            while let Some(inst) = inst_worklist.pop() {
+                for &arg in func.dfg.inst_args(inst) {
+                    mark_value(
+                        func,
+                        arg,
+                        &mut live_inst,
+                        &mut live_param,
+                        &mut inst_worklist,
+                        &mut param_worklist,
+                    );
+                }
+            }
+            while let Some((block, p_idx)) = param_worklist.pop() {
+                for &term in &incoming_terms[block.as_u32() as usize] {
+                    for call in func.dfg.insts[term]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    {
+                        if call.block(&func.dfg.value_lists) != block {
+                            continue;
+                        }
+                        if let Some(BlockArg::Value(arg_v)) =
+                            call.args(&func.dfg.value_lists).nth(p_idx)
+                        {
+                            mark_value(
+                                func,
+                                arg_v,
+                                &mut live_inst,
+                                &mut live_param,
+                                &mut inst_worklist,
+                                &mut param_worklist,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remove dead block parameters and their incoming BlockCall arguments.
+        for &block in &all_blocks {
+            if block == entry {
+                continue;
+            }
+            let dead_params: Vec<(usize, Value)> = func
+                .dfg
+                .block_params(block)
+                .iter()
+                .enumerate()
+                .filter_map(|(p_idx, &param)| {
+                    (!live_param[param.as_u32() as usize]).then_some((p_idx, param))
+                })
+                .collect();
+            if dead_params.is_empty() {
+                continue;
+            }
+            for &(p_idx, param) in dead_params.iter().rev() {
+                func.dfg.remove_block_param(param);
+                for &term in &incoming_terms[block.as_u32() as usize] {
+                    let dfg = &mut func.dfg;
+                    for call in dfg.insts[term]
+                        .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                    {
+                        if call.block(&dfg.value_lists) == block {
+                            call.remove(p_idx, &mut dfg.value_lists);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remove dead pure instructions.
+        for &block in &all_blocks {
+            let mut cur = func.layout.first_inst(block);
+            while let Some(inst) = cur {
+                let next = func.layout.next_inst(inst);
+                if !live_inst[inst.as_u32() as usize] {
+                    func.layout.remove_inst(inst);
+                }
+                cur = next;
+            }
+        }
+
+        // Step 2: Collapse trivial/uniform block parameters (all non-self
+        // incoming edges supply either the exact same SSA value or identical
+        // integer constants).
+        let mut collapsed_any = false;
+        for &block in &all_blocks {
+            if block == entry {
+                continue;
+            }
+            let terms = &incoming_terms[block.as_u32() as usize];
+            if terms.is_empty() {
+                continue;
+            }
+            let trivial: Vec<(usize, Value, TrivialArg)> = func
+                .dfg
+                .block_params(block)
+                .iter()
+                .enumerate()
+                .filter_map(|(p_idx, &param)| {
+                    let mut unique: Option<TrivialArg> = None;
+                    for &term in terms {
+                        for call in func.dfg.insts[term]
+                            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        {
+                            if call.block(&func.dfg.value_lists) != block {
+                                continue;
+                            }
+                            let Some(BlockArg::Value(arg_v)) =
+                                call.args(&func.dfg.value_lists).nth(p_idx)
+                            else {
+                                return None;
+                            };
+                            let resolved = func.dfg.resolve_aliases(arg_v);
+                            if resolved == param {
+                                continue;
+                            }
+                            let cur_const = const_of(func, resolved);
+                            match (unique, cur_const) {
+                                (None, _) => unique = Some(TrivialArg::Value(resolved)),
+                                (Some(TrivialArg::Value(prev)), _) if prev == resolved => {}
+                                (Some(TrivialArg::Value(prev)), Some((ty, bits)))
+                                    if const_of(func, prev) == Some((ty, bits)) =>
+                                {
+                                    unique = Some(TrivialArg::Const(ty, bits));
+                                }
+                                (Some(TrivialArg::Const(ty, bits)), Some((ty2, bits2)))
+                                    if ty == ty2 && bits == bits2 => {}
+                                _ => return None,
+                            }
+                        }
+                    }
+                    unique.map(|v| (p_idx, param, v))
+                })
+                .collect();
+            if trivial.is_empty() {
+                continue;
+            }
+            for &(p_idx, param, replacement) in trivial.iter().rev() {
+                let target = match replacement {
+                    TrivialArg::Value(v) => {
+                        let resolved = func.dfg.resolve_aliases(v);
+                        if resolved == param {
+                            continue;
+                        }
+                        resolved
+                    }
+                    TrivialArg::Const(ty, bits) => {
+                        let mut cursor = FuncCursor::new(func);
+                        cursor.goto_first_inst(block);
+                        cursor.ins().iconst(ty, bits)
+                    }
+                };
+                func.dfg.remove_block_param(param);
+                func.dfg.change_to_alias(param, target);
+                for &term in terms {
+                    let dfg = &mut func.dfg;
+                    for call in dfg.insts[term]
+                        .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                    {
+                        if call.block(&dfg.value_lists) == block {
+                            call.remove(p_idx, &mut dfg.value_lists);
+                        }
+                    }
+                }
+                collapsed_any = true;
+            }
+        }
+
+        if !collapsed_any {
+            break;
+        }
     }
 }
