@@ -158,6 +158,7 @@ pub(super) struct KnownValidMasks {
     pub(super) instanceof: u64,
     pub(super) vconstruct: u64,
     pub(super) realm_poison_clear: bool,
+    pub(super) array_proto_clean: bool,
 }
 
 impl KnownValidMasks {
@@ -167,6 +168,7 @@ impl KnownValidMasks {
         instanceof: u64::MAX,
         vconstruct: u64::MAX,
         realm_poison_clear: true,
+        array_proto_clean: true,
     };
 
     pub(super) fn intersect(self, other: Self) -> Self {
@@ -176,6 +178,7 @@ impl KnownValidMasks {
             instanceof: self.instanceof & other.instanceof,
             vconstruct: self.vconstruct & other.vconstruct,
             realm_poison_clear: self.realm_poison_clear && other.realm_poison_clear,
+            array_proto_clean: self.array_proto_clean && other.array_proto_clean,
         }
     }
 
@@ -186,6 +189,7 @@ impl KnownValidMasks {
             instanceof: self.instanceof | other.instanceof,
             vconstruct: self.vconstruct | other.vconstruct,
             realm_poison_clear: self.realm_poison_clear || other.realm_poison_clear,
+            array_proto_clean: self.array_proto_clean || other.array_proto_clean,
         }
     }
 
@@ -196,6 +200,7 @@ impl KnownValidMasks {
             instanceof: self.instanceof & !clobbered.instanceof,
             vconstruct: self.vconstruct & !clobbered.vconstruct,
             realm_poison_clear: self.realm_poison_clear && !clobbered.realm_poison_clear,
+            array_proto_clean: self.array_proto_clean && !clobbered.array_proto_clean,
         }
     }
 }

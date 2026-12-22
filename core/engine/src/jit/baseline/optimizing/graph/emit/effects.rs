@@ -71,12 +71,22 @@ impl Emitter<'_, '_> {
                 }
             }
         }
+        let array_proto_clean = match written_properties {
+            WrittenProperties::All => true,
+            WrittenProperties::Names(names) => {
+                names.contains(&PROTOTYPE)
+                    || names
+                        .iter()
+                        .any(|n| matches!(PropertyKey::from(n.clone()), PropertyKey::Index(_)))
+            }
+        } || matches!(written_globals, WrittenGlobals::All);
         KnownValidMasks {
             const_global,
             inherited,
             instanceof,
             vconstruct,
             realm_poison_clear: false,
+            array_proto_clean,
         }
     }
 
@@ -139,6 +149,7 @@ impl Emitter<'_, '_> {
                 instanceof: u64::MAX,
                 vconstruct: 0,
                 realm_poison_clear: false,
+                array_proto_clean: false,
             },
             Step::StoreGlobal(_, _, Some(cache)) => {
                 let (const_global, vconstruct, realm_poison_clear) =
@@ -163,6 +174,7 @@ impl Emitter<'_, '_> {
                     instanceof: 0,
                     vconstruct,
                     realm_poison_clear,
+                    array_proto_clean: realm_poison_clear,
                 }
             }
             Step::StoreGlobal(_, _, None) => KnownValidMasks {
@@ -171,6 +183,7 @@ impl Emitter<'_, '_> {
                 instanceof: 0,
                 vconstruct: u64::MAX,
                 realm_poison_clear: true,
+                array_proto_clean: true,
             },
             Step::StoreCapturedGlobal(_, BindingRef::Global { ic_index }) => {
                 let (const_global, vconstruct, realm_poison_clear) =
@@ -195,6 +208,7 @@ impl Emitter<'_, '_> {
                     instanceof: 0,
                     vconstruct,
                     realm_poison_clear,
+                    array_proto_clean: realm_poison_clear,
                 }
             }
             Step::Store(_, _, index) => {
@@ -212,6 +226,8 @@ impl Emitter<'_, '_> {
                         instanceof: if *name == PROTOTYPE { u64::MAX } else { 0 },
                         vconstruct: self.vconstruct_by_name.get(name).copied().unwrap_or(0),
                         realm_poison_clear: false,
+                        array_proto_clean: *name == PROTOTYPE
+                            || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_)),
                     }
                 } else {
                     KnownValidMasks::ALL
@@ -224,6 +240,7 @@ impl Emitter<'_, '_> {
                 instanceof: 0,
                 vconstruct: Self::mask_for_indexed_write(&self.vconstruct_by_name),
                 realm_poison_clear: false,
+                array_proto_clean: true,
             },
             Step::Call(_) => {
                 if let Some(site) = selected.calls.get(&op.pc) {
@@ -277,6 +294,7 @@ impl Emitter<'_, '_> {
                             instanceof: 0,
                             vconstruct: Self::mask_for_indexed_write(&self.vconstruct_by_name),
                             realm_poison_clear: false,
+                            array_proto_clean: false,
                         }
                     } else {
                         KnownValidMasks::default()

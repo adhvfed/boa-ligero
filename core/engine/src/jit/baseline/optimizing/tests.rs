@@ -11535,3 +11535,67 @@ fn inherited_slot_type_inference_boolean_non_null_and_object_or_null_cache() {
     let stats = differential_with_setup(SOURCE, &expected, install_collector);
     assert!(stats.compiled >= 1 && stats.entries >= 60, "{stats:?}");
 }
+
+#[test]
+fn array_proto_clean_const_mask_and_push_pop_cached_length() {
+    const SOURCE: &str = r#"
+        function pushPopObjects(n) {
+            var stack = [];
+            var acc = 0;
+            for (var i = 0; i < n; i++) {
+                var item = { v: i };
+                stack.push(item);
+                if (stack.length > 0) {
+                    var top = stack.pop();
+                    acc += top.v;
+                }
+            }
+            return acc;
+        }
+
+        function writeIndexedInvalidatesProtoClean(target, arr) {
+            var total = 0;
+            for (var i = 0; i < 4; i++) {
+                arr.push({ k: i });
+                target[0] = i + 100;
+                if (arr.length > 0) {
+                    total += arr.pop().k;
+                }
+            }
+            return total;
+        }
+
+        var warm1 = 0;
+        var warm2 = 0;
+        var dummy = {};
+        for (var r = 0; r < 80; r++) {
+            warm1 += pushPopObjects(6);
+            warm2 += writeIndexedInvalidatesProtoClean(dummy, []);
+        }
+
+        var protoHits = 0;
+        var arrA = [];
+        var afterProtoWrite = writeIndexedInvalidatesProtoClean(Array.prototype, arrA);
+        var protoZero = Array.prototype[0];
+        delete Array.prototype[0];
+
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            get: function() { return { v: 77 }; },
+            set: function() { protoHits++; }
+        });
+        var afterSetter = pushPopObjects(3);
+        delete Array.prototype[0];
+
+        [warm1, warm2, afterProtoWrite, protoZero, protoHits, afterSetter].join("|");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2 && stats.entries >= 60, "{stats:?}");
+}

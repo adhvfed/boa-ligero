@@ -1195,10 +1195,8 @@ impl Emitter<'_, '_> {
         let Some(key) = find_push_key(function, selected) else {
             return;
         };
-        let zero = self.builder.ins().iconst(WORD, 0);
-        let flag = self.builder.declare_var(WORD);
-        self.builder.def_var(flag, zero);
-        self.array_proto_clean = Some((key, flag));
+        let (mask_var, _, bit_mask) = self.alloc_valid_mask_range(1);
+        self.array_proto_clean = Some((key, mask_var, bit_mask));
     }
 
     pub(super) fn predeclare_instanceof_valid(&mut self, function: &Function, selected: &Selected) {

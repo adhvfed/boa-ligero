@@ -4,9 +4,9 @@ use super::*;
 
 impl Emitter<'_, '_> {
     pub(super) fn clobber_array_proto_clean(&mut self) {
-        if let Some((_, flag)) = self.array_proto_clean {
-            let zero = self.builder.ins().iconst(WORD, 0);
-            self.builder.def_var(flag, zero);
+        if let Some((_, mask_var, bit_mask)) = self.array_proto_clean {
+            self.clear_valid_mask_bits(Some(mask_var), bit_mask);
+            self.known_valid_masks.array_proto_clean = false;
         }
     }
 
@@ -392,7 +392,6 @@ impl Emitter<'_, '_> {
             && self.holders.is_empty()
             && self.global_values.is_empty()
             && self.valid_mask_slots.is_empty()
-            && self.array_proto_clean.is_none()
         {
             return;
         }
@@ -413,9 +412,6 @@ impl Emitter<'_, '_> {
         }
         for &slot in &self.valid_mask_slots {
             self.builder.def_var(slot.var, zero);
-        }
-        if let Some((_, flag)) = self.array_proto_clean {
-            self.builder.def_var(flag, zero);
         }
     }
 
@@ -478,10 +474,6 @@ impl Emitter<'_, '_> {
         for cache in self.global_values.values() {
             let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
             self.builder.def_var(cache.valid, z);
-        }
-        if let Some((_, flag)) = self.array_proto_clean {
-            let z = *zero.get_or_insert_with(|| self.builder.ins().iconst(WORD, 0));
-            self.builder.def_var(flag, z);
         }
         if preserve_const_cache && let Some(pre_gen) = pre_call_gen {
             for idx in 0..self.valid_mask_slots.len() {
@@ -574,10 +566,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn clobber_local_global_values(&mut self) {
         self.known_valid_masks = KnownValidMasks::default();
-        if self.global_values.is_empty()
-            && self.valid_mask_slots.is_empty()
-            && self.array_proto_clean.is_none()
-        {
+        if self.global_values.is_empty() && self.valid_mask_slots.is_empty() {
             return;
         }
         let zero = self.builder.ins().iconst(WORD, 0);
@@ -586,9 +575,6 @@ impl Emitter<'_, '_> {
         }
         for &slot in &self.valid_mask_slots {
             self.builder.def_var(slot.var, zero);
-        }
-        if let Some((_, flag)) = self.array_proto_clean {
-            self.builder.def_var(flag, zero);
         }
     }
 

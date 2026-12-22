@@ -12419,8 +12419,11 @@ extern "C" fn write_indexed(
                 .build(),
         );
     }
+    let non_standard_array = properties.shape.to_addr_usize() != meta.array_shape_addr;
     if grows {
         properties.write_slot(length_slot_index, JsValue::new(index + 1));
+    }
+    if grows || non_standard_array {
         let (tag, shape_id) = properties.shape.jit_identity();
         let array_addr = (receiver_ref.jit_bits() & JsValue::JIT_POINTER_MASK) as usize;
         // SAFETY: `activation` stays live for the entire native activation.

@@ -226,6 +226,7 @@ impl Emitter<'_, '_> {
         arg_ty: KnownType,
         fast_ptrs: Option<(usize, usize, usize, usize)>,
         meta_addr: usize,
+        cached_len: Option<Value>,
         miss: Block,
     ) -> Pair {
         const SHAPE_OFFSET: i32 =
@@ -274,7 +275,7 @@ impl Emitter<'_, '_> {
         } else {
             self.guard_array_access::<false>(
                 receiver.bits,
-                receiver_ty.is_object(),
+                self.is_known_object(receiver_ty, receiver.bits),
                 known_array,
                 record_var,
                 fallback,
@@ -334,80 +335,106 @@ impl Emitter<'_, '_> {
             .icmp_imm(IntCC::NotEqual, non_ext_bits, 0);
         self.check(not_extensible, fallback);
 
-        let cached_clean_var = self
+        let cached_clean = self
             .array_proto_clean
-            .filter(|&(key, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))
-            .map(|(_, flag)| flag);
-        let proto_ok = cached_clean_var.map(|flag| {
-            let verify_proto = self.builder.create_block();
-            self.builder.set_cold_block(verify_proto);
-            let ok = self.builder.create_block();
-            let is_clean = self.builder.use_var(flag);
-            self.builder
-                .ins()
-                .brif(is_clean, ok, &[], verify_proto, &[]);
-            self.builder.switch_to_block(verify_proto);
-            (flag, ok)
-        });
+            .filter(|&(key, _, _)| key == (chain_valid_ptr, array_proto_ptr, object_proto_ptr))
+            .map(|(_, mask_var, bit_mask)| (mask_var, bit_mask));
+        if !(cached_clean.is_some() && self.known_valid_masks.array_proto_clean) {
+            let proto_ok = cached_clean.map(|(mask_var, bit_mask)| {
+                let verify_proto = self.builder.create_block();
+                self.builder.set_cold_block(verify_proto);
+                let ok = self.create_block();
+                let mask = self.builder.use_var(mask_var);
+                let is_clean = self.builder.ins().band_imm(mask, bit_mask as i64);
+                self.builder
+                    .ins()
+                    .brif(is_clean, ok, &[], verify_proto, &[]);
+                self.builder.switch_to_block(verify_proto);
+                (mask_var, bit_mask, ok)
+            });
 
-        let valid_addr = self.word(chain_valid_ptr);
-        let valid = self
-            .builder
-            .ins()
-            .load(types::I8, MemFlags::trusted(), valid_addr, 0);
-        let chain_invalid = self.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
-        self.check(chain_invalid, fallback);
+            let emit_proto_checks = |this: &mut Self| {
+                let valid_addr = this.word(chain_valid_ptr);
+                let valid = this
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), valid_addr, 0);
+                let chain_invalid = this.builder.ins().icmp_imm(IntCC::Equal, valid, 0);
+                this.check(chain_invalid, fallback);
 
-        for proto_addr in [array_proto_ptr, object_proto_ptr] {
-            let proto = self.word(proto_addr);
-            let p_raw = self
-                .builder
-                .ins()
-                .load(WORD, MemFlags::trusted(), proto, INDEXED_OFFSET);
-            let p_tag = self
-                .builder
-                .ins()
-                .band_imm(p_raw, IndexedProperties::JIT_TAG_MASK);
-            let p_not_dense = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                p_tag,
-                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
-            );
-            self.check(p_not_dense, fallback);
-            let p_hdr = self
-                .builder
-                .ins()
-                .band_imm(p_raw, IndexedProperties::JIT_PTR_MASK);
-            let p_len = self.builder.ins().load(
+                for proto_addr in [array_proto_ptr, object_proto_ptr] {
+                    let proto = this.word(proto_addr);
+                    let p_raw =
+                        this.builder
+                            .ins()
+                            .load(WORD, MemFlags::trusted(), proto, INDEXED_OFFSET);
+                    let p_tag = this
+                        .builder
+                        .ins()
+                        .band_imm(p_raw, IndexedProperties::JIT_TAG_MASK);
+                    let p_not_dense = this.builder.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThan,
+                        p_tag,
+                        IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+                    );
+                    this.check(p_not_dense, fallback);
+                    let p_hdr = this
+                        .builder
+                        .ins()
+                        .band_imm(p_raw, IndexedProperties::JIT_PTR_MASK);
+                    let p_len = this.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        p_hdr,
+                        IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+                    );
+                    let p_nonempty = this.builder.ins().icmp_imm(IntCC::NotEqual, p_len, 0);
+                    this.check(p_nonempty, fallback);
+                }
+            };
+
+            if let Some((mask_var, bit_mask, ok)) = proto_ok {
+                self.with_cold(|this| {
+                    emit_proto_checks(this);
+                    this.mark_mask_valid(mask_var, bit_mask);
+                    this.builder.ins().jump(ok, &[]);
+                });
+                self.builder.switch_to_block(ok);
+                self.known_valid_masks.array_proto_clean = true;
+            } else {
+                emit_proto_checks(self);
+            }
+        }
+
+        let len32 = if let Some(len_bits) = cached_len {
+            if let Some(&raw_i32) = self.value_knowledge.int32.get(&len_bits) {
+                raw_i32
+            } else {
+                let len_tag = self.tag(len_bits);
+                let len_not_i32 = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    len_tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
+                );
+                self.check(len_not_i32, fallback);
+                self.builder.ins().ireduce(types::I32, len_bits)
+            }
+        } else {
+            let len_bits = self.builder.ins().load(
                 WORD,
                 MemFlags::trusted(),
-                p_hdr,
-                IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+                obj_ptr,
+                JsObject::JIT_PAYLOAD_OFFSET as i32,
             );
-            let p_nonempty = self.builder.ins().icmp_imm(IntCC::NotEqual, p_len, 0);
-            self.check(p_nonempty, fallback);
-        }
-
-        if let Some((flag, ok)) = proto_ok {
-            let one = self.word(1);
-            self.builder.def_var(flag, one);
-            self.builder.ins().jump(ok, &[]);
-            self.builder.switch_to_block(ok);
-        }
-
-        let len_bits = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            JsObject::JIT_PAYLOAD_OFFSET as i32,
-        );
-        let len_tag = self.tag(len_bits);
-        let len_not_i32 =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, len_tag, jit_tag(JsValue::JIT_INT32_TAG));
-        self.check(len_not_i32, fallback);
-        let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+            let len_tag = self.tag(len_bits);
+            let len_not_i32 = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                len_tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
+            );
+            self.check(len_not_i32, fallback);
+            self.builder.ins().ireduce(types::I32, len_bits)
+        };
         let len_invalid = self.builder.ins().icmp_imm(
             IntCC::UnsignedGreaterThanOrEqual,
             len32,
@@ -464,16 +491,30 @@ impl Emitter<'_, '_> {
             .icmp(IntCC::UnsignedGreaterThanOrEqual, len64, vec_cap);
         self.check(full, dense_grow);
 
-        let is_el = self.builder.ins().icmp_imm(
-            IntCC::Equal,
-            tag,
-            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        let can_be_i32 = matches!(
+            arg_ty.kind(),
+            KnownType::Int32 | KnownType::Number | KnownType::NonOwning | KnownType::Any
         );
-        let dense_el = self.builder.create_block();
-        let check_i32 = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_el, dense_el, &[], check_i32, &[]);
+        let dense_el = self.create_block();
+        let check_i32 = can_be_i32.then(|| self.create_block());
+        if let Some(check_i32) = check_i32 {
+            let not_el = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                tag,
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+            );
+            self.builder
+                .ins()
+                .brif(not_el, check_i32, &[], dense_el, &[]);
+        } else {
+            let not_el = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                tag,
+                IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+            );
+            self.check(not_el, dense_grow);
+            self.builder.ins().jump(dense_el, &[]);
+        }
 
         self.builder.switch_to_block(dense_el);
         if !arg_ty.is_non_owning() && !arg_ty.is_object_or_null() {
@@ -507,82 +548,91 @@ impl Emitter<'_, '_> {
             self.builder.ins().jump(done, &[new_len_bits.into()]);
         } else {
             let pushed = self.builder.create_block();
-            let barrier_bits = (!arg_ty.is_object()).then_some(argument.bits);
+            let barrier_bits =
+                (!self.is_known_object(arg_ty, argument.bits)).then_some(argument.bits);
             self.emit_object_write_barrier(obj_ptr, barrier_bits, pushed);
             self.builder.switch_to_block(pushed);
             self.builder.ins().jump(done, &[new_len_bits.into()]);
         }
 
-        self.builder.switch_to_block(check_i32);
-        let is_i32 =
+        if let Some(check_i32) = check_i32 {
+            self.builder.switch_to_block(check_i32);
+            let is_i32 = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                tag,
+                IndexedProperties::JIT_DENSE_I32_TAG,
+            );
+            let dense_i32 = self.create_block();
             self.builder
                 .ins()
-                .icmp_imm(IntCC::Equal, tag, IndexedProperties::JIT_DENSE_I32_TAG);
-        let dense_i32 = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_i32, dense_i32, &[], dense_grow, &[]);
+                .brif(is_i32, dense_i32, &[], dense_grow, &[]);
 
-        self.builder.switch_to_block(dense_i32);
-        if arg_ty != KnownType::Int32 {
-            let arg_tag = self.tag(argument.bits);
-            let arg_not_i32 = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                arg_tag,
-                jit_tag(JsValue::JIT_INT32_TAG),
+            self.builder.switch_to_block(dense_i32);
+            if arg_ty != KnownType::Int32 {
+                let arg_tag = self.tag(argument.bits);
+                let arg_not_i32 = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    arg_tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
+                );
+                self.check(arg_not_i32, dense_grow);
+            }
+            let val32 = self.builder.ins().ireduce(types::I32, argument.bits);
+            let offset = self.builder.ins().ishl_imm(len64, 2);
+            let addr = self.builder.ins().iadd(hdr, offset);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                val32,
+                addr,
+                IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
             );
-            self.check(arg_not_i32, dense_grow);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                new_len64,
+                hdr,
+                IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+            );
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                new_len_bits,
+                obj_ptr,
+                JsObject::JIT_PAYLOAD_OFFSET as i32,
+            );
+            self.builder.ins().jump(done, &[new_len_bits.into()]);
         }
-        let val32 = self.builder.ins().ireduce(types::I32, argument.bits);
-        let offset = self.builder.ins().ishl_imm(len64, 2);
-        let addr = self.builder.ins().iadd(hdr, offset);
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            val32,
-            addr,
-            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            new_len64,
-            hdr,
-            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            new_len_bits,
-            obj_ptr,
-            JsObject::JIT_PAYLOAD_OFFSET as i32,
-        );
-        self.builder.ins().jump(done, &[new_len_bits.into()]);
 
         self.builder.switch_to_block(dense_grow);
-        let grow_bits = self.helper(
-            self.signatures.array_push,
-            array_push_dense_grow as *const () as usize,
-            &[receiver.bits, argument.bits, new_len_bits],
-        );
-        let grow_failed =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, grow_bits, JsValue::null().jit_bits() as i64);
-        self.check(grow_failed, miss);
-        self.builder.ins().jump(done, &[grow_bits.into()]);
+        self.with_cold(|this| {
+            let grow_bits = this.helper(
+                this.signatures.array_push,
+                array_push_dense_grow as *const () as usize,
+                &[receiver.bits, argument.bits, new_len_bits],
+            );
+            let grow_failed = this.builder.ins().icmp_imm(
+                IntCC::Equal,
+                grow_bits,
+                JsValue::null().jit_bits() as i64,
+            );
+            this.check(grow_failed, miss);
+            this.builder.ins().jump(done, &[grow_bits.into()]);
+        });
 
         self.builder.switch_to_block(fallback);
-        let meta_ptr = self.word(meta_addr);
-        let bits = self.helper(
-            self.signatures.array_push,
-            array_push as *const () as usize,
-            &[receiver.bits, argument.bits, meta_ptr],
-        );
-        let failed =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
-        self.check(failed, miss);
-        self.clobber_array_proto_clean();
-        self.builder.ins().jump(done, &[bits.into()]);
+        self.with_cold(|this| {
+            let meta_ptr = this.word(meta_addr);
+            let bits = this.helper(
+                this.signatures.array_push,
+                array_push as *const () as usize,
+                &[receiver.bits, argument.bits, meta_ptr],
+            );
+            let failed =
+                this.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, bits, JsValue::null().jit_bits() as i64);
+            this.check(failed, miss);
+            this.clobber_array_proto_clean();
+            this.builder.ins().jump(done, &[bits.into()]);
+        });
 
         self.builder.switch_to_block(done);
         let bits = self.builder.block_params(done)[0];
@@ -598,6 +648,7 @@ impl Emitter<'_, '_> {
         record_var: Option<Variable>,
         facts: Option<ReceiverFacts>,
         array_shape_addr: usize,
+        cached_len: Option<Value>,
         miss: Block,
     ) -> Pair {
         const SHAPE_OFFSET: i32 =
@@ -628,7 +679,7 @@ impl Emitter<'_, '_> {
         } else {
             self.guard_array_access::<false>(
                 receiver.bits,
-                receiver_ty.is_object(),
+                self.is_known_object(receiver_ty, receiver.bits),
                 known_array,
                 record_var,
                 fallback,
@@ -673,19 +724,35 @@ impl Emitter<'_, '_> {
             self.builder.def_var(facts.shape, shape_const);
         }
 
-        let len_bits = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            obj_ptr,
-            JsObject::JIT_PAYLOAD_OFFSET as i32,
-        );
-        let len_tag = self.tag(len_bits);
-        let len_not_i32 =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, len_tag, jit_tag(JsValue::JIT_INT32_TAG));
-        self.check(len_not_i32, fallback);
-        let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+        let len32 = if let Some(len_bits) = cached_len {
+            if let Some(&raw_i32) = self.value_knowledge.int32.get(&len_bits) {
+                raw_i32
+            } else {
+                let len_tag = self.tag(len_bits);
+                let len_not_i32 = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    len_tag,
+                    jit_tag(JsValue::JIT_INT32_TAG),
+                );
+                self.check(len_not_i32, fallback);
+                self.builder.ins().ireduce(types::I32, len_bits)
+            }
+        } else {
+            let len_bits = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                obj_ptr,
+                JsObject::JIT_PAYLOAD_OFFSET as i32,
+            );
+            let len_tag = self.tag(len_bits);
+            let len_not_i32 = self.builder.ins().icmp_imm(
+                IntCC::NotEqual,
+                len_tag,
+                jit_tag(JsValue::JIT_INT32_TAG),
+            );
+            self.check(len_not_i32, fallback);
+            self.builder.ins().ireduce(types::I32, len_bits)
+        };
         let len_negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, len32, 0);
         self.check(len_negative, fallback);
         let len64 = self.builder.ins().uextend(WORD, len32);

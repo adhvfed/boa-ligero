@@ -996,6 +996,13 @@ pub(in super::super) fn compile(
     emitter.mark_valid_mask_cacheable(emitter.inherited_valid_mask, inherited_cacheable_mask);
     emitter.mark_valid_mask_cacheable(emitter.instanceof_valid_mask, emitter.instanceof_all_bits);
     emitter.mark_valid_mask_cacheable(emitter.vconstruct_valid_mask, vconstruct_cacheable_mask);
+    if let Some(((_, array_proto_ptr, object_proto_ptr), mask_var, bit_mask)) =
+        emitter.array_proto_clean
+    {
+        emitter.mark_valid_mask_cacheable(Some(mask_var), bit_mask);
+        new_const_global_slots.push((array_proto_ptr, u32::MAX));
+        new_const_global_slots.push((object_proto_ptr, u32::MAX));
+    }
     let mut const_shared_shapes = tier.const_shared_shapes.clone();
     const_shared_shapes.extend(new_const_shared_shapes.iter().copied());
     emitter.const_shared_shapes = const_shared_shapes;
@@ -1602,9 +1609,9 @@ struct Emitter<'a, 'b> {
     inherited_by_object_slot: FxHashMap<(usize, u32), u64>,
     /// Bitmask of `inherited_values` entries keyed by property name.
     inherited_by_name: FxHashMap<JsString, u64>,
-    /// Cached SSA flag indicating `Array.prototype` and `Object.prototype` have valid
+    /// Cached validity mask bit indicating `Array.prototype` and `Object.prototype` have valid
     /// prototype chains and empty indexed properties for `(chain_valid_ptr, array_proto_ptr, object_proto_ptr)`.
-    array_proto_clean: Option<((usize, usize, usize), Variable)>,
+    array_proto_clean: Option<((usize, usize, usize), Variable, u64)>,
     /// Cached SSA 64-bit validity mask for `InstanceOf` RHS constructor shape,
     /// layout version, and `prototype` slot verification.
     instanceof_valid_mask: Option<Variable>,

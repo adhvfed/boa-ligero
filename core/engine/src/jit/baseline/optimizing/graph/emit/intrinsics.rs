@@ -230,6 +230,14 @@ impl Emitter<'_, '_> {
                 let fast_ptrs = meta.inline_fast_ptrs();
                 let meta_addr = std::ptr::from_ref(&*meta) as usize;
                 self.dependencies.array_proto_metas.push(meta);
+                let cached_len = (recv_alias != 0)
+                    .then(|| {
+                        self.slot_cache
+                            .get(&(recv_alias, StaticJsStrings::LENGTH))
+                            .filter(|entry| entry.non_owning)
+                            .map(|entry| entry.value.bits)
+                    })
+                    .flatten();
                 let out = self.emit_array_push(
                     receiver,
                     receiver_ty,
@@ -240,6 +248,7 @@ impl Emitter<'_, '_> {
                     arg_ty,
                     fast_ptrs,
                     meta_addr,
+                    cached_len,
                     miss,
                 );
                 if let Some(var) = record_var {
@@ -280,6 +289,14 @@ impl Emitter<'_, '_> {
                     .then(|| self.builder.declare_var(types::I8));
                 let recv_facts = frame.class_facts.get(&recv_class).copied();
                 let array_shape_addr = array_shape.to_addr_usize();
+                let cached_len = (recv_alias != 0)
+                    .then(|| {
+                        self.slot_cache
+                            .get(&(recv_alias, StaticJsStrings::LENGTH))
+                            .filter(|entry| entry.non_owning)
+                            .map(|entry| entry.value.bits)
+                    })
+                    .flatten();
                 let out = self.emit_array_pop(
                     receiver,
                     receiver_ty,
@@ -287,6 +304,7 @@ impl Emitter<'_, '_> {
                     record_var,
                     recv_facts,
                     array_shape_addr,
+                    cached_len,
                     miss,
                 );
                 if let Some(var) = record_var {
