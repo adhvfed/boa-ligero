@@ -352,6 +352,9 @@ struct Emitter<'a, 'b> {
     preemption_guarded: bool,
     /// Hoisted `remaining` decrement metadata for the active guarded loop.
     hoisted_remaining: Option<HoistedRemaining>,
+    /// Loop-invariant register proven equal to `1` / `1.0` inside the active
+    /// unit-multiplier specialized inner loop (`x * 1.0 === x` in IEEE-754).
+    unit_mul_reg: Option<u8>,
     /// Per-block mask of `Add`/`Sub`/`Mul` ops safe to emit as wrapping `i32` (bitwise-sink).
     truncate_ops: Vec<bool>,
     truncate_start: usize,
@@ -3854,17 +3857,32 @@ impl<'a> Emitter<'a, '_> {
                 Some(self.compare(lhs, rhs, condition, Comparison::LooseEquality))
             }
             Step::Binary(dst, lhs_reg, rhs_reg, operation) => {
-                let (lhs, rhs) = (self.operand(state, lhs_reg), self.operand(state, rhs_reg));
-                let val = self.binary(
-                    index,
-                    state,
-                    operands,
-                    operation,
-                    lhs,
-                    rhs,
-                    result,
-                    Some(dst),
-                );
+                let val = if matches!(operation, Binary::Mul)
+                    && result == Kind::Double
+                    && self
+                        .unit_mul_reg
+                        .is_some_and(|m| m == lhs_reg || m == rhs_reg)
+                {
+                    let other_reg = if self.unit_mul_reg == Some(lhs_reg) {
+                        rhs_reg
+                    } else {
+                        lhs_reg
+                    };
+                    let other = self.operand(state, other_reg);
+                    self.double(other)
+                } else {
+                    let (lhs, rhs) = (self.operand(state, lhs_reg), self.operand(state, rhs_reg));
+                    self.binary(
+                        index,
+                        state,
+                        operands,
+                        operation,
+                        lhs,
+                        rhs,
+                        result,
+                        Some(dst),
+                    )
+                };
                 Some(val)
             }
             Step::Remainder(_, lhs, rhs) => {
@@ -14692,29 +14710,114 @@ impl<'a> Emitter<'a, '_> {
                     }
                 });
 
-            let mut guarded = self.blocks.clone();
-            for block in guarded[header..=last].iter_mut().flatten() {
-                *block = self.builder.create_block();
+            let unit_mul_cand = self.find_unit_mul_candidate(header, last);
+            if let Some((m_reg, m_kind)) = unit_mul_cand
+                && let Some(m_val) = self.get(usize::from(m_reg), m_kind)
+            {
+                let is_unit = match m_kind {
+                    Kind::Int => self.builder.ins().icmp_imm(IntCC::Equal, m_val, 1),
+                    Kind::Double => {
+                        let one = self.builder.ins().f64const(1.0);
+                        self.builder.ins().fcmp(FloatCC::Equal, m_val, one)
+                    }
+                    _ => unreachable!(),
+                };
+                let mut unit_guarded = self.blocks.clone();
+                for block in unit_guarded[header..=last].iter_mut().flatten() {
+                    *block = self.builder.create_block();
+                }
+                let mut regular_guarded = self.blocks.clone();
+                for block in regular_guarded[header..=last].iter_mut().flatten() {
+                    *block = self.builder.create_block();
+                }
+                self.builder.ins().brif(
+                    is_unit,
+                    unit_guarded[entry].expect("unit guarded entry"),
+                    &[],
+                    regular_guarded[entry].expect("regular guarded entry"),
+                    &[],
+                );
+                let original = std::mem::replace(&mut self.blocks, unit_guarded);
+                self.proven = bounds.proven;
+                self.proven_start = header;
+                self.preemption_guarded = true;
+                self.hoisted_remaining = hoisted;
+                self.unit_mul_reg = Some(m_reg);
+                self.body(header..last + 1);
+                self.unit_mul_reg = None;
+                self.blocks = regular_guarded;
+                self.body(header..last + 1);
+                self.proven.clear();
+                self.proven_start = 0;
+                self.preemption_guarded = false;
+                self.hoisted_remaining = None;
+                self.blocks = original;
+            } else {
+                let mut guarded = self.blocks.clone();
+                for block in guarded[header..=last].iter_mut().flatten() {
+                    *block = self.builder.create_block();
+                }
+                self.builder
+                    .ins()
+                    .jump(guarded[entry].expect("guarded entry"), &[]);
+                let original = std::mem::replace(&mut self.blocks, guarded);
+                self.proven = bounds.proven;
+                self.proven_start = header;
+                self.preemption_guarded = true;
+                self.hoisted_remaining = hoisted;
+                self.body(header..last + 1);
+                self.proven.clear();
+                self.proven_start = 0;
+                self.preemption_guarded = false;
+                self.hoisted_remaining = None;
+                self.blocks = original;
             }
-            self.builder
-                .ins()
-                .jump(guarded[entry].expect("guarded entry"), &[]);
-            let original = std::mem::replace(&mut self.blocks, guarded);
-            self.proven = bounds.proven;
-            self.proven_start = header;
-            self.preemption_guarded = true;
-            self.hoisted_remaining = hoisted;
-            self.body(header..last + 1);
-            self.proven.clear();
-            self.proven_start = 0;
-            self.preemption_guarded = false;
-            self.hoisted_remaining = None;
-            self.blocks = original;
             self.blocks[entry] = Some(checked);
             self.body(header..count);
         } else {
             self.body(0..count);
         }
+    }
+
+    fn find_unit_mul_candidate(&self, header: usize, last: usize) -> Option<(u8, Kind)> {
+        if self.site.has_calls || last.saturating_sub(header) > 64 {
+            return None;
+        }
+        let ops = &self.site.operations;
+        let written: u64 = ops[header..=last]
+            .iter()
+            .fold(0, |mask, op| mask | op.step.effects().1);
+        let entry_state = self.layout.states[header]?;
+        let mut float_cand = None;
+        for idx in header..=last {
+            if let Step::Binary(dst, lhs, rhs, Binary::Mul) = ops[idx].step {
+                let Some(op_state) = self.layout.states[idx] else {
+                    continue;
+                };
+                let (Some(lh), Some(rh)) = (op_state[usize::from(lhs)], op_state[usize::from(rhs)])
+                else {
+                    continue;
+                };
+                if lh.kind != Kind::Double && rh.kind != Kind::Double {
+                    continue;
+                }
+                for (cand, other) in [(lhs, rhs), (rhs, lhs)] {
+                    if (written & bit(cand)) != 0 || cand == dst || cand == other {
+                        continue;
+                    }
+                    let Some(held) = entry_state[usize::from(cand)] else {
+                        continue;
+                    };
+                    if held.kind == Kind::Int {
+                        return Some((cand, Kind::Int));
+                    }
+                    if held.kind == Kind::Double && float_cand.is_none() {
+                        float_cand = Some((cand, Kind::Double));
+                    }
+                }
+            }
+        }
+        float_cand
     }
 
     fn compute_truncation_mask(&self, ops: &[TruncOp], live_after: u64) -> Vec<bool> {
@@ -16100,6 +16203,7 @@ fn compile_fast(
         proven_start: 0,
         preemption_guarded: false,
         hoisted_remaining: None,
+        unit_mul_reg: None,
         truncate_ops: Vec::new(),
         truncate_start: 0,
         ir_budget_exceeded: false,
@@ -16264,6 +16368,7 @@ pub(super) fn compile(
         proven_start: 0,
         preemption_guarded: false,
         hoisted_remaining: None,
+        unit_mul_reg: None,
         truncate_ops: Vec::new(),
         truncate_start: 0,
         ir_budget_exceeded: false,

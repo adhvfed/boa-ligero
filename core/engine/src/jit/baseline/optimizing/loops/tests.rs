@@ -3061,3 +3061,82 @@ fn global_lexical_writes_survive_a_throw_after_tier_up() {
     );
     assert!(stats.loop_iterations >= 12 * 128, "{stats:?}");
 }
+
+#[test]
+fn unit_multiplier_inner_loop_versioning_preserves_ieee754() {
+    let source = r#"
+        function stencilInt(x, x0, rows, width, a, invC) {
+            var rowSize = width + 2;
+            for (var j = 1; j <= rows; j++) {
+                var lastRow = (j - 1) * rowSize;
+                var currentRow = j * rowSize;
+                var nextRow = (j + 1) * rowSize;
+                var lastX = x[currentRow];
+                ++currentRow;
+                for (var i = 1; i <= width; i++) {
+                    lastX = x[currentRow] =
+                        (x0[currentRow] + a * (lastX + x[++currentRow] + x[++lastRow] + x[++nextRow])) * invC;
+                }
+            }
+        }
+        function scaleFloat(dst, src, rows, width, scale) {
+            for (var j = 0; j < rows; j++) {
+                var base = j * width;
+                for (var i = 0; i < width; i++) {
+                    dst[base + i] = src[base + i] * scale;
+                }
+            }
+        }
+
+        var w = 16, r = 4, sz = (w + 2) * (r + 2);
+        var x = new Array(sz);
+        var x0 = new Array(sz);
+        for (var k = 0; k < sz; k++) {
+            x[k] = (k % 7) * 0.25 - 0.5;
+            x0[k] = (k % 5) * 0.125;
+        }
+        for (var iter = 0; iter < 8; iter++) {
+            stencilInt(x, x0, r, w, 1, 0.25);
+        }
+        var sum1 = 0;
+        for (var k = 0; k < sz; k++) sum1 += x[k];
+        // Non-unit multipliers must take the regular guarded path with exact results.
+        stencilInt(x, x0, r, w, 2, 0.125);
+        stencilInt(x, x0, r, w, 0, 1.0);
+        stencilInt(x, x0, r, w, -1, 0.5);
+        var sum2 = 0;
+        for (var k = 0; k < sz; k++) sum2 += x[k];
+
+        // Verify exact IEEE-754 identity for -0.0, +0.0, NaN, +/-Infinity, subnormals under scale === 1.0.
+        var specials = [-0.0, +0.0, 1.5, -2.25, Number.MIN_VALUE, -Number.MIN_VALUE, Infinity, -Infinity, NaN, 42.5];
+        var dst = new Array(specials.length);
+        for (var k = 0; k < dst.length; k++) dst[k] = 0.0;
+        for (var iter = 0; iter < 12; iter++) {
+            scaleFloat(dst, specials, 1, specials.length, 1.0);
+        }
+        var eq0 = Object.is(dst[0], -0.0);
+        var eq1 = Object.is(dst[1], +0.0);
+        var eq4 = Object.is(dst[4], Number.MIN_VALUE);
+        var eq5 = Object.is(dst[5], -Number.MIN_VALUE);
+        var eq6 = dst[6] === Infinity;
+        var eq7 = dst[7] === -Infinity;
+        var eq8 = Number.isNaN(dst[8]);
+        // Now non-unit float scales including -1.0 and -0.0.
+        scaleFloat(dst, specials, 1, specials.length, -1.0);
+        var neg0 = Object.is(dst[0], +0.0) && Object.is(dst[1], -0.0);
+        scaleFloat(dst, specials, 1, specials.length, 0.5);
+        var half2 = dst[2];
+        [sum1.toFixed(8), sum2.toFixed(8), eq0, eq1, eq4, eq5, eq6, eq7, eq8, neg0, half2].join(",")
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    for run in [differential, differential_opt] {
+        let stats = run(source, &expected);
+        assert!(stats.loop_iterations > 0, "{stats:?}");
+    }
+}
