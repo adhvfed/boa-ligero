@@ -12704,3 +12704,109 @@ fn epoch_const_deps_invalidation_and_recompilation() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 4 && stats.entries >= 80, "{stats:?}");
 }
+
+#[test]
+fn direct_lean_native_call_transitive_invalidation_and_mutual_recursion() {
+    const SOURCE: &str = r#"
+        var CALLEE_SCALE = 3;
+        var PING_BIAS = 1;
+        var PONG_BIAS = 2;
+        function Tag() {}
+        var tagInst = new Tag();
+        var box = { v: 10 };
+
+        // Self-recursive 2-arg callee with ConstDep::Global, ConstDep::InstanceOf,
+        // and FieldRepDep (box.v), made large enough to stay Call::Native.
+        function leanCallee(n, b) {
+            if (n <= 0) {
+                var extra = (tagInst instanceof Tag) ? 100 : 1;
+                return b.v * CALLEE_SCALE + extra;
+            }
+            var t1 = b.v + 1;
+            var t2 = t1 + 2;
+            var t3 = t2 + 3;
+            var t4 = t3 + 4;
+            var t5 = t4 + 5;
+            var t6 = t5 - 15;
+            return leanCallee(n - 1, b) + (t6 - b.v) + 1;
+        }
+
+        // Caller does NOT directly reference CALLEE_SCALE, Tag, or box.v.
+        function leanCaller(n, b) {
+            var acc = 0;
+            for (var i = 0; i < 4; i++) {
+                acc += leanCallee(n, b);
+            }
+            return acc;
+        }
+
+        // Mutually recursive pair where each is also self-recursive (lean_entry).
+        function ping(n, b) {
+            if (n <= 0) return b.v + PING_BIAS;
+            if ((n & 3) === 0) return ping(n - 1, b) + 1;
+            return pong(n - 1, b) + 2;
+        }
+        function pong(n, b) {
+            if (n <= 0) return b.v + PONG_BIAS;
+            if ((n & 3) === 0) return pong(n - 1, b) + 3;
+            return ping(n - 1, b) + 4;
+        }
+
+        for (var i = 0; i < 40; i++) {
+            leanCaller(3, box);
+            ping(5, box);
+            pong(5, box);
+        }
+        var r0 = [leanCaller(3, box), ping(5, box), pong(5, box)].join(",");
+
+        // 1. Unrelated global mutation bumps const_gen; exercises cycle-safe verify_const_deps.
+        globalThis.UNRELATED_LEAN = 42;
+        var r1 = [leanCaller(3, box), ping(5, box), pong(5, box)].join(",");
+
+        // 2. Mutate callee-only ConstDep::Global -> must invalidate lean callee transitively.
+        CALLEE_SCALE = 5;
+        PING_BIAS = 10;
+        for (var i = 0; i < 15; i++) {
+            leanCaller(3, box);
+            ping(5, box);
+        }
+        var r2 = [leanCaller(3, box), ping(5, box), pong(5, box)].join(",");
+
+        // 3. Widen callee-only FieldRepDep (i32 -> f64) -> must invalidate transitively.
+        box.v = 2.5;
+        for (var i = 0; i < 15; i++) {
+            leanCaller(3, box);
+            ping(5, box);
+        }
+        var r3 = [leanCaller(3, box), ping(5, box), pong(5, box)].join(",");
+
+        // 4. Mutate callee-only ConstDep::InstanceOf (Tag.prototype).
+        Tag.prototype = {};
+        var r4 = leanCaller(3, box);
+
+        // 5. Deep recursion RangeError through lean Caller -> lean Callee.
+        var threw = false;
+        try {
+            leanCaller(100000, box);
+        } catch (e) {
+            threw = e instanceof RangeError;
+        }
+
+        // 6. Poison realm global env via eval.
+        eval("var EVAL_POISON_LEAN = 7;");
+        var r5 = [leanCaller(3, box), ping(5, box), threw].join(",");
+
+        [r0, r1, r2, r3, r4, r5].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 4 && stats.entries >= 80, "{stats:?}");
+}

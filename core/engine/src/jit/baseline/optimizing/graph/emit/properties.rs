@@ -280,7 +280,7 @@ impl Emitter<'_, '_> {
                     entry.is_ordinary_vtable(),
                 ))
             } else if let Some(recv_shape) =
-                lookup_known_shape(&self.dependencies.field_reps, known_clean).cloned()
+                lookup_known_shape(&self.dependencies.field_reps.deps, known_clean).cloned()
                 && recv_shape.is_stable()
                 && recv_shape.is_ordinary_named_reads()
                 && let Some(slot) = recv_shape.lookup(&PropertyKey::from(ic.name.clone()))
@@ -2320,7 +2320,7 @@ impl Emitter<'_, '_> {
                     false,
                 ))
             } else if let Some(recv_shape) =
-                lookup_known_shape(&self.dependencies.field_reps, known_clean).cloned()
+                lookup_known_shape(&self.dependencies.field_reps.deps, known_clean).cloned()
                 && recv_shape.is_stable()
                 && recv_shape.is_ordinary_vtable()
                 && let Some(slot) = recv_shape.lookup(&PropertyKey::from(ic.name.clone()))

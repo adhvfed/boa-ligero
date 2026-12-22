@@ -186,6 +186,7 @@ impl Emitter<'_, '_> {
     pub(super) fn emit_native_call(
         &mut self,
         indirect_entry: Option<Value>,
+        lean_native: Option<(*const usize, LeanContract, Option<u64>)>,
         push_active_frame: bool,
         reclaim_roots: bool,
         callee_no_gc: bool,
@@ -200,13 +201,14 @@ impl Emitter<'_, '_> {
         caller_exit: Option<&CallerExit>,
         miss: Block,
     ) {
-        let is_lean_self = indirect_entry.is_none() && self.lean_self_entry;
+        let is_lean_self =
+            indirect_entry.is_none() && lean_native.is_none() && self.lean_self_entry;
         let caller_stack = callers
             .iter()
             .map(|s| unsafe { (*s.function).frame_stack() })
             .sum::<usize>()
             + unsafe { (*saved.function).frame_stack() };
-        let (entry_ctx_arg, second_arg, saved_remaining) = if is_lean_self {
+        let (indirect_entry, entry_ctx_arg, second_arg, saved_remaining) = if is_lean_self {
             debug_assert!(!push_active_frame);
             debug_assert_eq!(inputs.len(), self.self_arguments + 2);
             self.check_stack_floor(miss);
@@ -246,12 +248,108 @@ impl Emitter<'_, '_> {
             } else {
                 self.word(JsValue::undefined().jit_bits() as usize)
             };
-            (valid_mask_arg, second_or_holder, Some(saved_rem))
+            (None, valid_mask_arg, second_or_holder, Some(saved_rem))
+        } else if let Some((lean_entry_ptr, lean, callee_known_bits)) = lean_native {
+            debug_assert!(!push_active_frame);
+            debug_assert_eq!(inputs.len(), lean.arguments + 2);
+            if callee_known_bits != Some(lean.primary_callee_bits) {
+                let wrong_callee = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    inputs[1].bits,
+                    lean.primary_callee_bits as i64,
+                );
+                self.check(wrong_callee, miss);
+            }
+            if lean.root_poison_addr != 0 {
+                if let Some(expected) = lean.clean_env_gen {
+                    if !(self.known_valid_masks.realm_poison_clear
+                        && self.realm_clean_env_gen == Some(expected))
+                    {
+                        let gen_ptr = self.word(crate::environments::env_layout_gen_ptr() as usize);
+                        let cur_gen =
+                            self.builder
+                                .ins()
+                                .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+                        let changed =
+                            self.builder
+                                .ins()
+                                .icmp_imm(IntCC::NotEqual, cur_gen, expected as i64);
+                        self.check(changed, miss);
+                        if self.realm_clean_env_gen == Some(expected) {
+                            self.known_valid_masks.realm_poison_clear = true;
+                        }
+                    }
+                } else if !(self.known_valid_masks.realm_poison_clear
+                    && lean.root_poison_addr == self.root_global_poison_addr)
+                {
+                    let flag = self.word(lean.root_poison_addr);
+                    let poisoned = self
+                        .builder
+                        .ins()
+                        .load(types::I8, MemFlags::trusted(), flag, 0);
+                    self.check(poisoned, miss);
+                    if lean.root_poison_addr == self.root_global_poison_addr {
+                        self.known_valid_masks.realm_poison_clear = true;
+                    }
+                }
+            }
+            self.check_stack_floor(miss);
+            if lean.needs_field_rep_check {
+                self.field_rep_dirty = FieldRepDirty::None;
+                self.emit_field_rep_check_raw(miss);
+            } else {
+                self.flush_field_rep_dirty(miss);
+            }
+            if lean.needs_const_deps_check {
+                self.flush_const_deps_dirty(miss);
+            }
+            let entry_slot = self.word(lean_entry_ptr as usize);
+            let callee_entry = self
+                .builder
+                .ins()
+                .load(WORD, MemFlags::trusted(), entry_slot, 0);
+            self.require_nonzero(callee_entry, miss);
+            let saved_rem = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                self.activation,
+                offset_of!(Activation, remaining_stack) as i32,
+            );
+            let required = caller_stack.saturating_add(lean.inline_stack);
+            let stack_overflow =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, saved_rem, required as i64);
+            self.check(stack_overflow, miss);
+            let reduced = self
+                .builder
+                .ins()
+                .iadd_imm(saved_rem, -(caller_stack as i64));
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                reduced,
+                self.activation,
+                offset_of!(Activation, remaining_stack) as i32,
+            );
+            let valid_mask_arg = self.word(0);
+            let second_or_holder = if lean.arguments >= 2 {
+                inputs[3].bits
+            } else if lean.passes_holder_in_second {
+                self.word(0)
+            } else {
+                self.word(JsValue::undefined().jit_bits() as usize)
+            };
+            (
+                Some(callee_entry),
+                valid_mask_arg,
+                second_or_holder,
+                Some(saved_rem),
+            )
         } else {
             let input_ptr = self.spill_call_inputs(inputs, miss);
             let undefined = self.word(JsValue::undefined().jit_bits() as usize);
             let second = inputs.get(3).map_or(undefined, |value| value.bits);
-            (input_ptr, second, None)
+            (indirect_entry, input_ptr, second, None)
         };
         let prev_active =
             push_active_frame.then(|| self.push_active_frames(callers, saved, caller_depth, false));

@@ -107,7 +107,7 @@ impl Signatures {
             event: signature(&[WORD, types::I8], None),
             boundary: signature(&[WORD, WORD], None),
             preemption: signature(&[WORD], Some(types::I8)),
-            verify_field_reps: signature(&[WORD, WORD], Some(types::I8)),
+            verify_field_reps: signature(&[WORD], Some(types::I8)),
             verify_const_deps: signature(&[WORD, WORD, WORD], Some(types::I8)),
             math_random: signature(&[], Some(types::F64)),
             math_pow: signature(&[types::F64, types::F64], Some(types::F64)),

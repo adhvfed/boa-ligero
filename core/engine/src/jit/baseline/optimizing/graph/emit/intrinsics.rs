@@ -491,6 +491,7 @@ impl Emitter<'_, '_> {
         saved: &Snapshot,
         miss: Block,
         is_tail_call: bool,
+        callee_known_bits: Option<u64>,
     ) {
         let FrameEntry {
             inputs,
@@ -500,21 +501,34 @@ impl Emitter<'_, '_> {
             caller_exit,
             ..
         } = entry;
+        let lean_native_contract = match target {
+            Call::Native(function, _, false, Some(st), _)
+                if self.has_lean_callees && st.is_lean_active() =>
+            {
+                st.lean_contract()
+                    .filter(|lean| lean.arguments == function.key.arguments)
+            }
+            _ => None,
+        };
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
         if !matches!(target, Call::Inline(..)) {
-            let lean_self_inline_depth =
-                if matches!(target, Call::SelfRecursive(_)) && self.self_inline_depth > 1 {
-                    self.self_inline_depth
-                } else {
-                    1
-                };
+            let lean_inline_depth = if matches!(target, Call::SelfRecursive(_))
+                && self.lean_self_entry
+                && self.self_inline_depth > 1
+            {
+                self.self_inline_depth
+            } else if let Some(lean) = lean_native_contract {
+                lean.inline_depth.max(1)
+            } else {
+                1
+            };
             if is_tail_call {
                 self.emit_tail_call_depth_check(depth, miss);
-                if lean_self_inline_depth > 1 {
+                if lean_inline_depth > 1 {
                     let deepest = self
                         .builder
                         .ins()
-                        .iadd_imm(depth, (lean_self_inline_depth - 1) as i64);
+                        .iadd_imm(depth, (lean_inline_depth - 1) as i64);
                     let max_depth = self.builder.ins().load(
                         WORD,
                         MemFlags::trusted(),
@@ -528,10 +542,10 @@ impl Emitter<'_, '_> {
                     self.check(overflow, miss);
                 }
             } else {
-                let check_depth = if lean_self_inline_depth > 1 {
+                let check_depth = if lean_inline_depth > 1 {
                     self.builder
                         .ins()
-                        .iadd_imm(depth, (lean_self_inline_depth - 1) as i64)
+                        .iadd_imm(depth, (lean_inline_depth - 1) as i64)
                 } else {
                     depth
                 };
@@ -579,39 +593,60 @@ impl Emitter<'_, '_> {
             Call::Native(function, target, callee_materializes, shape_target, callee_no_gc) => {
                 self.dependencies.functions.push(Gc::clone(function));
                 self.dependencies.targets.push(Rc::clone(target));
-                let (entry_slot, clobber, guarded_no_gc) = if let Some(st) = shape_target {
-                    self.dependencies.shape_targets.push(Rc::clone(st));
-                    (
-                        self.word(st.entry_ptr() as usize),
-                        CallClobber::TargetShapePreserving(st.as_ref()),
-                        false,
-                    )
-                } else if *callee_materializes {
-                    (
-                        self.word(target.entry_ptr() as usize),
-                        CallClobber::Full,
-                        false,
-                    )
-                } else if *callee_no_gc {
-                    self.dependencies.no_gc_targets.push(Rc::clone(target));
-                    (
-                        self.word(target.no_gc_entry_ptr() as usize),
-                        CallClobber::Full,
-                        true,
-                    )
-                } else {
-                    self.dependencies.pure_targets.push(Rc::clone(target));
-                    (
-                        self.word(target.pure_entry_ptr() as usize),
-                        CallClobber::Full,
-                        false,
-                    )
-                };
-                let callee_entry =
-                    self.builder
-                        .ins()
-                        .load(WORD, MemFlags::trusted(), entry_slot, 0);
-                self.require_nonzero(callee_entry, miss);
+                let (indirect_entry, lean_native, clobber, guarded_no_gc) =
+                    if let Some(st) = shape_target {
+                        self.dependencies.shape_targets.push(Rc::clone(st));
+                        if let Some(lean) = lean_native_contract {
+                            self.record_lean_callee(st, lean);
+                            (
+                                None,
+                                Some((st.lean_entry_ptr(), lean, callee_known_bits)),
+                                CallClobber::TargetShapePreserving(st.as_ref()),
+                                false,
+                            )
+                        } else {
+                            let entry_slot = self.word(st.entry_ptr() as usize);
+                            let callee_entry =
+                                self.builder
+                                    .ins()
+                                    .load(WORD, MemFlags::trusted(), entry_slot, 0);
+                            self.require_nonzero(callee_entry, miss);
+                            (
+                                Some(callee_entry),
+                                None,
+                                CallClobber::TargetShapePreserving(st.as_ref()),
+                                false,
+                            )
+                        }
+                    } else {
+                        let (entry_slot, clobber, guarded_no_gc) = if *callee_materializes {
+                            (
+                                self.word(target.entry_ptr() as usize),
+                                CallClobber::Full,
+                                false,
+                            )
+                        } else if *callee_no_gc {
+                            self.dependencies.no_gc_targets.push(Rc::clone(target));
+                            (
+                                self.word(target.no_gc_entry_ptr() as usize),
+                                CallClobber::Full,
+                                true,
+                            )
+                        } else {
+                            self.dependencies.pure_targets.push(Rc::clone(target));
+                            (
+                                self.word(target.pure_entry_ptr() as usize),
+                                CallClobber::Full,
+                                false,
+                            )
+                        };
+                        let callee_entry =
+                            self.builder
+                                .ins()
+                                .load(WORD, MemFlags::trusted(), entry_slot, 0);
+                        self.require_nonzero(callee_entry, miss);
+                        (Some(callee_entry), None, clobber, guarded_no_gc)
+                    };
                 let reclaim_roots = !self.no_gc
                     && (self.self_recursive
                         || self.reclaims_roots
@@ -623,7 +658,8 @@ impl Emitter<'_, '_> {
                     .as_ref()
                     .map_or(KnownType::Any, |st| st.return_type.get());
                 self.emit_native_call(
-                    Some(callee_entry),
+                    indirect_entry,
+                    lean_native,
                     *callee_materializes,
                     reclaim_roots,
                     guarded_no_gc,
@@ -647,6 +683,7 @@ impl Emitter<'_, '_> {
                     CallClobber::Full
                 };
                 self.emit_native_call(
+                    None,
                     None,
                     self.self_materializes,
                     !self.no_gc,

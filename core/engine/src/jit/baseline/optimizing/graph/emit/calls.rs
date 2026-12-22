@@ -640,7 +640,14 @@ impl Emitter<'_, '_> {
                     inputs: &arm_inputs,
                     ..arm_base_entry
                 };
-                self.one_call(target, arm_entry, &saved, arm_miss, op.is_tail_call);
+                self.one_call(
+                    target,
+                    arm_entry,
+                    &saved,
+                    arm_miss,
+                    op.is_tail_call,
+                    Some(entry_bits),
+                );
                 self.builder.switch_to_block(arm_miss);
                 let mut arm_miss_snap = frame.snapshot(self.builder, op_index, op.pc, op.depth);
                 arm_miss_snap.state[frame.registers.len() + first + 1] =
@@ -662,6 +669,10 @@ impl Emitter<'_, '_> {
                 } else {
                     arm_base_entry
                 };
+                let known_callee_bits = input_const_objects
+                    .get(1)
+                    .and_then(Option::as_ref)
+                    .map(|obj| JsValue::from(obj.clone()).jit_bits());
                 if matches!(target, Call::SelfRecursive(_))
                     && let Some(ref tco) = frame.self_tail_call
                     && tco.pcs.contains(&op.pc)
@@ -680,9 +691,23 @@ impl Emitter<'_, '_> {
                     self.builder.switch_to_block(tail_jump);
                     self.emit_self_tail_call(frame, tco, arm_entry.inputs, miss, op.is_tail_call);
                     self.builder.switch_to_block(slow_self);
-                    self.one_call(target, arm_entry, &saved, miss, op.is_tail_call);
+                    self.one_call(
+                        target,
+                        arm_entry,
+                        &saved,
+                        miss,
+                        op.is_tail_call,
+                        known_callee_bits,
+                    );
                 } else {
-                    self.one_call(target, arm_entry, &saved, miss, op.is_tail_call);
+                    self.one_call(
+                        target,
+                        arm_entry,
+                        &saved,
+                        miss,
+                        op.is_tail_call,
+                        known_callee_bits,
+                    );
                 }
             }
             self.collect_next_return_slot_cache = false;

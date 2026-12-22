@@ -52,8 +52,8 @@ use super::super::super::{
 use super::{
     super::{
         self as runtime, Activation, ActiveFrame, Artifact, ConstSlotValue, Entry, FastCallCache,
-        Function, GlobalSlot, NativeTarget, ObjectRoots, RootSlots, SavedFrame, ShapeTarget, Tier,
-        Value as NativeValue, WrittenGlobals, WrittenProperties,
+        Function, GlobalSlot, LeanContract, NativeTarget, ObjectRoots, RootSlots, SavedFrame,
+        ShapeTarget, Tier, Value as NativeValue, WrittenGlobals, WrittenProperties,
     },
     ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache, ClassOrigin,
     ConcatThird, ConstInstanceOfInfo, ConstructKind, ConstructSite, DirectConstructMeta,
@@ -83,8 +83,9 @@ use super::{
     new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
     push_array, read, read_indexed, read_unique, set_private_field, string_char_at,
     string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
-    verify_field_reps, write, write_captured, write_dense_element_slot, write_global,
-    write_global_declarative, write_indexed, write_new_object_slot, write_object_slot, write_slot,
+    verify_const_deps_inner, verify_field_reps, verify_field_reps_inner, write, write_captured,
+    write_dense_element_slot, write_global, write_global_declarative, write_indexed,
+    write_new_object_slot, write_object_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -155,11 +156,11 @@ const IMMUTABLE_WORD: MemFlags = MemFlags::trusted().with_readonly().with_can_mo
 /// Each successful guard can update its entry immediately. Only entries from
 /// the current `Tier::const_gen` can be read by generated code.
 #[repr(C)]
-#[derive(Default)]
-struct ConstMaskCache {
-    generation: u64,
-    masks: [u64; 4],
-    primary_holder_data: u64,
+#[derive(Clone, Copy, Default)]
+pub(super) struct ConstMaskCache {
+    pub(super) generation: u64,
+    pub(super) masks: [u64; 4],
+    pub(super) primary_holder_data: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -484,13 +485,41 @@ impl ConstDep {
 /// Heap-pinned epoch-verified constant dependencies of a compiled artifact.
 /// `verified_gen` sits at offset 0 for zero-displacement loads in generated code.
 #[repr(C)]
-#[derive(Default, Trace, Finalize)]
+#[derive(Trace, Finalize)]
 pub(in super::super) struct ConstDeps {
     #[unsafe_ignore_trace]
     pub(super) verified_gen: Cell<u64>,
     #[unsafe_ignore_trace]
     pub(super) failed: Cell<bool>,
+    #[unsafe_ignore_trace]
+    pub(super) const_mask_cache: Cell<*const Cell<ConstMaskCache>>,
     pub(super) deps: Vec<ConstDep>,
+    #[unsafe_ignore_trace]
+    pub(super) lean_callees: Vec<Rc<ShapeTarget>>,
+}
+
+impl Default for ConstDeps {
+    fn default() -> Self {
+        Self {
+            verified_gen: Cell::new(0),
+            failed: Cell::new(false),
+            const_mask_cache: Cell::new(std::ptr::null()),
+            deps: Vec::new(),
+            lean_callees: Vec::new(),
+        }
+    }
+}
+
+/// Heap-pinned epoch-verified `SharedShape` field-representation dependencies of
+/// a compiled artifact. `verified_gen` sits at offset 0 for zero-displacement loads.
+#[repr(C)]
+#[derive(Default, Trace, Finalize)]
+pub(in super::super) struct FieldRepDeps {
+    #[unsafe_ignore_trace]
+    pub(super) verified_gen: Cell<u64>,
+    pub(super) deps: Vec<FieldRepDep>,
+    #[unsafe_ignore_trace]
+    pub(super) lean_callees: Vec<Rc<ShapeTarget>>,
 }
 
 /// A compiled artifact's assumption that slot `index` of a [`SharedShape`]
@@ -745,14 +774,8 @@ pub(in super::super) struct Dependencies {
     const_globals: Vec<(usize, u32)>,
     #[unsafe_ignore_trace]
     const_mask_cache: Option<Box<Cell<ConstMaskCache>>>,
-    #[allow(
-        clippy::box_collection,
-        reason = "the Vec address is embedded in generated code before Dependencies is moved into Artifact"
-    )]
-    field_reps: Box<Vec<FieldRepDep>>,
-    #[unsafe_ignore_trace]
-    field_rep_verified_gen: Box<Cell<u64>>,
-    const_deps: Box<ConstDeps>,
+    pub(in super::super) field_reps: Box<FieldRepDeps>,
+    pub(in super::super) const_deps: Box<ConstDeps>,
 }
 
 impl Dependencies {
@@ -785,6 +808,11 @@ impl Dependencies {
                 .iter()
                 .any(|target| !target.is_no_gc_active())
             || self.shape_targets.iter().any(|target| !target.is_active())
+            || self
+                .const_deps
+                .lean_callees
+                .iter()
+                .any(|target| !target.is_lean_active())
             || self.has_invalid_field_reps()
             || self.has_invalid_const_deps()
     }
@@ -798,20 +826,20 @@ impl Dependencies {
     /// Returns `true` if any [`SharedShape`] slot-representation assumption
     /// embedded in this artifact has been widened since compilation.
     pub(in super::super) fn has_invalid_field_reps(&self) -> bool {
-        if self.field_reps.is_empty() {
+        if self.field_reps.deps.is_empty() {
             return false;
         }
         let cur = crate::object::shape::shared_shape::FIELD_REP_GEN
             .load(std::sync::atomic::Ordering::Relaxed);
-        if self.field_rep_verified_gen.get() == cur {
+        if self.field_reps.verified_gen.get() == cur {
             return false;
         }
-        for dep in self.field_reps.iter() {
+        for dep in &self.field_reps.deps {
             if !dep.is_valid() {
                 return true;
             }
         }
-        self.field_rep_verified_gen.set(cur);
+        self.field_reps.verified_gen.set(cur);
         false
     }
 
@@ -1034,15 +1062,15 @@ pub(in super::super) fn compile(
     builder.def_var(scratch_array_len, scratch_zero_word);
     builder.def_var(scratch_array_active, scratch_zero_i8);
     let dependencies = Dependencies::default();
-    dependencies.field_rep_verified_gen.set(
-        crate::object::shape::shared_shape::FIELD_REP_GEN
-            .load(std::sync::atomic::Ordering::Relaxed),
-    );
-    // SAFETY: `const_gen_addr` points to `Tier`'s live `const_gen` cell.
+    let initial_field_rep_gen = crate::object::shape::shared_shape::FIELD_REP_GEN
+        .load(std::sync::atomic::Ordering::Relaxed);
     dependencies
-        .const_deps
+        .field_reps
         .verified_gen
-        .set(unsafe { *(const_gen_addr as *const u64) });
+        .set(initial_field_rep_gen);
+    // SAFETY: `const_gen_addr` points to `Tier`'s live `const_gen` cell.
+    let initial_const_gen = unsafe { *(const_gen_addr as *const u64) };
+    dependencies.const_deps.verified_gen.set(initial_const_gen);
     let mut emitter = Emitter {
         signatures: Signatures::new(&mut builder, module),
         builder: &mut builder,
@@ -1067,6 +1095,8 @@ pub(in super::super) fn compile(
         dependencies,
         potential_field_rep_shapes: Vec::new(),
         has_stability_deps: false,
+        has_lean_callees: false,
+        has_lean_field_rep_callees: false,
         field_rep_dirty: FieldRepDirty::None,
         has_potential_const_deps: false,
         const_deps_dirty: false,
@@ -1221,7 +1251,7 @@ pub(in super::super) fn compile(
                         && shape.is_stable()
                         && shape.is_ordinary_named_reads() =>
                 {
-                    record_shape_stability_dep(&mut emitter.dependencies.field_reps, shape);
+                    record_shape_stability_dep(&mut emitter.dependencies.field_reps.deps, shape);
                     emitter.has_stability_deps = true;
                     let addr = shape.to_addr_usize();
                     if !emitter.potential_field_rep_shapes.contains(&addr) {
@@ -1245,7 +1275,7 @@ pub(in super::super) fn compile(
         let mut fr = FieldRepContext {
             allow_speculate_ic: emitter.allow_speculate_ic,
             ic_fallback_sites: &emitter.ic_fallback_sites,
-            deps: &mut emitter.dependencies.field_reps,
+            deps: &mut emitter.dependencies.field_reps.deps,
             has_stability_deps: &mut emitter.has_stability_deps,
         };
         if selected.has_self_recursion {
@@ -1343,7 +1373,12 @@ pub(in super::super) fn compile(
         &mut new_const_global_slots,
     );
     emitter.predeclare_primary_holder(function, selected);
-    emitter.has_potential_const_deps = !emitter.const_global_epoch_keys.is_empty()
+    let (has_lean_callees, has_lean_const_callees, has_lean_fr_callees) =
+        lean_native_call_needs_recursive(selected);
+    emitter.has_lean_callees = has_lean_callees;
+    emitter.has_lean_field_rep_callees = has_lean_fr_callees;
+    emitter.has_potential_const_deps = has_lean_const_callees
+        || !emitter.const_global_epoch_keys.is_empty()
         || !emitter.inherited_epoch_keys.is_empty()
         || !emitter.vconstruct_epoch_keys.is_empty()
         || emitter.array_proto_epoch.is_some()
@@ -1408,7 +1443,8 @@ pub(in super::super) fn compile(
     emitter.const_global_slots = const_global_slots;
 
     if lean_self_entry {
-        let holder_param = (function.key.arguments <= 1).then_some(second);
+        let holder_param =
+            (selected.has_self_recursion && function.key.arguments <= 1).then_some(second);
         emitter.init_const_mask_cache_lean(input_ptr, holder_param);
     } else {
         emitter.init_const_mask_cache();
@@ -1507,27 +1543,40 @@ pub(in super::super) fn compile(
     if work > MAX_IR || tier.work > runtime::MAX_WORK {
         return None;
     }
+    let root_poison_addr = if root_global_poison_addr != 0 {
+        root_global_poison_addr
+    } else if needs_binding_env_guard_recursive(function, selected) {
+        realm_global_poison_addr
+    } else {
+        0
+    };
+    let lean_clean_env_gen =
+        realm_clean_env_gen.filter(|_| root_poison_addr == realm_global_poison_addr);
+    let passes_holder_in_second =
+        selected.has_self_recursion && function.key.arguments <= 1 && has_primary_holder;
+    let publish_direct_lean =
+        lean_self_entry && valid_mask_cacheables.first().copied().unwrap_or(0) == 0;
+    let needs_field_rep_check = (check_field_reps && !dependencies.field_reps.deps.is_empty())
+        || !dependencies.field_reps.lean_callees.is_empty();
+    let needs_const_deps_check = !dependencies.const_deps.deps.is_empty()
+        || !dependencies.const_deps.lean_callees.is_empty()
+        || const_mask_cache_addr != 0;
     let result = (|| {
-        let id = match predeclared_id {
-            Some(id) => id,
-            None => module
-                .declare_function(
-                    &format!("optimized_{serial}"),
-                    Linkage::Local,
-                    &context.func.signature,
-                )
-                .ok()?,
+        let id = if let Some(id) = predeclared_id {
+            id
+        } else {
+            let name = if lean_self_entry {
+                format!("optimized_{serial}_lean")
+            } else {
+                format!("optimized_{serial}")
+            };
+            module
+                .declare_function(&name, Linkage::Local, &context.func.signature)
+                .ok()?
         };
         module.define_function(id, &mut context).ok()?;
         let mut code_bytes = context.compiled_code()?.code_buffer().len();
         let entry_id = if lean_self_entry {
-            let root_poison_addr = if root_global_poison_addr != 0 {
-                root_global_poison_addr
-            } else if needs_binding_env_guard_recursive(function, selected) {
-                realm_global_poison_addr
-            } else {
-                0
-            };
             let (wrapper_id, wrapper_bytes) = compile_lean_external_entry(
                 module,
                 serial,
@@ -1536,13 +1585,15 @@ pub(in super::super) fn compile(
                 self_inline_stack,
                 self_inline_depth,
                 root_poison_addr,
-                realm_clean_env_gen.filter(|_| root_poison_addr == realm_global_poison_addr),
+                lean_clean_env_gen,
                 const_gen_addr,
                 const_mask_cache_addr,
                 &valid_mask_cacheables,
                 has_primary_holder,
-                check_field_reps && !dependencies.field_reps.is_empty(),
-                !dependencies.const_deps.deps.is_empty(),
+                passes_holder_in_second,
+                needs_field_rep_check,
+                !dependencies.const_deps.deps.is_empty()
+                    || !dependencies.const_deps.lean_callees.is_empty(),
                 &dependencies,
             )?;
             code_bytes += wrapper_bytes;
@@ -1551,13 +1602,61 @@ pub(in super::super) fn compile(
             id
         };
         module.finalize_definitions().ok()?;
-        Some((module.get_finalized_function(entry_id), code_bytes))
+        let entry_addr = module.get_finalized_function(entry_id);
+        let lean_addr = if publish_direct_lean {
+            module.get_finalized_function(id) as usize
+        } else {
+            0
+        };
+        Some((entry_addr, lean_addr, code_bytes))
     })();
-    let Some((address, code_bytes)) = result else {
+    let Some((address, lean_entry, code_bytes)) = result else {
         // Keep already published entries and shut off further definitions.
         tier.work = runtime::MAX_WORK;
         return None;
     };
+    let lean_contract = (lean_entry != 0).then(|| LeanContract {
+        primary_callee_bits: function
+            .primary_callee_bits
+            .expect("lean entry requires primary_callee_bits"),
+        arguments: function.key.arguments,
+        inline_stack: self_inline_stack,
+        inline_depth: self_inline_depth,
+        root_poison_addr,
+        clean_env_gen: lean_clean_env_gen,
+        passes_holder_in_second,
+        needs_field_rep_check,
+        needs_const_deps_check,
+    });
+    // Ensure every direct lean callee is verified at this artifact's initial
+    // `(const_gen, field_rep_gen)` epochs so callers entering at those epochs
+    // never skip verifying a stale callee.
+    for st in &dependencies.const_deps.lean_callees {
+        let art_ptr = st.lean_artifact.get();
+        if !art_ptr.is_null() {
+            // SAFETY: `lean_artifact` is live while active in `Tier.functions`.
+            let callee_art = unsafe { &*art_ptr };
+            if !verify_const_deps_inner(
+                &callee_art.dependencies.const_deps,
+                initial_const_gen,
+                std::ptr::null_mut(),
+                false,
+            ) {
+                st.clear_lean();
+            }
+        }
+    }
+    for st in &dependencies.field_reps.lean_callees {
+        let art_ptr = st.lean_artifact.get();
+        if !art_ptr.is_null() {
+            // SAFETY: `lean_artifact` is live while active in `Tier.functions`.
+            let callee_art = unsafe { &*art_ptr };
+            if !verify_field_reps_inner(&callee_art.dependencies.field_reps, initial_field_rep_gen)
+            {
+                st.clear_lean();
+            }
+        }
+    }
     tier.code_bytes += code_bytes;
     let mut watch_shapes = new_const_shared_shapes.clone();
     let mut watch_globals = new_const_global_slots.clone();
@@ -1577,6 +1676,8 @@ pub(in super::super) fn compile(
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(address) };
     Some(Gc::new(Artifact {
         entry,
+        lean_entry,
+        lean_contract,
         target: Rc::clone(target),
         shape_target: OnceCell::new(),
         depth: selected.depth,
@@ -1610,7 +1711,7 @@ pub(in super::super) fn compile(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn compile_lean_external_entry(
     module: &mut crate::jit::memory::JitModule,
     serial: usize,
@@ -1624,6 +1725,7 @@ fn compile_lean_external_entry(
     const_mask_cache_addr: usize,
     valid_mask_cacheables: &[u64],
     has_primary_holder: bool,
+    passes_holder_in_second: bool,
     check_field_reps: bool,
     check_const_deps: bool,
     dependencies: &Dependencies,
@@ -1722,12 +1824,16 @@ fn compile_lean_external_entry(
     if check_field_reps {
         let gen_ptr =
             std::ptr::from_ref(&crate::object::shape::shared_shape::FIELD_REP_GEN) as usize;
-        let cache_ptr = std::ptr::from_ref(&*dependencies.field_rep_verified_gen) as usize;
         let deps_ptr = std::ptr::from_ref(&*dependencies.field_reps) as usize;
         let gen_addr = builder.ins().iconst(WORD, gen_ptr as i64);
         let cur_gen = builder.ins().load(WORD, MemFlags::trusted(), gen_addr, 0);
-        let cache_addr = builder.ins().iconst(WORD, cache_ptr as i64);
-        let verified_gen = builder.ins().load(WORD, MemFlags::trusted(), cache_addr, 0);
+        let deps_addr = builder.ins().iconst(WORD, deps_ptr as i64);
+        let verified_gen = builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            deps_addr,
+            offset_of!(FieldRepDeps, verified_gen) as i32,
+        );
         let changed = builder.ins().icmp(IntCC::NotEqual, cur_gen, verified_gen);
         let verify_blk = builder.create_block();
         builder.set_cold_block(verify_blk);
@@ -1735,17 +1841,13 @@ fn compile_lean_external_entry(
         builder.ins().brif(changed, verify_blk, &[], cont_blk, &[]);
         builder.switch_to_block(verify_blk);
         let mut sig = module.make_signature();
-        sig.params
-            .extend([AbiParam::new(WORD), AbiParam::new(WORD)]);
+        sig.params.push(AbiParam::new(WORD));
         sig.returns.push(AbiParam::new(types::I8));
         let sig_ref = builder.import_signature(sig);
         let helper = builder
             .ins()
             .iconst(WORD, verify_field_reps as *const () as usize as i64);
-        let deps_word = builder.ins().iconst(WORD, deps_ptr as i64);
-        let call = builder
-            .ins()
-            .call_indirect(sig_ref, helper, &[deps_word, cache_addr]);
+        let call = builder.ins().call_indirect(sig_ref, helper, &[deps_addr]);
         let ok = builder.inst_results(call)[0];
         builder.ins().brif(ok, cont_blk, &[], miss, &[]);
         builder.switch_to_block(cont_blk);
@@ -1841,7 +1943,7 @@ fn compile_lean_external_entry(
         } else {
             zero
         };
-        let second_arg = if function.key.arguments <= 1 && has_primary_holder {
+        let second_arg = if passes_holder_in_second {
             builder.ins().load(
                 WORD,
                 MemFlags::trusted(),
@@ -2175,6 +2277,10 @@ struct Emitter<'a, 'b> {
     /// Whether this artifact may rely on any `SharedShape` stability assumption
     /// (invalidated only by `FieldRepDirty::Any`, never by `FieldRepDirty::Shapes`).
     has_stability_deps: bool,
+    /// Whether this artifact may call any `ShapeTarget` directly via its lean entry.
+    has_lean_callees: bool,
+    /// Whether any reachable direct lean callee needs `FIELD_REP_GEN` verification.
+    has_lean_field_rep_callees: bool,
     /// Tracks whether the current op executed a JS-reentrant or shape-widening
     /// operation so the enclosing op emits a `FIELD_REP_GEN` check before
     /// continuing to `op.next`.
@@ -2218,12 +2324,41 @@ impl Emitter<'_, '_> {
         index: u32,
         rep: crate::object::shape::shared_shape::SlotRep,
     ) {
-        record_field_rep_dep(&mut self.dependencies.field_reps, shape, index, rep);
+        record_field_rep_dep(&mut self.dependencies.field_reps.deps, shape, index, rep);
     }
 
     pub(super) fn record_shape_stability(&mut self, shape: &SharedShape) {
         self.has_stability_deps = true;
-        record_shape_stability_dep(&mut self.dependencies.field_reps, shape);
+        record_shape_stability_dep(&mut self.dependencies.field_reps.deps, shape);
+    }
+
+    pub(super) fn record_lean_callee(&mut self, st: &Rc<ShapeTarget>, lean: LeanContract) {
+        if lean.needs_const_deps_check
+            && !self
+                .dependencies
+                .const_deps
+                .lean_callees
+                .iter()
+                .any(|existing| Rc::ptr_eq(existing, st))
+        {
+            self.dependencies
+                .const_deps
+                .lean_callees
+                .push(Rc::clone(st));
+        }
+        if lean.needs_field_rep_check
+            && !self
+                .dependencies
+                .field_reps
+                .lean_callees
+                .iter()
+                .any(|existing| Rc::ptr_eq(existing, st))
+        {
+            self.dependencies
+                .field_reps
+                .lean_callees
+                .push(Rc::clone(st));
+        }
     }
 
     pub(super) fn mark_field_rep_dirty_any(&mut self) {
@@ -2337,20 +2472,27 @@ impl Emitter<'_, '_> {
                 }
             }
         }
+        self.emit_field_rep_check_raw(miss);
+    }
+
+    /// Unconditionally emits a `FIELD_REP_GEN` verification check point (used on
+    /// entry and before direct lean calls whose callee requires field-rep verification).
+    pub(super) fn emit_field_rep_check_raw(&mut self, miss: Block) {
         let gen_ptr =
             std::ptr::from_ref(&crate::object::shape::shared_shape::FIELD_REP_GEN) as usize;
-        let cache_ptr = std::ptr::from_ref(&*self.dependencies.field_rep_verified_gen) as usize;
         let deps_ptr = std::ptr::from_ref(&*self.dependencies.field_reps) as usize;
         let gen_addr = self.word(gen_ptr);
         let cur_gen = self
             .builder
             .ins()
             .load(WORD, MemFlags::trusted(), gen_addr, 0);
-        let cache_addr = self.word(cache_ptr);
-        let verified_gen = self
-            .builder
-            .ins()
-            .load(WORD, MemFlags::trusted(), cache_addr, 0);
+        let deps_addr = self.word(deps_ptr);
+        let verified_gen = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            deps_addr,
+            offset_of!(FieldRepDeps, verified_gen) as i32,
+        );
         let changed = self
             .builder
             .ins()
@@ -2362,11 +2504,10 @@ impl Emitter<'_, '_> {
             .ins()
             .brif(changed, verify_blk, &[], cont_blk, &[]);
         self.builder.switch_to_block(verify_blk);
-        let deps_word = self.word(deps_ptr);
         let ok = self.helper(
             self.signatures.verify_field_reps,
             verify_field_reps as *const () as usize,
-            &[deps_word, cache_addr],
+            &[deps_addr],
         );
         self.builder.ins().brif(ok, cont_blk, &[], miss, &[]);
         self.builder.switch_to_block(cont_blk);

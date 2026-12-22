@@ -1074,8 +1074,20 @@ impl Emitter<'_, '_> {
         }
         // The generated code updates this cell through its pinned address,
         // including during recursive calls sharing the same artifact.
-        let cache = Box::new(Cell::new(ConstMaskCache::default()));
+        // Initialize `generation` to the current `Tier::const_gen` so direct
+        // lean callers that skip `compile_lean_external_entry` start synced.
+        // SAFETY: `self.const_gen_addr` points to `Tier`'s live `const_gen` cell.
+        let cur_gen = unsafe { *(self.const_gen_addr as *const u64) };
+        let cache = Box::new(Cell::new(ConstMaskCache {
+            generation: cur_gen,
+            masks: [0; 4],
+            primary_holder_data: 0,
+        }));
         self.const_mask_cache_addr = cache.as_ptr() as usize;
+        self.dependencies
+            .const_deps
+            .const_mask_cache
+            .set(std::ptr::from_ref(&*cache));
         self.dependencies.const_mask_cache = Some(cache);
         true
     }

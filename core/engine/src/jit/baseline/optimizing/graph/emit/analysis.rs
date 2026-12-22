@@ -242,6 +242,54 @@ pub(super) fn needs_binding_env_guard_recursive(function: &Function, selected: &
     false
 }
 
+/// Summarizes direct lean `Call::Native` callees reachable in `selected`:
+/// `(has_any, needs_const_deps, needs_field_reps)`.
+pub(super) fn lean_native_call_needs_recursive(selected: &Selected) -> (bool, bool, bool) {
+    let mut has_any = false;
+    let mut needs_const = false;
+    let mut needs_fr = false;
+    for site in selected.calls.values() {
+        for target in &site.targets {
+            match target {
+                Call::Inline(_, callee_selected) => {
+                    let (a, c, f) = lean_native_call_needs_recursive(callee_selected);
+                    has_any |= a;
+                    needs_const |= c;
+                    needs_fr |= f;
+                }
+                Call::Native(callee_fn, _, _, Some(st), _) => {
+                    if st.is_lean_active()
+                        && let Some(lean) = st.lean_contract()
+                        && lean.arguments == callee_fn.key.arguments
+                    {
+                        has_any = true;
+                        needs_const |= lean.needs_const_deps_check;
+                        needs_fr |= lean.needs_field_rep_check;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for site in selected.constructs.values() {
+        if let ConstructSite::Ordinary(site) = site
+            && let Call::Inline(_, callee_selected) = &site.target
+        {
+            let (a, c, f) = lean_native_call_needs_recursive(callee_selected);
+            has_any |= a;
+            needs_const |= c;
+            needs_fr |= f;
+        }
+    }
+    for site in selected.virtual_closures.values() {
+        let (a, c, f) = lean_native_call_needs_recursive(&site.selected);
+        has_any |= a;
+        needs_const |= c;
+        needs_fr |= f;
+    }
+    (has_any, needs_const, needs_fr)
+}
+
 /// Whether `function` or any transitively inlined callee can enter a loop
 /// kernel that makes JS calls (which could poison binding environments).
 pub(super) fn has_calling_loop_site_recursive(function: &Function, selected: &Selected) -> bool {

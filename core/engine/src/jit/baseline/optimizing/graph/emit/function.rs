@@ -454,7 +454,7 @@ impl Emitter<'_, '_> {
             let mut fr = FieldRepContext {
                 allow_speculate_ic: self.allow_speculate_ic,
                 ic_fallback_sites: &self.ic_fallback_sites,
-                deps: &mut self.dependencies.field_reps,
+                deps: &mut self.dependencies.field_reps.deps,
                 has_stability_deps: &mut self.has_stability_deps,
             };
             function.plan.value_types(
@@ -544,7 +544,7 @@ impl Emitter<'_, '_> {
                 let mut fr = FieldRepContext {
                     allow_speculate_ic: self.allow_speculate_ic,
                     ic_fallback_sites: &self.ic_fallback_sites,
-                    deps: &mut self.dependencies.field_reps,
+                    deps: &mut self.dependencies.field_reps.deps,
                     has_stability_deps: &mut self.has_stability_deps,
                 };
                 final_types = function.plan.value_types(
@@ -991,7 +991,11 @@ impl Emitter<'_, '_> {
                             .icmp(IntCC::UnsignedGreaterThan, deepest, max_depth);
                     self.check(overflow, misses[&0]);
                 }
-                self.emit_field_rep_check_point(misses[&0], &FieldRepDirty::Any);
+                if self.has_lean_field_rep_callees {
+                    self.emit_field_rep_check_raw(misses[&0]);
+                } else {
+                    self.emit_field_rep_check_point(misses[&0], &FieldRepDirty::Any);
+                }
                 self.emit_const_deps_check_point(misses[&0]);
             }
         }

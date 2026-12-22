@@ -1286,6 +1286,41 @@ impl WrittenProperties {
     }
 }
 
+/// Immutable ABI contract for calling a shape-preserving artifact's lean
+/// internal entry directly from another optimizing-JIT function (`Call::Native`)
+/// without spilling `[this, callee, args...]` or running the external wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LeanContract {
+    pub(super) primary_callee_bits: u64,
+    pub(super) arguments: usize,
+    pub(super) inline_stack: usize,
+    pub(super) inline_depth: usize,
+    pub(super) root_poison_addr: usize,
+    pub(super) clean_env_gen: Option<u64>,
+    pub(super) passes_holder_in_second: bool,
+    pub(super) needs_field_rep_check: bool,
+    pub(super) needs_const_deps_check: bool,
+}
+
+impl LeanContract {
+    const fn compatible_with(self, existing: Self) -> bool {
+        self.primary_callee_bits == existing.primary_callee_bits
+            && self.arguments == existing.arguments
+            && self.inline_stack <= existing.inline_stack
+            && self.inline_depth <= existing.inline_depth
+            && self.passes_holder_in_second == existing.passes_holder_in_second
+            && (!self.needs_field_rep_check || existing.needs_field_rep_check)
+            && (!self.needs_const_deps_check || existing.needs_const_deps_check)
+            && (self.root_poison_addr == 0
+                || (self.root_poison_addr == existing.root_poison_addr
+                    && match (self.clean_env_gen, existing.clean_env_gen) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => true,
+                        _ => false,
+                    }))
+    }
+}
+
 /// Indirection cell for a shape-preserving native callee with an immutable
 /// `written_globals` / `written_properties` contract. If a callee ever loses
 /// `preserves_shapes` or expands its written set, this cell is retired
@@ -1293,6 +1328,9 @@ impl WrittenProperties {
 /// safely and recompiles against the updated contract.
 struct ShapeTarget {
     entry: Cell<usize>,
+    lean_entry: Cell<usize>,
+    lean_contract: Option<LeanContract>,
+    lean_artifact: Cell<*const Artifact>,
     retired: Cell<bool>,
     may_allocate_gc: bool,
     written_globals: WrittenGlobals,
@@ -1310,6 +1348,9 @@ impl ShapeTarget {
     ) -> Self {
         Self {
             entry: Cell::new(0),
+            lean_entry: Cell::new(0),
+            lean_contract: None,
+            lean_artifact: Cell::new(ptr::null()),
             retired: Cell::new(false),
             may_allocate_gc: true,
             written_globals,
@@ -1319,8 +1360,12 @@ impl ShapeTarget {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     const fn with_entry(
         entry: usize,
+        lean_entry: usize,
+        lean_contract: Option<LeanContract>,
+        lean_artifact: *const Artifact,
         may_allocate_gc: bool,
         written_globals: WrittenGlobals,
         written_properties: WrittenProperties,
@@ -1329,6 +1374,9 @@ impl ShapeTarget {
     ) -> Self {
         Self {
             entry: Cell::new(entry),
+            lean_entry: Cell::new(lean_entry),
+            lean_contract,
+            lean_artifact: Cell::new(lean_artifact),
             retired: Cell::new(false),
             may_allocate_gc,
             written_globals,
@@ -1342,12 +1390,31 @@ impl ShapeTarget {
         self.entry.as_ptr()
     }
 
+    const fn lean_entry_ptr(&self) -> *const usize {
+        self.lean_entry.as_ptr()
+    }
+
+    const fn lean_contract(&self) -> Option<LeanContract> {
+        self.lean_contract
+    }
+
     fn is_active(&self) -> bool {
         self.entry.get() != 0
     }
 
+    fn is_lean_active(&self) -> bool {
+        self.lean_entry.get() != 0
+    }
+
+    fn clear_lean(&self) {
+        self.lean_entry.set(0);
+        self.lean_artifact.set(ptr::null());
+    }
+
     fn retire(&self) {
         self.entry.set(0);
+        self.lean_entry.set(0);
+        self.lean_artifact.set(ptr::null());
         self.retired.set(true);
     }
 }
@@ -1360,6 +1427,10 @@ impl ShapeTarget {
 struct Artifact {
     #[unsafe_ignore_trace]
     entry: Entry,
+    #[unsafe_ignore_trace]
+    lean_entry: usize,
+    #[unsafe_ignore_trace]
+    lean_contract: Option<LeanContract>,
     #[unsafe_ignore_trace]
     target: Rc<NativeTarget>,
     #[unsafe_ignore_trace]
@@ -1426,6 +1497,7 @@ impl Artifact {
             && shape_target.entry.get() == self.entry as usize
         {
             shape_target.entry.set(0);
+            shape_target.clear_lean();
         }
     }
 
@@ -5322,8 +5394,15 @@ impl Tier {
         let may_materialize = artifact.may_materialize();
         let may_allocate_gc = may_materialize || artifact.may_allocate_gc;
         let candidate = self.functions.get_mut(&key)?.as_mut()?;
+        if let Some(prev) = &candidate.artifact
+            && let Some(prev_st) = prev.shape_target.get()
+            && prev_st.lean_artifact.get() == ptr::from_ref(&**prev)
+        {
+            prev_st.clear_lean();
+        }
         candidate.versions += 1;
         candidate.artifact = Some(Gc::clone(&artifact));
+        let artifact_ptr = ptr::from_ref(&*artifact);
         candidate.target.entry.set(artifact.entry as usize);
         candidate.target.pure_entry.set(if may_materialize {
             0
@@ -5360,6 +5439,12 @@ impl Tier {
                         .is_subset_of(&existing.written_captured)
                     && existing.return_type.get().join(artifact.return_type)
                         == existing.return_type.get()
+                    && existing.lean_contract.is_none_or(|existing_lean| {
+                        artifact.lean_entry != 0
+                            && artifact
+                                .lean_contract
+                                .is_some_and(|new_lean| new_lean.compatible_with(existing_lean))
+                    })
             });
             let published = if reuse {
                 let st = Rc::clone(candidate.shape_target.as_ref().expect("checked reuse"));
@@ -5367,14 +5452,26 @@ impl Tier {
                     st.return_type.set(artifact.return_type);
                 }
                 st.entry.set(artifact.entry as usize);
+                if st.lean_contract.is_some() && artifact.lean_entry != 0 {
+                    st.lean_entry.set(artifact.lean_entry);
+                    st.lean_artifact.set(artifact_ptr);
+                }
                 st
             } else {
                 if let Some(old) = candidate.shape_target.take() {
                     old.retire();
                     shape_target_retired = true;
                 }
+                let (lean_entry, lean_contract, lean_art) = if artifact.lean_entry != 0 {
+                    (artifact.lean_entry, artifact.lean_contract, artifact_ptr)
+                } else {
+                    (0, None, ptr::null())
+                };
                 let st = Rc::new(ShapeTarget::with_entry(
                     artifact.entry as usize,
+                    lean_entry,
+                    lean_contract,
+                    lean_art,
                     artifact.may_allocate_gc,
                     artifact.written_globals.clone(),
                     artifact.written_properties.clone(),

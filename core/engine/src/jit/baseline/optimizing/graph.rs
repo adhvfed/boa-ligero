@@ -11122,33 +11122,107 @@ extern "C" fn write_new_object_slot(owner_gc_box: *mut u8, slot: *mut JsValue, b
     }
 }
 
-/// Cold check invoked when `FIELD_REP_GEN` changed since this artifact last
-/// verified its `SharedShape` field-representation assumptions. Returns `1` if
-/// all dependencies still hold (refreshing `cache_ptr`), or `0` to deopt.
-#[cold]
-#[inline(never)]
-pub(super) extern "C" fn verify_field_reps(
-    deps_ptr: *const Vec<emit::FieldRepDep>,
-    cache_ptr: *const Cell<u64>,
-) -> u8 {
-    // SAFETY: Both boxes are owned by the live `Artifact`'s `Dependencies`.
-    let deps = unsafe { &*deps_ptr };
-    let cache = unsafe { &*cache_ptr };
-    let cur = crate::object::shape::shared_shape::FIELD_REP_GEN
-        .load(std::sync::atomic::Ordering::Relaxed);
-    for dep in deps {
+pub(super) fn verify_field_reps_inner(deps: &emit::FieldRepDeps, cur: u64) -> bool {
+    if deps.verified_gen.get() == cur {
+        return true;
+    }
+    for dep in &deps.deps {
         if !dep.is_valid() {
-            return 0;
+            return false;
         }
     }
-    cache.set(cur);
-    1
+    deps.verified_gen.set(cur);
+    for st in &deps.lean_callees {
+        let art_ptr = st.lean_artifact.get();
+        if art_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `lean_artifact` is non-null only while that `Artifact` is active
+        // in `Tier.functions` (cleared on disable, retire, or replacement).
+        let callee_art = unsafe { &*art_ptr };
+        if !verify_field_reps_inner(&callee_art.dependencies.field_reps, cur) {
+            st.clear_lean();
+        }
+    }
+    true
+}
+
+/// Cold check invoked when `FIELD_REP_GEN` changed since this artifact last
+/// verified its `SharedShape` field-representation assumptions. Returns `1` if
+/// all dependencies still hold (refreshing `deps.verified_gen` and recursively
+/// verifying direct lean callees), or `0` to deopt.
+#[cold]
+#[inline(never)]
+pub(super) extern "C" fn verify_field_reps(deps_ptr: *const emit::FieldRepDeps) -> u8 {
+    // SAFETY: `deps_ptr` is owned by the live `Artifact`'s `Dependencies`.
+    let deps = unsafe { &*deps_ptr };
+    let cur = crate::object::shape::shared_shape::FIELD_REP_GEN
+        .load(std::sync::atomic::Ordering::Relaxed);
+    u8::from(verify_field_reps_inner(deps, cur))
+}
+
+pub(super) fn verify_const_deps_inner(
+    deps: &emit::ConstDeps,
+    cur_gen: u64,
+    activation: *mut Activation,
+    is_root: bool,
+) -> bool {
+    if deps.verified_gen.get() == cur_gen {
+        return true;
+    }
+    for dep in &deps.deps {
+        if !dep.is_valid() {
+            deps.failed.set(true);
+            if is_root
+                && !activation.is_null()
+                && let Some((obj_addr, slot_idx)) = dep.mutated_global()
+            {
+                unsafe {
+                    (*activation).mutated_global_object = obj_addr;
+                    (*activation).mutated_global_index = slot_idx as usize;
+                }
+            }
+            return false;
+        }
+    }
+    let cache_ptr = deps.const_mask_cache.get();
+    if !cache_ptr.is_null() {
+        // SAFETY: `cache_ptr` points into the same live `Artifact`'s `Dependencies`.
+        let cache = unsafe { &*cache_ptr };
+        let mut val = cache.get();
+        if val.generation != cur_gen {
+            val.generation = cur_gen;
+            val.masks = [0; 4];
+            val.primary_holder_data = 0;
+            cache.set(val);
+        }
+    }
+    deps.verified_gen.set(cur_gen);
+    for st in &deps.lean_callees {
+        let art_ptr = st.lean_artifact.get();
+        if art_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `lean_artifact` is non-null only while that `Artifact` is active
+        // in `Tier.functions` (cleared on disable, retire, or replacement).
+        let callee_art = unsafe { &*art_ptr };
+        if !verify_const_deps_inner(
+            &callee_art.dependencies.const_deps,
+            cur_gen,
+            activation,
+            false,
+        ) {
+            st.clear_lean();
+        }
+    }
+    true
 }
 
 /// Re-verifies every compile-time [`emit::ConstDep`] assumption for an artifact
-/// after `Tier::const_gen` advances. Returns `1` if all dependencies still hold
-/// (updating `deps.verified_gen`), or `0` to deopt (recording `mutated_global`
-/// and setting `deps.failed` so the artifact retires and recompiles).
+/// (and recursively for any direct lean callees) after `Tier::const_gen` advances.
+/// Returns `1` if all dependencies still hold (updating `deps.verified_gen`), or
+/// `0` to deopt (recording `mutated_global` and setting `deps.failed` so the
+/// artifact retires and recompiles).
 #[cold]
 #[inline(never)]
 pub(super) extern "C" fn verify_const_deps(
@@ -11160,20 +11234,7 @@ pub(super) extern "C" fn verify_const_deps(
     // `const_gen_ptr` points to `Tier::const_gen`; `activation` is live for this call.
     let deps = unsafe { &*deps_ptr };
     let cur_gen = unsafe { *const_gen_ptr };
-    for dep in &deps.deps {
-        if !dep.is_valid() {
-            deps.failed.set(true);
-            if let Some((obj_addr, slot_idx)) = dep.mutated_global() {
-                unsafe {
-                    (*activation).mutated_global_object = obj_addr;
-                    (*activation).mutated_global_index = slot_idx as usize;
-                }
-            }
-            return 0;
-        }
-    }
-    deps.verified_gen.set(cur_gen);
-    1
+    u8::from(verify_const_deps_inner(deps, cur_gen, activation, true))
 }
 
 pub(super) fn binding_env_unpoisoned_ref(
