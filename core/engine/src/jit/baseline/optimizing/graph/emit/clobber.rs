@@ -200,7 +200,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn invalidate_slot_cache_all(&mut self) {
         self.slot_cache.clear();
-        self.known_arrays.clear();
+        self.downgrade_hoisted_dense_arrays();
         self.slot_cache_mutated.record_all();
         self.slot_cache_allocated = true;
     }

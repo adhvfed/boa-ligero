@@ -12108,3 +12108,173 @@ fn virtual_array_lifo_scratch_and_deopt_materialization() {
         .to_std_string_escaped();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn virtual_no_gc_promotion_array_pop_and_known_array_preservation() {
+    const SOURCE: &str = r#"
+        function Box(v, next) {
+            this.v = v;
+            this.next = next;
+        }
+        function Bag() {
+            this.elms = new Array();
+        }
+        Bag.prototype.add = function (x) {
+            this.elms.push(x);
+        };
+        Bag.prototype.size = function () {
+            return this.elms.length;
+        };
+        Bag.prototype.removeFirst = function () {
+            return this.elms.pop();
+        };
+        Bag.with = function (x) {
+            var b = new Bag();
+            b.add(x);
+            return b;
+        };
+
+        var extraAllocSink = null;
+        function coldAlloc(v) {
+            extraAllocSink = new Box(v, extraAllocSink);
+            return v + 1;
+        }
+
+        // Virtual-only allocation promotes `walkNoGc` to `no_gc = true` and cascades
+        // `may_allocate_gc = false` into `driveCaller`; later taking `triggerCold`
+        // recompiles `walkNoGc` as allocating and must invalidate `driveCaller`'s
+        // `no_gc_entry` safely.
+        function walkNoGc(head, triggerCold, triggerStr) {
+            var todo = Bag.with(head);
+            var sum = 0;
+            while (todo.size() > 0) {
+                var cur = todo.removeFirst();
+                if (triggerCold) {
+                    sum += coldAlloc(cur.v);
+                } else {
+                    sum += cur.v;
+                }
+                if (triggerStr) {
+                    todo.add("s" + cur.v);
+                    var poppedStr = todo.removeFirst();
+                    sum += poppedStr.length;
+                }
+                if (cur.next !== null) {
+                    todo.add(cur.next);
+                }
+            }
+            return sum;
+        }
+
+        function driveCaller(head, triggerCold, triggerStr) {
+            var total = 0;
+            var cur = head;
+            for (var i = 0; i < 4; i++) {
+                total += walkNoGc(cur, triggerCold, triggerStr);
+                if (cur.next !== null) {
+                    cur = cur.next;
+                }
+            }
+            return total;
+        }
+
+        var chain = null;
+        for (var i = 1; i <= 12; i++) {
+            chain = new Box(i, chain);
+        }
+        var rWarm = 0;
+        for (var i = 0; i < 80; i++) {
+            rWarm += driveCaller(chain, false, false);
+        }
+        // Trigger string push deopt inside promoted no_gc function.
+        var rStr = driveCaller(chain, false, true);
+        // Trigger cold allocating branch so callee transitions from no_gc -> allocating.
+        var rCold = 0;
+        for (var i = 0; i < 40; i++) {
+            rCold += driveCaller(chain, true, false);
+        }
+
+        // Per-load `no_gc_object` on real-array `ArrayPop` (objects + strings) after
+        // a pre-loop allocation, verifying RC transfer for strings and GC safety.
+        function popRealArrayAfterAlloc(src) {
+            var out = new Box(src.length, null);
+            var sum = 0;
+            while (src.length > 0) {
+                var item = src.pop();
+                if (typeof item === "string") {
+                    sum += item.length;
+                } else {
+                    sum += item.v;
+                }
+            }
+            return sum + out.v;
+        }
+        var rPopReal = 0;
+        for (var i = 0; i < 60; i++) {
+            var arr = [new Box(i, null), new Box(i + 1, null), "abc" + i, new Box(i + 2, null)];
+            rPopReal += popRealArrayAfterAlloc(arr);
+        }
+
+        // Immutable `KnownArray` preservation across clobbering calls, constructors,
+        // and reducible loops, plus fallback on a non-array / proxy receiver.
+        var sideEffect = 0;
+        function clobber(x) {
+            sideEffect += x;
+            return new Box(x, null);
+        }
+        function scanAcrossClobber(arr, n) {
+            var acc = 0;
+            if (arr.length === 0) return 0;
+            for (var i = 0; i < n; i++) {
+                var a = arr[i % arr.length];
+                var b = clobber(a);
+                acc += arr[i % arr.length] + b.v;
+            }
+            return acc;
+        }
+        var dense = [3, 5, 7, 11];
+        var rKnown = 0;
+        for (var i = 0; i < 80; i++) {
+            rKnown += scanAcrossClobber(dense, 6);
+        }
+        var arrayLike = { 0: 13, 1: 17, length: 2 };
+        var rLike = scanAcrossClobber(arrayLike, 4);
+        var proxied = new Proxy([2, 4], {
+            get: function (t, p) {
+                if (p === "0") return 100;
+                return t[p];
+            }
+        });
+        var rProxy = scanAcrossClobber(proxied, 2);
+
+        [rWarm, rStr, rCold, rPopReal, rKnown, rLike, rProxy, sideEffect].join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 4 && stats.entries >= 100, "{stats:?}");
+
+    // High loop_backedges threshold so loops are compiled inside optimizing frames
+    // (activating VirtualArray + post-escape no_gc promotion + KnownArray across loops).
+    let mut ctx = Context::builder().jit(true).build().expect("jit context");
+    let tier = Tier::new(8, true).expect("host optimizer");
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    ctx.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 100_000,
+    });
+    let actual = ctx
+        .eval(Source::from_bytes(SOURCE))
+        .expect("jit eval")
+        .to_string(&mut ctx)
+        .expect("jit str")
+        .to_std_string_escaped();
+    assert_eq!(actual, expected);
+}

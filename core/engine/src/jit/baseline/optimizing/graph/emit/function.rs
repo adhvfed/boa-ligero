@@ -416,6 +416,29 @@ impl Emitter<'_, '_> {
                 undefined,
             )
         };
+        if !self.no_gc
+            && callers.is_empty()
+            && construct_miss.is_none()
+            && !is_construct
+            && vclosure.is_none()
+            && staged_init.is_none()
+            && frame_has_no_gc_allocations(
+                function,
+                selected,
+                &classes,
+                &virtuals,
+                &virtual_constructs,
+                &virtual_deferred_constructs,
+                &virtual_deferred_arrays,
+                &virtual_array_creations,
+                &virtual_edges,
+                &opaque,
+                &self.ic_fallback_sites,
+                self.allow_speculate_ic,
+            )
+        {
+            self.no_gc = true;
+        }
         let mut virtual_args = FxHashMap::default();
         if function.plan.has_virtual_arguments {
             for (op_index, op) in function.plan.operations.iter().enumerate() {
@@ -1166,6 +1189,9 @@ impl Emitter<'_, '_> {
                 &classes,
                 &types,
                 &virtuals,
+                &virtual_constructs,
+                &virtual_deferred_arrays,
+                &virtual_array_creations,
                 &virtual_edges,
                 &opaque,
                 &self.ic_fallback_sites,
@@ -1576,13 +1602,7 @@ impl Emitter<'_, '_> {
             self.known_arrays = if opaque.contains(&operation.pc) {
                 FxHashMap::default()
             } else if backward_targets.contains(&operation.pc) {
-                let clobbered = loop_clobbered_masks
-                    .get(&operation.pc)
-                    .copied()
-                    .unwrap_or(KnownValidMasks::ALL);
-                if clobbered.realm_poison_clear {
-                    FxHashMap::default()
-                } else {
+                if reducible_loops.contains(&operation.pc) {
                     let mut incoming = if let Some(ref peeled) = peeled_incoming {
                         peeled.known_arrays.clone()
                     } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
@@ -1602,6 +1622,8 @@ impl Emitter<'_, '_> {
                         Self::downgrade_hoisted_dense_map(&mut incoming);
                     }
                     incoming
+                } else {
+                    FxHashMap::default()
                 }
             } else {
                 saved_known_arrays.remove(&operation.pc).unwrap_or_default()

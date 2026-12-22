@@ -574,6 +574,7 @@ impl Emitter<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_array_pop(
         &mut self,
         receiver: Pair,
@@ -583,6 +584,7 @@ impl Emitter<'_, '_> {
         facts: Option<ReceiverFacts>,
         array_shape_addr: usize,
         cached_len: Option<Value>,
+        no_gc_object: bool,
         miss: Block,
     ) -> Pair {
         const SHAPE_OFFSET: i32 =
@@ -750,49 +752,57 @@ impl Emitter<'_, '_> {
             addr,
             IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
         );
-        let owns = is_owning(self.builder, elem_bits);
-        let owning_elem = self.builder.create_block();
         let prim_elem = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(owns, owning_elem, &[], prim_elem, &[]);
-
-        self.builder.switch_to_block(owning_elem);
-        let is_obj = self.primitive_or_object(elem_bits);
-        let obj_elem = self.builder.create_block();
         let non_gc_elem = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(is_obj, obj_elem, &[], non_gc_elem, &[]);
+        if self.no_gc || no_gc_object {
+            self.builder.set_cold_block(non_gc_elem);
+            let fast = self.primitive_or_object(elem_bits);
+            self.builder
+                .ins()
+                .brif(fast, prim_elem, &[], non_gc_elem, &[]);
+        } else {
+            let owns = is_owning(self.builder, elem_bits);
+            let owning_elem = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(owns, owning_elem, &[], prim_elem, &[]);
 
-        // Uncounted `JsObject` edges move directly into `ObjectRoots` with zero refcount traffic.
-        self.builder.switch_to_block(obj_elem);
-        let obj_len = self.root_count::<true>();
-        let obj_full = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            obj_len,
-            runtime::MAX_ROOTS as i64,
-        );
-        self.check(obj_full, fallback);
-        let obj_slot = self.object_root_slot(obj_len);
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), elem_bits, obj_slot, 0);
-        let next_obj_len = self.builder.ins().iadd_imm(obj_len, 1);
-        self.set_object_count(next_obj_len);
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            new_len64,
-            hdr,
-            IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
-        );
-        self.builder.ins().store(
-            MemFlags::trusted(),
-            new_len_bits,
-            obj_ptr,
-            JsObject::JIT_PAYLOAD_OFFSET as i32,
-        );
-        self.builder.ins().jump(done, &[elem_bits.into()]);
+            self.builder.switch_to_block(owning_elem);
+            let is_obj = self.primitive_or_object(elem_bits);
+            let obj_elem = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_obj, obj_elem, &[], non_gc_elem, &[]);
+
+            // Uncounted `JsObject` edges move directly into `ObjectRoots` with zero refcount traffic.
+            self.builder.switch_to_block(obj_elem);
+            let obj_len = self.root_count::<true>();
+            let obj_full = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                obj_len,
+                runtime::MAX_ROOTS as i64,
+            );
+            self.check(obj_full, fallback);
+            let obj_slot = self.object_root_slot(obj_len);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), elem_bits, obj_slot, 0);
+            let next_obj_len = self.builder.ins().iadd_imm(obj_len, 1);
+            self.set_object_count(next_obj_len);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                new_len64,
+                hdr,
+                IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+            );
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                new_len_bits,
+                obj_ptr,
+                JsObject::JIT_PAYLOAD_OFFSET as i32,
+            );
+            self.builder.ins().jump(done, &[elem_bits.into()]);
+        }
 
         // Non-GC-owned (`JsString`/`JsSymbol`/`JsBigInt`) values transfer their single counted ref
         // into `Activation::roots`.
@@ -1920,7 +1930,12 @@ impl Emitter<'_, '_> {
         self.integer_value(new_len32)
     }
 
-    pub(super) fn emit_array_pop_virtual(&mut self, va: VirtualArray, miss: Block) -> Pair {
+    pub(super) fn emit_array_pop_virtual(
+        &mut self,
+        va: VirtualArray,
+        no_gc_object: bool,
+        miss: Block,
+    ) -> Pair {
         let len = self.builder.use_var(va.len);
         let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, len, 0);
         let empty = self.create_block();
@@ -1941,7 +1956,7 @@ impl Emitter<'_, '_> {
         let idx = self.builder.ins().iadd(base, new_len);
         let slot = self.scratch_array_slot(idx);
         let elem_bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
-        if !self.no_gc {
+        if !self.no_gc && !no_gc_object {
             let owns = is_owning(self.builder, elem_bits);
             let root_block = self.create_block();
             let after_root = self.create_block();

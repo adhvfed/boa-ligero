@@ -1552,12 +1552,352 @@ pub(super) fn compute_frame_transient_shared_loads(
 /// rooting (`owner = 0`) while non-object owning values still clone via the cold
 /// path.
 #[allow(clippy::too_many_arguments)]
+fn op_is_gc_free_base(
+    function: &Function,
+    selected: &Selected,
+    op: &Operation,
+    ic_fallback_sites: &FxHashSet<(u64, u32)>,
+    allow_speculate_ic: bool,
+) -> bool {
+    match op.step {
+        Step::Construct(_) => {
+            !selected.constructs.contains_key(&op.pc) && !selected.boundary_calls.contains(&op.pc)
+        }
+        Step::Call(_) => {
+            if !selected.intrinsics.contains_key(&op.pc)
+                && !selected.calls.contains_key(&op.pc)
+                && !selected.boundary_calls.contains(&op.pc)
+                && !selected.virtual_closures.contains_key(&op.pc)
+                && !selected.vclosure_tail_calls.contains_key(&op.pc)
+            {
+                return true;
+            }
+            if let Some((_, intr)) = selected.intrinsics.get(&op.pc) {
+                return !matches!(intr, Intrinsic::String);
+            }
+            if let Some(site) = selected.calls.get(&op.pc) {
+                return !site.boundary
+                    && !site.targets.is_empty()
+                    && site.targets.iter().all(|target| {
+                        matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc)
+                            || matches!(target, Call::Native(_, _, _, _, true))
+                    });
+            }
+            false
+        }
+        Step::Store(_, _, index) => {
+            allow_speculate_ic
+                && is_speculative_store_ic(ic_fallback_sites, function, op.pc, index)
+                && function.code().ic[index]
+                    .native_write_transitions()
+                    .is_empty()
+        }
+        Step::EmptyObject(..)
+        | Step::NewArray(..)
+        | Step::NewI32Array(..)
+        | Step::ConcatRange(..)
+        | Step::CoerceToString(..)
+        | Step::Concat3(..)
+        | Step::GetFunction(..)
+        | Step::Interpret
+        | Step::DefineOwnProperty(..)
+        | Step::PushArray(..)
+        | Step::DefVar(..)
+        | Step::DefInitVar(..)
+        | Step::PutLexical(..) => false,
+        _ => true,
+    }
+}
+
+fn ctor_is_gc_free(
+    site: &OrdinaryConstructSite,
+    ignored_array_pc: Option<u32>,
+    ic_fallback_sites: &FxHashSet<(u64, u32)>,
+    allow_speculate_ic: bool,
+) -> bool {
+    let Call::Inline(ctor_fn, ctor_sel) = &site.target else {
+        return false;
+    };
+    if !ctor_sel.may_allocate_gc {
+        return true;
+    }
+    if ctor_sel.materializes
+        || ctor_fn.plan.needs_vm_frame
+        || !ctor_sel.virtual_closures.is_empty()
+        || !plan_opaque_pcs(ctor_fn, ctor_sel).is_empty()
+    {
+        return false;
+    }
+    let Some(init) = ctor_fn.plan.final_shape_init.as_ref() else {
+        return false;
+    };
+    for op in &ctor_fn.plan.operations {
+        if ignored_array_pc == Some(op.pc) || init.pc_to_slot.contains_key(&op.pc) {
+            continue;
+        }
+        if !op_is_gc_free_base(ctor_fn, ctor_sel, op, ic_fallback_sites, allow_speculate_ic) {
+            return false;
+        }
+    }
+    true
+}
+
+fn callee_no_gc_with_return_virtual(
+    callee: &Function,
+    callee_sel: &Selected,
+    vobj: &VirtualObject,
+    ic_fallback_sites: &FxHashSet<(u64, u32)>,
+    allow_speculate_ic: bool,
+    depth: u8,
+) -> bool {
+    if !callee_sel.may_allocate_gc {
+        return true;
+    }
+    if depth > 2
+        || callee_sel.materializes
+        || callee.plan.needs_vm_frame
+        || !callee_sel.virtual_closures.is_empty()
+    {
+        return false;
+    }
+    let opaque = plan_opaque_pcs(callee, callee_sel);
+    if !opaque.is_empty() {
+        return false;
+    }
+    let classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
+    let mut ret_class: Option<u32> = None;
+    for (idx, op) in callee.plan.operations.iter().enumerate() {
+        if matches!(op.step, Step::Return) {
+            let cls = classes.accumulator(idx);
+            if cls == 0 {
+                return false;
+            }
+            match ret_class {
+                None => ret_class = Some(cls),
+                Some(prev) if prev == cls => {}
+                Some(_) => return false,
+            }
+        }
+    }
+    let Some(ret_class) = ret_class else {
+        return false;
+    };
+    let Some(ClassOrigin::Result(src_idx)) = classes.origin(ret_class) else {
+        return false;
+    };
+    let src_op = &callee.plan.operations[src_idx];
+    let origin_gc_free = match src_op.step {
+        Step::Construct(_) => {
+            let Some(ConstructSite::Ordinary(site)) = callee_sel.constructs.get(&src_op.pc) else {
+                return false;
+            };
+            let ignored_arr = vobj
+                .deferred_array
+                .as_ref()
+                .and_then(|_| detect_staged_deferred_array(site))
+                .map(|spec| spec.array_pc);
+            ctor_is_gc_free(site, ignored_arr, ic_fallback_sites, allow_speculate_ic)
+        }
+        Step::Call(_) => {
+            let Some(site) = callee_sel.calls.get(&src_op.pc) else {
+                return false;
+            };
+            if site.boundary || site.targets.len() != 1 {
+                return false;
+            }
+            let Call::Inline(inner_fn, inner_sel) = &site.targets[0] else {
+                return false;
+            };
+            callee_no_gc_with_return_virtual(
+                inner_fn,
+                inner_sel,
+                vobj,
+                ic_fallback_sites,
+                allow_speculate_ic,
+                depth + 1,
+            )
+        }
+        _ => false,
+    };
+    if !origin_gc_free {
+        return false;
+    }
+    for (idx, op) in callee.plan.operations.iter().enumerate() {
+        if idx == src_idx {
+            continue;
+        }
+        if let Step::Store(obj, _, _) = op.step
+            && classes.register(idx, obj) == ret_class
+        {
+            continue;
+        }
+        if !op_is_gc_free_base(
+            callee,
+            callee_sel,
+            op,
+            ic_fallback_sites,
+            allow_speculate_ic,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether a root frame performs zero GC allocations once escape-analyzed
+/// `VirtualObject`s and `VirtualArray`s are lowered (with no live materializations).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn frame_has_no_gc_allocations(
+    function: &Function,
+    selected: &Selected,
+    classes: &ValueClasses,
+    virtuals: &FxHashMap<u32, VirtualObject>,
+    virtual_constructs: &FxHashMap<u32, usize>,
+    virtual_deferred_constructs: &FxHashMap<u32, (u32, usize, usize)>,
+    virtual_deferred_arrays: &FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)>,
+    virtual_array_creations: &FxHashMap<u32, (VirtualArray, Option<u64>)>,
+    virtual_edges: &FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
+    opaque: &FxHashSet<u32>,
+    ic_fallback_sites: &FxHashSet<(u64, u32)>,
+    allow_speculate_ic: bool,
+) -> bool {
+    if selected.materializes
+        || function.plan.needs_vm_frame
+        || function.plan.lazy_vm_env
+        || function.plan.has_virtual_arguments
+        || !selected.virtual_closures.is_empty()
+        || !opaque.is_empty()
+        || !virtual_deferred_constructs.is_empty()
+    {
+        return false;
+    }
+    if virtuals
+        .values()
+        .any(|v| v.deferred.is_some() || v.states.is_some())
+    {
+        return false;
+    }
+    if virtual_edges
+        .values()
+        .flatten()
+        .any(|a| matches!(a, VirtualEdgeAction::Materialize { .. }))
+    {
+        return false;
+    }
+    for (idx, op) in function.plan.operations.iter().enumerate() {
+        match op.step {
+            Step::Return => {
+                if virtuals.contains_key(&classes.accumulator(idx)) {
+                    return false;
+                }
+            }
+            Step::Construct(_) => {
+                if virtual_array_creations.contains_key(&op.pc) {
+                    continue;
+                }
+                if virtual_constructs.contains_key(&op.pc) {
+                    let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
+                    else {
+                        return false;
+                    };
+                    let ignored_arr = virtual_deferred_arrays.get(&op.pc).map(|&(pc, ..)| pc);
+                    if !ctor_is_gc_free(site, ignored_arr, ic_fallback_sites, allow_speculate_ic) {
+                        return false;
+                    }
+                    continue;
+                }
+                if !op_is_gc_free_base(
+                    function,
+                    selected,
+                    op,
+                    ic_fallback_sites,
+                    allow_speculate_ic,
+                ) {
+                    return false;
+                }
+            }
+            Step::NewArray(_) => {
+                if !virtual_array_creations.contains_key(&op.pc) {
+                    return false;
+                }
+            }
+            Step::Store(obj, _, _) => {
+                if virtuals.contains_key(&classes.register(idx, obj)) {
+                    continue;
+                }
+                if !op_is_gc_free_base(
+                    function,
+                    selected,
+                    op,
+                    ic_fallback_sites,
+                    allow_speculate_ic,
+                ) {
+                    return false;
+                }
+            }
+            Step::Call(_) => {
+                if let Some(site) = selected.calls.get(&op.pc) {
+                    if site.boundary || site.targets.is_empty() {
+                        return false;
+                    }
+                    let all_ok = site.targets.iter().all(|target| match target {
+                        Call::Inline(_, sub) if !sub.may_allocate_gc => true,
+                        Call::Inline(callee, sub) if site.targets.len() == 1 => {
+                            virtuals.get(&classes.result(idx, 0)).is_some_and(|vobj| {
+                                callee_no_gc_with_return_virtual(
+                                    callee,
+                                    sub,
+                                    vobj,
+                                    ic_fallback_sites,
+                                    allow_speculate_ic,
+                                    0,
+                                )
+                            })
+                        }
+                        Call::Native(_, _, _, _, true) | Call::SelfRecursive(_) => true,
+                        _ => false,
+                    });
+                    if !all_ok {
+                        return false;
+                    }
+                    continue;
+                }
+                if !op_is_gc_free_base(
+                    function,
+                    selected,
+                    op,
+                    ic_fallback_sites,
+                    allow_speculate_ic,
+                ) {
+                    return false;
+                }
+            }
+            _ => {
+                if !op_is_gc_free_base(
+                    function,
+                    selected,
+                    op,
+                    ic_fallback_sites,
+                    allow_speculate_ic,
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_frame_no_gc_object_loads(
     function: &Function,
     selected: &Selected,
     classes: &ValueClasses,
     types: &ValueTypes,
     virtuals: &FxHashMap<u32, VirtualObject>,
+    virtual_constructs: &FxHashMap<u32, usize>,
+    virtual_deferred_arrays: &FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)>,
+    virtual_array_creations: &FxHashMap<u32, (VirtualArray, Option<u64>)>,
     virtual_edges: &FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
     opaque: &FxHashSet<u32>,
     ic_fallback_sites: &FxHashSet<(u64, u32)>,
@@ -1612,20 +1952,8 @@ pub(super) fn compute_frame_no_gc_object_loads(
             Step::Call(argc) => {
                 if start_op.depth >= 64
                     || start_op.depth < argc + 2
-                    || selected.intrinsics.contains_key(&pc)
                     || virtuals.contains_key(&classes.result(start_idx, 0))
                     || types.call_result(pc).is_non_owning()
-                {
-                    continue;
-                }
-                let Some(site) = selected.calls.get(&pc) else {
-                    continue;
-                };
-                if site.boundary
-                    || site.targets.is_empty()
-                    || !site.targets.iter().all(
-                        |target| matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc),
-                    )
                 {
                     continue;
                 }
@@ -1636,7 +1964,24 @@ pub(super) fn compute_frame_no_gc_object_loads(
                 } else {
                     (1_u64 << first) & ((1_u64 << next_depth) - 1)
                 };
-                (true, 0_u64, init_stack)
+                if let Some((_, Intrinsic::ArrayPop)) = selected.intrinsics.get(&pc) {
+                    (false, 0_u64, init_stack)
+                } else if selected.intrinsics.contains_key(&pc) {
+                    continue;
+                } else {
+                    let Some(site) = selected.calls.get(&pc) else {
+                        continue;
+                    };
+                    if site.boundary
+                        || site.targets.is_empty()
+                        || !site.targets.iter().all(
+                            |target| matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc),
+                        )
+                    {
+                        continue;
+                    }
+                    (true, 0_u64, init_stack)
+                }
             }
             _ => continue,
         };
@@ -1741,9 +2086,23 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     } else if let Some(site) = selected.calls.get(&op.pc)
                         && !site.boundary
                         && !site.targets.is_empty()
-                        && site.targets.iter().all(|target| {
-                            matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc)
-                                || matches!(target, Call::Native(_, _, _, _, true))
+                        && site.targets.iter().all(|target| match target {
+                            Call::Inline(_, sub) if !sub.may_allocate_gc => true,
+                            Call::Inline(callee, sub) if site.targets.len() == 1 => {
+                                (stack_mask & pop_mask) == 0
+                                    && virtuals.get(&classes.result(idx, 0)).is_some_and(|vobj| {
+                                        callee_no_gc_with_return_virtual(
+                                            callee,
+                                            sub,
+                                            vobj,
+                                            ic_fallback_sites,
+                                            allow_speculate_ic,
+                                            0,
+                                        )
+                                    })
+                            }
+                            Call::Native(_, _, _, _, true) => true,
+                            _ => false,
                         })
                     {
                         !types.call_result(op.pc).is_non_owning()
@@ -1782,15 +2141,49 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     }
                     acc = false;
                 }
-                Step::Construct(_) => {
+                Step::Construct(argc) => {
                     if !selected.constructs.contains_key(&op.pc)
                         && !selected.boundary_calls.contains(&op.pc)
                     {
                         // Unreached construct site always deopts directly to `miss`.
                         continue;
                     }
-                    ok = false;
-                    break;
+                    if op.depth < 64 && op.depth >= argc + 2 {
+                        let first = op.depth - argc - 2;
+                        let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
+                        let is_gc_free_virtual = if (stack_mask & pop_mask) != 0 {
+                            false
+                        } else if virtual_array_creations.contains_key(&op.pc) {
+                            true
+                        } else if virtual_constructs.contains_key(&op.pc)
+                            && let Some(ConstructSite::Ordinary(site)) =
+                                selected.constructs.get(&op.pc)
+                        {
+                            let ignored_arr =
+                                virtual_deferred_arrays.get(&op.pc).map(|&(pc, ..)| pc);
+                            ctor_is_gc_free(
+                                site,
+                                ignored_arr,
+                                ic_fallback_sites,
+                                allow_speculate_ic,
+                            )
+                        } else {
+                            false
+                        };
+                        if is_gc_free_virtual {
+                            stack_mask &= !pop_mask;
+                            acc = false;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Step::NewArray(_) if virtual_array_creations.contains_key(&op.pc) => {
+                    reg_mask &= !op.writes;
                 }
                 Step::Store(store_obj, store_val, store_index) => {
                     if virtuals.contains_key(&classes.register(idx, store_obj)) {

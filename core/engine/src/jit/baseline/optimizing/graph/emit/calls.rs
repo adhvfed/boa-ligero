@@ -530,12 +530,10 @@ impl Emitter<'_, '_> {
             self.slot_cache.clear();
             FxHashMap::default()
         };
-        let mut saved_known_arrays = if preserve_inline_cache {
-            std::mem::take(&mut self.known_arrays)
-        } else {
-            self.known_arrays.clear();
-            FxHashMap::default()
-        };
+        let mut saved_known_arrays = std::mem::take(&mut self.known_arrays);
+        if !preserve_inline_cache {
+            Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
+        }
         let mut exported_cache: Option<FxHashMap<(u32, JsString), CachedSlot>> = None;
         let mut exported_known_arrays: Option<FxHashMap<u32, KnownArray>> = None;
         let mut exported_value_knowledge: Option<ValueKnowledge> = None;
@@ -613,10 +611,7 @@ impl Emitter<'_, '_> {
             } else {
                 self.slot_cache.clear();
             }
-            if preserve_inline_cache
-                && matches!(target, Call::Inline(..))
-                && !saved_known_arrays.is_empty()
-            {
+            if matches!(target, Call::Inline(..)) && !saved_known_arrays.is_empty() {
                 self.known_arrays = saved_known_arrays.clone();
             } else {
                 self.known_arrays.clear();
@@ -798,7 +793,7 @@ impl Emitter<'_, '_> {
             self.known_arrays = saved_known_arrays;
         } else {
             self.slot_cache.clear();
-            self.known_arrays.clear();
+            self.known_arrays = saved_known_arrays;
         }
         if let Some(exported) = exported_value_knowledge {
             self.value_knowledge.merge_from(exported);
@@ -1358,7 +1353,8 @@ impl Emitter<'_, '_> {
         self.event(0);
 
         self.slot_cache.clear();
-        self.known_arrays.clear();
+        let mut saved_known_arrays = std::mem::take(&mut self.known_arrays);
+        Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
         self.slot_cache_mutated = SlotCacheMutation::All;
         self.slot_cache_allocated = true;
         self.clobber();
@@ -1400,10 +1396,10 @@ impl Emitter<'_, '_> {
         frame.operands[first].set(self.builder, value);
         self.known_valid_masks = KnownValidMasks::default();
         self.slot_cache.clear();
-        self.known_arrays.clear();
         self.slot_cache_mutated = SlotCacheMutation::All;
         self.slot_cache_allocated = true;
         self.clobber();
+        self.known_arrays = saved_known_arrays;
     }
 
     pub(super) fn emit_vclosure_tail_call(

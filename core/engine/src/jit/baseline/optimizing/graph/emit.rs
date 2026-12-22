@@ -1092,6 +1092,7 @@ pub(in super::super) fn compile(
     let has_primary_holder = emitter.primary_holder.is_some();
     let check_field_reps =
         emitter.allow_speculate_ic && !emitter.potential_field_rep_shapes.is_empty();
+    let effective_may_allocate_gc = !emitter.no_gc;
     let dependencies = emitter.dependencies;
     let nonzero = emitter.nonzero;
     let spec_written_shapes = emitter.spec_written_shapes;
@@ -1192,7 +1193,7 @@ pub(in super::super) fn compile(
         inline_stack: max_inline_stack(function, selected),
         recursive: selected.recursive,
         materializes: selected.materializes,
-        may_allocate_gc: selected.may_allocate_gc,
+        may_allocate_gc: effective_may_allocate_gc,
         needs_vm_frame: function.plan.needs_vm_frame,
         lazy_vm_env: function.plan.lazy_vm_env,
         unvirtualized_local_closures: !function.plan.local_closures.is_empty()

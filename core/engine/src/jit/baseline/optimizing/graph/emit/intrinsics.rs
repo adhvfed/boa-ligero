@@ -341,8 +341,9 @@ impl Emitter<'_, '_> {
                 let receiver = frame.operands[first].get(self.builder);
                 let receiver_ty = frame.types.operand(op_index, first);
                 let recv_class = frame.classes.operand(op_index, first);
+                let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
                 if let Some(va) = frame.virtual_array_of(recv_class) {
-                    self.emit_array_pop_virtual(va, miss)
+                    self.emit_array_pop_virtual(va, no_gc_object, miss)
                 } else {
                     let recv_alias = self.alias_for_class(frame, recv_class);
                     let array_shape = frame
@@ -379,6 +380,7 @@ impl Emitter<'_, '_> {
                         recv_facts,
                         array_shape_addr,
                         cached_len,
+                        no_gc_object,
                         miss,
                     );
                     if let Some(var) = record_var {

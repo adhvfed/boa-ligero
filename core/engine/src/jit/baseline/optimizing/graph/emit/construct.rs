@@ -759,6 +759,8 @@ impl Emitter<'_, '_> {
 
         let ctor_returned = self.builder.create_block();
         self.builder.append_block_param(ctor_returned, WORD);
+        let mut saved_known_arrays = std::mem::take(&mut self.known_arrays);
+        Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
         match (target, native_dispatch) {
             (Call::Inline(ctor_fn, ctor_selected), None) => {
                 let mut input_types = Vec::with_capacity(argc + 2);
@@ -779,7 +781,6 @@ impl Emitter<'_, '_> {
                     (&next_callers[..], None, true)
                 };
                 self.slot_cache.clear();
-                self.known_arrays.clear();
                 self.function(
                     ctor_fn,
                     ctor_selected,
@@ -914,6 +915,7 @@ impl Emitter<'_, '_> {
         }
 
         self.builder.switch_to_block(ctor_returned);
+        self.known_arrays = saved_known_arrays;
         let returned = Pair::block_params(self.builder, ctor_returned);
         let constructed = if returns_result {
             let tag = self.tag(returned.bits);
