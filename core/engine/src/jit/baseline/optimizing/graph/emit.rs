@@ -1120,6 +1120,7 @@ pub(in super::super) fn compile(
         self_return_type: KnownType::Any,
         ic_fallback_sites: tier.ic_fallback_sites.clone(),
         allow_speculate_ic: !tier.no_speculate_ic_hosts.contains(&function.key),
+        recording_length_aliases: None,
         no_gc: !selected.may_allocate_gc,
         caller_has_unrooted_objects: false,
         clobber_epoch: 0,
@@ -2092,6 +2093,10 @@ struct Emitter<'a, 'b> {
     /// False once a large host has experienced an IC deopt and disabled
     /// speculative IC deopts across both itself and its inlined callees.
     allow_speculate_ic: bool,
+    /// While emitting a peeled `for`-loop condition, records the canonical
+    /// aliases of arrays whose `.length` was evaluated so preheader BCE only
+    /// guards arrays actually used as the loop bound.
+    recording_length_aliases: Option<FxHashSet<u32>>,
     /// True when the entire compiled unit (including all inlined callees) cannot
     /// trigger GC on any non-deopt path, allowing loaded `JsObject`s to skip
     /// `ObjectRoots` borrowing (`owner = 0`) and rooting only at top-level return.

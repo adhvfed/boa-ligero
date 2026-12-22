@@ -17,6 +17,10 @@ pub(super) enum KnownArray {
         kind: crate::vm::IndexedKind,
         data_ptr: Value,
         len: Value,
+        /// When `Some(alias)`, any `LoadIndexed` using an index with this
+        /// canonical alias is proven `0 <= index < len` by a dominating loop
+        /// preheader check, so both the bounds check and fallback are omitted.
+        bce_index_alias: Option<u32>,
     },
 }
 
@@ -316,6 +320,22 @@ impl SlotCacheMutation {
         }
     }
 
+    pub(super) fn mutates_key(&self, key: &JsString) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Partial {
+                keys,
+                index_or_length,
+            } => {
+                keys.contains(key)
+                    || (*index_or_length
+                        && (*key == StaticJsStrings::LENGTH
+                            || matches!(PropertyKey::from(key.clone()), PropertyKey::Index(_))))
+            }
+        }
+    }
+
     pub(super) fn apply_to(
         &self,
         cache: &mut FxHashMap<(u32, JsString), CachedSlot>,
@@ -408,6 +428,13 @@ pub(super) struct ForLoopPeel {
     pub(super) body_pc: u32,
     pub(super) exit_pc: u32,
     pub(super) hoist_indexed_kind: Option<crate::vm::IndexedKind>,
+    /// `(index_reg, bound_reg)` when the peeled `for` loop has a canonical
+    /// ascending `Int32` counter (`delta == 1`, invariant in body) bounded by a
+    /// loop-invariant `Int32` `bound_reg` (`index_reg < bound_reg`).
+    pub(super) bounded_index: Option<(
+        crate::vm::opcode::RegisterOperand,
+        crate::vm::opcode::RegisterOperand,
+    )>,
 }
 
 pub(super) struct PeeledLoopState {

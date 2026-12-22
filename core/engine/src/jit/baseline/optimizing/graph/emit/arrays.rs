@@ -1181,6 +1181,7 @@ impl Emitter<'_, '_> {
             kind,
             data_ptr: params[0],
             len: params[1],
+            bce_index_alias: None,
         }
     }
 
@@ -1194,6 +1195,7 @@ impl Emitter<'_, '_> {
         known_array: Option<KnownArray>,
         record_var: Option<Variable>,
         index: Value,
+        idx_alias: u32,
         transient: bool,
         no_gc_object: bool,
         observed_kind: Option<crate::vm::IndexedKind>,
@@ -1205,8 +1207,6 @@ impl Emitter<'_, '_> {
             && !self
                 .ic_fallback_sites
                 .contains(&(function.code().debug_id, pc));
-        let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
         let joined = self.builder.create_block();
         self.builder.append_block_param(joined, WORD);
 
@@ -1214,15 +1214,22 @@ impl Emitter<'_, '_> {
             kind,
             data_ptr,
             len,
+            bce_index_alias,
             ..
         }) = known_array
         {
             let idx64 = self.builder.ins().sextend(WORD, index);
-            let oob = self
-                .builder
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
-            self.check(oob, fallback);
+            let skip_bounds = bce_index_alias.is_some_and(|a| a != 0 && a == idx_alias);
+            let fallback = (!skip_bounds).then(|| {
+                let fb = self.builder.create_block();
+                self.builder.set_cold_block(fb);
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+                self.check(oob, fb);
+                fb
+            });
             match kind {
                 IndexedKind::DenseElement => {
                     let offset = self.builder.ins().ishl_imm(idx64, 3);
@@ -1256,25 +1263,29 @@ impl Emitter<'_, '_> {
                 }
                 IndexedKind::SparseData => unreachable!("SparseData is never hoisted"),
             }
-            self.builder.switch_to_block(fallback);
-            if speculate_ic {
-                self.emit_ic_deopt(function, pc, true, miss);
-            } else {
-                self.with_cold(|this| {
-                    let out = this.call_result.values(this.builder, 1);
-                    let ok = this.helper(
-                        this.signatures.read_indexed,
-                        read_indexed as *const () as usize,
-                        &[this.activation, object.bits, index, out],
-                    );
-                    this.require_nonzero(ok, miss);
-                    let value = Pair::load(this.builder, out, 0);
-                    this.builder.ins().jump(joined, &[value.bits.into()]);
-                });
+            if let Some(fallback) = fallback {
+                self.builder.switch_to_block(fallback);
+                if speculate_ic {
+                    self.emit_ic_deopt(function, pc, true, miss);
+                } else {
+                    self.with_cold(|this| {
+                        let out = this.call_result.values(this.builder, 1);
+                        let ok = this.helper(
+                            this.signatures.read_indexed,
+                            read_indexed as *const () as usize,
+                            &[this.activation, object.bits, index, out],
+                        );
+                        this.require_nonzero(ok, miss);
+                        let value = Pair::load(this.builder, out, 0);
+                        this.builder.ins().jump(joined, &[value.bits.into()]);
+                    });
+                }
             }
             self.builder.switch_to_block(joined);
             return Pair::block_params(self.builder, joined);
         }
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
 
         if speculate_ic
             && let Some(

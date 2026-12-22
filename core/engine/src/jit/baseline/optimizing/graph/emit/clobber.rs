@@ -757,6 +757,23 @@ impl Emitter<'_, '_> {
         allow_retry: bool,
         miss: Block,
     ) {
+        self.emit_ic_deopt_mode(function, pc, u8::from(allow_retry), allow_retry, miss);
+    }
+
+    /// Records a single-site speculative deopt so only `(code_id, pc)` falls
+    /// back on recompile without bulk-disabling other speculative sites.
+    pub(super) fn emit_single_site_deopt(&mut self, function: &Gc<Function>, pc: u32, miss: Block) {
+        self.emit_ic_deopt_mode(function, pc, runtime::IC_DEOPT_SINGLE_SITE, true, miss);
+    }
+
+    fn emit_ic_deopt_mode(
+        &mut self,
+        function: &Gc<Function>,
+        pc: u32,
+        mode: u8,
+        site_retry: bool,
+        miss: Block,
+    ) {
         let code_id = function.code().debug_id;
         if !self
             .dependencies
@@ -766,11 +783,11 @@ impl Emitter<'_, '_> {
         {
             self.dependencies
                 .speculative_ic_sites
-                .push((code_id, pc, allow_retry));
+                .push((code_id, pc, site_retry));
         }
         let code_id_val = self.builder.ins().iconst(WORD, code_id as i64);
         let pc_val = self.word(pc as usize);
-        let retry_val = self.builder.ins().iconst(types::I8, i64::from(allow_retry));
+        let mode_val = self.builder.ins().iconst(types::I8, i64::from(mode));
         self.builder.ins().store(
             MemFlags::trusted(),
             code_id_val,
@@ -785,7 +802,7 @@ impl Emitter<'_, '_> {
         );
         self.builder.ins().store(
             MemFlags::trusted(),
-            retry_val,
+            mode_val,
             self.activation,
             offset_of!(Activation, deopted_ic_allow_retry) as i32,
         );

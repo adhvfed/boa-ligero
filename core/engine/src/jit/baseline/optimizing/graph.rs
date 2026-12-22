@@ -3623,11 +3623,15 @@ impl ValueTypes {
             let mut has_float_write = false;
             let mut all_float_or_direct_const_i32 = true;
             let mut used_by_update = false;
+            let mut read_as_int32 = false;
             let bit = 1_u64 << reg_idx;
             for (op_idx, op) in plan.operations.iter().enumerate() {
                 let entry_ty = self.entries[op_idx][reg_idx];
                 if plan.live_registers(op.pc) & bit != 0 || op.reads & bit != 0 {
                     live_ty = live_ty.join(entry_ty);
+                }
+                if op.reads & bit != 0 && entry_ty.is_int32() {
+                    read_as_int32 = true;
                 }
                 if let Step::Primitive(Primitive::Update(_, src, _)) = op.step
                     && u32::from(src) as usize == reg_idx
@@ -3665,7 +3669,10 @@ impl ValueTypes {
                 (_, KnownType::Int32) => Some(RegUnboxedKind::I32),
                 (_, KnownType::Float) => Some(RegUnboxedKind::F64),
                 (_, KnownType::Number)
-                    if has_float_write && all_float_or_direct_const_i32 && !used_by_update =>
+                    if has_float_write
+                        && all_float_or_direct_const_i32
+                        && !used_by_update
+                        && !read_as_int32 =>
                 {
                     Some(RegUnboxedKind::F64)
                 }

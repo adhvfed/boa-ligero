@@ -486,6 +486,14 @@ impl Emitter<'_, '_> {
         {
             let left = left_slot.get_pair(self.builder);
             let right = right_slot.get_pair(self.builder);
+            // If `left.bits == right.bits` and one operand is `ObjectOrNull`,
+            // both are either the exact same Object or both `null` -> always `true`.
+            let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
+            let check_other = self.create_block();
+            self.builder
+                .ins()
+                .brif(same_word, eq_block, &[], check_other, &[]);
+            self.builder.switch_to_block(check_other);
             let other = if left_ty.is_object_or_null() {
                 right
             } else {
@@ -500,15 +508,9 @@ impl Emitter<'_, '_> {
                 shifted,
                 JsValue::JIT_POINTER_MASK as i64,
             );
-            let fast_block = self.create_block();
             let slow = self.builder.create_block();
             self.builder.set_cold_block(slow);
-            self.builder.ins().brif(is_obj, fast_block, &[], slow, &[]);
-            self.builder.switch_to_block(fast_block);
-            let same_word = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
-            self.builder
-                .ins()
-                .brif(same_word, eq_block, &[], neq_block, &[]);
+            self.builder.ins().brif(is_obj, neq_block, &[], slow, &[]);
             self.builder.switch_to_block(slow);
             self.with_cold(|this| {
                 let helper_res = this.equality_helper(left, right, mode, miss);

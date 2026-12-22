@@ -679,6 +679,205 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn pure_callee_reads_invariant(
+        callee: &Function,
+        callee_sel: &Selected,
+        slot_mutated: &SlotCacheMutation,
+        depth: usize,
+    ) -> bool {
+        if depth > 4
+            || callee_sel.materializes
+            || callee_sel.may_allocate_gc
+            || !callee_sel.preserves_shapes
+            || !callee_sel.written_properties.is_empty()
+            || !callee_sel.written_globals.is_empty()
+        {
+            return false;
+        }
+        for op in &callee.plan.operations {
+            match op.step {
+                Step::This(..)
+                | Step::Argument(..)
+                | Step::Push(..)
+                | Step::Pop(..)
+                | Step::Accumulator(..)
+                | Step::FromAccumulator(..)
+                | Step::Length(..)
+                | Step::Equal(..)
+                | Step::Not(..)
+                | Step::Negate(..)
+                | Step::Int32(..)
+                | Step::Jump
+                | Step::LoopIteration
+                | Step::CheckReturn
+                | Step::Return
+                | Step::Primitive(
+                    Primitive::Constant(..)
+                    | Primitive::Move(..)
+                    | Primitive::Binary(..)
+                    | Primitive::BooleanBranch(..)
+                    | Primitive::NullishBranch(..)
+                    | Primitive::IntegerBranch(..),
+                ) => {}
+                Step::Load(_, _, ic_index) => {
+                    if slot_mutated.mutates_key(&callee.code().ic[ic_index].name) {
+                        return false;
+                    }
+                }
+                Step::Call(_) => {
+                    let Some(site) = callee_sel.calls.get(&op.pc) else {
+                        return false;
+                    };
+                    if site.boundary || site.targets.is_empty() {
+                        return false;
+                    }
+                    if !site.targets.iter().all(|t| {
+                        matches!(
+                            t,
+                            Call::Inline(sub_fn, sub_sel)
+                                if Self::pure_callee_reads_invariant(
+                                    sub_fn,
+                                    sub_sel,
+                                    slot_mutated,
+                                    depth + 1,
+                                )
+                        )
+                    }) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn peel_bounded_index(
+        function: &Function,
+        selected: &Selected,
+        frame: &Frame<'_>,
+        ops: &[Operation],
+        preds: &[Vec<usize>],
+        visited: &[bool],
+        for_entry_idx: usize,
+        header_idx: usize,
+        cond_idx: usize,
+        b_idx: usize,
+        slot_mutated: &SlotCacheMutation,
+        loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
+    ) -> Option<(
+        crate::vm::opcode::RegisterOperand,
+        crate::vm::opcode::RegisterOperand,
+    )> {
+        if slot_mutated.has_index_or_length() || ops[header_idx].next != ops[cond_idx].pc {
+            return None;
+        }
+        let Step::Primitive(Primitive::Update(r_i, r_i_src, 1)) = ops[header_idx].step else {
+            return None;
+        };
+        if u32::from(r_i) != u32::from(r_i_src) || u32::from(r_i) >= 64 {
+            return None;
+        }
+        if !preds[header_idx].iter().all(|&p| visited[p])
+            || !preds[cond_idx]
+                .iter()
+                .all(|&p| p == header_idx || p == for_entry_idx)
+        {
+            return None;
+        }
+        let r_i_num = u32::from(r_i);
+        let Step::Primitive(Primitive::IntegerBranch(lhs, rhs, cc)) = ops[b_idx].step else {
+            return None;
+        };
+        if !frame.reg_type(b_idx, lhs).is_int32() || !frame.reg_type(b_idx, rhs).is_int32() {
+            return None;
+        }
+        let bound_reg = if cc == IntCC::SignedGreaterThanOrEqual && u32::from(lhs) == r_i_num {
+            rhs
+        } else if cc == IntCC::SignedLessThanOrEqual && u32::from(rhs) == r_i_num {
+            lhs
+        } else {
+            return None;
+        };
+        let bound_num = u32::from(bound_reg);
+        if bound_num >= 64 || bound_num == r_i_num {
+            return None;
+        }
+        let i_bit = 1_u64 << r_i_num;
+        let bound_bit = 1_u64 << bound_num;
+        let mut body_written_regs = 0_u64;
+        for (idx, &in_loop) in visited.iter().enumerate() {
+            if !in_loop {
+                continue;
+            }
+            if loop_sites.contains_key(&ops[idx].pc) {
+                return None;
+            }
+            if idx != header_idx && (ops[idx].writes & i_bit) != 0 {
+                return None;
+            }
+            if !(idx >= cond_idx && idx < b_idx) {
+                body_written_regs |= ops[idx].writes;
+            }
+        }
+        // Verify every instruction in `cond_idx..b_idx` reads only loop-invariant
+        // registers, properties, and lengths (never values written in the body).
+        let mut cond_defined = 0_u64;
+        for op in &ops[cond_idx..b_idx] {
+            if (op.reads & !cond_defined & body_written_regs) != 0 {
+                return None;
+            }
+            match op.step {
+                Step::This(..)
+                | Step::Argument(..)
+                | Step::Push(..)
+                | Step::Pop(..)
+                | Step::Accumulator(..)
+                | Step::FromAccumulator(..)
+                | Step::Length(..)
+                | Step::Equal(..)
+                | Step::Not(..)
+                | Step::Negate(..)
+                | Step::Int32(..)
+                | Step::Primitive(
+                    Primitive::Constant(..) | Primitive::Move(..) | Primitive::Binary(..),
+                ) => {}
+                Step::Load(_, _, ic_index) => {
+                    if slot_mutated.mutates_key(&function.code().ic[ic_index].name) {
+                        return None;
+                    }
+                }
+                Step::Call(_) => {
+                    let site = selected.calls.get(&op.pc)?;
+                    if site.boundary || site.targets.is_empty() {
+                        return None;
+                    }
+                    if !site.targets.iter().all(|t| {
+                        matches!(
+                            t,
+                            Call::Inline(callee, callee_sel)
+                                if Self::pure_callee_reads_invariant(
+                                    callee,
+                                    callee_sel,
+                                    slot_mutated,
+                                    0,
+                                )
+                        )
+                    }) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            cond_defined |= op.writes;
+        }
+        if (cond_defined & bound_bit) == 0 && (body_written_regs & bound_bit) != 0 {
+            return None;
+        }
+        Some((r_i, bound_reg))
+    }
+
     fn collect_loop_indexed_kind(
         function: &Function,
         selected: &Selected,
@@ -1043,6 +1242,22 @@ impl Emitter<'_, '_> {
                             LoopIndexedKind::Unseen | LoopIndexedKind::Mixed => None,
                         }
                     };
+                    let bounded_index = hoist_indexed_kind.and_then(|_| {
+                        Self::peel_bounded_index(
+                            function,
+                            selected,
+                            frame,
+                            ops,
+                            &preds,
+                            &visited,
+                            entry_idx,
+                            header_idx,
+                            cond_idx,
+                            b_idx,
+                            &slot_mutated,
+                            loop_sites,
+                        )
+                    });
                     for_loop_peels.insert(
                         entry_idx,
                         ForLoopPeel {
@@ -1052,6 +1267,7 @@ impl Emitter<'_, '_> {
                             body_pc,
                             exit_pc,
                             hoist_indexed_kind,
+                            bounded_index,
                         },
                     );
                 }

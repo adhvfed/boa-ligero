@@ -482,6 +482,11 @@ impl Emitter<'_, '_> {
                         index,
                     );
                     let src_alias = self.alias_for_class(frame, src_class);
+                    if src_alias != 0
+                        && let Some(ref mut recorded) = self.recording_length_aliases
+                    {
+                        recorded.insert(src_alias);
+                    }
                     let cached_len = if src_alias != 0 && !self.slot_cache.is_empty() {
                         self.slot_cache
                             .get(&(src_alias, StaticJsStrings::LENGTH))
@@ -995,6 +1000,8 @@ impl Emitter<'_, '_> {
                     let record_var = (obj_alias != 0 && known_array.is_none())
                         .then(|| self.builder.declare_var(types::I8));
                     let idx_ty = reg_ty(index);
+                    let idx_alias =
+                        self.alias_for_class(frame, frame.classes.register(op_index, index));
                     let object = reg(object).get_pair(self.builder);
                     let index = self.read_exact_index(reg(index), idx_ty, miss);
                     let transient = frame.function.plan.transient_loads.contains(&op.pc)
@@ -1017,6 +1024,7 @@ impl Emitter<'_, '_> {
                         known_array,
                         record_var,
                         index,
+                        idx_alias,
                         transient,
                         no_gc_object,
                         observed_kind,

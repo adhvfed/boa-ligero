@@ -12810,3 +12810,96 @@ fn direct_lean_native_call_transitive_invalidation_and_mutual_recursion() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 4 && stats.entries >= 80, "{stats:?}");
 }
+
+#[test]
+fn peeled_for_loop_bce_loose_object_eq_and_f64_reg_reuse() {
+    const SOURCE: &str = r#"
+        function Coll(elms) { this.elms = elms; }
+        Coll.prototype.size = function () { return this.elms.length; };
+        Coll.prototype.at = function (i) { return this.elms[i]; };
+        function Plan(coll) { this.v = coll; }
+        Plan.prototype.size = function () { return this.v.size(); };
+        Plan.prototype.constraintAt = function (i) { return this.v.at(i); };
+        Plan.prototype.sumExcept = function (skip) {
+            var acc = 0;
+            for (var i = 0; i < this.size(); i++) {
+                var c = this.constraintAt(i);
+                if (c != skip) acc += c.val;
+            }
+            return acc;
+        };
+
+        var items = [];
+        for (var k = 0; k < 16; k++) items.push({ val: k + 1 });
+        var plan = new Plan(new Coll(items));
+        var steady = 0;
+        for (var r = 0; r < 60; r++) {
+            steady = plan.sumExcept(items[r & 15]);
+        }
+
+        // 1. Loose `!=` with null / undefined / primitive valueOf against ObjectOrNull.
+        var box = { target: items[3] };
+        function checkLoose(arr, b) {
+            var t = b.target;
+            var hits = 0;
+            for (var i = 0; i < arr.length; i++) {
+                if (arr[i] != t) hits++;
+            }
+            return hits;
+        }
+        var h1 = 0;
+        for (var r = 0; r < 40; r++) h1 = checkLoose(items, box);
+        box.target = null;
+        var h2 = checkLoose([null, undefined, items[0], 0], box);
+        var coercions = 0;
+        var tricky = { valueOf: function () { coercions++; return 7; } };
+        box.target = tricky;
+        var h3 = checkLoose([7, 8, tricky, null], box);
+
+        // 2. BCE preheader deopt on negative start index and trailing-hole array.
+        function sumFrom(arr, start) {
+            var s = 0;
+            for (var i = start; i < arr.length; i++) {
+                var v = arr[i];
+                s += (v === undefined ? -100 : v);
+            }
+            return s;
+        }
+        var denseI32 = [1, 2, 3, 4, 5];
+        var d0 = 0;
+        for (var r = 0; r < 50; r++) d0 = sumFrom(denseI32, 0);
+        var dNeg = sumFrom(denseI32, -1);
+        var holey = [10, 20];
+        holey.length = 4;
+        var dHole = 0;
+        for (var r = 0; r < 20; r++) dHole = sumFrom(holey, 0);
+
+        // 3. `unboxed_registers` soundness: Float + Const(i32) register read as Int32.
+        function f64RegReuse(flag, x) {
+            var tmp = Math.sqrt(9);
+            var y = tmp + 1.5;
+            tmp = flag ? 1 : 2;
+            return (x + tmp) + y;
+        }
+        var f64Acc = 0;
+        for (var i = 0; i < 50; i++) {
+            f64Acc += f64RegReuse((i & 1) === 0, i);
+        }
+
+        [steady, h1, h2, h3, coercions, d0, dNeg, dHole, f64Acc].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(
+        stats.compiled >= 4 && stats.entries >= 120 && stats.exits < 25,
+        "{stats:?}"
+    );
+}

@@ -52,6 +52,8 @@ const WARM_LOOP_ITERATIONS: u64 = 256;
 const MAX_DEPENDENCY_DEPTH: usize = 3;
 const MAX_VERSIONS: u8 = 2;
 const MAX_FEEDBACK_REFRESHES: u8 = 6;
+const IC_DEOPT_ALLOW_RETRY: u8 = 1;
+const IC_DEOPT_SINGLE_SITE: u8 = 2;
 /// Project this much IR work per completed entry when considering a retry.
 const RETRY_IR_PER_COMPLETED_ENTRY: u64 = 16;
 const MAX_CODE_BYTES: usize = 8 * 1024 * 1024;
@@ -1926,7 +1928,7 @@ struct RunResult {
     loop_iterations: u64,
     loop_exits: u64,
     mutated_global: Option<(usize, u32)>,
-    deopted_ic: Option<(u64, u32, bool)>,
+    deopted_ic: Option<(u64, u32, u8)>,
     deopted_input: Option<(Key, Vec<JsValue>)>,
     tail_call_bounced: bool,
 }
@@ -2911,10 +2913,10 @@ fn try_fast_call(
             let code = (*activation).deopted_ic_code;
             if code != 0 {
                 let pc = (*activation).deopted_ic_pc as u32;
-                let allow_retry = (*activation).deopted_ic_allow_retry != 0;
+                let mode = (*activation).deopted_ic_allow_retry;
                 (*activation).deopted_ic_code = 0;
                 (*activation).deopted_ic_allow_retry = 0;
-                Some((code, pc, allow_retry))
+                Some((code, pc, mode))
             } else {
                 None
             }
@@ -5788,8 +5790,8 @@ impl Tier {
         {
             return;
         }
-        if let Some((code_id, pc, is_store)) = run.deopted_ic
-            && self.handle_ic_deopt((code_id, pc), is_store, entry.key, artifact, from_loop)
+        if let Some((code_id, pc, mode)) = run.deopted_ic
+            && self.handle_ic_deopt((code_id, pc), mode, entry.key, artifact, from_loop)
         {
             return;
         }
@@ -5921,13 +5923,15 @@ impl Tier {
     fn handle_ic_deopt(
         &mut self,
         site: (u64, u32),
-        allow_retry: bool,
+        mode: u8,
         entry: Key,
         artifact: &Artifact,
         from_loop: bool,
     ) -> bool {
         const MAX_IC_SPECULATE_REFRESHES: u8 = 2;
         const LARGE_ARTIFACT_IR_WORK: usize = 2_000;
+        let allow_retry = mode == IC_DEOPT_ALLOW_RETRY;
+        let single_site = mode == IC_DEOPT_SINGLE_SITE;
         let count = self.ic_deopt_refreshes.entry(site).or_insert(0);
         *count = count.saturating_add(1);
         let mut should_fallback = !allow_retry || *count >= MAX_IC_SPECULATE_REFRESHES;
@@ -5952,7 +5956,7 @@ impl Tier {
             return false;
         }
         let mut large_host = entry_has_site && artifact.ir_work >= LARGE_ARTIFACT_IR_WORK;
-        if large_host && !allow_retry {
+        if large_host && !allow_retry && !single_site {
             self.no_speculate_ic_hosts.insert(entry);
         }
         for &host_key in &hosts {
@@ -5966,7 +5970,7 @@ impl Tier {
                     .is_some_and(|art| art.ir_work >= LARGE_ARTIFACT_IR_WORK)
                 {
                     large_host = true;
-                    if !allow_retry {
+                    if !allow_retry && !single_site {
                         self.no_speculate_ic_hosts.insert(host_key);
                     }
                 }
@@ -5980,7 +5984,7 @@ impl Tier {
                 .iter()
                 .filter(|&&(c, _)| c == code_id)
                 .count();
-            if !allow_retry && (large_host || fallbacks_in_code >= 2) {
+            if !allow_retry && !single_site && (large_host || fallbacks_in_code >= 2) {
                 let mut bulk = Vec::new();
                 for &host_key in &hosts {
                     if let Some(Some(host)) = self.functions.get(&host_key)
@@ -6080,7 +6084,7 @@ impl Tier {
         artifact: &Gc<Artifact>,
         call_exit: Option<&CallExit>,
         mutated_global: Option<(usize, u32)>,
-        deopted_ic: Option<(u64, u32, bool)>,
+        deopted_ic: Option<(u64, u32, u8)>,
         deopted_input: Option<&(Key, Vec<JsValue>)>,
     ) {
         let samples = artifact.samples.get().saturating_add(1);
@@ -6102,8 +6106,8 @@ impl Tier {
         {
             return;
         }
-        if let Some((code_id, pc, is_store)) = deopted_ic
-            && self.handle_ic_deopt((code_id, pc), is_store, key, artifact, false)
+        if let Some((code_id, pc, mode)) = deopted_ic
+            && self.handle_ic_deopt((code_id, pc), mode, key, artifact, false)
         {
             return;
         }
@@ -6341,7 +6345,7 @@ impl PreparedEntry {
             deopted_ic: (activation.deopted_ic_code != 0).then_some((
                 activation.deopted_ic_code,
                 activation.deopted_ic_pc as u32,
-                activation.deopted_ic_allow_retry != 0,
+                activation.deopted_ic_allow_retry,
             )),
             deopted_input,
             tail_call_bounced: activation.tail_call_bounced,

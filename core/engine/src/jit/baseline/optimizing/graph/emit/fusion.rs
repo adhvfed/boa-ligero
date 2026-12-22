@@ -2089,6 +2089,7 @@ impl Emitter<'_, '_> {
                     known_array,
                     record_var,
                     index,
+                    0,
                     transient,
                     no_gc_object,
                     observed_kind,

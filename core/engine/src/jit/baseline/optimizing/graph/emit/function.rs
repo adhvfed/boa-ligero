@@ -2026,6 +2026,9 @@ impl Emitter<'_, '_> {
             } else if let Some(&peel) = for_loop_peels.get(&op_index) {
                 let pre_peel_roots = (self.object_roots_emitted, self.owned_roots_emitted);
                 let pre_peel_vk = self.value_knowledge.clone();
+                let prev_recording_lengths = peel
+                    .bounded_index
+                    .map(|_| self.recording_length_aliases.replace(FxHashSet::default()));
                 let mut ok = true;
                 for (k, peel_op) in ops
                     .iter()
@@ -2054,6 +2057,9 @@ impl Emitter<'_, '_> {
                         self.flush_const_deps_dirty(frame.misses[&peel_op.next]);
                     }
                 }
+                let peel_length_aliases = prev_recording_lengths
+                    .and_then(|prev| std::mem::replace(&mut self.recording_length_aliases, prev))
+                    .unwrap_or_default();
                 if ok {
                     let peel_body_entry = self.builder.create_block();
                     let peel_nullish_non_null = match ops[peel.branch_idx].step {
@@ -2089,6 +2095,26 @@ impl Emitter<'_, '_> {
                     if let Some(kind) = peel.hoist_indexed_kind
                         && !body_known_arrays.is_empty()
                     {
+                        let bce_target = if peel_length_aliases.len() == 1
+                            && let Some((r_i, r_bound)) = peel.bounded_index
+                            && self.allow_speculate_ic
+                            && !self
+                                .ic_fallback_sites
+                                .contains(&(frame.function.code().debug_id, peel.body_pc))
+                        {
+                            let idx_alias = self.alias_for_class(
+                                &frame,
+                                frame.classes.register(peel.branch_idx, r_i),
+                            );
+                            if idx_alias != 0 {
+                                let arr_alias = *peel_length_aliases.iter().next().expect("len 1");
+                                Some((arr_alias, idx_alias, r_i, r_bound))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let live_body = frame.function.plan.live_registers(peel.body_pc);
                         let candidates: Vec<(u32, KnownArray)> = body_known_arrays
                             .iter()
@@ -2120,7 +2146,56 @@ impl Emitter<'_, '_> {
                                     None
                                 });
                             if let Some(bits) = bits {
-                                let hoisted = self.hoist_dense_array(bits, ka, kind);
+                                let mut hoisted = self.hoist_dense_array(bits, ka, kind);
+                                if let Some((bce_arr, idx_alias, r_i, r_bound)) = bce_target
+                                    && bce_arr == alias
+                                    && let KnownArray::HoistedDense {
+                                        len,
+                                        ref mut bce_index_alias,
+                                        ..
+                                    } = hoisted
+                                {
+                                    let body_miss = frame
+                                        .construct_miss
+                                        .unwrap_or_else(|| frame.misses[&peel.body_pc]);
+                                    let bce_miss = self.builder.create_block();
+                                    self.builder.set_cold_block(bce_miss);
+                                    let init_i = self.read_i32(
+                                        frame.registers[usize::from(r_i)],
+                                        frame.reg_type(peel.branch_idx, r_i),
+                                        body_miss,
+                                    );
+                                    let bound_i = self.read_i32(
+                                        frame.registers[usize::from(r_bound)],
+                                        frame.reg_type(peel.branch_idx, r_bound),
+                                        body_miss,
+                                    );
+                                    let neg = self.builder.ins().icmp_imm(
+                                        IntCC::SignedLessThan,
+                                        init_i,
+                                        0,
+                                    );
+                                    let bound64 = self.builder.ins().sextend(WORD, bound_i);
+                                    let oob = self.builder.ins().icmp(
+                                        IntCC::UnsignedGreaterThan,
+                                        bound64,
+                                        len,
+                                    );
+                                    let fail = self.builder.ins().bor(neg, oob);
+                                    self.check(fail, bce_miss);
+                                    let after_bce = self.builder.create_block();
+                                    self.builder.ins().jump(after_bce, &[]);
+
+                                    self.builder.switch_to_block(bce_miss);
+                                    self.emit_single_site_deopt(
+                                        frame.function,
+                                        peel.body_pc,
+                                        body_miss,
+                                    );
+
+                                    self.builder.switch_to_block(after_bce);
+                                    *bce_index_alias = Some(idx_alias);
+                                }
                                 body_known_arrays.insert(alias, hoisted);
                             }
                         }
