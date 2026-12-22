@@ -21,7 +21,10 @@ use std::{
 /// Panics if any of it's methods are called.
 ///
 /// Note: Accessing the [`crate::internals::GcHeader`] of [`GcErasedPointer`] is fine.
-pub(crate) struct NonTraceable(());
+/// Placeholder type used for type-erased `GcBox` pointers.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct NonTraceable(());
 
 impl Finalize for NonTraceable {
     fn finalize(&self) {

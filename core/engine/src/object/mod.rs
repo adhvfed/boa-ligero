@@ -352,30 +352,6 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             }
         }
 
-        #[cold]
-        #[inline(never)]
-        unsafe fn trace_rare(
-            indexed: &IndexedProperties,
-            private_key: Option<usize>,
-            tracer: &mut boa_gc::Tracer,
-        ) {
-            if indexed.needs_trace() {
-                // SAFETY: Forwarding trace to indexed properties.
-                unsafe { Trace::trace(indexed, tracer) };
-            }
-            if let Some(key) = private_key {
-                let _ = PRIVATE_ELEMENTS.try_with(|table| {
-                    if let Some(cell) = table.borrow().get(&key) {
-                        // SAFETY: Single-threaded GC trace; no concurrent mutation.
-                        for slot in unsafe { &*cell.get() } {
-                            // SAFETY: Forwarding trace to private slot.
-                            unsafe { Trace::trace(slot, tracer) };
-                        }
-                    }
-                });
-            }
-        }
-
         let needed = self.properties.storage.len() + 1;
         if tracer.remaining_capacity() < needed {
             // SAFETY: Tail-call slow path reserves capacity and traces all fields.
@@ -394,12 +370,7 @@ unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
             if self.properties.indexed_properties.needs_trace()
                 || self.properties.storage.has_private_elements()
             {
-                let private_key = self
-                    .properties
-                    .storage
-                    .has_private_elements()
-                    .then(|| self.private_elements_key());
-                trace_rare(&self.properties.indexed_properties, private_key, tracer);
+                self.trace_rare_fields(tracer);
             }
         }
     }
@@ -626,6 +597,46 @@ impl<T: ?Sized> Object<T> {
     }
 
     /// Removes and drops any side-table private elements attached to this object.
+    /// Traces rare indexed properties (`DenseElement`, sparse maps) and side-table private elements.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called during GC tracing.
+    #[inline]
+    pub(super) unsafe fn trace_rare_fields(&self, tracer: &mut boa_gc::Tracer) {
+        #[cold]
+        #[inline(never)]
+        unsafe fn trace_rare(
+            indexed: &IndexedProperties,
+            private_key: Option<usize>,
+            tracer: &mut boa_gc::Tracer,
+        ) {
+            if indexed.needs_trace() {
+                // SAFETY: Forwarding trace to indexed properties.
+                unsafe { Trace::trace(indexed, tracer) };
+            }
+            if let Some(key) = private_key {
+                let _ = PRIVATE_ELEMENTS.try_with(|table| {
+                    if let Some(cell) = table.borrow().get(&key) {
+                        // SAFETY: Single-threaded GC trace; no concurrent mutation.
+                        for slot in unsafe { &*cell.get() } {
+                            // SAFETY: Forwarding trace to private slot.
+                            unsafe { Trace::trace(slot, tracer) };
+                        }
+                    }
+                });
+            }
+        }
+
+        let private_key = self
+            .properties
+            .storage
+            .has_private_elements()
+            .then(|| self.private_elements_key());
+        // SAFETY: Forwarded from caller's GC tracing contract.
+        unsafe { trace_rare(&self.properties.indexed_properties, private_key, tracer) };
+    }
+
     #[inline]
     pub(super) fn drop_private_elements_if_any(&mut self) {
         #[cold]

@@ -179,6 +179,55 @@ impl MarkCursor<'_> {
         }
     }
 
+    /// Number of mark-stack slots currently available without reallocating.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub fn remaining_capacity(&self) -> usize {
+        // SAFETY: `self.cur <= self.tracer.end` within the same `Vec` allocation.
+        unsafe { self.tracer.end.offset_from(self.cur).cast_unsigned() }
+    }
+
+    /// Pops the top node from the mark stack if non-empty and its vtable matches
+    /// `expected_vtable`, issuing the same lookahead prefetches as `Tracer::trace_stack`
+    /// and crediting `marked_count`.
+    ///
+    /// # Safety
+    ///
+    /// All queued pointers in the mark stack must be valid live `GcBox` allocations.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub unsafe fn pop_same_vtable(
+        &mut self,
+        expected_vtable: *const crate::internals::VTable,
+    ) -> Option<GcErasedPointer> {
+        let base = self.tracer.base;
+        if self.cur > base {
+            // SAFETY: `self.cur > base`, so `self.cur.sub(1)` holds an initialized queued pointer.
+            let next = unsafe { *self.cur.sub(1) };
+            // SAFETY: Every queued pointer is a valid live `GcBox`.
+            if std::ptr::eq(unsafe { next.as_ref() }.vtable, expected_vtable) {
+                // SAFETY: `self.cur > base`, so decrementing stays within the allocation.
+                self.cur = unsafe { self.cur.sub(1) };
+                self.leaf_marked += 1;
+                if self.cur > base {
+                    // SAFETY: `self.cur > base`, so `self.cur.sub(1)` is initialized.
+                    let peek = unsafe { (*self.cur.sub(1)).as_ptr().cast::<u8>() };
+                    crate::prefetch_read(peek);
+                    #[cfg(not(target_vendor = "apple"))]
+                    crate::prefetch_read(peek.wrapping_add(64));
+                    // SAFETY: `self.cur` and `base` lie within the same allocation.
+                    if unsafe { self.cur.offset_from(base) } >= 3 {
+                        // SAFETY: At least 3 elements remain.
+                        crate::prefetch_read(unsafe { (*self.cur.sub(3)).as_ptr() });
+                    }
+                }
+                return Some(next);
+            }
+        }
+        None
+    }
+
     /// Commits the updated mark-stack cursor back to the owning [`Tracer`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -607,6 +656,26 @@ pub unsafe trait Trace: Finalize {
             Self::finalize_and_drop_in_sweep(this, cascade);
             crate::trailing::release_dropped_head_from_payload(own_payload)
         }
+    }
+
+    /// Optional fast batch-trace hook called by `VTable::trace_fn` when `Self` can trace
+    /// consecutive same-vtable boxes on the mark stack in a single tight loop without
+    /// returning through indirect dispatch.
+    ///
+    /// # Safety
+    ///
+    /// `first` must point to a valid live `GcBox<Self>`, and every pointer on `tracer`'s
+    /// mark stack must point to a valid live `GcBox`.
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn trace_batch(first: GcErasedPointer, tracer: &mut Tracer)
+    where
+        Self: Sized + 'static,
+    {
+        // SAFETY: Caller guarantees `first` is `GcBox<Self>`.
+        let value = unsafe { first.cast::<crate::GcBox<Self>>().as_ref().value() };
+        // SAFETY: Forwarded to `Trace::trace`.
+        unsafe { Self::trace(value, tracer) };
     }
 
     /// Marks all contained `Gc`s.

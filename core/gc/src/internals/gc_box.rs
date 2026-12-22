@@ -247,8 +247,9 @@ impl<T: Trace> GcBox<T> {
 
 impl<T: Trace + ?Sized> GcBox<T> {
     /// Returns a reference to the `GcBox`'s value.
+    #[doc(hidden)]
     #[inline]
-    pub(crate) const fn value(&self) -> &T {
+    pub const fn value(&self) -> &T {
         &self.value
     }
 
@@ -306,6 +307,15 @@ impl<T: Trace + ?Sized> GcBox<T> {
     #[inline]
     pub(crate) fn trace_fn(&self) -> TraceFn {
         self.vtable.trace_fn()
+    }
+
+    /// Returns the raw static vtable pointer of this box.
+    #[doc(hidden)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub fn vtable_ptr(&self) -> *const VTable {
+        std::ptr::from_ref(self.vtable)
     }
 
     #[inline]

@@ -10,5 +10,6 @@ pub use gc::{Gc, GcErased};
 pub use weak::WeakGc;
 pub use weak_map::WeakMap;
 
-pub(crate) use gc::NonTraceable;
+#[doc(hidden)]
+pub use gc::NonTraceable;
 pub(crate) use weak_map::RawWeakMap;

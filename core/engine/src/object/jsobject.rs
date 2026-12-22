@@ -31,7 +31,7 @@ use crate::{
     property::{PropertyDescriptor, PropertyKey},
     value::PreferredType,
 };
-use boa_gc::{self, Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
+use boa_gc::{self, Finalize, Gc, GcBox, GcRef, GcRefCell, GcRefMut, Trace};
 use core::ptr::fn_addr_eq;
 use std::any::TypeId;
 use std::collections::HashSet;
@@ -44,9 +44,6 @@ use std::{
     mem::ManuallyDrop,
     result::Result as StdResult,
 };
-
-#[cfg(not(feature = "jsvalue-enum"))]
-use boa_gc::GcBox;
 
 #[cfg(any(not(feature = "jsvalue-enum"), not(feature = "trace")))]
 use std::ptr::NonNull;
@@ -175,6 +172,67 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
     }
 
     #[inline]
+    unsafe fn trace_batch(first: boa_gc::GcErasedPointer, tracer: &mut boa_gc::Tracer)
+    where
+        Self: Sized + 'static,
+    {
+        if !Self::is_plain_zst() {
+            // SAFETY: Caller guarantees `first` points to a live `GcBox<Self>`.
+            let value = unsafe { first.cast::<GcBox<Self>>().as_ref().value() };
+            // SAFETY: Forwarding trace to `value.object`.
+            unsafe { Trace::trace(&*value.object, tracer) };
+            return;
+        }
+
+        // SAFETY: `first` points to a live plain-ZST `VTableObject<T>` whose `data` is a
+        // non-traced ZST (guaranteed by `Self::is_plain_zst()`).
+        let expected_vtable = unsafe { first.as_ref() }.vtable_ptr();
+        let mut cur_node = first;
+        let mut last_marked_shape = 0usize;
+        let mut cursor = tracer.unchecked_cursor();
+
+        loop {
+            // SAFETY: `cur_node` is a live `GcBox<Self>` (either `first` or popped via
+            // `pop_same_vtable`, whose vtable matches `expected_vtable`).
+            let vobj = unsafe { cur_node.cast::<GcBox<Self>>().as_ref().value() };
+            // SAFETY: Single-threaded GC trace; no mutable borrow can begin during tracing.
+            if let Ok(obj) = unsafe { vobj.object.try_borrow_unguarded() } {
+                let needed = obj.properties.storage.len() + 1;
+                if cursor.remaining_capacity() < needed {
+                    cursor.finish();
+                    tracer.reserve(needed);
+                    cursor = tracer.unchecked_cursor();
+                }
+                let shape_addr = obj.properties.shape.raw_addr();
+                if shape_addr != last_marked_shape {
+                    // SAFETY: `cursor.remaining_capacity() >= storage.len() + 1`.
+                    unsafe { obj.properties.shape.trace_unchecked(&mut cursor) };
+                    last_marked_shape = shape_addr;
+                }
+                // SAFETY: `cursor.remaining_capacity() >= storage.len()`.
+                unsafe { obj.properties.storage.trace_unchecked(&mut cursor) };
+
+                if obj.properties.indexed_properties.needs_trace()
+                    || obj.properties.storage.has_private_elements()
+                {
+                    cursor.finish();
+                    // SAFETY: Tracing rare indexed properties / private elements.
+                    unsafe { obj.trace_rare_fields(tracer) };
+                    cursor = tracer.unchecked_cursor();
+                }
+            }
+
+            // SAFETY: All queued pointers on the mark stack are valid live `GcBox` allocations.
+            let Some(next) = (unsafe { cursor.pop_same_vtable(expected_vtable) }) else {
+                break;
+            };
+            cur_node = next;
+        }
+
+        cursor.finish();
+    }
+
+    #[inline]
     unsafe fn trace_non_roots(&self) {
         // SAFETY: Forwarding trace_non_roots to `self.object`.
         unsafe { Trace::trace_non_roots(&*self.object) };
@@ -217,6 +275,23 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
     }
 }
 
+impl<T: NativeObject + ?Sized> VTableObject<T> {
+    /// Whether `T` is a plain ZST whose `VTableObject<T>` has identical memory layout, trace,
+    /// finalize, and drop behavior to [`ErasedVTableObject`], allowing all such types to share
+    /// monomorphic GC vtable function pointers while retaining distinct `VTable.type_id` values.
+    #[inline]
+    fn is_plain_zst() -> bool {
+        if cfg!(feature = "jsvalue-enum") {
+            return false;
+        }
+        TypeId::of::<T>() == TypeId::of::<OrdinaryObject>()
+            || TypeId::of::<T>() == TypeId::of::<crate::builtins::Array>()
+            || TypeId::of::<T>()
+                == TypeId::of::<crate::builtins::function::arguments::UnmappedArguments>()
+            || TypeId::of::<T>() == TypeId::of::<ErasedObjectData>()
+    }
+}
+
 impl<T: NativeObject> VTableObject<T> {
     /// Whether finalizing a `VTableObject<T>` is guaranteed not to run custom resurrection code.
     #[inline]
@@ -254,21 +329,6 @@ impl<T: NativeObject> VTableObject<T> {
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::dataview::DataView>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::generator::Generator>()
             || TypeId::of::<T>() == TypeId::of::<crate::builtins::async_generator::AsyncGenerator>()
-    }
-
-    /// Whether `T` is a plain ZST whose `VTableObject<T>` has identical memory layout, trace,
-    /// finalize, and drop behavior to [`ErasedVTableObject`], allowing all such types to share
-    /// monomorphic GC vtable function pointers while retaining distinct `VTable.type_id` values.
-    #[inline]
-    fn is_plain_zst() -> bool {
-        if cfg!(feature = "jsvalue-enum") {
-            return false;
-        }
-        TypeId::of::<T>() == TypeId::of::<OrdinaryObject>()
-            || TypeId::of::<T>() == TypeId::of::<crate::builtins::Array>()
-            || TypeId::of::<T>()
-                == TypeId::of::<crate::builtins::function::arguments::UnmappedArguments>()
-            || TypeId::of::<T>() == TypeId::of::<ErasedObjectData>()
     }
 
     /// Writes all fields of `VTableObject<T>` directly into uninitialized memory at `dst`.

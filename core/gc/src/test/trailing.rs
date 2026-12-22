@@ -859,4 +859,290 @@ mod nursery_tests {
             });
         });
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bitmap_non_trivial_drop_bits_mixed_vtables_and_reset() {
+        #[derive(Debug)]
+        struct AltDropNode {
+            _id: u64,
+            _counted: bool,
+            _lease: Option<RawTrailingStorage>,
+        }
+
+        impl Finalize for AltDropNode {}
+
+        // SAFETY: `AltDropNode` holds no GC handles.
+        unsafe impl Trace for AltDropNode {
+            fn needs_finalize_resurrection_check() -> bool {
+                false
+            }
+            unsafe fn trace(&self, _tracer: &mut Tracer) {}
+            unsafe fn trace_non_roots(&self) {}
+            fn run_finalizer(&self) {}
+        }
+
+        impl Drop for AltDropNode {
+            fn drop(&mut self) {
+                NURSERY_DROPS.with(|c| c.set(c.get() + 10));
+            }
+        }
+
+        run_test(|| {
+            without_stress();
+            NURSERY_DROPS.with(|c| c.set(0));
+            assert_eq!(
+                size_of::<GcBox<DropNode>>(),
+                size_of::<GcBox<AltDropNode>>()
+            );
+            let drop_layout = jit::extended_box_layout::<DropNode>(32).unwrap();
+            let alt_layout = jit::extended_box_layout::<AltDropNode>(32).unwrap();
+            assert_eq!(drop_layout.class(), alt_layout.class());
+            assert!(drop_layout.class() >= crate::arena::BITMAP_MIN_CLASS);
+
+            let drop_off = trailing::payload_offset::<DropNode>();
+            let alt_off = trailing::payload_offset::<AltDropNode>();
+            let roots = RawRoots(RefCell::new(Vec::new()));
+            let mut trivial_survivors = Vec::new();
+            let mut ntd_survivor_indices = Vec::new();
+            let mut expected_dead_score = 0usize;
+            let mut expected_live_score = 0usize;
+
+            with_roots(&roots, || {
+                // Mix trivial `DropNode`, non-trivial `DropNode`, and non-trivial `AltDropNode`
+                // on the same bitmap-class nursery pages (same class and uniform head size).
+                for i in 0..90u64 {
+                    let kind = i % 3;
+                    let keep = i < 18;
+                    let slot = match kind {
+                        0 => unsafe {
+                            alloc_nursery(
+                                &drop_layout,
+                                DropNode {
+                                    id: i,
+                                    counted: false,
+                                    lease: None,
+                                },
+                                true,
+                            )
+                        },
+                        1 => {
+                            if keep {
+                                expected_live_score += 1;
+                            } else {
+                                expected_dead_score += 1;
+                            }
+                            unsafe {
+                                alloc_nursery_with(
+                                    &drop_layout,
+                                    |s| DropNode {
+                                        id: i,
+                                        counted: true,
+                                        lease: Some(RawTrailingStorage::from_raw(
+                                            s.byte_add(drop_off),
+                                        )),
+                                    },
+                                    false,
+                                )
+                            }
+                        }
+                        _ => {
+                            if keep {
+                                expected_live_score += 10;
+                            } else {
+                                expected_dead_score += 10;
+                            }
+                            unsafe {
+                                alloc_nursery_with(
+                                    &alt_layout,
+                                    |s| AltDropNode {
+                                        _id: i,
+                                        _counted: true,
+                                        _lease: Some(RawTrailingStorage::from_raw(
+                                            s.byte_add(alt_off),
+                                        )),
+                                    },
+                                    false,
+                                )
+                            }
+                        }
+                    };
+                    if keep {
+                        let idx = roots.0.borrow().len();
+                        roots.0.borrow_mut().push(slot.cast());
+                        if kind == 0 {
+                            trivial_survivors.push(slot);
+                        } else {
+                            ntd_survivor_indices.push(idx);
+                        }
+                    }
+                }
+
+                // Minor GC must batch-drop both `DropNode` and `AltDropNode` dead boxes on the
+                // shared bitmap page while skipping all dead trivial slots.
+                force_collect_young();
+                assert_eq!(NURSERY_DROPS.with(Cell::get), expected_dead_score);
+
+                // Keep only trivial survivors rooted; full GC must drop all remaining non-trivial
+                // survivors and reset `has_non_trivial_drop` to `false` on the uncounted pages.
+                roots.0.borrow_mut().clear();
+                for &slot in &trivial_survivors {
+                    roots.0.borrow_mut().push(slot.cast());
+                }
+                force_collect();
+                assert_eq!(
+                    NURSERY_DROPS.with(Cell::get),
+                    expected_dead_score + expected_live_score
+                );
+                BOA_GC.with(|gc| {
+                    let gc = gc.borrow();
+                    assert!(gc.arena.has_uncounted_pages());
+                    for i in 0..gc.arena.uncounted_all_len() {
+                        let page = gc.arena.uncounted_all_get(i);
+                        // SAFETY: `page` is an active uncounted page owned by `gc.arena`.
+                        let meta = unsafe { crate::arena::Arena::uncounted_page_meta(page) };
+                        assert!(!meta.has_non_trivial_drop);
+                        assert_eq!(meta.non_trivial_drop_bits, [0; 4]);
+                    }
+                });
+
+                // Mutate one surviving trivial box to non-trivial and verify its drop runs once
+                // when unrooted.
+                let promoted = trivial_survivors[0];
+                // SAFETY: `promoted` is a live `DropNode` box; mark it non-trivial and enable drop.
+                unsafe {
+                    let val = GcBox::value_mut_ptr(promoted.cast::<GcBox<DropNode>>().as_ptr());
+                    (*val).counted = true;
+                    (*val).lease = Some(RawTrailingStorage::from_raw(promoted.byte_add(drop_off)));
+                    clear_trivial_drop_raw(promoted);
+                }
+            });
+
+            force_collect();
+            assert_eq!(
+                NURSERY_DROPS.with(Cell::get),
+                expected_dead_score + expected_live_score + 1
+            );
+            Harness::assert_empty_gc();
+            BOA_GC.with(|gc| gc.borrow().arena.check_free_pages());
+        });
+    }
+
+    #[test]
+    fn trace_batch_pops_same_vtable_and_preserves_mixed_graph() {
+        #[derive(Debug)]
+        struct LeafTag(u64);
+
+        impl Finalize for LeafTag {}
+
+        // SAFETY: `LeafTag` holds no GC edges.
+        unsafe impl Trace for LeafTag {
+            unsafe fn trace(&self, _tracer: &mut Tracer) {}
+            unsafe fn trace_non_roots(&self) {}
+            fn run_finalizer(&self) {}
+        }
+
+        struct BatchTree {
+            left: Option<crate::Gc<Self>>,
+            right: Option<crate::Gc<Self>>,
+            tag: crate::Gc<LeafTag>,
+        }
+
+        impl Finalize for BatchTree {}
+
+        // SAFETY: Traces `left`, `right`, and `tag` in both `trace` and `trace_batch`.
+        unsafe impl Trace for BatchTree {
+            unsafe fn trace(&self, tracer: &mut Tracer) {
+                unsafe {
+                    Trace::trace(&self.left, tracer);
+                    Trace::trace(&self.right, tracer);
+                    Trace::trace(&self.tag, tracer);
+                }
+            }
+
+            unsafe fn trace_batch(first: crate::GcErasedPointer, tracer: &mut Tracer)
+            where
+                Self: Sized + 'static,
+            {
+                let expected_vtable = unsafe { first.as_ref() }.vtable_ptr();
+                let mut cur = first;
+                let mut cursor = tracer.unchecked_cursor();
+                loop {
+                    let node = unsafe { cur.cast::<GcBox<Self>>().as_ref().value() };
+                    if cursor.remaining_capacity() < 3 {
+                        cursor.finish();
+                        tracer.reserve(3);
+                        cursor = tracer.unchecked_cursor();
+                    }
+                    unsafe {
+                        if let Some(left) = &node.left {
+                            cursor.enqueue_gc_unchecked(left);
+                        }
+                        if let Some(right) = &node.right {
+                            cursor.enqueue_gc_unchecked(right);
+                        }
+                        cursor.enqueue_gc_unchecked(&node.tag);
+                    }
+                    let Some(next) = (unsafe { cursor.pop_same_vtable(expected_vtable) }) else {
+                        break;
+                    };
+                    cur = next;
+                }
+                cursor.finish();
+            }
+
+            unsafe fn trace_non_roots(&self) {
+                unsafe {
+                    Trace::trace_non_roots(&self.left);
+                    Trace::trace_non_roots(&self.right);
+                    Trace::trace_non_roots(&self.tag);
+                }
+            }
+
+            fn run_finalizer(&self) {
+                Trace::run_finalizer(&self.left);
+                Trace::run_finalizer(&self.right);
+                Trace::run_finalizer(&self.tag);
+            }
+        }
+
+        fn build(depth: u32, id: u64) -> crate::Gc<BatchTree> {
+            let tag = crate::Gc::new(LeafTag(id));
+            if depth == 0 {
+                crate::Gc::new(BatchTree {
+                    left: None,
+                    right: None,
+                    tag,
+                })
+            } else {
+                crate::Gc::new(BatchTree {
+                    left: Some(build(depth - 1, id * 2 + 1)),
+                    right: Some(build(depth - 1, id * 2 + 2)),
+                    tag,
+                })
+            }
+        }
+
+        fn sum(node: &crate::Gc<BatchTree>) -> u64 {
+            node.tag.0 + node.left.as_ref().map_or(0, sum) + node.right.as_ref().map_or(0, sum)
+        }
+
+        run_test(|| {
+            without_stress();
+            let root = build(5, 1);
+            let expected_sum = sum(&root);
+            // Allocate unreachable garbage tree alongside the live tree.
+            drop(build(4, 100));
+
+            force_collect_young();
+            assert_eq!(sum(&root), expected_sum);
+
+            force_collect();
+            assert_eq!(sum(&root), expected_sum);
+
+            drop(root);
+            force_collect();
+            Harness::assert_empty_gc();
+        });
+    }
 }

@@ -40,15 +40,17 @@ use heap_cell::HeapCell;
 use internals::{
     EphemeronBox, ErasedEphemeronBox, ErasedWeakMapBox, GcHeader, PreSweepState, WeakMapBox,
 };
-use pointers::{NonTraceable, RawWeakMap};
+use pointers::RawWeakMap;
 use std::{cell::Cell, mem, ptr::NonNull};
 
 pub use crate::trace::{Finalize, MarkCursor, Trace, Tracer};
 pub use boa_macros::{Finalize, Trace};
 pub use cell::{GcRef, GcRefCell, GcRefMut};
-#[doc(hidden)]
-pub use internals::DropStorage;
 pub use internals::GcBox;
+#[doc(hidden)]
+pub use internals::{DropStorage, VTable};
+#[doc(hidden)]
+pub use pointers::NonTraceable;
 pub use pointers::{Ephemeron, Gc, GcErased, WeakGc, WeakMap};
 pub use roots::with_roots;
 #[doc(hidden)]
@@ -294,7 +296,9 @@ pub mod jit {
     }
 }
 
-type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
+/// Type-erased pointer to a `GcBox`.
+#[doc(hidden)]
+pub type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
 type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
 
@@ -3931,11 +3935,119 @@ impl Collector {
         }
     }
 
+    /// Sweeps all dead non-trivial-drop boxes on a bitmap-class nursery or pure-uncounted page
+    /// in per-vtable batches, returning `(leased_bitmap, leased_count)`.
+    ///
+    /// # Safety
+    ///
+    /// Every set bit in `dead` must identify an unmarked, non-resurrecting, uncounted-list box
+    /// at `first_slot + idx * stride`, while `!finalizer_safe()`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_non_trivial_bitmap(
+        first_slot: *mut u8,
+        stride: usize,
+        dead: [u64; 4],
+        ntd_bits: [u64; 4],
+        #[cfg(debug_assertions)] mark_bit: u32,
+        #[cfg(debug_assertions)] expected_head_size: Option<usize>,
+        disabled_cascade: &CascadeSink,
+        arena: &mut Arena,
+    ) -> ([u64; 4], u32) {
+        #[cfg(debug_assertions)]
+        for w in 0..4 {
+            let mut skipped = dead[w] & !ntd_bits[w];
+            while skipped != 0 {
+                let b = skipped.trailing_zeros() as usize;
+                skipped &= skipped - 1;
+                let idx = (w << 6) | b;
+                let slot = unsafe { first_slot.add(idx * stride) };
+                let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                let node_ref = unsafe { node.as_ref() };
+                if let Some(head_size) = expected_head_size {
+                    debug_assert_eq!(node_ref.vtable.size(), head_size);
+                }
+                debug_assert!(!node_ref.is_marked_with(mark_bit));
+                debug_assert!(
+                    node_ref.header.is_trivial_drop(),
+                    "bitmap sweep skipped non-trivial dead box"
+                );
+            }
+            let mut visited = dead[w] & ntd_bits[w];
+            while visited != 0 {
+                let b = visited.trailing_zeros() as usize;
+                visited &= visited - 1;
+                let idx = (w << 6) | b;
+                let slot = unsafe { first_slot.add(idx * stride) };
+                let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                let node_ref = unsafe { node.as_ref() };
+                if let Some(head_size) = expected_head_size {
+                    debug_assert_eq!(node_ref.vtable.size(), head_size);
+                }
+                debug_assert!(!node_ref.is_marked_with(mark_bit));
+                debug_assert!(
+                    !node_ref.header.is_trivial_drop(),
+                    "non_trivial_drop_bits marked trivial dead box"
+                );
+            }
+        }
+
+        let mut dead_ntd = [
+            dead[0] & ntd_bits[0],
+            dead[1] & ntd_bits[1],
+            dead[2] & ntd_bits[2],
+            dead[3] & ntd_bits[3],
+        ];
+        let mut leased = [0u64; 4];
+        let mut leased_count = 0u32;
+        loop {
+            let first = if dead_ntd[0] != 0 {
+                Some((0usize, dead_ntd[0].trailing_zeros() as usize))
+            } else if dead_ntd[1] != 0 {
+                Some((1usize, dead_ntd[1].trailing_zeros() as usize))
+            } else if dead_ntd[2] != 0 {
+                Some((2usize, dead_ntd[2].trailing_zeros() as usize))
+            } else if dead_ntd[3] != 0 {
+                Some((3usize, dead_ntd[3].trailing_zeros() as usize))
+            } else {
+                None
+            };
+            let Some((w, b)) = first else {
+                break;
+            };
+            let idx = (w << 6) | b;
+            // SAFETY: `(w, b)` is set in `dead_ntd`, which is a subset of `dead`.
+            let slot = unsafe { first_slot.add(idx * stride) };
+            let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+            let vtable = unsafe { (*node.as_ptr()).vtable };
+            let batch_fn = vtable.finalize_and_drop_batch_fn();
+            // SAFETY: `batch_fn` drops every matching-vtable slot in `dead_ntd` (including
+            // `(w, b)`) while `!finalizer_safe()`, clearing each processed bit.
+            unsafe {
+                batch_fn(
+                    first_slot,
+                    stride,
+                    &mut dead_ntd,
+                    &mut leased,
+                    &mut leased_count,
+                    std::ptr::from_ref(vtable),
+                    disabled_cascade,
+                );
+            }
+        }
+        if leased_count != 0 {
+            for _ in 0..leased_count {
+                arena.defer_box_release();
+            }
+        }
+        (leased, leased_count)
+    }
+
     #[cold]
     #[inline(never)]
     unsafe fn release_non_arena_dead(
         node: GcErasedPointer,
-        vtable: &'static internals::VTable,
+        vtable: &'static VTable,
         storage: DropStorage,
         arena: &mut Arena,
     ) {
@@ -4317,6 +4429,7 @@ impl Collector {
                             has_non_trivial_drop,
                             free_bits,
                             mark_bits,
+                            non_trivial_drop_bits,
                             first_slot,
                         } = unsafe { Arena::uncounted_page_meta(page) };
                         let stride = class * arena::BOX_ALIGNMENT;
@@ -4361,35 +4474,21 @@ impl Collector {
 
                         freed_bytes += (dead_count as usize) * head_size;
                         if has_non_trivial_drop {
-                            let mut leased = [0u64; 4];
-                            let mut leased_count = 0u32;
-                            for (w, mut bits) in dead.into_iter().enumerate() {
-                                while bits != 0 {
-                                    let b = bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    let idx = (w << 6) | b;
-                                    // SAFETY: `idx < capacity` holds an unmarked dead young box.
-                                    let slot = unsafe { first_slot.add(idx * stride) };
-                                    let node: GcErasedPointer =
-                                        unsafe { NonNull::new_unchecked(slot) }.cast();
-                                    let node_ref = unsafe { node.as_ref() };
-                                    debug_assert!(!node_ref.is_marked_with(mark_bit));
-                                    if !node_ref.header.is_trivial_drop() {
-                                        let finalize_and_drop_fn =
-                                            node_ref.vtable.finalize_and_drop_fn();
-                                        // SAFETY: `!finalizer_safe()`, unmarked non-resurrecting.
-                                        let storage = unsafe {
-                                            finalize_and_drop_fn(node, &disabled_cascade)
-                                        };
-                                        debug_assert_ne!(storage, DropStorage::Boxed);
-                                        if storage == DropStorage::Leased {
-                                            arena.defer_box_release();
-                                            leased[w] |= 1u64 << b;
-                                            leased_count += 1;
-                                        }
-                                    }
-                                }
-                            }
+                            // SAFETY: Every bit in `dead` is an unmarked dead young box on `page`.
+                            let (leased, leased_count) = unsafe {
+                                Self::sweep_non_trivial_bitmap(
+                                    first_slot,
+                                    stride,
+                                    dead,
+                                    non_trivial_drop_bits,
+                                    #[cfg(debug_assertions)]
+                                    mark_bit,
+                                    #[cfg(debug_assertions)]
+                                    None,
+                                    &disabled_cascade,
+                                    arena,
+                                )
+                            };
                             if leased_count == 0 {
                                 let new_released = released + dead_count;
                                 if new_released as usize == capacity {
@@ -4502,6 +4601,7 @@ impl Collector {
                         has_non_trivial_drop,
                         free_bits,
                         mark_bits,
+                        non_trivial_drop_bits,
                         first_slot,
                     } = unsafe { Arena::uncounted_page_meta(page) };
                     let stride = class * arena::BOX_ALIGNMENT;
@@ -4535,34 +4635,21 @@ impl Collector {
 
                     freed_bytes += (dead_count as usize) * head_size;
                     if has_non_trivial_drop {
-                        let mut leased = [0u64; 4];
-                        let mut leased_count = 0u32;
-                        for (w, mut bits) in dead.into_iter().enumerate() {
-                            while bits != 0 {
-                                let b = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                let idx = (w << 6) | b;
-                                // SAFETY: `idx < capacity` holds an unmarked dead box.
-                                let slot = unsafe { first_slot.add(idx * stride) };
-                                let node: GcErasedPointer =
-                                    unsafe { NonNull::new_unchecked(slot) }.cast();
-                                let node_ref = unsafe { node.as_ref() };
-                                debug_assert!(!node_ref.is_marked_with(mark_bit));
-                                if !node_ref.header.is_trivial_drop() {
-                                    let finalize_and_drop_fn =
-                                        node_ref.vtable.finalize_and_drop_fn();
-                                    // SAFETY: `!finalizer_safe()`, unmarked non-resurrecting.
-                                    let storage =
-                                        unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                                    debug_assert_ne!(storage, DropStorage::Boxed);
-                                    if storage == DropStorage::Leased {
-                                        arena.defer_box_release();
-                                        leased[w] |= 1u64 << b;
-                                        leased_count += 1;
-                                    }
-                                }
-                            }
-                        }
+                        // SAFETY: Every bit in `dead` is an unmarked dead box on `page`.
+                        let (leased, leased_count) = unsafe {
+                            Self::sweep_non_trivial_bitmap(
+                                first_slot,
+                                stride,
+                                dead,
+                                non_trivial_drop_bits,
+                                #[cfg(debug_assertions)]
+                                mark_bit,
+                                #[cfg(debug_assertions)]
+                                None,
+                                &disabled_cascade,
+                                arena,
+                            )
+                        };
                         if leased_count == 0 {
                             let new_released = released + dead_count;
                             if new_released as usize == capacity {
@@ -4672,30 +4759,66 @@ impl Collector {
                         continue;
                     }
 
-                    // 100%-dead page with non-trivial drops: sequential stride with zero mark
-                    // checks and zero free-list writes unless a dead box has a live trailing lease.
-                    let mut slot = first_slot;
+                    // 100%-dead page with non-trivial drops: for bitmap classes, batch-sweep only
+                    // slots recorded in `non_trivial_drop_bits` so dead trivial boxes are never read.
                     let mut leased_slots: Option<Vec<*mut u8>> = None;
-                    for _ in 0..allocated {
-                        // SAFETY: `slot` is an initialized unmarked nursery box on `page`.
-                        let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
-                        let node_ref = unsafe { node.as_ref() };
-                        debug_assert_eq!(node_ref.vtable.size(), head_size);
-                        debug_assert!(
-                            !node_ref.is_marked_with(mark_bit),
-                            "nursery page marked !has_survivors held a live box"
-                        );
-                        if !node_ref.header.is_trivial_drop() {
-                            let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
-                            // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
-                            let storage = unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                            debug_assert_ne!(storage, DropStorage::Boxed);
-                            if storage == DropStorage::Leased {
-                                arena.defer_box_release();
-                                leased_slots.get_or_insert_with(Vec::new).push(slot);
+                    if class >= arena::BITMAP_MIN_CLASS {
+                        // SAFETY: `page` is a valid sealed `PageState::Nursery` page.
+                        let ntd_bits = unsafe { Arena::page_non_trivial_drop_bits(page) };
+                        let alloc_mask = arena::slot_mask(allocated);
+                        // SAFETY: Every slot in `0..allocated` is an unmarked dead nursery box.
+                        let (leased, leased_count) = unsafe {
+                            Self::sweep_non_trivial_bitmap(
+                                first_slot,
+                                stride,
+                                alloc_mask,
+                                ntd_bits,
+                                #[cfg(debug_assertions)]
+                                mark_bit,
+                                #[cfg(debug_assertions)]
+                                Some(head_size),
+                                &disabled_cascade,
+                                arena,
+                            )
+                        };
+                        if leased_count != 0 {
+                            let mut vec = Vec::with_capacity(leased_count as usize);
+                            for (w, mut bits) in leased.into_iter().enumerate() {
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let idx = (w << 6) | b;
+                                    // SAFETY: `idx < allocated` holds a leased slot on `page`.
+                                    vec.push(unsafe { first_slot.add(idx * stride) });
+                                }
                             }
+                            leased_slots = Some(vec);
                         }
-                        slot = unsafe { slot.add(stride) };
+                    } else {
+                        let mut slot = first_slot;
+                        for _ in 0..allocated {
+                            // SAFETY: `slot` is an initialized unmarked nursery box on `page`.
+                            let node: GcErasedPointer =
+                                unsafe { NonNull::new_unchecked(slot) }.cast();
+                            let node_ref = unsafe { node.as_ref() };
+                            debug_assert_eq!(node_ref.vtable.size(), head_size);
+                            debug_assert!(
+                                !node_ref.is_marked_with(mark_bit),
+                                "nursery page marked !has_survivors held a live box"
+                            );
+                            if !node_ref.header.is_trivial_drop() {
+                                let finalize_and_drop_fn = node_ref.vtable.finalize_and_drop_fn();
+                                // SAFETY: `!finalizer_safe()`, box is unmarked and non-resurrecting.
+                                let storage =
+                                    unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
+                                debug_assert_ne!(storage, DropStorage::Boxed);
+                                if storage == DropStorage::Leased {
+                                    arena.defer_box_release();
+                                    leased_slots.get_or_insert_with(Vec::new).push(slot);
+                                }
+                            }
+                            slot = unsafe { slot.add(stride) };
+                        }
                     }
                     if let Some(leased) = leased_slots {
                         // SAFETY: `leased` lists every leased slot on `page` in ascending order.
@@ -4747,35 +4870,29 @@ impl Collector {
                     freed_bytes -= (live_count as usize) * head_size;
 
                     if has_non_trivial_drop {
-                        let mut leased = [0u64; 4];
-                        let mut leased_count = 0u32;
-                        for w in 0..4 {
-                            let mut dead_w = alloc_mask[w] & !mark_bits[w];
-                            while dead_w != 0 {
-                                let b = dead_w.trailing_zeros() as usize;
-                                dead_w &= dead_w - 1;
-                                let idx = (w << 6) | b;
-                                // SAFETY: `idx < allocated` holds an unmarked dead nursery box.
-                                let slot = unsafe { first_slot.add(idx * stride) };
-                                let node: GcErasedPointer =
-                                    unsafe { NonNull::new_unchecked(slot) }.cast();
-                                let node_ref = unsafe { node.as_ref() };
-                                debug_assert!(!node_ref.is_marked_with(mark_bit));
-                                if !node_ref.header.is_trivial_drop() {
-                                    let finalize_and_drop_fn =
-                                        node_ref.vtable.finalize_and_drop_fn();
-                                    // SAFETY: `!finalizer_safe()`, unmarked non-resurrecting.
-                                    let storage =
-                                        unsafe { finalize_and_drop_fn(node, &disabled_cascade) };
-                                    debug_assert_ne!(storage, DropStorage::Boxed);
-                                    if storage == DropStorage::Leased {
-                                        arena.defer_box_release();
-                                        leased[w] |= 1u64 << b;
-                                        leased_count += 1;
-                                    }
-                                }
-                            }
-                        }
+                        // SAFETY: `page` is a valid sealed `PageState::Nursery` page.
+                        let ntd_bits = unsafe { Arena::page_non_trivial_drop_bits(page) };
+                        let dead = [
+                            alloc_mask[0] & !mark_bits[0],
+                            alloc_mask[1] & !mark_bits[1],
+                            alloc_mask[2] & !mark_bits[2],
+                            alloc_mask[3] & !mark_bits[3],
+                        ];
+                        // SAFETY: Every bit in `dead` is an unmarked dead nursery box on `page`.
+                        let (leased, leased_count) = unsafe {
+                            Self::sweep_non_trivial_bitmap(
+                                first_slot,
+                                stride,
+                                dead,
+                                ntd_bits,
+                                #[cfg(debug_assertions)]
+                                mark_bit,
+                                #[cfg(debug_assertions)]
+                                None,
+                                &disabled_cascade,
+                                arena,
+                            )
+                        };
                         if leased_count == 0 {
                             let free_bits = [
                                 cap_mask[0] & !mark_bits[0],
@@ -5362,6 +5479,7 @@ impl Collector {
                 capacity,
                 has_non_trivial_drop,
                 free_bits,
+                non_trivial_drop_bits,
                 first_slot,
                 ..
             } = unsafe { Arena::uncounted_page_meta(page) };
@@ -5371,7 +5489,24 @@ impl Collector {
             let stride = class * arena::BOX_ALIGNMENT;
             let cap_mask = arena::slot_mask(capacity);
             for w in 0..4 {
-                let mut live_w = cap_mask[w] & !free_bits[w];
+                let live_all = cap_mask[w] & !free_bits[w];
+                #[cfg(debug_assertions)]
+                {
+                    let mut skipped = live_all & !non_trivial_drop_bits[w];
+                    while skipped != 0 {
+                        let b = skipped.trailing_zeros() as usize;
+                        skipped &= skipped - 1;
+                        let idx = (w << 6) | b;
+                        let slot = unsafe { first_slot.add(idx * stride) };
+                        let node: GcErasedPointer = unsafe { NonNull::new_unchecked(slot) }.cast();
+                        let node_ref = unsafe { node.as_ref() };
+                        debug_assert!(
+                            node_ref.header.is_trivial_drop(),
+                            "dump_uncounted_pages skipped non-trivial live box"
+                        );
+                    }
+                }
+                let mut live_w = live_all & non_trivial_drop_bits[w];
                 while live_w != 0 {
                     let b = live_w.trailing_zeros() as usize;
                     live_w &= live_w - 1;

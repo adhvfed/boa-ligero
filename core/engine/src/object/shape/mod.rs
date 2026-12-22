@@ -815,6 +815,13 @@ impl ObjectShape {
         unsafe { self.as_shape().trace_unchecked(cursor) };
     }
 
+    /// Raw tagged address of this shape's underlying GC box for batch-trace deduplication.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn raw_addr(&self) -> usize {
+        self.raw.addr().get()
+    }
+
     /// Finalizes this shape's underlying GC handle during sweep.
     ///
     /// Shared shapes are uncounted edges and require no finalization work.

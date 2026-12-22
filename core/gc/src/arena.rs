@@ -343,14 +343,28 @@ const SLOT_RECIP: [u32; CLASSES] = {
 };
 
 #[derive(Debug)]
+#[repr(C)]
 pub(crate) struct Page {
-    /// Slots released since the class last took this page's free list (used for
-    /// `raw` pages and box classes `< BITMAP_MIN_CLASS`).
-    free: Cell<Option<Slot>>,
-    /// 256-bit free-slot bitmap for recycled box pages and uncounted bitmap pages (`class >= BITMAP_MIN_CLASS`).
-    free_bits: [Cell<u64>; 4],
+    // === Cache line 0 (bytes 0..64): hot GC marking (`mark_uncounted_slot`) and page metadata ===
     /// 256-bit mark-slot bitmap for `Nursery` and dedicated `uncounted` bitmap pages (`class >= BITMAP_MIN_CLASS`).
     mark_bits: [Cell<u64>; 4],
+    /// The size class of the page, unless it is empty.
+    class: Cell<u8>,
+    /// Set by `Tracer` if at least one box on this nursery page was marked live.
+    has_survivors: Cell<bool>,
+    /// Set if any box on this nursery / uncounted page may require `finalize_and_drop_fn` on sweep.
+    has_non_trivial_drop: Cell<bool>,
+    /// Whether the class is one of the raw classes, whose slots hold untraced memory (A10).
+    raw: Cell<bool>,
+    state: Cell<PageState>,
+    /// Set while this page belongs to `Arena::uncounted_all_pages` (dedicated pure-uncounted bitmap page).
+    uncounted: Cell<bool>,
+    /// Set while this uncounted bitmap page is recorded in `Arena::dirty_uncounted_pages`.
+    dirty_uncounted: Cell<bool>,
+    _pad0: u8,
+    /// `size_of::<GcBox<T>>()` charged per box on this nursery / uncounted bitmap page.
+    nursery_head_size: Cell<u16>,
+    _pad1: u16,
     /// The number of slots in `free` or `free_bits`.
     released: Cell<u32>,
     /// The number of slots in the page.
@@ -359,25 +373,21 @@ pub(crate) struct Page {
     nursery_allocated: Cell<u32>,
     /// Index of this page in `Arena::uncounted_all_pages` while `uncounted == true`.
     uncounted_index: Cell<u32>,
-    /// `size_of::<GcBox<T>>()` charged per box on this nursery / uncounted bitmap page.
-    nursery_head_size: Cell<u16>,
-    /// The size class of the page, unless it is empty.
-    class: Cell<u8>,
-    /// Whether the class is one of the raw classes, whose slots hold untraced memory (A10).
-    raw: Cell<bool>,
-    state: Cell<PageState>,
-    /// Set by `Tracer` if at least one box on this nursery page was marked live.
-    has_survivors: Cell<bool>,
-    /// Set if any box on this nursery / uncounted page may require `finalize_and_drop_fn` on sweep.
-    has_non_trivial_drop: Cell<bool>,
-    /// Set while this page belongs to `Arena::uncounted_all_pages` (dedicated pure-uncounted bitmap page).
-    uncounted: Cell<bool>,
-    /// Set while this uncounted bitmap page is recorded in `Arena::dirty_uncounted_pages`.
-    dirty_uncounted: Cell<bool>,
+    _pad2: u32,
+    // === Cache line 1 (bytes 64..128): allocation & page-list links ===
+    /// 256-bit free-slot bitmap for recycled box pages and uncounted bitmap pages (`class >= BITMAP_MIN_CLASS`).
+    free_bits: [Cell<u64>; 4],
+    /// Slots released since the class last took this page's free list (used for
+    /// `raw` pages and box classes `< BITMAP_MIN_CLASS`).
+    free: Cell<Option<Slot>>,
     /// The neighbours in the list of the class's pages with free slots. A free page or nursery
     /// page uses `next` for its singly-linked list (`Chunk::free` or `Arena::nursery_pages`).
     prev: Cell<Option<NonNull<Page>>>,
     next: Cell<Option<NonNull<Page>>>,
+    _pad3: u64,
+    // === Cache line 2 (bytes 128..160): non-trivial drop bitmap (untouched on trivial pages) ===
+    /// 256-bit non-trivial-drop bitmap for `Nursery` and dedicated `uncounted` bitmap pages (`class >= BITMAP_MIN_CLASS`).
+    non_trivial_drop_bits: [Cell<u64>; 4],
 }
 
 impl Page {
@@ -397,23 +407,28 @@ impl Page {
         // SAFETY: The page is within its chunk, aligned, and unused.
         unsafe {
             page.write(Self {
-                free: Cell::new(None),
-                free_bits: [const { Cell::new(0) }; 4],
                 mark_bits: [const { Cell::new(0) }; 4],
+                class: Cell::new(0),
+                has_survivors: Cell::new(false),
+                has_non_trivial_drop: Cell::new(false),
+                raw: Cell::new(false),
+                state: Cell::new(PageState::Empty),
+                uncounted: Cell::new(false),
+                dirty_uncounted: Cell::new(false),
+                _pad0: 0,
+                nursery_head_size: Cell::new(0),
+                _pad1: 0,
                 released: Cell::new(0),
                 capacity: Cell::new(0),
                 nursery_allocated: Cell::new(0),
                 uncounted_index: Cell::new(0),
-                nursery_head_size: Cell::new(0),
-                class: Cell::new(0),
-                raw: Cell::new(false),
-                state: Cell::new(PageState::Empty),
-                has_survivors: Cell::new(false),
-                has_non_trivial_drop: Cell::new(false),
-                uncounted: Cell::new(false),
-                dirty_uncounted: Cell::new(false),
+                _pad2: 0,
+                free_bits: [const { Cell::new(0) }; 4],
+                free: Cell::new(None),
                 prev: Cell::new(None),
                 next: Cell::new(None),
+                _pad3: 0,
+                non_trivial_drop_bits: [const { Cell::new(0) }; 4],
             });
         };
     }
@@ -429,6 +444,41 @@ impl Page {
     fn clear_mark_bits(&self) {
         for w in &self.mark_bits {
             w.set(0);
+        }
+    }
+
+    #[inline]
+    fn clear_non_trivial_drop_bits(&self) {
+        for w in &self.non_trivial_drop_bits {
+            w.set(0);
+        }
+    }
+
+    #[inline]
+    fn get_non_trivial_drop_bits(&self) -> [u64; 4] {
+        [
+            self.non_trivial_drop_bits[0].get(),
+            self.non_trivial_drop_bits[1].get(),
+            self.non_trivial_drop_bits[2].get(),
+            self.non_trivial_drop_bits[3].get(),
+        ]
+    }
+
+    /// Clears `free_bits` from `non_trivial_drop_bits` and resets `has_non_trivial_drop` to
+    /// `false` once no live slot on this page requires a non-trivial drop.
+    #[inline]
+    fn retain_live_non_trivial_drop_bits(&self, free_bits: [u64; 4]) {
+        if !self.has_non_trivial_drop.get() {
+            return;
+        }
+        let mut any = 0u64;
+        for (dst, free_w) in self.non_trivial_drop_bits.iter().zip(free_bits) {
+            let rem = dst.get() & !free_w;
+            dst.set(rem);
+            any |= rem;
+        }
+        if any == 0 {
+            self.has_non_trivial_drop.set(false);
         }
     }
 
@@ -574,6 +624,13 @@ impl Page {
 }
 
 const _: () = assert!(size_of::<Page>() <= Page::FIRST_SLOT);
+const _: () = assert!(std::mem::offset_of!(Page, mark_bits) == 0);
+const _: () = assert!(std::mem::offset_of!(Page, class) < 64);
+const _: () = assert!(std::mem::offset_of!(Page, has_survivors) < 64);
+const _: () = assert!(std::mem::offset_of!(Page, has_non_trivial_drop) < 64);
+const _: () = assert!(std::mem::offset_of!(Page, free_bits) == 64);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::offset_of!(Page, non_trivial_drop_bits) == 128);
 const _: () = assert!(CLASSES <= u128::BITS as usize);
 
 /// A set of the pages of a chunk, one bit for each page index.
@@ -674,6 +731,7 @@ pub(crate) struct UncountedPageMeta {
     pub(crate) has_non_trivial_drop: bool,
     pub(crate) free_bits: [u64; 4],
     pub(crate) mark_bits: [u64; 4],
+    pub(crate) non_trivial_drop_bits: [u64; 4],
     pub(crate) first_slot: *mut u8,
 }
 
@@ -981,7 +1039,8 @@ impl Arena {
         }
     }
 
-    /// Marks the containing arena page as holding at least one non-trivial-drop box.
+    /// Marks the containing arena page (and slot bit for `class >= BITMAP_MIN_CLASS`) as holding
+    /// a non-trivial-drop box.
     ///
     /// # Safety
     ///
@@ -990,6 +1049,16 @@ impl Arena {
     pub(crate) unsafe fn mark_nursery_non_trivial(slot: Slot) {
         // SAFETY: Caller guarantees `slot` lies within a live arena `Page`.
         let page = unsafe { Page::of(slot).as_ref() };
+        let class = usize::from(page.class.get());
+        if class >= BITMAP_MIN_CLASS {
+            let off = (slot.as_ptr().addr() & (PAGE_SIZE - 1)) - Page::FIRST_SLOT;
+            // SAFETY: `BITMAP_MIN_CLASS <= class < CLASSES`.
+            let recip = unsafe { *SLOT_RECIP.get_unchecked(class) } as usize;
+            let idx = (off * recip) >> SLOT_RECIP_SHIFT;
+            // SAFETY: `idx < capacity <= 256`, so `idx >> 6 < 4`.
+            let word = unsafe { page.non_trivial_drop_bits.get_unchecked(idx >> 6) };
+            word.set(word.get() | (1u64 << (idx & 63)));
+        }
         if !page.has_non_trivial_drop.get() {
             page.has_non_trivial_drop.set(true);
         }
@@ -1237,6 +1306,7 @@ impl Arena {
             .set(u32::try_from(usable).expect("page slots fit in u32"));
         page_ref.nursery_head_size.set(head_u16);
         page_ref.clear_mark_bits();
+        page_ref.clear_non_trivial_drop_bits();
         page_ref.has_survivors.set(false);
         page_ref.has_non_trivial_drop.set(false);
         page_ref.uncounted.set(false);
@@ -1389,6 +1459,17 @@ impl Arena {
         unsafe { page.as_ref() }.get_mark_bits()
     }
 
+    /// Reads the `non_trivial_drop_bits` bitmap of a sealed nursery page (`class >= BITMAP_MIN_CLASS`).
+    ///
+    /// # Safety
+    ///
+    /// `page` must be a valid `Page` owned by this arena.
+    #[inline]
+    pub(crate) unsafe fn page_non_trivial_drop_bits(page: NonNull<Page>) -> [u64; 4] {
+        // SAFETY: Forwarded to caller.
+        unsafe { page.as_ref() }.get_non_trivial_drop_bits()
+    }
+
     /// Reads sweep metadata for a dedicated pure-uncounted bitmap page.
     ///
     /// # Safety
@@ -1408,6 +1489,11 @@ impl Arena {
         let _ = page_ref.dirty_uncounted.replace(false);
         let free_bits = page_ref.get_free_bits();
         let mark_bits = page_ref.get_mark_bits();
+        let non_trivial_drop_bits = if has_non_trivial_drop {
+            page_ref.get_non_trivial_drop_bits()
+        } else {
+            [0; 4]
+        };
         // SAFETY: `Page::FIRST_SLOT < PAGE_SIZE` lies inside `page`.
         let first_slot = unsafe { page.cast::<u8>().as_ptr().add(Page::FIRST_SLOT) };
         UncountedPageMeta {
@@ -1418,6 +1504,7 @@ impl Arena {
             has_non_trivial_drop,
             free_bits,
             mark_bits,
+            non_trivial_drop_bits,
             first_slot,
         }
     }
@@ -1496,6 +1583,7 @@ impl Arena {
         }
         page_ref.free.set(None);
         page_ref.set_free_bits(free_bits);
+        page_ref.retain_live_non_trivial_drop_bits(free_bits);
         page_ref.released.set(free_count);
         page_ref.uncounted.set(true);
         page_ref.dirty_uncounted.set(false);
@@ -1537,6 +1625,7 @@ impl Arena {
             free_count
         );
         page_ref.set_free_bits(free_bits);
+        page_ref.retain_live_non_trivial_drop_bits(free_bits);
         page_ref.released.set(free_count);
         let target = if Self::is_sparse_partial(free_count, capacity) {
             PageState::PartialSparse
@@ -1587,6 +1676,8 @@ impl Arena {
         page_ref.dirty_uncounted.set(false);
         page_ref.clear_free_bits();
         page_ref.clear_mark_bits();
+        page_ref.clear_non_trivial_drop_bits();
+        page_ref.has_non_trivial_drop.set(false);
         page_ref.released.set(0);
         self.retire(page);
     }
@@ -1628,6 +1719,8 @@ impl Arena {
         page_ref.uncounted.set(false);
         page_ref.dirty_uncounted.set(false);
         page_ref.clear_mark_bits();
+        page_ref.clear_non_trivial_drop_bits();
+        page_ref.has_non_trivial_drop.set(false);
         page_ref.free.set(None);
         page_ref.set_free_bits(free_bits);
         page_ref.released.set(free_count);
@@ -2143,6 +2236,7 @@ impl Arena {
         page_ref.free.set(None);
         page_ref.clear_free_bits();
         page_ref.clear_mark_bits();
+        page_ref.clear_non_trivial_drop_bits();
         page_ref.released.set(0);
 
         let base = page.cast::<u8>().as_ptr();

@@ -594,8 +594,7 @@ impl ObjectStorage {
     /// Must be called at most once, only when `!boa_gc::finalizer_safe()`, and the caller must
     /// release the backing block afterwards without dropping `self` again.
     #[cfg(not(feature = "trace"))]
-    #[cold]
-    #[inline(never)]
+    #[inline]
     pub(super) unsafe fn drop_non_gc_owned_slots_in_sweep(&mut self) {
         let len = self.length as usize;
         let mut slot = self.data.as_ptr();

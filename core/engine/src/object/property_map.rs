@@ -118,7 +118,8 @@ pub(crate) enum SharedI32Handle {
     not(feature = "jsvalue-enum")
 ))]
 impl SharedI32Handle {
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn instantiate(&self) -> (u32, IndexedProperties) {
         match self {
             #[cfg(not(miri))]

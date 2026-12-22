@@ -10,7 +10,7 @@ pub(crate) use self::gc_header::{
     PreSweepState,
 };
 pub(crate) use self::weak_map_box::{ErasedWeakMapBox, WeakMapBox};
-pub(crate) use vtable::{TraceFn, TraceNonRootsFn, VTable, arena_vtable_of, vtable_of};
+pub(crate) use vtable::{TraceFn, TraceNonRootsFn, arena_vtable_of, vtable_of};
 
 pub use self::gc_box::GcBox;
-pub use self::vtable::DropStorage;
+pub use self::vtable::{DropStorage, VTable};
