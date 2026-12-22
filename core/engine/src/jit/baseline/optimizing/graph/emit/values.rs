@@ -274,9 +274,10 @@ impl Emitter<'_, '_> {
             }
             RegSlot::F64(var) => {
                 let number = self.builder.use_var(var);
-                let abs = self.builder.ins().fabs(number);
                 let zero = self.builder.ins().f64const(0.0);
-                self.builder.ins().fcmp(FloatCC::GreaterThan, abs, zero)
+                self.builder
+                    .ins()
+                    .fcmp(FloatCC::OrderedNotEqual, number, zero)
             }
             RegSlot::Boxed(boxed) => {
                 let pair = boxed.get(self.builder);
@@ -296,9 +297,11 @@ impl Emitter<'_, '_> {
                         .builder
                         .ins()
                         .bitcast(types::F64, MemFlags::new(), pair.bits);
-                    let abs = self.builder.ins().fabs(number);
                     let zero = self.builder.ins().f64const(0.0);
-                    return self.builder.ins().fcmp(FloatCC::GreaterThan, abs, zero);
+                    return self
+                        .builder
+                        .ins()
+                        .fcmp(FloatCC::OrderedNotEqual, number, zero);
                 }
                 self.truth(pair)
             }
@@ -701,9 +704,11 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlags::new(), value.bits);
-        let abs = self.builder.ins().fabs(number);
         let zero = self.builder.ins().f64const(0.0);
-        let float_truth = self.builder.ins().fcmp(FloatCC::GreaterThan, abs, zero);
+        let float_truth = self
+            .builder
+            .ins()
+            .fcmp(FloatCC::OrderedNotEqual, number, zero);
         self.builder.ins().jump(joined, &[float_truth.into()]);
         self.builder.switch_to_block(slow);
         let value = self.helper(

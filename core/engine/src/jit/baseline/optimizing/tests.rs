@@ -11873,3 +11873,65 @@ fn return_no_gc_object_deopt_materialization_and_array_shape_invalidation() {
     let stats = differential(SOURCE, &expected);
     assert!(stats.compiled >= 2 && stats.entries >= 50, "{stats:?}");
 }
+
+#[test]
+fn f64_truthiness_and_int32_math_pow_preserve_ieee754() {
+    const SOURCE: &str = r#"
+        function f64Truth(x, flag) {
+            // Exercise RegSlot::F64 truthiness, known-double truthiness, and dynamic boxed truthiness.
+            var d = x + 0.0;
+            var a = d ? 1 : 0;
+            var b = (x * 1.0) ? 2 : 0;
+            var v = flag ? d : x;
+            var c = v ? 4 : 0;
+            var ternary = d ? d : 0;
+            return a + b + c + (Object.is(ternary, -0) ? 100 : (Number.isNaN(ternary) ? 200 : 0));
+        }
+
+        function intExpPow(base, exp) {
+            var n = exp | 0;
+            return Math.pow(base + 0.0, n);
+        }
+
+        function fmt(v) {
+            if (Object.is(v, -0)) return "-0";
+            if (Number.isNaN(v)) return "NaN";
+            return String(v);
+        }
+
+        var truthInputs = [
+            0, -0, NaN, Infinity, -Infinity,
+            5e-324, -5e-324, 0.5, -0.5, 1.5, -1.5, 1e308, -1e308
+        ];
+        // Warm up with finite floats first so JIT compiles with f64/int32 specialization.
+        var out = [];
+        for (var w = 0; w < 60; w++) {
+            f64Truth(1.5, true);
+            f64Truth(0.0, false);
+            intExpPow(0.75, 10);
+            intExpPow(0.5, 2);
+        }
+        for (var i = 0; i < truthInputs.length; i++) {
+            out.push(f64Truth(truthInputs[i], true));
+            out.push(f64Truth(truthInputs[i], false));
+        }
+
+        var bases = [0, -0, 1, -1, 0.5, -0.5, 2, -2, NaN, Infinity, -Infinity];
+        var exps = [0, 1, 2, 3, 4, 10, 65536, 65537, -1, -2, -2147483648];
+        for (var bi = 0; bi < bases.length; bi++) {
+            for (var ei = 0; ei < exps.length; ei++) {
+                out.push(fmt(intExpPow(bases[bi], exps[ei])));
+            }
+        }
+        out.join(",");
+    "#;
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2 && stats.entries >= 100, "{stats:?}");
+}

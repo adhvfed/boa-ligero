@@ -96,69 +96,127 @@ impl Emitter<'_, '_> {
                             .select(is_negative_infinity, positive_infinity, root)
                     }
                     _ => {
-                        let exponent = self.number_typed(exponent, exp_ty, miss);
+                        let known_exp_i32 = if exp_ty.is_int32() {
+                            Some(self.builder.ins().ireduce(types::I32, exponent.bits))
+                        } else {
+                            self.value_knowledge.int32.get(&exponent.bits).copied()
+                        };
                         let zero = self.builder.ins().f64const(0.0);
-                        let two = self.builder.ins().f64const(2.0);
                         let done_block = self.builder.create_block();
                         self.builder.append_block_param(done_block, types::F64);
-
-                        // Fast path 1: `(+0.0) ** y === +0.0` for every ordered `y > 0`.
-                        let base_bits = self.builder.ins().bitcast(WORD, MemFlags::new(), base);
-                        let base_is_pos_zero =
-                            self.builder.ins().icmp_imm(IntCC::Equal, base_bits, 0);
-                        let exp_pos = self
-                            .builder
-                            .ins()
-                            .fcmp(FloatCC::GreaterThan, exponent, zero);
-                        let fast_pos_zero = self.builder.ins().band(base_is_pos_zero, exp_pos);
-                        let check_exp = self.builder.create_block();
-                        self.builder.ins().brif(
-                            fast_pos_zero,
-                            done_block,
-                            &[zero.into()],
-                            check_exp,
-                            &[],
-                        );
-
-                        // Fast path 2: `x ** 2 === x * x`.
-                        self.builder.switch_to_block(check_exp);
-                        let is_two = self.builder.ins().fcmp(FloatCC::Equal, exponent, two);
+                        let int_pow_entry = self.builder.create_block();
+                        self.builder.append_block_param(int_pow_entry, types::I32);
+                        let slow_block = self.builder.create_block();
+                        self.builder.set_cold_block(slow_block);
                         let sq_block = self.builder.create_block();
-                        let check_int = self.builder.create_block();
-                        self.builder
-                            .ins()
-                            .brif(is_two, sq_block, &[], check_int, &[]);
+                        let exponent_f64 = if let Some(exp_i32) = known_exp_i32 {
+                            // Fast path 1: `(+0.0) ** y === +0.0` for `y > 0`.
+                            let base_bits = self.builder.ins().bitcast(WORD, MemFlags::new(), base);
+                            let base_is_pos_zero =
+                                self.builder.ins().icmp_imm(IntCC::Equal, base_bits, 0);
+                            let exp_pos =
+                                self.builder
+                                    .ins()
+                                    .icmp_imm(IntCC::SignedGreaterThan, exp_i32, 0);
+                            let fast_pos_zero = self.builder.ins().band(base_is_pos_zero, exp_pos);
+                            let check_exp = self.builder.create_block();
+                            self.builder.ins().brif(
+                                fast_pos_zero,
+                                done_block,
+                                &[zero.into()],
+                                check_exp,
+                                &[],
+                            );
+
+                            // Fast path 2: `x ** 2 === x * x`.
+                            self.builder.switch_to_block(check_exp);
+                            let is_two = self.builder.ins().icmp_imm(IntCC::Equal, exp_i32, 2);
+                            let check_int = self.builder.create_block();
+                            self.builder
+                                .ins()
+                                .brif(is_two, sq_block, &[], check_int, &[]);
+
+                            // Fast path 3: positive integer exponents in `1..=65536`.
+                            self.builder.switch_to_block(check_int);
+                            let exp_minus_one = self.builder.ins().iadd_imm(exp_i32, -1);
+                            let is_fast_int = self.builder.ins().icmp_imm(
+                                IntCC::UnsignedLessThanOrEqual,
+                                exp_minus_one,
+                                65535,
+                            );
+                            self.builder.ins().brif(
+                                is_fast_int,
+                                int_pow_entry,
+                                &[exp_i32.into()],
+                                slow_block,
+                                &[],
+                            );
+                            None
+                        } else {
+                            let exponent = self.number_typed(exponent, exp_ty, miss);
+                            let two = self.builder.ins().f64const(2.0);
+                            // Fast path 1: `(+0.0) ** y === +0.0` for every ordered `y > 0`.
+                            let base_bits = self.builder.ins().bitcast(WORD, MemFlags::new(), base);
+                            let base_is_pos_zero =
+                                self.builder.ins().icmp_imm(IntCC::Equal, base_bits, 0);
+                            let exp_pos =
+                                self.builder
+                                    .ins()
+                                    .fcmp(FloatCC::GreaterThan, exponent, zero);
+                            let fast_pos_zero = self.builder.ins().band(base_is_pos_zero, exp_pos);
+                            let check_exp = self.builder.create_block();
+                            self.builder.ins().brif(
+                                fast_pos_zero,
+                                done_block,
+                                &[zero.into()],
+                                check_exp,
+                                &[],
+                            );
+
+                            // Fast path 2: `x ** 2 === x * x`.
+                            self.builder.switch_to_block(check_exp);
+                            let is_two = self.builder.ins().fcmp(FloatCC::Equal, exponent, two);
+                            let check_int = self.builder.create_block();
+                            self.builder
+                                .ins()
+                                .brif(is_two, sq_block, &[], check_int, &[]);
+
+                            // Fast path 3: positive integer exponents in 1..=65536 via
+                            // exponentiation by squaring (at most 16 iterations).
+                            self.builder.switch_to_block(check_int);
+                            let one = self.builder.ins().f64const(1.0);
+                            let max_fast = self.builder.ins().f64const(65536.0);
+                            let trunc_exp = self.builder.ins().trunc(exponent);
+                            let is_int =
+                                self.builder.ins().fcmp(FloatCC::Equal, trunc_exp, exponent);
+                            let ge_one =
+                                self.builder
+                                    .ins()
+                                    .fcmp(FloatCC::GreaterThanOrEqual, exponent, one);
+                            let le_max = self.builder.ins().fcmp(
+                                FloatCC::LessThanOrEqual,
+                                exponent,
+                                max_fast,
+                            );
+                            let in_range = self.builder.ins().band(ge_one, le_max);
+                            let is_fast_int = self.builder.ins().band(is_int, in_range);
+                            let conv_block = self.builder.create_block();
+                            self.builder
+                                .ins()
+                                .brif(is_fast_int, conv_block, &[], slow_block, &[]);
+                            self.builder.switch_to_block(conv_block);
+                            let n_init = self.builder.ins().fcvt_to_uint_sat(types::I32, exponent);
+                            self.builder.ins().jump(int_pow_entry, &[n_init.into()]);
+                            Some(exponent)
+                        };
 
                         self.builder.switch_to_block(sq_block);
                         let squared = self.builder.ins().fmul(base, base);
                         self.builder.ins().jump(done_block, &[squared.into()]);
 
-                        // Fast path 3: positive integer exponents in 1..=65536 via
-                        // exponentiation by squaring (at most 16 iterations).
-                        self.builder.switch_to_block(check_int);
-                        let one = self.builder.ins().f64const(1.0);
-                        let max_fast = self.builder.ins().f64const(65536.0);
-                        let trunc_exp = self.builder.ins().trunc(exponent);
-                        let is_int = self.builder.ins().fcmp(FloatCC::Equal, trunc_exp, exponent);
-                        let ge_one =
-                            self.builder
-                                .ins()
-                                .fcmp(FloatCC::GreaterThanOrEqual, exponent, one);
-                        let le_max =
-                            self.builder
-                                .ins()
-                                .fcmp(FloatCC::LessThanOrEqual, exponent, max_fast);
-                        let in_range = self.builder.ins().band(ge_one, le_max);
-                        let is_fast_int = self.builder.ins().band(is_int, in_range);
-                        let int_pow_entry = self.builder.create_block();
-                        let slow_block = self.builder.create_block();
-                        self.builder.set_cold_block(slow_block);
-                        self.builder
-                            .ins()
-                            .brif(is_fast_int, int_pow_entry, &[], slow_block, &[]);
-
                         self.builder.switch_to_block(int_pow_entry);
-                        let n_init = self.builder.ins().fcvt_to_uint_sat(types::I32, exponent);
+                        let n_init = self.builder.block_params(int_pow_entry)[0];
+                        let one = self.builder.ins().f64const(1.0);
                         let loop_head = self.builder.create_block();
                         self.builder.append_block_param(loop_head, types::F64);
                         self.builder.append_block_param(loop_head, types::F64);
@@ -189,10 +247,14 @@ impl Emitter<'_, '_> {
                         );
 
                         self.builder.switch_to_block(slow_block);
+                        let slow_exp = exponent_f64.unwrap_or_else(|| {
+                            let exp_i32 = known_exp_i32.expect("known int32 exponent");
+                            self.builder.ins().fcvt_from_sint(types::F64, exp_i32)
+                        });
                         let slow_val = self.helper(
                             self.signatures.math_pow,
                             math_pow as *const () as usize,
-                            &[base, exponent],
+                            &[base, slow_exp],
                         );
                         self.builder.ins().jump(done_block, &[slow_val.into()]);
                         self.builder.switch_to_block(done_block);
