@@ -806,6 +806,47 @@ fn exit_materializes_virtual_arguments_from_the_original_inputs() {
 }
 
 #[test]
+fn each_exit_of_a_runtime_call_creates_its_own_arguments_object() {
+    // The `classnames` package, which most React pages use.
+    let stats = differential(
+        r#"
+        const own = {}.hasOwnProperty;
+        function classNames() {
+            "use strict";
+            var classes = [];
+            for (var i = 0; i < arguments.length; i++) {
+                var arg = arguments[i];
+                if (!arg) continue;
+                var type = typeof arg;
+                if (type === "string" || type === "number") {
+                    classes.push(arg);
+                } else if (Array.isArray(arg)) {
+                    if (arg.length) {
+                        var inner = classNames.apply(null, arg);
+                        if (inner) classes.push(inner);
+                    }
+                } else if (type === "object") {
+                    if (arg.toString !== Object.prototype.toString) {
+                        classes.push(arg.toString());
+                        continue;
+                    }
+                    for (var key in arg) {
+                        if (own.call(arg, key) && arg[key]) classes.push(key);
+                    }
+                }
+            }
+            return classes.join(" ");
+        }
+        function item(done) { return classNames("item", { done, editing: !done }, [1, "x"]); }
+        for (let i = 0; i < 200; ++i) item(i % 2 === 0);
+        [item(true), item(false)].join("|");
+        "#,
+        "item done 1 x|item editing 1 x",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
 fn exit_site_preserves_pc_operand_count_and_constructor_mode() {
     for pc in [0, 1, u32::MAX] {
         for count in [0, 1, super::graph::MAX_OPERANDS] {

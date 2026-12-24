@@ -152,7 +152,8 @@ impl Emitter<'_, '_> {
             .brif(is_callee_exit, callee_exit, &[], other_status, &[]);
         self.builder.switch_to_block(callee_exit);
         let after = frame.snapshot(self.builder, op_index, op.next, first);
-        self.capture_frame(&after, &mut materialized);
+        // What this exit creates does not exist in the other exits.
+        self.capture_frame(&after, &mut materialized.clone());
         self.emit_drop_lazy_vm_env_if_active(frame, true);
         self.failed();
         self.builder.switch_to_block(other_status);
