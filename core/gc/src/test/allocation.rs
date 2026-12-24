@@ -40,6 +40,36 @@ mod miri {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "allocates 100 MB")]
+    fn long_lived_allocations_wait_for_a_full_collection() {
+        run_test(|| {
+            // The test counts collections, so stress must not add any.
+            super::super::without_stress();
+            force_collect();
+            let nursery = crate::stats().threshold;
+            let full = crate::INITIAL_MAJOR_THRESHOLD;
+            let before = crate::stats().collections;
+            let allocate = |bytes: usize| -> Vec<Gc<[u64; 16]>> {
+                (0..bytes / size_of::<[u64; 16]>())
+                    .map(|_| Gc::new([0; 16]))
+                    .collect()
+            };
+
+            let kept = crate::with_long_lived_allocations(|| allocate(nursery + nursery / 4));
+            assert_eq!(crate::stats().collections, before);
+
+            // The program has a budget of its own after that.
+            let more = allocate(nursery / 4);
+            assert_eq!(crate::stats().collections, before);
+
+            // A heap of the size for a full collection does get one.
+            let rest = crate::with_long_lived_allocations(|| allocate(full));
+            assert!(crate::stats().collections > before);
+            drop((kept, more, rest));
+        });
+    }
+
+    #[test]
     fn with_gc_deferred_blocks_auto_collect_and_restores_on_exit() {
         run_test(|| {
             super::super::without_stress();

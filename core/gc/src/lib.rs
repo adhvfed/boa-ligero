@@ -1485,6 +1485,28 @@ pub fn with_gc_deferred<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f`, which creates values that live long, without a collection of the young generation.
+///
+/// Such a collection, during `f` or right after it, visits all of these values and frees next to
+/// none. The next one waits until the program has allocated its normal budget after `f`. The heap
+/// still gets a full collection when it has grown enough for one.
+pub fn with_long_lived_allocations<R>(f: impl FnOnce() -> R) -> R {
+    with_gc(|gc| {
+        let config = &mut gc.borrow_mut().config;
+        config.threshold = config.threshold.max(config.major_threshold);
+    });
+    let result = f();
+    with_gc(|gc| {
+        let mut gc = gc.borrow_mut();
+        let budget_end = gc
+            .runtime
+            .bytes_allocated
+            .saturating_add(gc.config.nursery_step);
+        gc.config.threshold = budget_end.min(gc.config.major_threshold);
+    });
+    result
+}
+
 /// Returns `true` if it is safe for a type to run [`Finalize::finalize`].
 #[must_use]
 #[inline]
