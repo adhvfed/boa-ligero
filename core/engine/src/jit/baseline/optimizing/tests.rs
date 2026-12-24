@@ -1163,6 +1163,24 @@ fn dynamic_strict_equality_compares_numbers_and_references_by_value() {
 }
 
 #[test]
+fn numbers_branch_on_their_truth_value() {
+    let stats = differential(
+        r#"
+        function product(a, b) { return a * b ? "t" : "f"; }
+        function either(value) { return value ? "t" : "f"; }
+        function drive(value) {
+            try { return product(value, 0.5) + either(value); } finally {}
+        }
+        for (let i = 0; i < 80; ++i) drive(i + 0.25);
+        const inputs = [NaN, 0, -0, 1.5, -1.5, Infinity, -Infinity, 1e-300, 1, "", "x"];
+        inputs.map(drive).join()
+        "#,
+        "ff,ff,ff,tt,tt,tt,tt,tt,tt,ff,ft",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
 fn loose_integer_equality_distinguishes_nullish_values_and_coercions() {
     let stats = differential(
         r#"

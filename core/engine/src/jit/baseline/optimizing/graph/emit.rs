@@ -372,10 +372,7 @@ fn instanceof_dep_is_valid(
         }
         let cache = &*(cache_ptr as *const InstanceOfCache);
         let miss_chain_ptr = cache.slot.get().lhs_miss_chain_valid_ptr;
-        if miss_chain_ptr != 0 && *(miss_chain_ptr as *const u8) == 0 {
-            return false;
-        }
-        true
+        miss_chain_ptr == 0 || *(miss_chain_ptr as *const u8) != 0
     }
 }
 

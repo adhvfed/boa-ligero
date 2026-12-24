@@ -574,7 +574,6 @@ impl Emitter<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_array_pop(
         &mut self,
         receiver: Pair,

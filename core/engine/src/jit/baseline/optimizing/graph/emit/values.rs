@@ -274,10 +274,7 @@ impl Emitter<'_, '_> {
             }
             RegSlot::F64(var) => {
                 let number = self.builder.use_var(var);
-                let zero = self.builder.ins().f64const(0.0);
-                self.builder
-                    .ins()
-                    .fcmp(FloatCC::OrderedNotEqual, number, zero)
+                self.number_truth(number)
             }
             RegSlot::Boxed(boxed) => {
                 let pair = boxed.get(self.builder);
@@ -297,15 +294,22 @@ impl Emitter<'_, '_> {
                         .builder
                         .ins()
                         .bitcast(types::F64, MemFlags::new(), pair.bits);
-                    let zero = self.builder.ins().f64const(0.0);
-                    return self
-                        .builder
-                        .ins()
-                        .fcmp(FloatCC::OrderedNotEqual, number, zero);
+                    return self.number_truth(number);
                 }
                 self.truth(pair)
             }
         }
+    }
+
+    /// `ToBoolean` of a number: false for `NaN` and for both zeros. Cranelift
+    /// cannot lower the one comparison that says this, `OrderedNotEqual`, on
+    /// ARM. A magnitude above zero says the same.
+    fn number_truth(&mut self, number: Value) -> Value {
+        let magnitude = self.builder.ins().fabs(number);
+        let zero = self.builder.ins().f64const(0.0);
+        self.builder
+            .ins()
+            .fcmp(FloatCC::GreaterThan, magnitude, zero)
     }
 
     pub(super) fn integer(&mut self, value: Pair, miss: Block) -> Value {
@@ -704,11 +708,7 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlags::new(), value.bits);
-        let zero = self.builder.ins().f64const(0.0);
-        let float_truth = self
-            .builder
-            .ins()
-            .fcmp(FloatCC::OrderedNotEqual, number, zero);
+        let float_truth = self.number_truth(number);
         self.builder.ins().jump(joined, &[float_truth.into()]);
         self.builder.switch_to_block(slow);
         let value = self.helper(
