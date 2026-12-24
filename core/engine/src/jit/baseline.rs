@@ -4,7 +4,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, StackSlotData, StackSlotKind, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
-use cranelift_module::{Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::vm::opcode::{
@@ -163,12 +163,14 @@ impl Plan {
         })
     }
 
-    pub(super) fn compile(
+    /// Translate the function to Cranelift IR and declare it in the module of
+    /// the backend.
+    pub(super) fn lower(
         &self,
         backend: &mut JitBackend,
         code: &CodeBlock,
         budgeted: bool,
-    ) -> Result<(Entry, usize), JitModuleFailureStage> {
+    ) -> Result<Lowered, JitModuleFailureStage> {
         let ptr = backend.module.target_config().pointer_type();
         let mut context = backend.module.make_context();
         let mut frontend = FunctionBuilderContext::new();
@@ -727,29 +729,9 @@ impl Plan {
             .module
             .declare_function(&name, Linkage::Local, &context.func.signature)
             .map_err(|_| JitModuleFailureStage::BoxedDeclare)?;
-        backend.before_module_stage(JitModuleFailureStage::BoxedDefine)?;
         backend.record_compiler_work(&context.func);
-        backend
-            .module
-            .define_function(id, &mut context)
-            .map_err(|_| JitModuleFailureStage::BoxedDefine)?;
-        backend.before_module_stage(JitModuleFailureStage::BoxedCompiledCode)?;
-        let code_bytes = context
-            .compiled_code()
-            .ok_or(JitModuleFailureStage::BoxedCompiledCode)?
-            .code_buffer()
-            .len();
-        backend.module.clear_context(&mut context);
-        backend.before_module_stage(JitModuleFailureStage::BoxedFinalize)?;
-        backend
-            .module
-            .finalize_definitions()
-            .map_err(|_| JitModuleFailureStage::BoxedFinalize)?;
-
-        let code = backend.module.get_finalized_function(id);
-        // SAFETY: the artifact has the signature declared above. The backend
-        // owns the executable allocation until all nested calls have returned.
-        let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+        // The IR holds the addresses of these, so the backend keeps them from
+        // now on, also while another thread generates the code.
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         backend.property_caches.extend(property_caches);
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -769,8 +751,55 @@ impl Plan {
                 .boxed_call_sites
                 .push(fused_loop_sites.into_boxed_slice());
         }
-        Ok((entry, code_bytes))
+        Ok(Lowered {
+            function: id,
+            context,
+        })
     }
+}
+
+/// A function that is declared in the module and has IR, but no code yet.
+pub(super) struct Lowered {
+    pub(super) function: FuncId,
+    pub(super) context: cranelift_codegen::Context,
+}
+
+impl Lowered {
+    /// Generate the machine code on this thread.
+    pub(super) fn compile(
+        mut self,
+        backend: &mut JitBackend,
+    ) -> Result<(Entry, usize), JitModuleFailureStage> {
+        backend.before_module_stage(JitModuleFailureStage::BoxedDefine)?;
+        backend
+            .module
+            .define_function(self.function, &mut self.context)
+            .map_err(|_| JitModuleFailureStage::BoxedDefine)?;
+        backend.before_module_stage(JitModuleFailureStage::BoxedCompiledCode)?;
+        let code_bytes = self
+            .context
+            .compiled_code()
+            .ok_or(JitModuleFailureStage::BoxedCompiledCode)?
+            .code_buffer()
+            .len();
+        Ok((finalize(backend, self.function)?, code_bytes))
+    }
+}
+
+/// Make the defined code of `function` executable.
+pub(super) fn finalize(
+    backend: &mut JitBackend,
+    function: FuncId,
+) -> Result<Entry, JitModuleFailureStage> {
+    backend.before_module_stage(JitModuleFailureStage::BoxedFinalize)?;
+    backend
+        .module
+        .finalize_definitions()
+        .map_err(|_| JitModuleFailureStage::BoxedFinalize)?;
+    let code = backend.module.get_finalized_function(function);
+    // SAFETY: `Plan::lower` declared the function with this signature. The
+    // backend owns the executable allocation until all nested calls return.
+    Ok(unsafe { std::mem::transmute::<*const u8, Entry>(code) })
 }
 
 fn opcode_can_call(opcode: Opcode) -> bool {

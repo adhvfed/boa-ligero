@@ -18,6 +18,7 @@ use crate::vm::opcode::{Instruction, InstructionIterator, JIT_OP_SHIMS, Opcode};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, types};
+use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
@@ -26,11 +27,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::{cell::Cell, mem::ManuallyDrop, ptr::NonNull};
 
+mod background;
 mod baseline;
 mod compile_clock;
 mod memory;
 mod native;
 
+pub use background::compile_in_background;
 use compile_clock::CompileClock;
 use memory::JitModule;
 
@@ -1598,6 +1601,8 @@ pub(crate) enum CompiledEntry {
 #[derive(Clone, Copy)]
 enum FunctionEntryState {
     Ready(CachedEntry),
+    /// The compiler thread has the function, see [`JitBackend::compiling`].
+    Compiling,
     TerminalFailure,
 }
 
@@ -1688,6 +1693,11 @@ const MAX_FUNCTION_ENTRY_STATES: usize = 192;
 const MAX_FUNCTION_BYTECODE_INSTRUCTIONS: usize = 1_024;
 const MAX_RETAINED_CODE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMPILER_IR_INSTRUCTIONS: u64 = 100_000;
+/// Limits for a backend that compiles on another thread. Script does not wait
+/// for the compiler there, so they only bound the memory and the energy that a
+/// page may use.
+const MAX_BACKGROUND_RETAINED_CODE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BACKGROUND_COMPILER_IR_INSTRUCTIONS: u64 = 1_000_000;
 // Code generation is synchronous. These limits prevent further attempts after
 // an anomalous compile while the IR budget governs normal tiering.
 const COMPILE_ATTEMPT_SAFETY_NS: u128 = 2_000_000_000;
@@ -1868,6 +1878,11 @@ pub struct JitBackend {
     /// because a backend is not shared across threads or realms. Budgeted and
     /// unbudgeted entries are distinct so the latter keep their fast path.
     cache: FxHashMap<JitCacheKey, FunctionEntryState>,
+    /// The ISA of `module`, for the compiler thread. `None` when this backend
+    /// compiles on the thread that runs script.
+    background_isa: Option<OwnedTargetIsa>,
+    /// The functions whose entry state is [`FunctionEntryState::Compiling`].
+    compiling: FxHashMap<JitCacheKey, background::Pending>,
     /// Roots the named slots embedded in compiled artifacts until their
     /// executable allocations are released, including when code is cloned.
     #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
@@ -2069,7 +2084,9 @@ impl JitBackend {
     pub(crate) fn try_new_with_isa_builder(
         isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
     ) -> Option<Self> {
-        let module = Self::make_module(isa_builder)?;
+        let isa = Self::make_isa(isa_builder)?;
+        let background_isa = background::is_available().then(|| isa.clone());
+        let module = memory::new_jit_module(isa);
         let id = NEXT_BACKEND_ID.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             id,
@@ -2077,6 +2094,8 @@ impl JitBackend {
             module: ManuallyDrop::new(module),
             next_fn_id: 0,
             cache: FxHashMap::default(),
+            background_isa,
+            compiling: FxHashMap::default(),
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             property_caches: Vec::new(),
             boxed_call_sites: Vec::new(),
@@ -2105,9 +2124,16 @@ impl JitBackend {
         })
     }
 
+    #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
     fn make_module(
         isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
     ) -> Option<JitModule> {
+        Self::make_isa(isa_builder).map(memory::new_jit_module)
+    }
+
+    fn make_isa(
+        isa_builder: Result<cranelift_codegen::isa::Builder, &'static str>,
+    ) -> Option<OwnedTargetIsa> {
         let isa_builder = isa_builder.ok()?;
         let mut flags = settings::builder();
         flags
@@ -2128,8 +2154,7 @@ impl JitBackend {
             "false"
         };
         flags.set("enable_verifier", verifier).expect("valid flag");
-        let isa = isa_builder.finish(settings::Flags::new(flags)).ok()?;
-        Some(memory::new_jit_module(isa))
+        isa_builder.finish(settings::Flags::new(flags)).ok()
     }
 
     /// Build a JIT backend configured for the host ISA.
@@ -2339,10 +2364,26 @@ impl JitBackend {
         }
     }
 
+    const fn max_retained_code_bytes(&self) -> usize {
+        if self.background_isa.is_some() {
+            MAX_BACKGROUND_RETAINED_CODE_BYTES
+        } else {
+            MAX_RETAINED_CODE_BYTES
+        }
+    }
+
+    const fn max_compiler_ir_instructions(&self) -> u64 {
+        if self.background_isa.is_some() {
+            MAX_BACKGROUND_COMPILER_IR_INSTRUCTIONS
+        } else {
+            MAX_COMPILER_IR_INSTRUCTIONS
+        }
+    }
+
     fn compilation_suppression_reason(&self) -> Option<JitCompilationSuppressionReason> {
-        if self.stats.resources.retained_code_bytes >= MAX_RETAINED_CODE_BYTES {
+        if self.stats.resources.retained_code_bytes >= self.max_retained_code_bytes() {
             Some(JitCompilationSuppressionReason::CodeBytes)
-        } else if self.stats.resources.compile_work_units >= MAX_COMPILER_IR_INSTRUCTIONS {
+        } else if self.stats.resources.compile_work_units >= self.max_compiler_ir_instructions() {
             Some(JitCompilationSuppressionReason::CompileWork)
         } else if self.compilation_breakers.slow_attempt {
             Some(JitCompilationSuppressionReason::SlowAttempt)
@@ -2390,7 +2431,7 @@ impl JitBackend {
             .retained_code_bytes
             .saturating_add(code_bytes);
         let retained_loop_code_bytes = self.loop_code_bytes.saturating_add(code_bytes);
-        let payload_overrun = retained_code_bytes > MAX_RETAINED_CODE_BYTES
+        let payload_overrun = retained_code_bytes > self.max_retained_code_bytes()
             || (loop_artifact && retained_loop_code_bytes > MAX_LOOP_CODE_BYTES);
 
         self.update_resource_counters(|counters| {
@@ -3438,7 +3479,8 @@ impl JitBackend {
                 .iter()
                 .find_map(|key| match self.cache.get(key) {
                     Some(FunctionEntryState::Ready(entry)) => Some(entry.native),
-                    Some(FunctionEntryState::TerminalFailure) | None => None,
+                    Some(FunctionEntryState::Compiling | FunctionEntryState::TerminalFailure)
+                    | None => None,
                 });
             JitCallTargetObservation::Ordinary {
                 code_id: target_code_id,
@@ -3525,6 +3567,7 @@ impl JitBackend {
                     Some(cached)
                 }
                 FunctionEntryState::Ready(_) => None,
+                FunctionEntryState::Compiling => self.finish_background_compilation(cache_key),
                 FunctionEntryState::TerminalFailure => {
                     self.update_resource_counters(|counters| {
                         counters.terminal_failure_hits =
@@ -3555,6 +3598,10 @@ impl JitBackend {
         // without introducing another failure map.
         self.cache
             .insert(cache_key, FunctionEntryState::TerminalFailure);
+        if boxed && !diagnostic && self.background_isa.is_some() {
+            self.start_background_compilation(code, cache_key, charge_execution_checkpoints);
+            return None;
+        }
         let started = CompileClock::start();
         let result = if boxed {
             self.compile_boxed_codeblock(code, charge_execution_checkpoints)
@@ -3671,6 +3718,98 @@ impl JitBackend {
         Some(cached)
     }
 
+    /// Lower a function on this thread and let the compiler thread do the
+    /// rest. A function that cannot be lowered keeps the terminal state that
+    /// its caller gave it.
+    fn start_background_compilation(
+        &mut self,
+        code: &CodeBlock,
+        cache_key: JitCacheKey,
+        budgeted: bool,
+    ) {
+        let clock = CompileClock::start();
+        let lowered = baseline::Plan::new(code).map(|plan| plan.lower(self, code, budgeted));
+        let (lowering_ns, _) = clock.finish();
+        self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(lowering_ns);
+        match lowered {
+            Ok(Ok(lowered)) => {
+                if let Some(isa) = &self.background_isa
+                    && let Some(pending) =
+                        background::Pending::start(isa, lowered.function, lowered.context)
+                {
+                    self.compiling.insert(cache_key, pending);
+                    self.cache.insert(cache_key, FunctionEntryState::Compiling);
+                }
+            }
+            Ok(Err(stage)) => self.mark_compilation_failure(stage),
+            Err(_) => {}
+        }
+    }
+
+    /// Take a function over from the compiler thread. Gives `None` while that
+    /// still works on it.
+    fn finish_background_compilation(&mut self, cache_key: JitCacheKey) -> Option<CachedEntry> {
+        if self.health != JitBackendHealth::Active {
+            return None;
+        }
+        if !self.compiling.get(&cache_key)?.is_done() {
+            return None;
+        }
+        let pending = self.compiling.remove(&cache_key)?;
+        self.cache
+            .insert(cache_key, FunctionEntryState::TerminalFailure);
+        let machine_code = pending.machine_code()?;
+        let clock = CompileClock::start();
+        let entry = self
+            .before_module_stage(JitModuleFailureStage::BoxedDefine)
+            .and_then(|()| {
+                machine_code
+                    .define(&mut *self.module, pending.function)
+                    .then_some(())
+                    .ok_or(JitModuleFailureStage::BoxedDefine)
+            })
+            .and_then(|()| baseline::finalize(self, pending.function));
+        let (installing_ns, _) = clock.finish();
+        self.stats.compile_time_ns = self.stats.compile_time_ns.saturating_add(installing_ns);
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(stage) => {
+                self.mark_compilation_failure(stage);
+                return None;
+            }
+        };
+        self.stats.compilations = self.stats.compilations.saturating_add(1);
+        self.stats.native_compilations = self.stats.native_compilations.saturating_add(1);
+        if !self.record_compilation_result(machine_code.len(), machine_code.cpu_ns, false) {
+            return None;
+        }
+        let cached = CachedEntry {
+            entry: CompiledEntry::Boxed(entry),
+            native: true,
+        };
+        self.cache
+            .insert(cache_key, FunctionEntryState::Ready(cached));
+        Some(cached)
+    }
+
+    /// Whether the compiler thread still works on the code that a hot loop of
+    /// `code` would continue in. Hands it over if that has not happened.
+    pub(crate) fn awaits_boxed_entry(&mut self, code: &CodeBlock, context: &Context) -> bool {
+        self.background_isa.is_some()
+            && self
+                .get_or_compile_entry(
+                    code,
+                    context.requires_exact_instruction_budget(),
+                    context.runtime_limits().loop_iteration_limit() != u64::MAX,
+                    true,
+                )
+                .is_none()
+            && self
+                .compiling
+                .keys()
+                .any(|key| key.code_id == code.debug_id)
+    }
+
     /// Invoke a cached entry for the current frame. This is the shared runtime
     /// hook used by both the explicit API and the context-owned tier.
     pub(crate) fn invoke_cached_entry(
@@ -3690,7 +3829,11 @@ impl JitBackend {
             && self.compilation_suppression_reason().is_some()
             && self.diagnostics.is_none()
             && !self.cache.iter().any(|(key, state)| {
-                key.code_id == code.debug_id && matches!(state, FunctionEntryState::Ready(_))
+                key.code_id == code.debug_id
+                    && matches!(
+                        state,
+                        FunctionEntryState::Ready(_) | FunctionEntryState::Compiling
+                    )
             })
             && !self
                 .loop_cache
@@ -4106,7 +4249,10 @@ impl JitBackend {
         let Ok(plan) = baseline::Plan::new(code) else {
             return FunctionCompileResult::Rejected;
         };
-        match plan.compile(self, code, budgeted) {
+        let compiled = plan
+            .lower(self, code, budgeted)
+            .and_then(|lowered| lowered.compile(self));
+        match compiled {
             Ok((entry, code_bytes)) => FunctionCompileResult::Compiled {
                 entry: CompiledEntry::Boxed(entry),
                 native: true,
@@ -11841,3 +11987,6 @@ pub(crate) fn set_optimizing_loop_threshold_for_tests(context: &mut Context, thr
     not(feature = "trace")
 ))]
 mod preemption_tests;
+
+#[cfg(all(test, not(feature = "trace")))]
+mod background_tests;

@@ -2936,6 +2936,9 @@ impl Context {
                 return InterpreterJitControl::Continue;
             }
             if backend.admit_function_entry(code) {
+                if backend.awaits_boxed_entry(code, self) {
+                    return InterpreterJitControl::Continue;
+                }
                 // Boxed OSR runs the rest of the function and can pop this
                 // frame, so close the original frame before invoking it.
                 self.vm.frame_mut().mark_jit_osr_closed();
