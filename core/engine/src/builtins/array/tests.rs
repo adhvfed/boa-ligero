@@ -2509,3 +2509,61 @@ fn last_index_of_resumes_at_the_first_observable_lookup() {
         TestAction::assert_eq("many.lastIndexOf(2)", -1),
     ]);
 }
+
+#[test]
+fn splice_and_unshift_move_the_tail_of_dense_arrays() {
+    run_test_actions([
+        TestAction::run_harness(),
+        TestAction::run(indoc! {r#"
+            const edit = (array) => {
+                const removed = [array.splice(1, 0, 7, 8, 9), array.splice(4, 2), array.splice(0, 1, 5)];
+                array.unshift(1, 2);
+                array.splice(-1, 0, 6);
+                return { array, removed };
+            };
+            const integers = edit([10, 20, 30, 40]);
+            const doubles = edit([10.5, 20.5, 30.5, 40.5]);
+            const strings = edit(["a", "b", "c", "d"]);
+        "#}),
+        TestAction::assert("arrayEquals(integers.array, [1, 2, 5, 7, 8, 9, 6, 40])"),
+        TestAction::assert("arrayEquals(doubles.array, [1, 2, 5, 7, 8, 9, 6, 40.5])"),
+        TestAction::assert("arrayEquals(strings.array, [1, 2, 5, 7, 8, 9, 6, 'd'])"),
+        TestAction::assert("arrayEquals(integers.removed[1], [20, 30])"),
+        TestAction::assert("arrayEquals(strings.removed[2], ['a'])"),
+        // An element of another type widens the storage after the move.
+        TestAction::run("const wide = [1, 2, 3]; wide.splice(1, 0, 'x'); wide.unshift(0.5);"),
+        TestAction::assert("arrayEquals(wide, [0.5, 1, 'x', 2, 3])"),
+        // More new elements than elements that move.
+        TestAction::run("const short = [1, 2]; short.splice(1, 0, 3, 4, 5, 6);"),
+        TestAction::assert("arrayEquals(short, [1, 3, 4, 5, 6, 2])"),
+        TestAction::run(
+            "const objects = [{ id: 0 }, { id: 1 }, { id: 2 }]; for (let i = 0; i < 100; i++) objects.splice(1, 0, { id: 'n' + i });",
+        ),
+        TestAction::assert(
+            "objects.length === 103 && objects[1].id === 'n99' && objects[100].id === 'n0' && objects[102].id === 2",
+        ),
+    ]);
+}
+
+#[test]
+fn splice_and_unshift_respect_arrays_that_cannot_change() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const attempt = (array, change) => {
+                try { change(array); return "changed"; } catch (error) { return error.name + ":" + array.join(); }
+            };
+            const insert = (array) => array.splice(1, 0, 9);
+            const prepend = (array) => array.unshift(9);
+            const frozen = [insert, prepend].map((f) => attempt(Object.freeze([1, 2]), f)).join("|");
+            const fixed = [insert, prepend].map((f) => attempt(Object.preventExtensions([1, 2]), f)).join("|");
+            const readonly = Object.defineProperty([1, 2], "length", { writable: false });
+            const locked = attempt(readonly, insert);
+        "#}),
+        TestAction::assert_eq("frozen", js_str!("TypeError:1,2|TypeError:1,2")),
+        TestAction::assert_eq("fixed", js_str!("TypeError:1,2|TypeError:1,2")),
+        TestAction::assert_eq("locked", js_str!("TypeError:1,2")),
+        // Holes stay holes.
+        TestAction::run("const holey = [1, , 3]; holey.splice(0, 0, 0); holey.unshift(-1);"),
+        TestAction::assert("holey.length === 5 && !(3 in holey) && holey[4] === 3"),
+    ]);
+}

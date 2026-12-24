@@ -530,6 +530,16 @@ impl DenseElementVec {
         unsafe { slice::from_raw_parts_mut(self.as_mut_ptr(), len) }
     }
 
+    /// Returns the slots of the elements. A slot can move, but its value must not
+    /// be replaced: a heap-owned vector counts only some of its references.
+    #[inline]
+    pub(crate) fn as_mut_slots(&mut self) -> &mut [ManuallyDrop<JsValue>] {
+        let len = self.len();
+        // SAFETY: `len` elements starting at `as_mut_ptr()` are initialized, and
+        // `ManuallyDrop` has the layout of what it holds.
+        unsafe { slice::from_raw_parts_mut(self.as_mut_ptr().cast(), len) }
+    }
+
     /// Reserves capacity for at least `additional` more elements.
     #[inline]
     pub fn reserve(&mut self, additional: usize) {

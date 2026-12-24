@@ -2164,6 +2164,40 @@ impl IndexedProperties {
         true
     }
 
+    /// Moves the elements from index `from` on, so that they start at index
+    /// `to`. The storage gets longer or shorter by the distance. The caller must
+    /// overwrite the elements `from..to` of longer storage.
+    /// Returns `false`, and changes nothing, when the storage is not writable
+    /// dense storage.
+    pub(crate) fn move_dense_tail(
+        &mut self,
+        from: usize,
+        to: usize,
+        owner: Option<NonNull<u8>>,
+    ) -> bool {
+        fn shift<T>(elements: &mut [T], from: usize, to: usize) {
+            if from < to {
+                elements[from..].rotate_right(to - from);
+            } else {
+                elements[to..].rotate_left(from - to);
+            }
+        }
+        let Some(len) = self.dense_len() else {
+            return false;
+        };
+        debug_assert!(from <= len);
+        let longer = len + to.saturating_sub(from);
+        self.fill_dense_range(len, longer, &JsValue::new(0), owner);
+        match self.as_mut() {
+            IndexedPropertiesMut::DenseI32(vec) => shift(vec, from, to),
+            IndexedPropertiesMut::DenseF64(mut vec) => shift(&mut vec, from, to),
+            IndexedPropertiesMut::DenseElement(mut vec) => shift(vec.as_mut_slots(), from, to),
+            _ => unreachable!("writable dense storage"),
+        }
+        self.as_mut().truncate_dense(len - from + to);
+        true
+    }
+
     /// Whether there are no elements. Storage that is not dense counts as not empty.
     #[inline]
     pub(crate) fn is_known_empty(&self) -> bool {
@@ -2829,6 +2863,15 @@ impl PropertyMap {
             .fill_dense_range(start, end, value, owner);
         self.sync_clean_indexed_raw_class();
         filled
+    }
+
+    /// Moves the elements of writable dense indexed storage from index `from` on
+    /// to index `to`, see [`IndexedProperties::move_dense_tail`].
+    pub(crate) fn move_dense_indexed_tail(&mut self, from: usize, to: usize) -> bool {
+        let owner = self.owner_gc_box();
+        let moved = self.indexed_properties.move_dense_tail(from, to, owner);
+        self.sync_clean_indexed_raw_class();
+        moved
     }
 
     /// Truncates indexed properties to `len`, adopting any normalized dense storage into the GC box.

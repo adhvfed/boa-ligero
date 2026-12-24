@@ -377,6 +377,30 @@ impl Array {
         true
     }
 
+    /// Moves the elements of an array with `len` elements from index `from` on,
+    /// so that they start at index `to`. The caller must then set the elements
+    /// `from..to` and the length.
+    /// Returns `false`, and changes nothing, if a script could observe the
+    /// moves or stop them. The array must have its original prototype and a
+    /// writable length, and hold all of its elements in dense storage.
+    fn move_tail(o: &JsObject, len: u64, from: u64, to: u64, intrinsics: &Intrinsics) -> bool {
+        if !o.is_array() || u32::try_from(len - from + to).is_err() {
+            return false;
+        }
+        let mut array = o.borrow_mut();
+        let is_original =
+            array.shape().to_addr_usize() == intrinsics.templates().array().shape().to_addr_usize();
+        if !is_original || !array.extensible() {
+            return false;
+        }
+        let properties = array.properties_mut();
+        properties
+            .indexed_properties()
+            .dense_len()
+            .is_some_and(|dense_len| dense_len as u64 == len)
+            && properties.move_dense_indexed_tail(from as usize, to as usize)
+    }
+
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
         if let Ok(length) = u32::try_from(len)
             && Self::try_set_length(o, length, context.intrinsics())
@@ -1574,7 +1598,8 @@ impl Array {
                     .into());
             }
             // b. Let k be len.
-            let mut k = len;
+            let moved = Self::move_tail(&o, len, 0, arg_count, context.intrinsics());
+            let mut k = if moved { 0 } else { len };
             // c. Repeat, while k > 0,
             while k > 0 {
                 context.consume_native_loop_iterations(1)?;
@@ -2874,6 +2899,13 @@ impl Array {
 
         match item_count.cmp(&actual_delete_count) {
             Ordering::Equal => {}
+            _ if Self::move_tail(
+                &o,
+                len,
+                actual_start + actual_delete_count,
+                actual_start + item_count,
+                context.intrinsics(),
+            ) => {}
             // 16. If itemCount < actualDeleteCount, then
             Ordering::Less => {
                 // a. Set k to actualStart.
