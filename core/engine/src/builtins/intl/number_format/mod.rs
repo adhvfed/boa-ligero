@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
 use boa_gc::{Finalize, Trace, custom_trace};
 use boa_icu_data::{
@@ -830,6 +830,29 @@ impl BuiltInConstructor for NumberFormat {
 }
 
 impl NumberFormat {
+    /// The number format that a call without a `NumberFormat` object uses. The
+    /// one for no locales and no options is kept.
+    pub(crate) fn for_call(
+        locales: &JsValue,
+        options: &JsValue,
+        context: &mut Context,
+    ) -> JsResult<Rc<Self>> {
+        let is_default = locales.is_undefined() && options.is_undefined();
+        if is_default && let Some(format) = context.intl_provider().default_number_format().get() {
+            return Ok(Rc::clone(format));
+        }
+        let format = Rc::new(Self::new(locales, options, context)?);
+        if is_default {
+            return Ok(Rc::clone(
+                context
+                    .intl_provider()
+                    .default_number_format()
+                    .get_or_init(|| format),
+            ));
+        }
+        Ok(format)
+    }
+
     /// Creates a new instance of `NumberFormat`.
     pub(crate) fn new(
         locales: &JsValue,

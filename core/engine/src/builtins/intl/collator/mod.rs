@@ -1,3 +1,5 @@
+use std::{cmp::Ordering, rc::Rc};
+
 use boa_gc::{Finalize, Trace, custom_trace};
 use icu_collator::{
     CollatorPreferences,
@@ -23,7 +25,7 @@ use crate::{
     },
     property::Attribute,
     realm::Realm,
-    string::StaticJsStrings,
+    string::{JsStrVariant, StaticJsStrings},
     symbol::JsSymbol,
 };
 
@@ -56,9 +58,45 @@ unsafe impl Trace for Collator {
 }
 
 impl Collator {
-    /// Gets the inner [`icu_collator::Collator`] comparator.
-    pub(crate) const fn collator(&self) -> &icu_collator::Collator {
-        &self.collator
+    /// The collator that a call without a `Collator` object compares with. The
+    /// one for no locales and no options is kept, because a sort asks for it
+    /// with every comparison.
+    pub(crate) fn for_call(
+        locales: &JsValue,
+        options: &JsValue,
+        context: &mut Context,
+    ) -> JsResult<Rc<Self>> {
+        let is_default = locales.is_undefined() && options.is_undefined();
+        if is_default && let Some(collator) = context.intl_provider().default_collator().get() {
+            return Ok(Rc::clone(collator));
+        }
+        let collator = Rc::new(Self::new(locales, options, context)?);
+        if is_default {
+            return Ok(Rc::clone(
+                context
+                    .intl_provider()
+                    .default_collator()
+                    .get_or_init(|| collator),
+            ));
+        }
+        Ok(collator)
+    }
+
+    /// Abstract operation [`CompareStrings ( collator, x, y )`][spec].
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-collator-comparestrings
+    pub(crate) fn compare_strings(&self, x: &JsString, y: &JsString) -> Ordering {
+        let collator = self.collator.as_borrowed();
+        match (x.as_str().variant(), y.as_str().variant()) {
+            (JsStrVariant::Latin1(x), JsStrVariant::Latin1(y)) => collator.compare_latin1(x, y),
+            (JsStrVariant::Latin1(x), JsStrVariant::Utf16(y)) => {
+                collator.compare_latin1_utf16(x, y)
+            }
+            (JsStrVariant::Utf16(x), JsStrVariant::Latin1(y)) => {
+                collator.compare_latin1_utf16(y, x).reverse()
+            }
+            (JsStrVariant::Utf16(x), JsStrVariant::Utf16(y)) => collator.compare_utf16(x, y),
+        }
     }
 }
 
@@ -142,10 +180,24 @@ impl BuiltInConstructor for Collator {
         //     a. Append [[CaseFirst]] as the last element of internalSlotsList.
         // 5. Let collator be ? OrdinaryCreateFromConstructor(newTarget, "%Collator.prototype%", internalSlotsList).
         // 6. Return ? InitializeCollator(collator, locales, options).
+        let collator = Self::new(args.get_or_undefined(0), args.get_or_undefined(1), context)?;
 
-        let locales = args.get_or_undefined(0);
-        let options = args.get_or_undefined(1);
+        let prototype =
+            get_prototype_from_constructor(new_target, StandardConstructors::collator, context)?;
+        let collator = JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            prototype,
+            collator,
+        );
 
+        // 31. Return collator.
+        Ok(collator.into())
+    }
+}
+
+impl Collator {
+    /// Creates a collator for the `locales` and `options` of a script.
+    fn new(locales: &JsValue, options: &JsValue, context: &mut Context) -> JsResult<Self> {
         // Abstract operation `InitializeCollator ( collator, locales, options )`
         // https://tc39.es/ecma402/#sec-initializecollator
 
@@ -271,32 +323,20 @@ impl BuiltInConstructor for Collator {
 
         let resolved_options = collator.as_borrowed().resolved_options();
 
-        let prototype =
-            get_prototype_from_constructor(new_target, StandardConstructors::collator, context)?;
-        let collator = JsObject::from_proto_and_data_with_shared_shape(
-            context.root_shape(),
-            prototype,
-            Self {
-                locale,
-                collation,
-                numeric,
-                case_first,
-                usage,
-                sensitivity: sensitivity.unwrap_or(Sensitivity::Variant),
-                ignore_punctuation: resolved_options.alternate_handling
-                    == AlternateHandling::Shifted
-                    && resolved_options.max_variable != MaxVariable::Space,
-                collator,
-                bound_compare: None,
-            },
-        );
-
-        // 31. Return collator.
-        Ok(collator.into())
+        Ok(Self {
+            locale,
+            collation,
+            numeric,
+            case_first,
+            usage,
+            sensitivity: sensitivity.unwrap_or(Sensitivity::Variant),
+            ignore_punctuation: resolved_options.alternate_handling == AlternateHandling::Shifted
+                && resolved_options.max_variable != MaxVariable::Space,
+            collator,
+            bound_compare: None,
+        })
     }
-}
 
-impl Collator {
     /// [`Intl.Collator.supportedLocalesOf ( locales [ , options ] )`][spec].
     ///
     /// Returns an array containing those of the provided locales that are supported in collation
@@ -362,28 +402,18 @@ impl Collator {
                         // 2. Assert: Type(collator) is Object and collator has an [[InitializedCollator]] internal slot.
                         // 3. If x is not provided, let x be undefined.
                         // 5. Let X be ? ToString(x).
-                        let x = args
-                            .get_or_undefined(0)
-                            .to_string(context)?
-                            .iter()
-                            .collect::<Vec<_>>();
+                        let x = args.get_or_undefined(0).to_string(context)?;
 
                         // 4. If y is not provided, let y be undefined.
                         // 6. Let Y be ? ToString(y).
-                        let y = args
-                            .get_or_undefined(1)
-                            .to_string(context)?
-                            .iter()
-                            .collect::<Vec<_>>();
+                        let y = args.get_or_undefined(1).to_string(context)?;
 
                         // 7. Return CompareStrings(collator, X, Y).
                         let collator = collator
                             .downcast_ref::<Self>()
                             .js_expect("checked above that the object was a collator object")?;
 
-                        let result = collator.collator.as_borrowed().compare_utf16(&x, &y) as i32;
-
-                        Ok(result.into())
+                        Ok((collator.compare_strings(&x, &y) as i32).into())
                     },
                     collator_obj,
                 ),

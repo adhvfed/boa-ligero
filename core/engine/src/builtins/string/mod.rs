@@ -1813,31 +1813,9 @@ impl String {
             {
                 use crate::builtins::intl::Collator;
 
-                // 4. Let collator be ? Construct(%Collator%, « locales, options »).
-                let collator = Collator::constructor(
-                    &context
-                        .intrinsics()
-                        .constructors()
-                        .collator()
-                        .constructor()
-                        .into(),
-                    args.get(1..).unwrap_or_default(),
-                    context,
-                )?;
-
-                let object = collator.as_object();
-                let collator = object
-                    .as_ref()
-                    .and_then(|o| o.downcast_ref::<Collator>())
-                    .js_expect("constructor must return a `Collator` object")?;
-
-                let s = s.iter().collect::<Vec<_>>();
-                let that_value = that_value.iter().collect::<Vec<_>>();
-
-                collator
-                    .collator()
-                    .as_borrowed()
-                    .compare_utf16(&s, &that_value) as i8
+                // 4. Let collator be ? Construct(%Collator%, « locales, options »).
+                Collator::for_call(args.get_or_undefined(1), args.get_or_undefined(2), context)?
+                    .compare_strings(&s, &that_value) as i8
             }
 
             // Default to common comparison if the user doesn't have `Intl` enabled.
@@ -2151,7 +2129,7 @@ impl String {
     ) -> JsResult<JsValue> {
         #[cfg(feature = "intl")]
         {
-            use super::intl::locale::{canonicalize_locale_list, default_locale};
+            use super::intl::locale::canonicalize_locale_list;
 
             // 1. Let O be ? RequireObjectCoercible(this value).
             let this = this.require_object_coercible()?;
@@ -2176,7 +2154,7 @@ impl String {
             } else {
                 // 3. Else,
                 //     a. Let requestedLocale be ! DefaultLocale().
-                default_locale(context.intl_provider().locale_canonicalizer()?)
+                context.intl_provider().default_locale()?.clone()
             };
 
             // 4. Let noExtensionsLocale be the String value that is requestedLocale with any Unicode locale extension sequences (6.2.1) removed.

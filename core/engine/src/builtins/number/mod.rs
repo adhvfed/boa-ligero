@@ -317,11 +317,11 @@ impl Number {
 
             use crate::builtins::intl::{IntlMathematicalValue, NumberFormat};
 
-            let locales = args.get_or_undefined(0).clone();
-            let options = args.get_or_undefined(1).clone();
+            let locales = args.get_or_undefined(0);
+            let options = args.get_or_undefined(1);
 
             // 2. Let numberFormat be ? Construct(%Intl.NumberFormat%, « locales, options »).
-            let number_format = NumberFormat::new(&locales, &options, context)?;
+            let number_format = NumberFormat::for_call(locales, options, context)?;
             let mut x = IntlMathematicalValue::try_from_f64(x)
                 .map_err(|err| JsNativeError::range().with_message(err.to_string()))?;
 

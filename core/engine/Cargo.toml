@@ -196,6 +196,7 @@ icu_time = { workspace = true, default-features = false, features = [
 ], optional = true }
 icu_calendar = { workspace = true, default-features = false, optional = true }
 icu_collator = { workspace = true, default-features = false, features = [
+    "latin1",
     "serde",
 ], optional = true }
 icu_plurals = { workspace = true, default-features = false, features = [
