@@ -1742,6 +1742,12 @@ impl SharedShape {
         Some((index, slot))
     }
 
+    /// The number of properties that were inserted after `key`.
+    pub(crate) fn count_after(&self, key: &PropertyKey) -> usize {
+        self.index_of(key)
+            .map_or(0, |(index, _)| self.property_count() as usize - index - 1)
+    }
+
     /// The attributes of every property of this shape, in insertion order.
     fn attributes(&self) -> Vec<SlotAttributes> {
         let table = self.property_table().inner().borrow();

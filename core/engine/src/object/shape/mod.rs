@@ -386,6 +386,12 @@ impl Shape {
     /// NOTE: This only applies to [`SharedShape`].
     const TRANSITION_COUNT_MAX: u16 = 1024;
 
+    /// How many properties the removal of another one may insert again, before
+    /// the shape is converted into a [`UniqueShape`].
+    ///
+    /// NOTE: This only applies to [`SharedShape`].
+    const REINSERTED_PROPERTIES_MAX: usize = 32;
+
     /// Returns `true` if it's a shared shape, `false` otherwise.
     #[inline]
     #[must_use]
@@ -516,8 +522,15 @@ impl Shape {
     /// Remove a property property from the [`Shape`] returning the new transitioned [`Shape`].
     ///
     /// NOTE: This assumes that there already is a property with the given key!
+    ///
+    /// A shared shape has to insert the properties after the removed one again,
+    /// which can create a shape for each. An object with many of those is used
+    /// as a dictionary, and gets a shape of its own.
     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
         if let Some(res) = self.with_shared(|shape| {
+            if shape.count_after(key) > Self::REINSERTED_PROPERTIES_MAX {
+                return shape.to_unique().remove_property_transition(key).into();
+            }
             let shape = shape.remove_property_transition(key);
             if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
                 return shape.to_unique().into();

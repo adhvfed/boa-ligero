@@ -1,6 +1,10 @@
 use boa_gc::Gc;
 
-use crate::{JsObject, JsSymbol, object::shape::slot::SlotAttributes, property::PropertyKey};
+use crate::{
+    JsObject, JsSymbol,
+    object::shape::{Shape, slot::SlotAttributes},
+    property::PropertyKey,
+};
 
 use super::{SharedShape, TransitionKey};
 
@@ -590,4 +594,28 @@ fn uncounted_shared_shape_on_old_object_survives_minor_and_full_gc_then_collects
     drop(obj);
     boa_gc::force_collect();
     assert!(!weak_shape.is_upgradable());
+}
+
+#[test]
+fn deleting_from_a_large_object_gives_it_a_shape_of_its_own() {
+    let mut shape = Shape::from(SharedShape::root());
+    for index in 0..200 {
+        shape.insert_property_transition(TransitionKey {
+            property_key: string_key(&format!("key{index}")),
+            attributes: SlotAttributes::all(),
+        });
+    }
+    let last = shape.remove_property_transition(&string_key("key199"));
+    let first = shape.remove_property_transition(&string_key("key0"));
+    assert!(last.is_shared());
+    assert!(!first.is_shared());
+    assert_eq!(first.lookup(&string_key("key0")), None);
+    assert_eq!(
+        first.lookup(&string_key("key1")).map(|slot| slot.index),
+        Some(0)
+    );
+    assert_eq!(
+        shape.lookup(&string_key("key0")).map(|slot| slot.index),
+        Some(0)
+    );
 }
