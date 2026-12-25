@@ -11,12 +11,14 @@ use std::{
 
 use boa_icu_data::{
     CurrencyAccountingPattern, CurrencyAccountingPatterns, CurrencyAccountingPlaceholderOrder,
-    DisplayNamesSupplemental, NumberSpecialSymbols,
+    CurrencyNames, DateTimePatterns, DisplayNamesSupplemental, NumberSpecialSymbols,
 };
 use icu_provider::{DataIdentifierCow, DataLocale, DataMarkerAttributes};
 use icu_provider_source::SourceDataProvider;
 use serde::Deserialize;
 use zip::ZipArchive;
+
+use crate::packed::{load_currency_names, load_date_time_patterns};
 
 const CLDR_NUMBERS_PREFIX: &str = "cldr-numbers-full/main/";
 const NUMBERS_SUFFIX: &str = "/numbers.json";
@@ -87,6 +89,8 @@ pub(crate) struct SupplementalNumberData {
     special_symbols: HashMap<DataIdentifierCow<'static>, NumberSpecialSymbols<'static>>,
     accounting_patterns: HashMap<DataLocale, CurrencyAccountingPatterns<'static>>,
     display_names: HashMap<DataLocale, DisplayNamesSupplemental<'static>>,
+    date_time_patterns: HashMap<DataLocale, DateTimePatterns<'static>>,
+    currency_names: HashMap<DataLocale, CurrencyNames<'static>>,
 }
 
 impl SupplementalNumberData {
@@ -95,6 +99,8 @@ impl SupplementalNumberData {
         let mut archive = ZipArchive::new(File::open(archive_path)?)?;
         let unit_patterns = load_unit_patterns(&mut archive)?;
         let display_names = load_display_names_supplemental(&mut archive)?;
+        let date_time_patterns = load_date_time_patterns(&mut archive)?;
+        let currency_names = load_currency_names(&mut archive)?;
         let mut special_symbols = HashMap::new();
         let mut accounting_patterns = HashMap::new();
 
@@ -180,7 +186,19 @@ impl SupplementalNumberData {
             special_symbols,
             accounting_patterns,
             display_names,
+            date_time_patterns,
+            currency_names,
         })
+    }
+
+    pub(crate) const fn date_time_patterns(
+        &self,
+    ) -> &HashMap<DataLocale, DateTimePatterns<'static>> {
+        &self.date_time_patterns
+    }
+
+    pub(crate) const fn currency_names(&self) -> &HashMap<DataLocale, CurrencyNames<'static>> {
+        &self.currency_names
     }
 
     pub(crate) const fn display_names(

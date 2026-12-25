@@ -15,7 +15,7 @@ use writeable::{LengthHint, Part, PartsWrite, Writeable};
 
 use super::{Currency, CurrencySign};
 
-const CURRENCY: Part = Part {
+pub(super) const CURRENCY: Part = Part {
     category: "number",
     value: "currency",
 };
@@ -225,17 +225,27 @@ impl<'a, W> FormattedCurrency<'a, W> {
             .map_or(self.currency.as_str(), CurrencySymbol::as_str);
         let starts_with_letter = self.symbol.is_none_or(CurrencySymbol::starts_with_letter);
         let ends_with_letter = self.symbol.is_none_or(CurrencySymbol::ends_with_letter);
-        let pattern = self
-            .essentials
-            .get_positive(starts_with_letter, ends_with_letter);
-        let alpha = self.essentials.indices.standard_alpha_next_to_number
-            != self.essentials.indices.standard
+        let pattern = match self.currency_sign {
+            CurrencySign::Standard => self
+                .essentials
+                .get_positive(starts_with_letter, ends_with_letter),
+            CurrencySign::Accounting => self
+                .essentials
+                .get_positive_accounting(starts_with_letter, ends_with_letter),
+        };
+        let indices = &self.essentials.indices;
+        let (standard, alpha) = match self.currency_sign {
+            CurrencySign::Standard => (indices.standard, indices.standard_alpha_next_to_number),
+            CurrencySign::Accounting => (
+                indices.accounting_positive,
+                indices.accounting_alpha_next_to_number_positive,
+            ),
+        };
+        let alpha = alpha != standard
             && self
                 .essentials
                 .patterns
-                .get(usize::from(
-                    self.essentials.indices.standard_alpha_next_to_number,
-                ))
+                .get(usize::from(alpha))
                 .is_some_and(|candidate| candidate == pattern);
         (symbol, pattern, alpha)
     }

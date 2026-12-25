@@ -63,6 +63,16 @@ impl HourCycle {
         }
     }
 
+    /// The letter that stands for the hour in a CLDR pattern.
+    pub(super) const fn letter(self) -> char {
+        match self {
+            Self::H11 => 'K',
+            Self::H12 => 'h',
+            // ICU4X has no `k`. The caller turns the hour 0 into 24.
+            Self::H23 | Self::H24 => 'H',
+        }
+    }
+
     pub(super) const fn is_hour12(self) -> bool {
         matches!(self, Self::H11 | Self::H12)
     }
@@ -99,6 +109,17 @@ pub(super) enum DateStyle {
     Short,
 }
 
+impl DateStyle {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Long => "long",
+            Self::Medium => "medium",
+            Self::Short => "short",
+        }
+    }
+}
+
 impl OptionType for DateStyle {
     fn from_value(value: JsValue, context: &mut Context) -> JsResult<Self> {
         match value.to_string(context)?.to_std_string_escaped().as_ref() {
@@ -117,6 +138,17 @@ pub(super) enum TimeStyle {
     Long,
     Medium,
     Short,
+}
+
+impl TimeStyle {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Long => "long",
+            Self::Medium => "medium",
+            Self::Short => "short",
+        }
+    }
 }
 
 impl OptionType for TimeStyle {
@@ -330,6 +362,72 @@ impl FormatOptions {
         }
     }
 
+    /// The CLDR skeleton of these options, with `hour_letter` for the hour.
+    pub(super) fn to_skeleton(&self, hour_letter: char) -> String {
+        let fields = [
+            self.week_day.map_or(("", 0), |weekday| match weekday {
+                WeekDay::Narrow => ("E", 5),
+                WeekDay::Short => ("E", 3),
+                WeekDay::Long => ("E", 4),
+            }),
+            self.era.map_or(("", 0), |era| match era {
+                Era::Narrow => ("G", 5),
+                Era::Short => ("G", 3),
+                Era::Long => ("G", 4),
+            }),
+            self.year.map_or(("", 0), |year| match year {
+                Year::TwoDigit => ("y", 2),
+                Year::Numeric => ("y", 1),
+            }),
+            self.month.map_or(("", 0), |month| match month {
+                Month::TwoDigit => ("M", 2),
+                Month::Numeric => ("M", 1),
+                Month::Narrow => ("M", 5),
+                Month::Short => ("M", 3),
+                Month::Long => ("M", 4),
+            }),
+            self.day.map_or(("", 0), |day| match day {
+                Day::TwoDigit => ("d", 2),
+                Day::Numeric => ("d", 1),
+            }),
+            self.day_period
+                .map_or(("", 0), |day_period| match day_period {
+                    DayPeriod::Narrow => ("B", 5),
+                    DayPeriod::Short => ("B", 1),
+                    DayPeriod::Long => ("B", 4),
+                }),
+            self.minute.map_or(("", 0), |minute| match minute {
+                Minute::TwoDigit => ("m", 2),
+                Minute::Numeric => ("m", 1),
+            }),
+            self.second.map_or(("", 0), |second| match second {
+                Second::TwoDigit => ("s", 2),
+                Second::Numeric => ("s", 1),
+            }),
+            self.fractional_second_digits
+                .map_or(("", 0), |digits| ("S", usize::from(digits.digits()))),
+            self.time_zone_name.map_or(("", 0), |name| match name {
+                TimeZoneName::Short => ("z", 1),
+                TimeZoneName::Long => ("z", 4),
+                TimeZoneName::ShortOffset => ("O", 1),
+                TimeZoneName::LongOffset => ("O", 4),
+                TimeZoneName::ShortGeneric => ("v", 1),
+                TimeZoneName::LongGeneric => ("v", 4),
+            }),
+        ];
+        let mut skeleton: String = fields
+            .iter()
+            .map(|(letter, length)| letter.repeat(*length))
+            .collect();
+        if let Some(hour) = self.hour {
+            skeleton.push(hour_letter);
+            if hour == Hour::TwoDigit {
+                skeleton.push(hour_letter);
+            }
+        }
+        skeleton
+    }
+
     /// Request column alignment (zero-padding) when a numeric field is explicitly `2-digit`.
     pub(super) fn to_alignment(&self) -> Option<Alignment> {
         let wants_two_digit = matches!(self.month, Some(Month::TwoDigit))
@@ -393,6 +491,10 @@ impl FormatOptions {
     }
 
     /// Convert the current `FormatOptions` to a [`ZoneStyle`].
+    pub(super) fn shows_time_zone_name(&self) -> bool {
+        self.time_zone_name.is_some()
+    }
+
     pub(super) fn to_zone_style(&self) -> Option<ZoneStyle> {
         self.time_zone_name.map(TimeZoneName::to_zone_style)
     }

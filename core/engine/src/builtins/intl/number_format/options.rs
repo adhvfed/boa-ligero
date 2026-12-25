@@ -273,6 +273,10 @@ impl Currency {
         self.inner
     }
 
+    pub(crate) fn as_str(&self) -> &str {
+        &self.inner
+    }
+
     pub(crate) fn to_js_string(self) -> JsString {
         let bytes = self.inner.as_bytes();
         js_string!(&[

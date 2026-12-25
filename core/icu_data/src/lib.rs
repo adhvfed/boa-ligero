@@ -197,12 +197,133 @@ icu_provider::data_struct!(
     #[cfg(feature = "datagen")]
 );
 
+icu_provider::data_marker!(
+    /// Gregorian date and time patterns for `Intl.DateTimeFormat`.
+    BoaDateTimePatternsV1,
+    "boa/datetime/patterns/v1",
+    DateTimePatterns<'static>,
+);
+
+/// The CLDR patterns that ICU's `DateTimePatternGenerator` works with.
+///
+/// ICU4X ships them only for its semantic skeletons, which cannot express every
+/// combination of options that ECMA-402 allows.
+#[derive(Debug, Clone, PartialEq, Default, Yokeable, ZeroFrom)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "datagen", derive(serde::Serialize, databake::Bake))]
+#[cfg_attr(feature = "datagen", databake(path = boa_icu_data))]
+pub struct DateTimePatterns<'data> {
+    /// Newline-separated `<skeleton>\t<pattern>` entries of `availableFormats`.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub available: Cow<'data, str>,
+
+    /// Newline-separated `<kind>/<name>\t<pattern>` entries. The kinds are
+    /// `date`, `time` and `at`, which joins the two, for each style (`full` to
+    /// `short`), and `append` for each field that `appendItems` names.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub other: Cow<'data, str>,
+}
+
+impl DateTimePatterns<'_> {
+    /// The skeletons and patterns of `availableFormats`, in CLDR order.
+    pub fn available(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.available
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+    }
+
+    /// Looks up a pattern by its `<kind>/<name>` key (e.g. `"date/short"`).
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        lookup_packed(&self.other, key)
+    }
+}
+
+icu_provider::data_struct!(
+    DateTimePatterns<'_>,
+    #[cfg(feature = "datagen")]
+);
+
+icu_provider::data_marker!(
+    /// Currency names for `currencyDisplay: "name"`, and symbols that are codes.
+    BoaCurrencyNamesV1,
+    "boa/currency/names/v1",
+    CurrencyNames<'static>,
+);
+
+/// Locale-specific currency names, with one form for each plural category.
+#[derive(Debug, Clone, PartialEq, Default, Yokeable, ZeroFrom)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "datagen", derive(serde::Serialize, databake::Bake))]
+#[cfg_attr(feature = "datagen", databake(path = boa_icu_data))]
+pub struct CurrencyNames<'data> {
+    /// Newline-separated `<code>\t<name>` entries for the `other` category, and
+    /// `<code>/<category>\t<name>` entries for the names that differ from it.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub names: Cow<'data, str>,
+
+    /// The same for the pattern that joins a number (`{0}`) and a name (`{1}`),
+    /// with `pattern` in place of the code.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub patterns: Cow<'data, str>,
+
+    /// The space-separated codes that the locale writes in place of a symbol,
+    /// where ICU4X falls back to the symbol of another locale.
+    #[cfg_attr(feature = "serde", serde(borrow))]
+    pub without_symbol: Cow<'data, str>,
+}
+
+impl CurrencyNames<'_> {
+    /// The name of a currency for a CLDR plural category (e.g. `"one"`).
+    #[must_use]
+    pub fn name(&self, code: &str, category: &str) -> Option<&str> {
+        lookup_plural(&self.names, code, category)
+    }
+
+    /// Whether the locale writes the code of the currency as its symbol.
+    #[must_use]
+    pub fn has_no_symbol(&self, code: &str) -> bool {
+        self.without_symbol.split(' ').any(|other| other == code)
+    }
+
+    /// The pattern that joins the number and the name.
+    #[must_use]
+    pub fn pattern(&self, category: &str) -> Option<&str> {
+        lookup_plural(&self.patterns, "pattern", category)
+    }
+}
+
+fn lookup_plural<'a>(packed: &'a str, key: &str, category: &str) -> Option<&'a str> {
+    let mut other = None;
+    for line in packed.lines() {
+        let Some((found, value)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(rest) = found.strip_prefix(key) else {
+            continue;
+        };
+        if rest.is_empty() {
+            other = Some(value);
+        } else if rest.strip_prefix('/') == Some(category) {
+            return Some(value);
+        }
+    }
+    other
+}
+
+icu_provider::data_struct!(
+    CurrencyNames<'_>,
+    #[cfg(feature = "datagen")]
+);
+
 /// All supplemental markers currently defined by this crate.
 pub const MARKERS: &[DataMarkerInfo] = &[
     BoaNumberSpecialSymbolsV2::INFO,
     BoaCurrencyAccountingPatternsV1::INFO,
     BoaUnitsDisplayNamesV1::INFO,
     BoaDisplayNamesSupplementalV1::INFO,
+    BoaDateTimePatternsV1::INFO,
+    BoaCurrencyNamesV1::INFO,
 ];
 
 /// Unit patterns for every ECMA-402 sanctioned unit, including categories not

@@ -2,7 +2,8 @@ use std::{cell::Cell, rc::Rc};
 
 use boa_gc::{Finalize, Trace, custom_trace};
 use boa_icu_data::{
-    BoaCurrencyAccountingPatternsV1, BoaNumberSpecialSymbolsV2, NumberSpecialSymbols,
+    BoaCurrencyAccountingPatternsV1, BoaCurrencyNamesV1, BoaNumberSpecialSymbolsV2,
+    NumberSpecialSymbols,
 };
 use fixed_decimal::{Decimal, FloatPrecision, Sign, SignDisplay};
 use icu_decimal::{
@@ -65,6 +66,8 @@ mod percent;
 use percent::FormattedPercent;
 mod currency;
 use currency::{CurrencyFormatterOptions, FormattedCurrency};
+mod currency_name;
+use currency_name::{CurrencyNameData, FormattedCurrencyName};
 mod unit;
 use unit::{FormattedUnit, UnitData};
 mod range;
@@ -151,6 +154,7 @@ enum FormattedNumber<'a, T> {
     Plain(FormattedNumeric<'a, T>),
     Percent(FormattedPercent<'a, FormattedNumeric<'a, T>>),
     Currency(FormattedCurrency<'a, FormattedNumeric<'a, T>>),
+    CurrencyName(FormattedCurrencyName<'a, FormattedNumeric<'a, T>>),
     Unit(FormattedUnit<'a, FormattedNumeric<'a, T>>),
 }
 
@@ -160,6 +164,7 @@ impl<T: Writeable> Writeable for FormattedNumber<'_, T> {
             Self::Plain(number) => number.write_to(sink),
             Self::Percent(number) => number.write_to(sink),
             Self::Currency(number) => number.write_to(sink),
+            Self::CurrencyName(number) => number.write_to(sink),
             Self::Unit(number) => number.write_to(sink),
         }
     }
@@ -169,6 +174,7 @@ impl<T: Writeable> Writeable for FormattedNumber<'_, T> {
             Self::Plain(number) => number.write_to_parts(sink),
             Self::Percent(number) => number.write_to_parts(sink),
             Self::Currency(number) => number.write_to_parts(sink),
+            Self::CurrencyName(number) => number.write_to_parts(sink),
             Self::Unit(number) => number.write_to_parts(sink),
         }
     }
@@ -178,6 +184,7 @@ impl<T: Writeable> Writeable for FormattedNumber<'_, T> {
             Self::Plain(number) => number.writeable_length_hint(),
             Self::Percent(number) => number.writeable_length_hint(),
             Self::Currency(number) => number.writeable_length_hint(),
+            Self::CurrencyName(number) => number.writeable_length_hint(),
             Self::Unit(number) => number.writeable_length_hint(),
         }
     }
@@ -312,6 +319,7 @@ enum StyleData {
         symbol: Option<DataPayload<CurrencySymbolsV1>>,
         accounting_patterns: Option<DataPayload<BoaCurrencyAccountingPatternsV1>>,
     },
+    CurrencyName(CurrencyNameData),
     Unit(UnitData),
 }
 
@@ -405,7 +413,7 @@ impl NumberFormat {
             StyleData::Percent(_) | StyleData::Currency { .. }
         );
         let mut style_sign = special_value_sign(value, self.sign_display);
-        let mut unit_operands = None;
+        let mut operands = None;
 
         let exponent = if let IntlMathematicalValue::Finite(value) = value {
             if is_percent {
@@ -433,8 +441,11 @@ impl NumberFormat {
                 }
             }
             value.apply_sign_display(self.sign_display);
-            if matches!(self.style_data, StyleData::Unit(_)) {
-                unit_operands = Some(PluralOperands::from(&*value));
+            if matches!(
+                self.style_data,
+                StyleData::Unit(_) | StyleData::CurrencyName(_)
+            ) {
+                operands = Some(PluralOperands::from(&*value));
             }
             if owns_sign {
                 style_sign = value.sign();
@@ -489,8 +500,11 @@ impl NumberFormat {
                     accounting_patterns.as_ref().map(DataPayload::get),
                 ))
             }
+            StyleData::CurrencyName(data) => {
+                FormattedNumber::CurrencyName(FormattedCurrencyName::new(number, data, operands))
+            }
             StyleData::Unit(data) => {
-                FormattedNumber::Unit(FormattedUnit::new(number, data, unit_operands))
+                FormattedNumber::Unit(FormattedUnit::new(number, data, operands))
             }
         }
     }
@@ -1035,15 +1049,24 @@ impl NumberFormat {
             id: icu_provider::DataIdentifierBorrowed::for_locale(&data_locale),
             ..icu_provider::DataRequest::default()
         };
-        let style_data = match unit_options.style() {
-            Style::Percent => {
+        let currency_name = match &unit_options {
+            UnitFormatOptions::Currency {
+                currency,
+                display: CurrencyDisplay::Name,
+                ..
+            } => CurrencyNameData::try_new(context.intl_provider(), &locale, *currency).ok(),
+            _ => None,
+        };
+        let style_data = match (unit_options.style(), currency_name) {
+            (Style::Percent, _) => {
                 let response: icu_provider::DataResponse<DecimalPercentV1> = context
                     .intl_provider()
                     .load(request)
                     .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?;
                 StyleData::Percent(response.payload)
             }
-            Style::Currency => {
+            (Style::Currency, Some(names)) => StyleData::CurrencyName(names),
+            (Style::Currency, None) => {
                 let response: icu_provider::DataResponse<CurrencyEssentialsV1> = context
                     .intl_provider()
                     .load(request)
@@ -1052,10 +1075,16 @@ impl NumberFormat {
                     currency, display, ..
                 } = &unit_options
                 {
-                    if matches!(
-                        display,
-                        CurrencyDisplay::Symbol | CurrencyDisplay::NarrowSymbol
-                    ) {
+                    let uses_symbol = match display {
+                        CurrencyDisplay::NarrowSymbol => true,
+                        CurrencyDisplay::Symbol => !DataProvider::<BoaCurrencyNamesV1>::load(
+                            context.intl_provider(),
+                            request,
+                        )
+                        .is_ok_and(|names| names.payload.get().has_no_symbol(currency.as_str())),
+                        CurrencyDisplay::Code | CurrencyDisplay::Name => false,
+                    };
+                    if uses_symbol {
                         let currency_type =
                             CurrencyType::try_from_str(currency.as_tinystr().as_str())
                                 .map_err(|_| js_error!(TypeError: "invalid currency code"))?;
@@ -1131,7 +1160,7 @@ impl NumberFormat {
                     accounting_patterns,
                 }
             }
-            Style::Unit => {
+            (Style::Unit, _) => {
                 let UnitFormatOptions::Unit { unit, display } = &unit_options else {
                     unreachable!("unit style requires unit format options")
                 };
@@ -1140,7 +1169,7 @@ impl NumberFormat {
                         .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
                 )
             }
-            Style::Decimal => StyleData::Plain,
+            (Style::Decimal, _) => StyleData::Plain,
         };
 
         let mut options = DecimalFormatterOptions::default();

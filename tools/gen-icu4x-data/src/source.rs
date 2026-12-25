@@ -1,16 +1,16 @@
 //! ECMA-402 additions to ICU4X's source-data inventory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use boa_icu_data::{
-    BoaCurrencyAccountingPatternsV1, BoaDisplayNamesSupplementalV1, BoaNumberSpecialSymbolsV2,
-    BoaUnitsDisplayNamesV1,
+    BoaCurrencyAccountingPatternsV1, BoaCurrencyNamesV1, BoaDateTimePatternsV1,
+    BoaDisplayNamesSupplementalV1, BoaNumberSpecialSymbolsV2, BoaUnitsDisplayNamesV1,
 };
 use icu_decimal::provider::DecimalDigitsV1;
 use icu_provider::{
-    DataError, DataErrorKind, DataIdentifierCow, DataMarker, DataMarkerAttributes, DataMarkerInfo,
-    DataPayload, DataRequest, DataResponse, DataResponseMetadata, DynamicDataProvider,
-    IterableDynamicDataProvider,
+    DataError, DataErrorKind, DataIdentifierCow, DataLocale, DataMarker, DataMarkerAttributes,
+    DataMarkerInfo, DataPayload, DataRequest, DataResponse, DataResponseMetadata,
+    DynamicDataProvider, IterableDynamicDataProvider,
     dynutil::UpcastDataPayload,
     export::{ExportMarker, ExportableProvider},
 };
@@ -135,6 +135,34 @@ impl<'a> Ecma402SourceProvider<'a> {
     }
 }
 
+/// The export response for a marker with one struct for each locale.
+fn export<M>(
+    by_locale: &HashMap<DataLocale, M::DataStruct>,
+    request: DataRequest<'_>,
+) -> Result<DataResponse<ExportMarker>, DataError>
+where
+    M: DataMarker<DataStruct: Clone + Sized>,
+    ExportMarker: UpcastDataPayload<M>,
+{
+    let data = by_locale
+        .get(request.id.locale)
+        .ok_or_else(|| DataErrorKind::IdentifierNotFound.with_req(M::INFO, request))?;
+    Ok(DataResponse {
+        metadata: DataResponseMetadata::default(),
+        payload: <ExportMarker as UpcastDataPayload<M>>::upcast(DataPayload::from_owned(
+            data.clone(),
+        )),
+    })
+}
+
+fn locale_ids<T>(by_locale: &HashMap<DataLocale, T>) -> BTreeSet<DataIdentifierCow<'static>> {
+    by_locale
+        .keys()
+        .copied()
+        .map(DataIdentifierCow::from_locale)
+        .collect()
+}
+
 impl DynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
     fn load_data(
         &self,
@@ -171,39 +199,21 @@ impl DynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
                 ),
             });
         }
+        let numbers = self.supplemental_numbers;
         if marker.id == BoaDisplayNamesSupplementalV1::INFO.id {
-            let Some(names) = self
-                .supplemental_numbers
-                .display_names()
-                .get(request.id.locale)
-            else {
-                return Err(DataErrorKind::IdentifierNotFound.with_req(marker, request));
-            };
-            let payload = DataPayload::<BoaDisplayNamesSupplementalV1>::from_owned(names.clone());
-            return Ok(DataResponse {
-                metadata: DataResponseMetadata::default(),
-                payload: <ExportMarker as UpcastDataPayload<BoaDisplayNamesSupplementalV1>>::upcast(
-                    payload,
-                ),
-            });
+            return export::<BoaDisplayNamesSupplementalV1>(numbers.display_names(), request);
         }
         if marker.id == BoaCurrencyAccountingPatternsV1::INFO.id {
-            let Some(patterns) = self
-                .supplemental_numbers
-                .accounting_patterns()
-                .get(request.id.locale)
-            else {
-                return Err(DataErrorKind::IdentifierNotFound.with_req(marker, request));
-            };
-            let payload =
-                DataPayload::<BoaCurrencyAccountingPatternsV1>::from_owned(patterns.clone());
-            return Ok(DataResponse {
-                metadata: DataResponseMetadata::default(),
-                payload:
-                    <ExportMarker as UpcastDataPayload<BoaCurrencyAccountingPatternsV1>>::upcast(
-                        payload,
-                    ),
-            });
+            return export::<BoaCurrencyAccountingPatternsV1>(
+                numbers.accounting_patterns(),
+                request,
+            );
+        }
+        if marker.id == BoaDateTimePatternsV1::INFO.id {
+            return export::<BoaDateTimePatternsV1>(numbers.date_time_patterns(), request);
+        }
+        if marker.id == BoaCurrencyNamesV1::INFO.id {
+            return export::<BoaCurrencyNamesV1>(numbers.currency_names(), request);
         }
 
         match self.inner.load_data(marker, request) {
@@ -246,23 +256,18 @@ impl IterableDynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
                 .cloned()
                 .collect());
         }
+        let numbers = self.supplemental_numbers;
         if marker.id == BoaDisplayNamesSupplementalV1::INFO.id {
-            return Ok(self
-                .supplemental_numbers
-                .display_names()
-                .keys()
-                .copied()
-                .map(DataIdentifierCow::from_locale)
-                .collect());
+            return Ok(locale_ids(numbers.display_names()));
         }
         if marker.id == BoaCurrencyAccountingPatternsV1::INFO.id {
-            return Ok(self
-                .supplemental_numbers
-                .accounting_patterns()
-                .keys()
-                .copied()
-                .map(DataIdentifierCow::from_locale)
-                .collect());
+            return Ok(locale_ids(numbers.accounting_patterns()));
+        }
+        if marker.id == BoaDateTimePatternsV1::INFO.id {
+            return Ok(locale_ids(numbers.date_time_patterns()));
+        }
+        if marker.id == BoaCurrencyNamesV1::INFO.id {
+            return Ok(locale_ids(numbers.currency_names()));
         }
 
         let mut identifiers = self.inner.iter_ids_for_marker(marker)?;
@@ -292,6 +297,8 @@ impl ExportableProvider for Ecma402SourceProvider<'_> {
         markers.insert(BoaUnitsDisplayNamesV1::INFO);
         markers.insert(BoaCurrencyAccountingPatternsV1::INFO);
         markers.insert(BoaDisplayNamesSupplementalV1::INFO);
+        markers.insert(BoaDateTimePatternsV1::INFO);
+        markers.insert(BoaCurrencyNamesV1::INFO);
         markers
     }
 }

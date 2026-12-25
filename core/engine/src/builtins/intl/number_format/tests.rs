@@ -623,3 +623,71 @@ fn migrated_unit_data_preserves_format_and_parts_across_categories() {
     "#,
     )]);
 }
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn currency_names_follow_the_number() {
+    let cases = [
+        ("en-US", "USD", 2, "1", "1.00 US dollars"),
+        ("en-US", "USD", 0, "1", "1 US dollar"),
+        ("en-US", "USD", 2, "-5", "-5.00 US dollars"),
+        ("en-US", "USD", 2, "NaN", "NaN US dollars"),
+        ("en-US", "XQQ", 2, "2", "2.00 XQQ"),
+        ("nb-NO", "NOK", 2, "1234.5", "1\u{a0}234,50 norske kroner"),
+        ("pl-PL", "PLN", 0, "3", "3 złote polskie"),
+        ("ja-JP", "JPY", 0, "100", "100円"),
+    ];
+    run_test_actions(cases.map(|(locale, currency, digits, number, expected)| {
+        TestAction::assert_eq(
+            format!(
+                r#"new Intl.NumberFormat("{locale}", {{
+                    style: "currency",
+                    currency: "{currency}",
+                    currencyDisplay: "name",
+                    minimumFractionDigits: {digits},
+                    maximumFractionDigits: {digits},
+                }}).format({number})"#
+            ),
+            js_string!(expected),
+        )
+    }));
+    run_test_actions([TestAction::assert_eq(
+        r#"
+            JSON.stringify(new Intl.NumberFormat("en-US", {
+                style: "currency",
+                currency: "USD",
+                currencyDisplay: "name",
+            }).formatToParts(5))
+        "#,
+        js_string!(
+            r#"[{"type":"integer","value":"5"},{"type":"decimal","value":"."},{"type":"fraction","value":"00"},{"type":"literal","value":" "},{"type":"currency","value":"US dollars"}]"#
+        ),
+    )]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn a_locale_can_write_a_code_where_others_have_a_symbol() {
+    let cases = [
+        ("en-US", "JPY", "standard", "¥5"),
+        ("nb-NO", "JPY", "standard", "5\u{a0}JPY"),
+        ("nb-NO", "EUR", "standard", "5\u{a0}€"),
+        ("sv-SE", "GBP", "standard", "5\u{a0}GBP"),
+        ("de-DE", "EUR", "standard", "5\u{a0}€"),
+        ("de-CH", "EUR", "standard", "EUR\u{a0}5"),
+        ("nb-NO", "NOK", "accounting", "kr\u{a0}5"),
+    ];
+    run_test_actions(cases.map(|(locale, currency, sign, expected)| {
+        TestAction::assert_eq(
+            format!(
+                r#"new Intl.NumberFormat("{locale}", {{
+                    style: "currency",
+                    currency: "{currency}",
+                    currencySign: "{sign}",
+                    maximumFractionDigits: 0,
+                }}).format(5)"#
+            ),
+            js_string!(expected),
+        )
+    }));
+}

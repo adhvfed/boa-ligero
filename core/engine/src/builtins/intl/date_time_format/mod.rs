@@ -63,6 +63,10 @@ use icu_time::{
 use timezone_provider::provider::TimeZoneId;
 
 mod options;
+mod pattern_formatter;
+mod pattern_generator;
+
+use pattern_formatter::{PatternFormatter, Request};
 
 #[cfg(all(test, feature = "intl_bundled"))]
 mod tests;
@@ -103,7 +107,9 @@ pub(crate) struct DateTimeFormat {
     time_zone: FormatTimeZone,
     fieldset: CompositeFieldSet,
     formatter_preferences: DateTimeFormatterPreferences,
+    /// Used when `pattern_formatter` is absent.
     formatter: DateTimeFormatter<CompositeFieldSet>,
+    pattern_formatter: Option<PatternFormatter>,
     weekday_formatter: Option<DateTimeFormatter<icu_datetime::fieldsets::DE>>,
     range_formatter: Option<DateRangeFormatter<CompositeFieldSet>>,
     day_period_names: Option<FixedCalendarDateTimeNames<Gregorian, TimeFieldSet>>,
@@ -835,6 +841,18 @@ pub(crate) fn create_date_time_format_with_tz(
         false
     };
 
+    let pattern_formatter = PatternFormatter::try_new(
+        Request {
+            locale: &resolved_locale,
+            preferences: formatter_preferences,
+            date_style,
+            time_style,
+            options: &format_options,
+            hour_cycle: resolved_hour_cycle,
+        },
+        context,
+    );
+
     Ok(DateTimeFormat {
         locale: resolved_locale,
         calendar_algorithm: intl_options.preferences.inner.calendar_algorithm,
@@ -848,6 +866,7 @@ pub(crate) fn create_date_time_format_with_tz(
         fieldset,
         formatter_preferences,
         formatter,
+        pattern_formatter,
         weekday_formatter,
         range_formatter: None,
         day_period_names,
@@ -1340,14 +1359,13 @@ impl DateTimeFormat {
                     options::DayPeriod::Narrow => "n",
                     options::DayPeriod::Short | options::DayPeriod::Long => "noon",
                 }
-            } else if !(6..21).contains(&h) {
-                "at night"
-            } else if h < 12 {
-                "in the morning"
-            } else if h < 18 {
-                "in the afternoon"
             } else {
-                "in the evening"
+                match h {
+                    0..12 => "in the morning",
+                    12..18 => "in the afternoon",
+                    18..21 => "in the evening",
+                    _ => "at night",
+                }
             };
             return Some(en_dp.to_string());
         }
@@ -1442,6 +1460,56 @@ fn normalize_day_period_space(parts: &mut [(&'static str, &'static str, String)]
     }
 }
 
+/// Shows the time of day (`in the morning`) in place of `AM` and `PM`, or after
+/// a time that has neither, when the options ask for it.
+fn replace_day_period(
+    dtf: &DateTimeFormat,
+    time: Time,
+    parts: &mut Vec<(&'static str, &'static str, String)>,
+) {
+    let Some(text) = dtf.format_day_period_text(time) else {
+        return;
+    };
+    let mut replaced = false;
+    for i in 0..parts.len() {
+        if parts[i].0 == "dayPeriod" {
+            parts[i].2.clone_from(&text);
+            if i > 0
+                && parts[i - 1].0 == LITERAL
+                && (parts[i - 1].2 == "\u{202f}" || parts[i - 1].2 == "\u{00a0}")
+            {
+                parts[i - 1].2 = " ".to_string();
+            }
+            replaced = true;
+        }
+    }
+    if !replaced {
+        if !parts.is_empty() {
+            parts.push((LITERAL, SOURCE_SHARED, " ".to_string()));
+        }
+        parts.push(("dayPeriod", SOURCE_SHARED, text));
+    }
+}
+
+/// Post-processing that every way of formatting needs.
+fn finish_parts(
+    dtf: &DateTimeFormat,
+    time: Time,
+    parts: &mut [(&'static str, &'static str, String)],
+) {
+    // `hourCycle: "h24"` formats midnight hour 0 as 24.
+    if dtf.hour_cycle == Some(options::HourCycle::H24) && time.hour.number() == 0 {
+        for (kind, _, value) in &mut *parts {
+            if *kind == "hour" && (*value == "0" || *value == "00") {
+                *value = "24".to_string();
+            }
+        }
+    }
+    normalize_fractional_second_separator(dtf, parts);
+    normalize_zero_offset_gmt(dtf, parts);
+    normalize_day_period_space(parts);
+}
+
 /// Apply post-processing to single-datetime parts for ECMA-402 features that ICU4X's
 /// composite field sets don't express directly (flexible `dayPeriod`, partial time
 /// options without `hour`, expanded partial date+time options, 2-digit years, `h24` midnight).
@@ -1475,27 +1543,7 @@ fn postprocess_single_parts(
     }
 
     // 1. Flexible dayPeriod replacement / insertion.
-    if let Some(dp_text) = dtf.format_day_period_text(time) {
-        let mut replaced = false;
-        for i in 0..parts.len() {
-            if parts[i].0 == "dayPeriod" {
-                parts[i].2.clone_from(&dp_text);
-                if i > 0
-                    && parts[i - 1].0 == LITERAL
-                    && (parts[i - 1].2 == "\u{202f}" || parts[i - 1].2 == "\u{00a0}")
-                {
-                    parts[i - 1].2 = " ".to_string();
-                }
-                replaced = true;
-            }
-        }
-        if !replaced {
-            if !parts.is_empty() {
-                parts.push((LITERAL, SOURCE_SHARED, " ".to_string()));
-            }
-            parts.push(("dayPeriod", SOURCE_SHARED, dp_text));
-        }
-    }
+    replace_day_period(dtf, time, &mut parts);
 
     // 2. Partial date+time combinations expanded to an ICU4X-supported date fieldset.
     if dtf.expanded_date_fields && dtf.date_style.is_none() {
@@ -1555,25 +1603,9 @@ fn postprocess_single_parts(
         }
     }
 
-    // 5. `hourCycle: "h24"` formats midnight hour 0 as 24.
-    if dtf.hour_cycle == Some(options::HourCycle::H24) && time.hour.number() == 0 {
-        for (kind, _, value) in &mut parts {
-            if *kind == "hour" && (*value == "0" || *value == "00") {
-                *value = "24".to_string();
-            }
-        }
-    }
+    finish_parts(dtf, time, &mut parts);
 
-    // 6. Arabic numbering system decimal separator before fractionalSecond.
-    normalize_fractional_second_separator(dtf, &mut parts);
-
-    // 7. CLDR gmtZeroFormat ("GMT" instead of "GMT+0") for zero-offset localized GMT short.
-    normalize_zero_offset_gmt(dtf, &mut parts);
-
-    // 8. Normalize narrow no-break space before `dayPeriod` (`AM`/`PM`) to ASCII space.
-    normalize_day_period_space(&mut parts);
-
-    // 9. When formatting explicit `numeric` month/day (not `dateStyle` and not `2-digit`),
+    // 5. When formatting explicit `numeric` month/day (not `dateStyle` and not `2-digit`),
     //    strip a leading zero that ICU4X's short-date pattern may emit (e.g. `de`: `02.01.1970` -> `2.1.1970`).
     if dtf.date_style.is_none() {
         let strip_month = dtf.format_options.month == Some(options::Month::Numeric);
@@ -1604,6 +1636,16 @@ fn partition_date_time_parts(
     if dtf.is_day_period_only() {
         let text = dtf.format_day_period_text(zdt.time).unwrap_or_default();
         return Ok(vec![("dayPeriod", SOURCE_SHARED, text)]);
+    }
+
+    if let Some(formatter) = &dtf.pattern_formatter {
+        let mut recorder = DateTimePartsRecorder::new();
+        if formatter.write(zdt, &mut recorder) {
+            let mut parts = recorder.into_owned_parts();
+            replace_day_period(dtf, zdt.time, &mut parts);
+            finish_parts(dtf, zdt.time, &mut parts);
+            return Ok(parts);
+        }
     }
 
     let mut recorder = DateTimePartsRecorder::new();
@@ -2273,6 +2315,25 @@ fn build_temporal_dtf(
         false
     };
 
+    // A style can name fields that the value does not have, which its patterns
+    // cannot leave out.
+    let has_style = eff_date_style.is_some() || eff_time_style.is_some();
+    let pattern_formatter = if has_style && kind != TemporalKind::Instant {
+        None
+    } else {
+        PatternFormatter::try_new(
+            Request {
+                locale: &dtf.locale,
+                preferences: dtf.formatter_preferences,
+                date_style: eff_date_style,
+                time_style: eff_time_style,
+                options: &eff_options,
+                hour_cycle: dtf.hour_cycle,
+            },
+            context,
+        )
+    };
+
     Ok(DateTimeFormat {
         locale: dtf.locale.clone(),
         calendar_algorithm: dtf.calendar_algorithm,
@@ -2286,6 +2347,7 @@ fn build_temporal_dtf(
         fieldset,
         formatter_preferences: dtf.formatter_preferences,
         formatter,
+        pattern_formatter,
         weekday_formatter,
         range_formatter: None,
         day_period_names,

@@ -389,3 +389,83 @@ fn offset_time_zone_zero_formats_as_gmt() {
         TestAction::assert("zm.includes('GMT-1')"),
     ]);
 }
+
+/// The expected texts are those of other browsers.
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn each_locale_orders_and_joins_the_fields_its_own_way() {
+    let cases = [
+        ("en-GB", "", "04/03/2026"),
+        ("sv-SE", "", "2026-03-04"),
+        (
+            "nb-NO",
+            r#"day: "2-digit", month: "2-digit", year: "numeric""#,
+            "04.03.2026",
+        ),
+        (
+            "de-DE",
+            r#"day: "numeric", month: "long", year: "2-digit""#,
+            "4. März 26",
+        ),
+        ("en-US", r#"month: "short", day: "numeric""#, "Mar 4"),
+        ("fr-FR", r#"month: "long", year: "numeric""#, "mars 2026"),
+        (
+            "en-US",
+            r#"weekday: "long", hour: "numeric""#,
+            "Wednesday 3 PM",
+        ),
+        (
+            "nb-NO",
+            r#"day: "numeric", month: "long", hour: "2-digit", minute: "2-digit""#,
+            "4. mars kl. 15:04",
+        ),
+        ("en-US", r#"month: "narrow", day: "numeric""#, "M 4"),
+        (
+            "en-GB",
+            r#"dateStyle: "full", timeStyle: "short""#,
+            "Wednesday, 4 March 2026 at 15:04",
+        ),
+        ("en-US", r#"timeStyle: "short", hour12: false"#, "15:04"),
+        ("ja-JP", r#"dateStyle: "long""#, "2026年3月4日"),
+        (
+            "en-US",
+            r#"hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 2"#,
+            "03:04:05.67 PM",
+        ),
+    ];
+    run_test_actions(cases.map(|(locale, options, expected)| {
+        TestAction::assert_eq(
+            format!(
+                r#"new Intl.DateTimeFormat("{locale}", {{ timeZone: "UTC", {options} }})
+                    .format(Date.UTC(2026, 2, 4, 15, 4, 5, 678))"#
+            ),
+            js_string!(expected),
+        )
+    }));
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn zones_without_a_generic_name_are_named_after_their_place() {
+    let cases = [
+        ("en-US", "shortGeneric", "Asia/Tokyo", "9 AM Japan Time"),
+        ("en-US", "shortGeneric", "Europe/Oslo", "1 AM Norway Time"),
+        ("en-US", "shortGeneric", "America/New_York", "7 PM ET"),
+        ("en-US", "long", "Asia/Tokyo", "9 AM Japan Standard Time"),
+        (
+            "nb-NO",
+            "shortGeneric",
+            "Asia/Tokyo",
+            "09 tidssone for Japan",
+        ),
+    ];
+    run_test_actions(cases.map(|(locale, name, zone, expected)| {
+        TestAction::assert_eq(
+            format!(
+                r#"new Intl.DateTimeFormat("{locale}", {{ timeZone: "{zone}", timeZoneName: "{name}", hour: "numeric" }})
+                    .format(Date.UTC(2026, 0, 5))"#
+            ),
+            js_string!(expected),
+        )
+    }));
+}

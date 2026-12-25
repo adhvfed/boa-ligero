@@ -9,6 +9,7 @@ use icu_provider_export::prelude::*;
 use icu_provider_source::{CoverageLevel, SourceDataProvider};
 
 mod cldr;
+mod packed;
 mod source;
 use source::Ecma402SourceProvider;
 
