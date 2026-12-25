@@ -7,6 +7,8 @@
 //!
 //! [spec]: https://tc39.es/ecma402/#datetimeformat-objects
 
+use std::rc::Rc;
+
 use crate::{
     Context, JsArgs, JsData, JsExpect, JsResult, JsString, JsValue, NativeFunction,
     builtins::{
@@ -63,7 +65,7 @@ use icu_time::{
 use timezone_provider::provider::TimeZoneId;
 
 mod options;
-mod pattern_formatter;
+pub(crate) mod pattern_formatter;
 mod pattern_generator;
 
 use pattern_formatter::{PatternFormatter, Request};
@@ -109,7 +111,7 @@ pub(crate) struct DateTimeFormat {
     formatter_preferences: DateTimeFormatterPreferences,
     /// Used when `pattern_formatter` is absent.
     formatter: DateTimeFormatter<CompositeFieldSet>,
-    pattern_formatter: Option<PatternFormatter>,
+    pattern_formatter: Option<Rc<PatternFormatter>>,
     weekday_formatter: Option<DateTimeFormatter<icu_datetime::fieldsets::DE>>,
     range_formatter: Option<DateRangeFormatter<CompositeFieldSet>>,
     day_period_names: Option<FixedCalendarDateTimeNames<Gregorian, TimeFieldSet>>,
@@ -841,7 +843,7 @@ pub(crate) fn create_date_time_format_with_tz(
         false
     };
 
-    let pattern_formatter = PatternFormatter::try_new(
+    let pattern_formatter = PatternFormatter::for_request(
         Request {
             locale: &resolved_locale,
             preferences: formatter_preferences,
@@ -2321,7 +2323,7 @@ fn build_temporal_dtf(
     let pattern_formatter = if has_style && kind != TemporalKind::Instant {
         None
     } else {
-        PatternFormatter::try_new(
+        PatternFormatter::for_request(
             Request {
                 locale: &dtf.locale,
                 preferences: dtf.formatter_preferences,

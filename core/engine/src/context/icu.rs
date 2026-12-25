@@ -22,7 +22,9 @@ use zerofrom::ZeroFrom;
 use crate::{
     JsError, JsNativeError, JsString,
     builtins::{
-        intl::{Collator, NumberFormat, locale::default_locale},
+        intl::{
+            Collator, NumberFormat, date_time_format::pattern_formatter, locale::default_locale,
+        },
         string::StringNormalizers,
     },
 };
@@ -110,9 +112,12 @@ pub(crate) struct IntlProvider {
     string_normalizers: OnceCell<StringNormalizers>,
     case_mapper: OnceCell<CaseMapper>,
     collations: RefCell<IndexMap<LanguageIdentifier, Rc<[JsString]>>>,
+    /// The tag of the default locale, when the host chose one.
+    host_locale: Option<String>,
     default_locale: OnceCell<Locale>,
     default_collator: OnceCell<Rc<Collator>>,
     default_number_format: OnceCell<Rc<NumberFormat>>,
+    date_pattern_formatters: pattern_formatter::Cache,
 }
 
 fn locale_independent_request(req: DataRequest<'_>) -> DataRequest<'_> {
@@ -208,9 +213,11 @@ impl IntlProvider {
             string_normalizers: OnceCell::new(),
             case_mapper: OnceCell::new(),
             collations: RefCell::default(),
+            host_locale: None,
             default_locale: OnceCell::new(),
             default_collator: OnceCell::new(),
             default_number_format: OnceCell::new(),
+            date_pattern_formatters: pattern_formatter::Cache::default(),
             inner_provider: ProviderBacking::Bundled,
         }
     }
@@ -230,11 +237,19 @@ impl IntlProvider {
             string_normalizers: OnceCell::new(),
             case_mapper: OnceCell::new(),
             collations: RefCell::default(),
+            host_locale: None,
             default_locale: OnceCell::new(),
             default_collator: OnceCell::new(),
             default_number_format: OnceCell::new(),
+            date_pattern_formatters: pattern_formatter::Cache::default(),
             inner_provider: ProviderBacking::Custom(Box::new(provider)),
         }
+    }
+
+    /// Sets the default locale to the one that the host chose, if any.
+    pub(crate) fn with_host_locale(mut self, tag: Option<String>) -> Self {
+        self.host_locale = tag;
+        self
     }
 
     /// Share immutable names between locale objects using this provider.
@@ -263,14 +278,14 @@ impl IntlProvider {
         names
     }
 
-    /// The locale of the host. It stays the same for as long as the context
-    /// lives, because the system needs longer to give it than most operations
-    /// need to use it.
+    /// The locale of the host, or else of the system. It stays the same for as
+    /// long as the context lives, because the system needs longer to give it
+    /// than most operations need to use it.
     pub(crate) fn default_locale(&self) -> Result<&Locale, IcuError> {
         if let Some(locale) = self.default_locale.get() {
             return Ok(locale);
         }
-        let locale = default_locale(self.locale_canonicalizer()?);
+        let locale = default_locale(self.host_locale.as_deref(), self.locale_canonicalizer()?);
         Ok(self.default_locale.get_or_init(|| locale))
     }
 
@@ -282,6 +297,11 @@ impl IntlProvider {
     /// The number format for a call that gives no locales and no options.
     pub(crate) const fn default_number_format(&self) -> &OnceCell<Rc<NumberFormat>> {
         &self.default_number_format
+    }
+
+    /// The formatters of dates that were asked for last.
+    pub(crate) const fn date_pattern_formatters(&self) -> &pattern_formatter::Cache {
+        &self.date_pattern_formatters
     }
 
     /// Gets the [`LocaleCanonicalizer`] tool.

@@ -196,7 +196,7 @@ impl OptionType for IcuHourCycle {
 // This section includes formatting options that act as an intermediary between
 // user space and ICU4X's datetimeformat composite fields.
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct FormatOptions {
     pub(super) week_day: Option<WeekDay>, // e -> Maps to DateField
     pub(super) era: Option<Era>,          // G -> Maps to YearStyle
@@ -502,7 +502,7 @@ impl FormatOptions {
 
 // ==== Format Options ====
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WeekDay {
     Narrow,
     Short,
@@ -538,7 +538,7 @@ impl WeekDay {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Era {
     Narrow,
     Short,
@@ -795,7 +795,7 @@ impl OptionType for Second {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubsecondDigits {
     S1,
     S2,
@@ -831,7 +831,7 @@ impl From<SubsecondDigits> for IcuSubsecondDigits {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimeZoneName {
     Short,
     Long,

@@ -91,7 +91,7 @@ impl Service for TestService {
 #[test]
 fn locale_resolution() {
     let provider = IntlProvider::try_new_buffer(boa_icu_provider::buffer());
-    let mut default = default_locale(provider.locale_canonicalizer().unwrap());
+    let mut default = default_locale(None, provider.locale_canonicalizer().unwrap());
     default = <IntlProvider as DryDataProvider<<TestService as Service>::LangMarker>>::dry_load(
         &provider,
         DataRequest {
@@ -204,4 +204,27 @@ fn cached_collations_do_not_share_arrays_or_mask_extensions() {
         ),
         TestAction::assert("locale.getCollations().join() === expected"),
     ]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn the_host_can_choose_the_default_locale() {
+    struct GermanHooks;
+
+    impl crate::context::HostHooks for GermanHooks {
+        fn default_locale(&self) -> Option<String> {
+            Some("de-AT".to_owned())
+        }
+    }
+
+    let mut context = crate::Context::builder()
+        .host_hooks(std::rc::Rc::new(GermanHooks))
+        .build()
+        .expect("context");
+    let result = context
+        .eval(crate::Source::from_bytes(
+            "[Intl.Collator().resolvedOptions().locale, (0.5).toLocaleString()].join(' ')",
+        ))
+        .expect("formats in the locale of the host");
+    assert_eq!(result.as_string(), Some(crate::js_string!("de-AT 0,5")));
 }

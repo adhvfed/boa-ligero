@@ -469,3 +469,21 @@ fn zones_without_a_generic_name_are_named_after_their_place() {
         )
     }));
 }
+
+/// More combinations than the context keeps formatters for, each twice.
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn kept_formatters_are_not_mixed_up() {
+    run_test_actions([TestAction::assert_eq(
+        r#"
+            const formats = ["en-US", "nb-NO", "de-DE"].flatMap((locale) =>
+                ["numeric", "2-digit", "short", "long"].map((month) => () =>
+                    new Date(Date.UTC(2026, 2, 4))
+                        .toLocaleDateString(locale, { month, day: "numeric", timeZone: "UTC" })));
+            const once = formats.map((format) => format());
+            const again = formats.flatMap((format) => [format(), format()]);
+            [new Set(once).size, again.every((text, i) => text === once[i >> 1])].join()
+        "#,
+        js_string!("8,true"),
+    )]);
+}

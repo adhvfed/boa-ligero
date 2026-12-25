@@ -2008,7 +2008,8 @@ impl ContextBuilder {
                         );
                     }
                 }
-            },
+            }
+            .with_host_locale(host_hooks.default_locale()),
             instruction_budget_remaining: self.instruction_budget,
             execution_deadline: None,
             requested_deadline: None,

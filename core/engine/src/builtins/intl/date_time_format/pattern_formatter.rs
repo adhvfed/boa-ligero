@@ -1,5 +1,7 @@
 //! Formats a Gregorian date and time with a CLDR pattern.
 
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
 use boa_icu_data::{BoaDateTimePatternsV1, BoaDisplayNamesSupplementalV1};
 use icu_calendar::{AnyCalendarKind, Gregorian, Iso};
 use icu_datetime::{
@@ -32,6 +34,70 @@ pub(super) struct Request<'a> {
     pub(super) hour_cycle: Option<HourCycle>,
 }
 
+/// A [`Request`] that a [`Cache`] keeps.
+#[derive(Debug)]
+struct OwnedRequest {
+    locale: Locale,
+    preferences: DateTimeFormatterPreferences,
+    date_style: Option<DateStyle>,
+    time_style: Option<TimeStyle>,
+    options: FormatOptions,
+    hour_cycle: Option<HourCycle>,
+}
+
+impl From<Request<'_>> for OwnedRequest {
+    fn from(request: Request<'_>) -> Self {
+        Self {
+            locale: request.locale.clone(),
+            preferences: request.preferences,
+            date_style: request.date_style,
+            time_style: request.time_style,
+            options: request.options.clone(),
+            hour_cycle: request.hour_cycle,
+        }
+    }
+}
+
+impl PartialEq<Request<'_>> for OwnedRequest {
+    fn eq(&self, other: &Request<'_>) -> bool {
+        self.locale == *other.locale
+            && self.preferences == other.preferences
+            && self.date_style == other.date_style
+            && self.time_style == other.time_style
+            && self.options == *other.options
+            && self.hour_cycle == other.hour_cycle
+    }
+}
+
+/// The formatters that were asked for last.
+///
+/// `toLocaleDateString` needs a formatter for each call, and a page often
+/// calls it for every row of a table with the same options.
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    formatters: RefCell<VecDeque<(OwnedRequest, Option<Rc<PatternFormatter>>)>>,
+}
+
+impl Cache {
+    const CAPACITY: usize = 8;
+
+    /// The formatter for `request`, made with `make` when there is none yet.
+    fn get_or_make(
+        &self,
+        request: Request<'_>,
+        make: impl FnOnce() -> Option<PatternFormatter>,
+    ) -> Option<Rc<PatternFormatter>> {
+        let mut formatters = self.formatters.borrow_mut();
+        if let Some((_, formatter)) = formatters.iter().find(|(key, _)| *key == request) {
+            return formatter.clone();
+        }
+        let formatter = make().map(Rc::new);
+        formatters.truncate(Self::CAPACITY - 1);
+        formatters.push_front((request.into(), formatter.clone()));
+        formatter
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PatternFormatter {
     pattern: DateTimePattern,
@@ -41,7 +107,14 @@ pub(super) struct PatternFormatter {
 impl PatternFormatter {
     /// The formatter for `request`, or `None` when its calendar is not
     /// Gregorian or the data provider has no patterns.
-    pub(super) fn try_new(request: Request<'_>, context: &Context) -> Option<Self> {
+    pub(super) fn for_request(request: Request<'_>, context: &Context) -> Option<Rc<Self>> {
+        context
+            .intl_provider()
+            .date_pattern_formatters()
+            .get_or_make(request, || Self::try_new(request, context))
+    }
+
+    fn try_new(request: Request<'_>, context: &Context) -> Option<Self> {
         let provider = context.intl_provider().erased_provider().as_deserializing();
         let calendar =
             AnyCalendarKind::try_new_unstable(&provider, (&request.preferences).into()).ok()?;

@@ -31,8 +31,17 @@ use indexmap::IndexSet;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma402/#sec-defaultlocale
-pub(crate) fn default_locale(canonicalizer: &LocaleCanonicalizer) -> Locale {
-    canonicalize_default_locale(sys_locale::get_locale().as_deref(), canonicalizer)
+///
+/// `host_locale` is the tag that the host chose. Without one, the locale of the
+/// system is used.
+pub(crate) fn default_locale(
+    host_locale: Option<&str>,
+    canonicalizer: &LocaleCanonicalizer,
+) -> Locale {
+    match host_locale {
+        Some(tag) => canonicalize_default_locale(Some(tag), canonicalizer),
+        None => canonicalize_default_locale(sys_locale::get_locale().as_deref(), canonicalizer),
+    }
 }
 
 /// Canonicalizes a host-provided locale without allowing an invalid locale to enter ICU's

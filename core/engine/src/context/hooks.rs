@@ -216,6 +216,15 @@ pub trait HostHooks {
         JsString::from("Etc/UTC")
     }
 
+    /// Returns the BCP 47 tag of the locale for ECMA-402 operations that are
+    /// given none, such as `toLocaleString()`.
+    ///
+    /// Without a tag, which is the default, they use the locale of the system.
+    /// The hook is called once, when the context is built.
+    fn default_locale(&self) -> Option<String> {
+        None
+    }
+
     /// Gets the maximum size in bits that can be allocated for an `ArrayBuffer` or a
     /// `SharedArrayBuffer`.
     ///
