@@ -1569,8 +1569,20 @@ impl<'a, Input: InputIndexer, Steps: StepCounter> MatchAttempter<'a, Input, Step
                     }
 
                     Insn::EnterLoop(fields) => {
-                        // Entering a loop, not re-entering it.
-                        self.scratch.loops.mat(fields.loop_id as usize).iters = 0;
+                        // Entering a loop, not re-entering it. A loop inside another one
+                        // still holds the count of its previous run, which the choices
+                        // made in that run need when the match backtracks into it.
+                        let data = *self.scratch.loops.mat(fields.loop_id as usize);
+                        if data.iters != 0 {
+                            self.scratch.bts.push(
+                                BacktrackInsn::SetLoopData {
+                                    id: fields.loop_id,
+                                    data,
+                                },
+                                &mut self.take_bts,
+                            );
+                            self.scratch.loops.mat(fields.loop_id as usize).iters = 0;
+                        }
                         match self.run_loop(fields, pos, ip) {
                             Some(next_ip) => {
                                 ip = next_ip;

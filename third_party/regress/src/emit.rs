@@ -147,6 +147,15 @@ impl Emitter {
             },
         }
 
+        // The groups whose end is still on the stack are the ones around the
+        // node. A backreference to one of those reads a group that has not
+        // matched yet, so it always matches the empty string.
+        let is_open = |stack: &[Emitter<'_>], id: CaptureGroupID| {
+            stack
+                .iter()
+                .any(|entry| matches!(entry, Emitter::EndCaptureGroup { group } if *group == id))
+        };
+
         let mut stack = vec![Emitter::Node(node)];
 
         while let Some(inst) = stack.pop() {
@@ -340,15 +349,19 @@ impl Emitter {
                         self.result.has_backreference = true;
                         debug_assert!(group >= 1, "Group should not be zero");
                         // -1 because \1 matches the first capture group, which has index 0.
-                        self.emit_insn(Insn::BackRef {
-                            group: group - 1,
-                            icase,
-                        })
+                        let group = group - 1;
+                        if !is_open(&stack, group as CaptureGroupID) {
+                            self.emit_insn(Insn::BackRef { group, icase })
+                        }
                     }
                     Node::DuplicateNamedBackRef { groups, icase } => {
                         self.result.has_backreference = true;
                         self.emit_insn(Insn::DuplicateNamedBackRef {
-                            groups: groups.clone(),
+                            groups: groups
+                                .iter()
+                                .copied()
+                                .filter(|&group| !is_open(&stack, group as CaptureGroupID))
+                                .collect(),
                             icase: *icase,
                         })
                     }

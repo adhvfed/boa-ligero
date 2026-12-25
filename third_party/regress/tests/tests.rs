@@ -2161,6 +2161,37 @@ fn test_anchored_optimization_tc(tc: TestConfig) {
 }
 
 #[test]
+fn a_loop_inside_a_loop_backtracks_into_its_earlier_runs() {
+    test_with_configs(a_loop_inside_a_loop_backtracks_into_its_earlier_runs_tc)
+}
+
+fn a_loop_inside_a_loop_backtracks_into_its_earlier_runs_tc(tc: TestConfig) {
+    // Each run of the inner loop counts from zero. These never ended while a
+    // new run threw away the count that an earlier run still needed.
+    tc.test_match_fails(r"((a|^){2}a)+c", "", "aaa");
+    tc.test_match_fails(r"(?:(\w|^){2}\w){1,2}c", "", "abb");
+    tc.compile(r"((a|^){2}a)+(?!a)")
+        .match1f("aaaaab")
+        .test_eq("aaaaa,aaa,a");
+    tc.compile(r"((a|^){2}a)+c")
+        .match1f("aac")
+        .test_eq("aac,aa,a");
+}
+
+#[test]
+fn a_group_that_refers_to_itself_matches_nothing_there() {
+    test_with_configs(a_group_that_refers_to_itself_matches_nothing_there_tc)
+}
+
+fn a_group_that_refers_to_itself_matches_nothing_there_tc(tc: TestConfig) {
+    tc.compile(r"(b*\1)b").match1f("bb").test_eq("bb,b");
+    tc.compile(r"((a+)\1\2)a")
+        .match1f("aaa")
+        .test_eq("aaa,aa,a");
+    tc.compile(r"(?<x>b*\k<x>)b").match1f("bb").test_eq("bb,b");
+}
+
+#[test]
 fn test_non_greedy_quantifiers() {
     test_with_configs(test_non_greedy_quantifiers_tc)
 }
