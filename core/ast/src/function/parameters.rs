@@ -23,8 +23,13 @@ impl Drop for FormalParameterList {
     fn drop(&mut self) {
         // The default values of the parameters can hold a tree as tall as the
         // parser allows. Dropping it recurses once for each level of its height.
-        let parameters = std::mem::take(&mut self.parameters);
-        if !parameters.is_empty() {
+        // Most functions have only names as parameters, which hold no tree.
+        let holds_tree = |parameter: &FormalParameter| {
+            parameter.init().is_some()
+                || !matches!(parameter.variable().binding(), Binding::Identifier(_))
+        };
+        if self.parameters.iter().any(holds_tree) {
+            let parameters = std::mem::take(&mut self.parameters);
             crate::stack::maybe_grow_deep(move || drop(parameters));
         }
     }
