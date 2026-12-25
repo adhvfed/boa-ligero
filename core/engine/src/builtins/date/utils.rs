@@ -1,3 +1,4 @@
+use super::legacy;
 use crate::{JsStr, JsString, context::HostHooks, js_string, value::IntegerOrInfinity};
 use boa_macros::js_str;
 use boa_string::JsStrVariant;
@@ -744,14 +745,19 @@ pub(super) fn pad_six(t: u32, output: &mut [u8; 6]) -> JsStr<'_> {
 
 /// Parse a date string according to the steps specified in [`Date.parse`][spec].
 ///
-/// We parse three different formats:
+/// We parse the formats of the specification, and then the others that browsers accept:
 /// - The [`Date Time String Format`][spec-format] specified in the spec: `YYYY-MM-DDTHH:mm:ss.sssZ`
 /// - The `toString` format: `Thu Jan 01 1970 00:00:00 GMT+0000`
 /// - The `toUTCString` format: `Thu, 01 Jan 1970 00:00:00 GMT`
+/// - The formats of [`legacy`], such as `Jan 1, 1970`
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-date.parse
 /// [spec-format]: https://tc39.es/ecma262/#sec-date-time-string-format
 pub(super) fn parse_date(date: &JsString, hooks: &dyn HostHooks) -> Option<i64> {
+    parse_specified_format(date, hooks).or_else(|| legacy::parse(date.as_str(), hooks))
+}
+
+fn parse_specified_format(date: &JsString, hooks: &dyn HostHooks) -> Option<i64> {
     // All characters must be ASCII so we can return early if we find a non-ASCII character.
     let owned_js_str = date.as_str();
     let date = match owned_js_str.variant() {
@@ -773,11 +779,6 @@ pub(super) fn parse_date(date: &JsString, hooks: &dyn HostHooks) -> Option<i64> 
 
     // Date Time String Format: 'YYYY-MM-DDTHH:mm:ss.sssZ'
     if let Some(dt) = DateParser::new(&date, hooks).parse() {
-        return Some(dt);
-    }
-
-    // Non-ISO space-separated date-time format: 'YYYY-M-D H:M[:S[.f]][Z|+-HH[[:]MM]]'
-    if let Some(dt) = DateParser::new(&date, hooks).parse_non_iso() {
         return Some(dt);
     }
 
@@ -876,18 +877,6 @@ impl<'a> DateParser<'a> {
             *digit = self.next_ascii_digit()?;
         }
         Some(digits)
-    }
-
-    fn parse_1_or_2_ascii_digits(&mut self) -> Option<u32> {
-        let first = u32::from(self.next_ascii_digit()? - b'0');
-        if let Some(&&next) = self.input.peek()
-            && next.is_ascii_digit()
-        {
-            self.input.next();
-            Some(first * 10 + u32::from(next - b'0'))
-        } else {
-            Some(first)
-        }
     }
 
     fn parse_fractional_seconds(&mut self) -> Option<u32> {
@@ -1018,58 +1007,6 @@ impl<'a> DateParser<'a> {
     }
 
     #[allow(clippy::as_conversions)]
-    fn parse_non_iso(&mut self) -> Option<i64> {
-        self.parse_year()?;
-        self.next_expect(b'-')?;
-        self.month = self.parse_1_or_2_ascii_digits()?;
-        if self.month < 1 || self.month > 12 {
-            return None;
-        }
-        self.next_expect(b'-')?;
-        self.day = self.parse_1_or_2_ascii_digits()?;
-        if self.day < 1 || self.day > 31 {
-            return None;
-        }
-        self.next_expect(b' ')?;
-        self.hour = self.parse_1_or_2_ascii_digits()?;
-        if self.hour > 24 {
-            return None;
-        }
-        self.next_expect(b':')?;
-        self.minute = self.parse_1_or_2_ascii_digits()?;
-        if self.minute > 59 {
-            return None;
-        }
-        match self.input.peek() {
-            Some(b':') => self.input.next(),
-            None => return self.finish_local(),
-            _ => {
-                self.parse_timezone(false)?;
-                return self.finish();
-            }
-        };
-        self.second = self.parse_1_or_2_ascii_digits()?;
-        if self.second > 59 {
-            return None;
-        }
-        match self.input.peek() {
-            Some(b'.') => self.input.next(),
-            None => return self.finish_local(),
-            _ => {
-                self.parse_timezone(false)?;
-                return self.finish();
-            }
-        };
-        self.millisecond = self.parse_fractional_seconds()?;
-        if self.input.peek().is_some() {
-            self.parse_timezone(false)?;
-            self.finish()
-        } else {
-            self.finish_local()
-        }
-    }
-
-    #[allow(clippy::as_conversions)]
     fn parse_year(&mut self) -> Option<()> {
         if let &&sign @ (b'+' | b'-') = self.input.peek()? {
             // Consume the sign.
@@ -1102,7 +1039,7 @@ impl<'a> DateParser<'a> {
             Some(b':') => self.input.next(),
             None => return self.finish_local(),
             _ => {
-                self.parse_timezone(true)?;
+                self.parse_timezone()?;
                 return self.finish();
             }
         };
@@ -1114,13 +1051,13 @@ impl<'a> DateParser<'a> {
             Some(b'.') => self.input.next(),
             None => return self.finish_local(),
             _ => {
-                self.parse_timezone(true)?;
+                self.parse_timezone()?;
                 return self.finish();
             }
         };
         self.millisecond = self.parse_fractional_seconds()?;
         if self.input.peek().is_some() {
-            self.parse_timezone(true)?;
+            self.parse_timezone()?;
             self.finish()
         } else {
             self.finish_local()
@@ -1128,7 +1065,7 @@ impl<'a> DateParser<'a> {
     }
 
     #[allow(clippy::as_conversions)]
-    fn parse_timezone(&mut self, strict_iso: bool) -> Option<()> {
+    fn parse_timezone(&mut self) -> Option<()> {
         match self.input.next() {
             Some(b'Z') => return Some(()),
             Some(sign @ (b'+' | b'-')) => {
@@ -1138,11 +1075,9 @@ impl<'a> DateParser<'a> {
                     return None;
                 }
                 self.offset = if neg { offset_hour } else { -offset_hour } * 60;
-                if self.input.peek().is_none() {
-                    return if strict_iso { None } else { Some(()) };
-                }
-                if strict_iso || self.input.peek() == Some(&&b':') {
-                    self.next_expect(b':')?;
+                // Browsers also accept an offset without the colon.
+                if self.input.peek() == Some(&&b':') {
+                    self.input.next();
                 }
                 let offset_minute = self.parse_n_ascii_digits::<2>()? as i64;
                 if offset_minute > 59 {

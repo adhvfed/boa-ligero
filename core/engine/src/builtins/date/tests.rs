@@ -195,6 +195,55 @@ fn date_ctor_parse_call() {
 }
 
 #[test]
+fn date_parse_formats_of_browsers() {
+    let march_4 = 1_772_582_400_000_i64;
+    let morning = march_4 + (10 * 60 + 20) * 60_000;
+    let dates = [
+        ("Mar 4, 2026 GMT", march_4),
+        ("4 March 2026 GMT", march_4),
+        ("4-Mar-2026 Z", march_4),
+        ("2026/03/04 00:00 GMT", march_4),
+        ("3/4/2026 UTC", march_4),
+        ("3/4/26 UTC", march_4),
+        ("March 4 (a Wednesday (at last)) 2026 UTC", march_4),
+        ("Wednesday, March 4, 2026 12:00 AM UTC", march_4),
+        ("Mar 4, 2026 10:20 UTC", morning),
+        ("Mar 4, 2026, 10:20:00\u{202f}AM GMT", morning),
+        ("2026-3-4 10:20Z", morning),
+        ("2026-03-04 12:20:00.000+02:00", morning),
+        ("2026-03-04T12:20:00+0200", morning),
+        ("4 Mar 2026 05:20 EST", morning),
+        ("4 Mar 2026 02:20 GMT-8", morning),
+        ("4 Mar 2026 10:20 pm UTC", morning + 12 * 3_600_000),
+        ("Mar 2026 UTC", march_4 - 3 * 86_400_000),
+        ("4 Mar 1999 UTC", 920_505_600_000),
+        ("4 Mar 99 UTC", 920_505_600_000),
+    ];
+    run_test_actions(
+        dates.map(|(text, time)| TestAction::assert_eq(format!("Date.parse('{text}')"), time)),
+    );
+}
+
+#[test]
+fn date_parse_refuses_what_is_not_a_date() {
+    let texts = [
+        "",
+        "tomorrow",
+        "March",
+        "Mar 32, 2026",
+        "13/1/2026",
+        "Mar 4, 2026 at 10:20",
+        "Mar 4, 2026 25:00",
+        "Mar 4, 2026 13:00 PM",
+        "Mar 4, 2026 10:20 GMT+12345",
+        "1 2 3 4",
+        "2026-03-04T10",
+        "Invoice4 2026",
+    ];
+    run_test_actions(texts.map(|text| TestAction::assert(format!("isNaN(Date.parse('{text}'))"))));
+}
+
+#[test]
 fn date_ctor_utc_call() {
     run_test_actions([TestAction::assert_eq(
         "Date.UTC(2020, 6, 8, 9, 16, 15, 779)",
