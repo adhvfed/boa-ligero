@@ -11,6 +11,7 @@ use boa_ast::Position;
 use boa_macros::js_str;
 use boa_parser::Source;
 use indoc::indoc;
+use std::fmt::Write;
 
 #[test]
 fn every_opcode_byte_round_trips_including_reserved_handlers() {
@@ -740,12 +741,10 @@ fn emotion_hash_fingerprints_match_the_bytecode_compiler() {
             .expect("read hash");
         let object = function.as_object().expect("hash must be a function");
         let code = OrdinaryFunction::compile(&object, &mut context);
-        let hex: String = code
-            .bytecode
-            .canonical_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let mut hex = String::new();
+        for byte in code.bytecode.canonical_bytes() {
+            write!(hex, "{byte:02x}").expect("a String takes every write");
+        }
         assert!(
             code.emotion_hash_instruction_base().is_some(),
             "EMOTION_HASH_BYTECODE_{name}_HEX should be {hex}"
