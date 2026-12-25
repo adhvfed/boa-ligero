@@ -1816,3 +1816,36 @@ fn strict_equals_edge_cases() {
         &JsValue::new(1_i32)
     ));
 }
+
+#[test]
+fn errors_name_the_property_of_undefined_and_null() {
+    use crate::JsNativeErrorKind;
+
+    let cases = [
+        (
+            "undefined.total",
+            "Cannot read properties of undefined (reading 'total')",
+        ),
+        (
+            "null.total()",
+            "Cannot read properties of null (reading 'total')",
+        ),
+        (
+            "undefined[0]",
+            "Cannot read properties of undefined (reading '0')",
+        ),
+        ("undefined[{}]", "Cannot read properties of undefined"),
+        (
+            "undefined.length",
+            "Cannot read properties of undefined (reading 'length')",
+        ),
+        (
+            "undefined.total = 1",
+            "Cannot set properties of undefined (setting 'total')",
+        ),
+        ("null[2] = 1", "Cannot set properties of null (setting '2')"),
+    ];
+    run_test_actions(cases.map(|(source, message)| {
+        TestAction::assert_native_error(source, JsNativeErrorKind::Type, message)
+    }));
+}

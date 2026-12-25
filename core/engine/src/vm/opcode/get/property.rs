@@ -6,6 +6,7 @@ use crate::{
     js_string,
     object::{IndexedProperties, internal_methods::InternalMethodPropertyContext},
     property::PropertyKey,
+    value::PropertyAccess,
     vm::{
         IndexedKind,
         inline_cache::{
@@ -137,9 +138,13 @@ fn get_by_name<const LENGTH: bool>(
     // Slow path: primitives need `base_class()` to find their prototype
     // (Number.prototype, String.prototype, etc.) without wrapping; object
     // values reach this when the IC missed.
+    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    if let Some(error) = source.nullish_access_error(PropertyAccess::Read, &ic.name.clone().into())
+    {
+        return Err(error);
+    }
     let object = source.base_class(context)?;
 
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
     if !source.is_object() || !object.has_ordinary_internal_methods() {
         ic.observe_non_ordinary();
     }
@@ -232,6 +237,9 @@ fn get_by_value<const PUSH_KEY: bool>(
     // --- General path: key conversion + property lookup ---
     let key_value = context.vm.get_register(key.into()).clone();
     let base = context.vm.get_register(object.into()).clone();
+    if let Some(error) = base.nullish_access_error(PropertyAccess::Read, &key_value) {
+        return Err(error);
+    }
     let object = base.base_class(context)?;
     let key_value = key_value.to_property_key(context)?;
 

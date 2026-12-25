@@ -1,6 +1,6 @@
 use crate::JsExpect;
 use crate::JsValue;
-use crate::value::JsVariant;
+use crate::value::{JsVariant, PropertyAccess};
 use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use crate::{
     Context, JsNativeError, JsResult,
@@ -53,6 +53,10 @@ fn set_by_name<const SAME_RECEIVER: bool>(
     index: IndexOperand,
     context: &mut Context,
 ) -> JsResult<()> {
+    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    if let Some(error) = target.nullish_access_error(PropertyAccess::Set, &ic.name.clone().into()) {
+        return Err(error);
+    }
     let object = target.to_object(context)?;
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
     let name: PropertyKey = ic.name.clone().into();
@@ -225,14 +229,14 @@ impl SetPropertyByValue {
         let key = context.vm.get_register(key.into()).clone();
         let receiver = context.vm.get_register(receiver.into()).clone();
         let object = if same_receiver {
-            receiver.to_object(context)?
+            receiver.clone()
         } else {
-            context
-                .vm
-                .get_register(object.into())
-                .clone()
-                .to_object(context)?
+            context.vm.get_register(object.into()).clone()
         };
+        if let Some(error) = object.nullish_access_error(PropertyAccess::Set, &key) {
+            return Err(error);
+        }
+        let object = object.to_object(context)?;
 
         let key = key.to_property_key(context)?;
 

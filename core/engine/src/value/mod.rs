@@ -26,7 +26,7 @@ pub use self::{
 use crate::builtins::RegExp;
 use crate::object::{JsFunction, JsPromise, JsRegExp};
 use crate::{
-    Context, JsBigInt, JsResult, JsString,
+    Context, JsBigInt, JsError, JsResult, JsString,
     builtins::{
         Number, Promise,
         number::{f64_to_int32, f64_to_uint32},
@@ -102,6 +102,13 @@ pub use boa_macros::js_object;
 /// );
 /// ```
 pub use boa_macros::js_value;
+
+/// What was done with a property of a value that has none.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PropertyAccess {
+    Read,
+    Set,
+}
 
 /// A generic JavaScript value. This can be any ECMAScript language valid value.
 ///
@@ -1525,6 +1532,34 @@ impl JsValue {
                 .create(bigint, Vec::default())),
             JsVariant::Object(jsobject) => Ok(jsobject),
         }
+    }
+
+    /// The error of reading or setting the property `key` of `undefined` or `null`, or `None`
+    /// for other values. The key is left out when showing it could run code.
+    pub(crate) fn nullish_access_error(
+        &self,
+        access: PropertyAccess,
+        key: &Self,
+    ) -> Option<JsError> {
+        let base = match self.variant() {
+            JsVariant::Undefined => "undefined",
+            JsVariant::Null => "null",
+            _ => return None,
+        };
+        let (verb, gerund) = match access {
+            PropertyAccess::Read => ("read", "reading"),
+            PropertyAccess::Set => ("set", "setting"),
+        };
+        let key = match key.variant() {
+            JsVariant::String(name) => format!(" ({gerund} '{}')", name.display_escaped()),
+            JsVariant::Integer32(index) => format!(" ({gerund} '{index}')"),
+            _ => String::new(),
+        };
+        Some(
+            JsNativeError::typ()
+                .with_message(format!("Cannot {verb} properties of {base}{key}"))
+                .into(),
+        )
     }
 
     pub(crate) fn base_class(&self, context: &Context) -> JsResult<JsObject> {

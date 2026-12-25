@@ -120,7 +120,7 @@ fn an_error_in_a_callback_shows_the_callback() {
     )]);
     assert_eq!(
         first_line(&error),
-        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:15)"
+        "TypeError: Cannot read properties of null (reading 'x') (app.js:2:15)"
     );
     assert_eq!(
         frames(&error),
@@ -153,7 +153,7 @@ fn an_error_in_a_callback_from_another_script_shows_the_callback() {
     ]);
     assert_eq!(
         first_line(&error),
-        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:15)"
+        "TypeError: Cannot read properties of null (reading 'y') (app.js:2:15)"
     );
     assert_eq!(
         frames(&error),
@@ -195,7 +195,7 @@ fn an_error_in_a_function_that_apply_calls_shows_the_function() {
     )]);
     assert_eq!(
         first_line(&error),
-        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:20)"
+        "TypeError: Cannot read properties of undefined (reading 'z') (app.js:2:20)"
     );
     assert_eq!(frames(&error)[0], "f app.js:2:20");
 }
@@ -212,7 +212,7 @@ fn an_error_in_a_promise_job_shows_the_job() {
     )]);
     assert_eq!(
         first_line(&error),
-        "TypeError: cannot convert 'null' or 'undefined' to object (app.js:2:15)"
+        "TypeError: Cannot read properties of null (reading 'p') (app.js:2:15)"
     );
     assert_eq!(frames(&error)[0], "job app.js:2:15");
 }
@@ -230,7 +230,7 @@ fn an_error_in_eval_code_shows_the_eval_code() {
     )]);
     assert_eq!(
         first_line(&error),
-        "TypeError: cannot convert 'null' or 'undefined' to object (eval at :2:15)"
+        "TypeError: Cannot read properties of null (reading 'e') (eval at :2:15)"
     );
     assert_eq!(
         frames(&error),
@@ -262,7 +262,7 @@ fn an_error_in_a_module_shows_the_module() {
     let error = JsError::from_opaque(reason);
     assert_eq!(
         first_line(&error),
-        "TypeError: cannot convert 'null' or 'undefined' to object (mod.js:2:15)"
+        "TypeError: Cannot read properties of null (reading 'm') (mod.js:2:15)"
     );
     assert_eq!(
         frames(&error)[..2],

@@ -444,7 +444,7 @@ fn errors_through_native_functions_keep_their_backtraces() {
         ),
         (
             "JSON.parse('[1]', function r(k, v) { if (k === '0') null.x; return v; });",
-            "TypeError: cannot convert 'null' or 'undefined' to object (unknown at :1:58)\n    at r (unknown at :1:58)\n    at parse (native)\n    at <main> (unknown at :1:11)",
+            "TypeError: Cannot read properties of null (reading 'x') (unknown at :1:58)\n    at r (unknown at :1:58)\n    at parse (native)\n    at <main> (unknown at :1:11)",
         ),
         (
             "function h() { throw new Error(\"deep\"); }\nreenter(reenter, h);",
