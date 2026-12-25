@@ -374,13 +374,13 @@ impl Call {
         context.check_runtime_limits()?;
 
         // The exact function proof fixes every path length: a fixed charge,
-        // 110 opcodes per complete four-code-unit chunk, and a
+        // 102 opcodes per complete four-code-unit chunk, and a
         // remainder-specific charge. The enclosing Call opcode has already
         // been charged by the dispatcher.
         let tail = [40usize, 63, 77, 91][input.len() % 4];
         let instruction_count = usize::try_from(chunks)
             .ok()
-            .and_then(|chunks| chunks.checked_mul(110))
+            .and_then(|chunks| chunks.checked_mul(102))
             .and_then(|body| body.checked_add(instruction_base + tail))
             .unwrap_or(usize::MAX);
         context.consume_instruction_budget_batch(instruction_count)?;

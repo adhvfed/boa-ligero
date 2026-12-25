@@ -718,6 +718,41 @@ fn native_builtin_fast_paths_fall_back_for_javascript_coercions() {
     assert_eq!(context.vm.native_builtin_fast_calls, 0);
 }
 
+/// The summary knows the function by its bytecode, so a change in the bytecode
+/// compiler makes the stored bytes stale. The failure shows the new ones for
+/// `pure_reader.rs`. Check the charges in `try_emotion_hash` as well.
+#[test]
+fn emotion_hash_fingerprints_match_the_bytecode_compiler() {
+    let strict_production = format!("\"use strict\";{EMOTION_HASH_PRODUCTION_SOURCE}");
+    for (name, source) in [
+        ("COMPACT", EMOTION_HASH_SOURCE),
+        ("BLOCK", EMOTION_HASH_BLOCK_SOURCE),
+        ("PRODUCTION", EMOTION_HASH_PRODUCTION_SOURCE),
+        ("STRICT_PRODUCTION", strict_production.as_str()),
+    ] {
+        let mut context = Context::default();
+        context
+            .eval(Source::from_bytes(source))
+            .expect("define hash");
+        let function = context
+            .global_object()
+            .get(js_string!("emotionHash"), &mut context)
+            .expect("read hash");
+        let object = function.as_object().expect("hash must be a function");
+        let code = OrdinaryFunction::compile(&object, &mut context);
+        let hex: String = code
+            .bytecode
+            .canonical_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(
+            code.emotion_hash_instruction_base().is_some(),
+            "EMOTION_HASH_BYTECODE_{name}_HEX should be {hex}"
+        );
+    }
+}
+
 #[test]
 fn canonical_emotion_hash_uses_exact_guarded_call_summary() {
     let call = r#"JSON.stringify([emotionHash(""),emotionHash("a"),emotionHash("abcd"),emotionHash("abcdefg"),emotionHash("😀 style")])"#;
