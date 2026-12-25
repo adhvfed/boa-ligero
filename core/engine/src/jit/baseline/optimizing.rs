@@ -1825,7 +1825,6 @@ fn prepare_frame(
     .expect("optimized entry reserved the complete interpreter frame chain");
     let frame = ctx.vm.frame_mut();
     frame.mark_jit_entry_attempted();
-    frame.mark_jit_osr_closed();
     if is_construct {
         frame.flags.set(CallFrameFlags::CONSTRUCT, true);
     }
