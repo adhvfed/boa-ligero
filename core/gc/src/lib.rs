@@ -89,7 +89,24 @@ pub mod jit {
         SuspendedJitBorrowScope::suspend()
     }
 
+    /// Alignment of arena box slots, in bytes.
     pub const BOX_ALIGNMENT: usize = arena::BOX_ALIGNMENT;
+    /// Minimum box size class backed by per-page free bitmaps instead of free lists.
+    pub const BITMAP_MIN_CLASS: usize = arena::BITMAP_MIN_CLASS;
+    /// Byte offset of `Arena::nursery_alloc` from a `fast_gc_ptr()`.
+    pub const NURSERY_ALLOC_OFFSET: usize =
+        std::mem::offset_of!(BoaGc, arena) + std::mem::offset_of!(arena::Arena, nursery_alloc);
+    /// Byte stride of one `NurseryAlloc` entry inside `Arena::nursery_alloc`.
+    pub const NURSERY_ALLOC_STRIDE: usize = size_of::<arena::NurseryAlloc>();
+    /// Byte offset of `NurseryAlloc::ptr`.
+    pub const NURSERY_PTR_OFFSET: usize = std::mem::offset_of!(arena::NurseryAlloc, ptr);
+    /// Byte offset of `NurseryAlloc::end`.
+    pub const NURSERY_END_OFFSET: usize = std::mem::offset_of!(arena::NurseryAlloc, end);
+    /// Byte offset of `NurseryAlloc::head_size`.
+    pub const NURSERY_HEAD_SIZE_OFFSET: usize =
+        std::mem::offset_of!(arena::NurseryAlloc, head_size);
+    /// Byte offset of `NurseryAlloc::bits`.
+    pub const NURSERY_BITS_OFFSET: usize = std::mem::offset_of!(arena::NurseryAlloc, bits);
 
     pub use crate::trailing::{ExtendedBoxLayout, extended_box_layout};
 

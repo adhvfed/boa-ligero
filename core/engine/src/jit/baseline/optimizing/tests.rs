@@ -12962,3 +12962,269 @@ fn peeled_for_loop_bce_loose_object_eq_and_f64_reg_reuse() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn inline_typed_array_loads_handle_detached_oob_clamped_and_float_nan() {
+    const SOURCE: &str = r#"
+        function readAt(view, idx) {
+            return view[idx];
+        }
+        function sumView(view) {
+            let s = 0;
+            for (let i = 0; i < view.length; i++) {
+                s += view[i];
+            }
+            return s;
+        }
+
+        const u8 = new Uint8Array([1, 200, 255, 7]);
+        const u8c = new Uint8ClampedArray([2, 128, 255, 9]);
+        const i8 = new Int8Array([-128, -1, 0, 127]);
+        const i16 = new Int16Array([-32768, -1, 42, 32767]);
+        const u16 = new Uint16Array([0, 1, 32768, 65535]);
+        const i32 = new Int32Array([-2147483648, -1, 0, 2147483647]);
+        const u32 = new Uint32Array([0, 1, 2147483648, 4294967295]);
+        const f32 = new Float32Array([1.5, -0.25, NaN, 42.0]);
+
+        const nanBuf = new ArrayBuffer(24);
+        const dv = new DataView(nanBuf);
+        dv.setFloat64(0, 3.25, true);
+        // Crafted NaN payloads that would collide with NaN-boxed tags if not canonicalized.
+        dv.setUint32(8, 0x12345678, true);
+        dv.setUint32(12, 0xfff8abcd, true);
+        dv.setUint32(16, 0xdeadbeef, true);
+        dv.setUint32(20, 0x7ff81234, true);
+        const f64 = new Float64Array(nanBuf);
+
+        const offsetBuf = new ArrayBuffer(16);
+        const fullU16 = new Uint16Array(offsetBuf);
+        for (let i = 0; i < fullU16.length; i++) fullU16[i] = (i + 1) * 10;
+        const subU16 = new Uint16Array(offsetBuf, 4, 3);
+
+        // Warm up inline TypedArray loads and loop fast views.
+        let acc = 0;
+        for (let r = 0; r < 60; r++) {
+            acc += sumView(u8) + sumView(u8c) + sumView(i8) + sumView(i16);
+            acc += sumView(u16) + sumView(i32) + sumView(u32) + sumView(subU16);
+            acc += readAt(u8, 2) + readAt(u8c, 1) + readAt(u32, 3);
+        }
+
+        // OOB / negative indices must yield undefined.
+        const oob = [
+            readAt(u8, -1),
+            readAt(u8, 4),
+            readAt(u8, 100),
+            readAt(subU16, -1),
+            readAt(subU16, 3),
+        ].map(String).join(",");
+
+        // Crafted NaN canonicalization check: must stay typeof "number" and Number.isNaN.
+        let nanOk = true;
+        for (let r = 0; r < 40; r++) {
+            const a = readAt(f64, 0);
+            const b = readAt(f64, 1);
+            const c = readAt(f64, 2);
+            const d = readAt(f32, 2);
+            if (a !== 3.25 || typeof b !== "number" || !Number.isNaN(b)
+                || typeof c !== "number" || !Number.isNaN(c)
+                || typeof d !== "number" || !Number.isNaN(d)) {
+                nanOk = false;
+            }
+        }
+
+        // Detached buffer check: transfer detaches backing ArrayBuffer after JIT warmup.
+        const detachBuf = new ArrayBuffer(8);
+        const detachView = new Int32Array(detachBuf);
+        detachView[0] = 111;
+        detachView[1] = 222;
+        let beforeDetach = 0;
+        for (let r = 0; r < 50; r++) {
+            beforeDetach = readAt(detachView, 0) + sumView(detachView);
+        }
+        const transferred = detachBuf.transferToImmutable();
+        const afterDetachRead = String(readAt(detachView, 0));
+        const afterDetachSum = sumView(detachView);
+
+        // Resizable ArrayBuffer fallback check.
+        const rab = new ArrayBuffer(8, { maxByteLength: 32 });
+        const rabView = new Uint16Array(rab);
+        rabView[0] = 5;
+        rabView[1] = 6;
+        rabView[2] = 7;
+        rabView[3] = 8;
+        let rabBefore = 0;
+        for (let r = 0; r < 50; r++) rabBefore = sumView(rabView);
+        rab.resize(4);
+        const rabShrunk = sumView(rabView);
+        const rabOob = String(readAt(rabView, 2));
+
+        [
+            acc,
+            oob,
+            nanOk,
+            beforeDetach,
+            afterDetachRead,
+            afterDetachSum,
+            transferred.byteLength,
+            rabBefore,
+            rabShrunk,
+            rabOob,
+            u32[2],
+            u32[3],
+        ].join("|");
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 2 && stats.entries >= 100, "{stats:?}");
+}
+
+#[test]
+fn inline_string_header_equality_handles_static_heap_utf16_slice_and_lengths() {
+    const SOURCE: &str = r#"
+        function eqStrict(a, b) { return a === b; }
+        function neqStrict(a, b) { return a !== b; }
+        function eqLoose(a, b) { return a == b; }
+        function neqLoose(a, b) { return a != b; }
+
+        const longBase = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        const pairs = [
+            // Static vs dynamically built heap Latin1
+            ["prototype", "pro" + "totype"],
+            ["prototype", "pro" + "totypX"],
+            ["length", "len" + "gth"],
+            ["", "".slice(0)],
+            ["", "a"],
+            // Length 1 and 2
+            ["x", String.fromCharCode(120)],
+            ["x", String.fromCharCode(121)],
+            ["ab", "a" + "b"],
+            ["ab", "a" + "c"],
+            ["ab", "x" + "b"],
+            // Lengths 3..32 (first, middle, last mismatch and equal)
+            ["abcdefghij", "abcde" + "fghij"],
+            ["abcdefghij", "Xbcde" + "fghij"],
+            ["abcdefghij", "abcdX" + "fghij"],
+            ["abcdefghij", "abcde" + "fghiX"],
+            ["0123456789abcdef0123456789abcdef", "0123456789abcdef" + "0123456789abcdef"],
+            ["0123456789abcdef0123456789abcdef", "0123456789abcdef" + "0123456789abcdeX"],
+            // Length > 32 (exceeds inline loop limit)
+            [longBase, longBase.slice(0, 31) + longBase.slice(31)],
+            [longBase, longBase.slice(0, 40) + "!" + longBase.slice(41)],
+            // Sliced strings
+            ["bcdef", longBase.slice(11, 16)],
+            ["bcdeX", longBase.slice(11, 16)],
+            // UTF-16 vs UTF-16 and UTF-16 vs Latin1
+            ["caf\u0100", "caf" + "\u0100"],
+            ["caf\u0100", "caf" + "\u0101"],
+            ["caf\u0100", "cafa"],
+            ["\uD83D\uDE00ok", "\uD83D" + "\uDE00ok"],
+            // Non-string primitives (Symbol, BigInt)
+            [Symbol.for("k"), Symbol.for("k")],
+            [Symbol.for("k"), Symbol("k")],
+            [Symbol.for("k"), "k"],
+            [1n, "1"],
+            [1n, "2"],
+            [null, undefined],
+            [null, ""],
+        ];
+
+        let mask = 0;
+        for (let r = 0; r < 60; r++) {
+            let m = 0;
+            for (let i = 0; i < pairs.length; i++) {
+                const a = pairs[i][0];
+                const b = pairs[i][1];
+                const s = eqStrict(a, b) ? 1 : 0;
+                const ns = neqStrict(a, b) ? 2 : 0;
+                const l = eqLoose(a, b) ? 4 : 0;
+                const nl = neqLoose(a, b) ? 8 : 0;
+                m = (m * 31 + (s | ns | l | nl)) | 0;
+            }
+            mask = m;
+        }
+        String(mask);
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interp");
+    let expected = interp
+        .eval(Source::from_bytes(SOURCE))
+        .expect("interp eval")
+        .to_string(&mut interp)
+        .expect("interp str")
+        .to_std_string_escaped();
+
+    let stats = differential(SOURCE, &expected);
+    assert!(stats.compiled >= 4 && stats.entries >= 200, "{stats:?}");
+}
+
+#[test]
+fn global_env_resize_gen_invalidates_cached_declarative_binding_slots() {
+    let setup_script = r#"
+        let gCounter = 10;
+        const gBytes = new Uint8Array([3, 5, 7, 11, 13, 17, 19, 23]);
+        function readGlobalAndSum() {
+            let s = gCounter;
+            for (let i = 0; i < gBytes.length; i++) {
+                s += gBytes[i];
+            }
+            return s;
+        }
+        let warm = 0;
+        for (let r = 0; r < 80; r++) {
+            warm = readGlobalAndSum();
+        }
+        warm;
+    "#;
+
+    // Declare enough fresh global `let` bindings in a second script to force
+    // `Realm::resize_global_env()` to reallocate the declarative bindings buffer.
+    let mut resize_script = String::new();
+    for i in 0..256 {
+        use std::fmt::Write;
+        writeln!(&mut resize_script, "let extra_global_binding_{i} = {i};").unwrap();
+    }
+    resize_script.push_str("gCounter = 42;\n");
+
+    let verify_script = r#"
+        let total = 0;
+        for (let r = 0; r < 40; r++) {
+            total += readGlobalAndSum();
+        }
+        `${gCounter}|${extra_global_binding_255}|${total}`;
+    "#;
+
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Tier::new(8, true))
+        .expect("baseline");
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+
+    for ctx in [&mut interpreter, &mut optimized] {
+        ctx.eval(Source::from_bytes(setup_script)).expect("setup");
+        ctx.eval(Source::from_bytes(&resize_script))
+            .expect("resize");
+    }
+    let expected = interpreter
+        .eval(Source::from_bytes(verify_script))
+        .expect("interp verify");
+    let actual = optimized
+        .eval(Source::from_bytes(verify_script))
+        .expect("jit verify");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual.as_string().expect("string").to_std_string_escaped(),
+        "42|255|5600"
+    );
+}

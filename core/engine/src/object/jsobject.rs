@@ -67,6 +67,31 @@ pub struct ErasedObjectData {}
 
 impl JsData for ErasedObjectData {}
 
+thread_local! {
+    /// Monotonic counter incremented whenever any `JsObject` is mutably borrowed
+    /// through `try_borrow_mut` / dense-grow helpers. Used by the optimizing JIT
+    /// to avoid bumping `Tier::const_gen` on re-entry when the interpreter only
+    /// executed pure / read-only operations between native calls.
+    static OBJECT_MUTATION_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+#[inline]
+fn bump_object_mutation_epoch() {
+    OBJECT_MUTATION_EPOCH.with(|epoch| {
+        let next = epoch.get().wrapping_add(1);
+        epoch.set(if next == 0 { 1 } else { next });
+    });
+}
+
+impl JsObject {
+    /// Returns the thread-local object mutation epoch.
+    #[cfg(all(feature = "jit", not(feature = "jsvalue-enum")))]
+    #[inline]
+    pub(crate) fn object_mutation_epoch() -> u64 {
+        OBJECT_MUTATION_EPOCH.with(std::cell::Cell::get)
+    }
+}
+
 /// Garbage collected `Object`.
 #[derive(Trace, Finalize)]
 #[boa_gc(unsafe_no_drop)]
@@ -771,6 +796,33 @@ impl JsObject {
     pub(crate) const JIT_ORDINARY_REALM_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
         + std::mem::offset_of!(OrdinaryFunction, realm)
         + crate::realm::Realm::JIT_INNER_OFFSET;
+    const JIT_TYPED_ARRAY_DATA_OFFSET: usize = {
+        assert!(
+            GcBox::<VTableObject<crate::builtins::typed_array::TypedArray>>::VALUE_OFFSET
+                == GcBox::<ErasedVTableObject>::VALUE_OFFSET
+        );
+        assert!(
+            std::mem::offset_of!(
+                VTableObject<crate::builtins::typed_array::TypedArray>,
+                object
+            ) == std::mem::offset_of!(ErasedVTableObject, object)
+        );
+        assert!(
+            GcRefCell::<Object<crate::builtins::typed_array::TypedArray>>::VALUE_OFFSET
+                == GcRefCell::<ErasedObject>::VALUE_OFFSET
+        );
+        Self::JIT_CELL_OFFSET
+            + GcRefCell::<Object<crate::builtins::typed_array::TypedArray>>::VALUE_OFFSET
+            + Object::<crate::builtins::typed_array::TypedArray>::JIT_DATA_OFFSET
+    };
+    pub(crate) const JIT_TYPED_ARRAY_DATA_SLOT_OFFSET: usize = Self::JIT_TYPED_ARRAY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::typed_array::TypedArray, jit_data_slot);
+    pub(crate) const JIT_TYPED_ARRAY_BYTE_OFFSET_OFFSET: usize = Self::JIT_TYPED_ARRAY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::typed_array::TypedArray, byte_offset);
+    pub(crate) const JIT_TYPED_ARRAY_LENGTH_OFFSET: usize = Self::JIT_TYPED_ARRAY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::typed_array::TypedArray, jit_length);
+    pub(crate) const JIT_TYPED_ARRAY_KIND_OFFSET: usize = Self::JIT_TYPED_ARRAY_DATA_OFFSET
+        + std::mem::offset_of!(crate::builtins::typed_array::TypedArray, jit_kind);
 
     /// Builds a compile-time byte template for JIT-inlined allocation of an ordinary object
     /// with exact `inline_slots` inline properties in `shape`.
@@ -851,7 +903,7 @@ impl JsObject {
     #[cfg(not(feature = "trace"))]
     pub(crate) const JIT_SHAPE_OFFSET: usize =
         Self::JIT_PROPERTIES_OFFSET + std::mem::offset_of!(PropertyMap, shape);
-    pub(super) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
+    pub(crate) const JIT_STORAGE_DATA_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
         + std::mem::offset_of!(PropertyMap, storage)
         + ObjectStorage::DATA_OFFSET;
     pub(crate) const JIT_STORAGE_CAPACITY_OFFSET: usize = Self::JIT_PROPERTIES_OFFSET
@@ -950,6 +1002,21 @@ impl<T: NativeObject> JitInlineTemplate<T> {
     #[inline]
     pub(crate) const fn inline_capacity(&self) -> usize {
         self.inline_capacity
+    }
+
+    #[inline]
+    pub(crate) const fn words(&self) -> &[u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()] {
+        &self.words
+    }
+
+    #[inline]
+    pub(crate) const fn class(&self) -> usize {
+        self.layout.class()
+    }
+
+    #[inline]
+    pub(crate) const fn head_size() -> usize {
+        size_of::<GcBox<VTableObject<T>>>()
     }
 
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
@@ -2455,6 +2522,7 @@ impl<T: NativeObject> JsObject<T> {
             .try_borrow_mut()
             .map_err(|_| BorrowMutError)?;
         Gc::clear_trivial_and_no_counted(&self.inner);
+        bump_object_mutation_epoch();
         Ok(borrowed)
     }
 
@@ -2476,6 +2544,7 @@ impl<T: NativeObject> JsObject<T> {
             .try_borrow_mut()
             .map_err(|_| BorrowMutError)?;
         Gc::clear_trivial_drop(&self.inner);
+        bump_object_mutation_epoch();
         Ok(borrowed)
     }
 
@@ -2499,6 +2568,7 @@ impl<T: NativeObject> JsObject<T> {
             return None;
         }
         Gc::clear_trivial_drop(&self.inner);
+        bump_object_mutation_epoch();
         // SAFETY: `is_unborrowed()` verified no active borrow exists on this cell, and the
         // caller guarantees `f` neither triggers GC nor re-enters any `GcRefCell` borrow.
         Some(f(unsafe { &mut *self.inner.object.as_ptr() }))

@@ -16,8 +16,9 @@ pub(crate) mod utils;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 use aligned_vec::{ABox, AVec, ConstAlign};
 pub use shared::SharedArrayBuffer;
@@ -299,15 +300,55 @@ pub struct ArrayBuffer {
 
     /// Whether this buffer is an immutable `ArrayBuffer` (has an Immutable Data Block).
     immutable: bool,
+
+    /// Non-null data pointer for fixed-length, attached, engine-owned buffers.
+    /// Cleared to null whenever the buffer is detached, transferred, external, or resizable.
+    #[unsafe_ignore_trace]
+    jit_data_ptr: Cell<*mut u8>,
 }
 
 impl ArrayBuffer {
+    #[inline]
+    fn init_jit_data_ptr(
+        data: Option<&Block>,
+        max_byte_len: Option<u64>,
+        immutable: bool,
+    ) -> Cell<*mut u8> {
+        let ptr = if !immutable
+            && max_byte_len.is_none()
+            && let Some(Block::Owned(vec)) = data
+        {
+            vec.as_ptr().cast_mut()
+        } else {
+            ptr::null_mut()
+        };
+        Cell::new(ptr)
+    }
+
+    #[inline]
+    pub(crate) fn jit_data_ptr_slot(&self) -> *const *mut u8 {
+        self.jit_data_ptr.as_ptr().cast_const()
+    }
+
+    #[inline]
+    fn restore_owned_data(&mut self, bytes: AlignedVec<u8>) {
+        let ptr = if !self.immutable && self.max_byte_len.is_none() {
+            bytes.as_ptr().cast_mut()
+        } else {
+            ptr::null_mut()
+        };
+        self.data = Some(Block::Owned(bytes));
+        self.jit_data_ptr.set(ptr);
+    }
+
     pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
+        let jit_ptr = data.as_ptr().cast_mut();
         Self {
             data: Some(Block::Owned(data)),
             max_byte_len: None,
             detach_key,
             immutable: false,
+            jit_data_ptr: Cell::new(jit_ptr),
         }
     }
 
@@ -356,6 +397,7 @@ impl ArrayBuffer {
             max_byte_len: None,
             detach_key,
             immutable: false,
+            jit_data_ptr: Cell::new(ptr::null_mut()),
         }
     }
 
@@ -366,6 +408,7 @@ impl ArrayBuffer {
             max_byte_len: None,
             detach_key: JsValue::undefined(),
             immutable: true,
+            jit_data_ptr: Cell::new(ptr::null_mut()),
         }
     }
 
@@ -403,6 +446,10 @@ impl ArrayBuffer {
         if self.immutable {
             return None;
         }
+        debug_assert!(
+            self.jit_data_ptr.get().is_null(),
+            "fixed-length ArrayBuffer must not expose growable vec_mut"
+        );
         match self.data.as_mut()? {
             Block::Owned(vec) => Some(vec),
             Block::External(_) => None,
@@ -413,7 +460,10 @@ impl ArrayBuffer {
     /// detaches it. A buffer over external bytes stays attached.
     fn take_owned(&mut self) -> Option<AlignedVec<u8>> {
         match self.data.take()? {
-            Block::Owned(vec) => Some(vec),
+            Block::Owned(vec) => {
+                self.jit_data_ptr.set(ptr::null_mut());
+                Some(vec)
+            }
             external @ Block::External(_) => {
                 self.data = Some(external);
                 None
@@ -423,6 +473,7 @@ impl ArrayBuffer {
 
     /// Sets the maximum byte length of the buffer, returning the previous value if present.
     pub(crate) fn set_max_byte_length(&mut self, max_byte_len: u64) -> Option<u64> {
+        self.jit_data_ptr.set(ptr::null_mut());
         self.max_byte_len.replace(max_byte_len)
     }
 
@@ -506,6 +557,7 @@ impl ArrayBuffer {
                 .into());
         }
 
+        self.jit_data_ptr.set(ptr::null_mut());
         Ok(match self.data.take() {
             Some(Block::Owned(vec)) => Some(vec),
             Some(Block::External(_)) | None => None,
@@ -1155,7 +1207,7 @@ impl ArrayBuffer {
 
         // 9. If arrayBuffer.[[ArrayBufferDetachKey]] is not undefined, throw a TypeError exception.
         if !buf.borrow().data().detach_key.is_undefined() {
-            buf.borrow_mut().data_mut().data = Some(Block::Owned(bytes));
+            buf.borrow_mut().data_mut().restore_owned_data(bytes);
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a buffer with a detach key")
                 .into());
@@ -1175,7 +1227,7 @@ impl ArrayBuffer {
         // 17. Return newBuffer.
         if let Some(new_max_len) = new_max_len {
             if new_len > new_max_len {
-                buf.borrow_mut().data_mut().data = Some(Block::Owned(bytes));
+                buf.borrow_mut().data_mut().restore_owned_data(bytes);
                 return Err(JsNativeError::range()
                     .with_message("`length` cannot be bigger than `maxByteLength`")
                     .into());
@@ -1184,13 +1236,13 @@ impl ArrayBuffer {
             bytes.resize(new_len as usize, 0);
         } else {
             if new_len > context.host_hooks().max_buffer_size(context) {
-                buf.borrow_mut().data_mut().data = Some(Block::Owned(bytes));
+                buf.borrow_mut().data_mut().restore_owned_data(bytes);
                 return Err(JsNativeError::range()
                     .with_message("cannot allocate a buffer that exceeds the maximum buffer size")
                     .into());
             }
             let Ok(new_len_usize) = usize::try_from(new_len) else {
-                buf.borrow_mut().data_mut().data = Some(Block::Owned(bytes));
+                buf.borrow_mut().data_mut().restore_owned_data(bytes);
                 return Err(JsNativeError::range()
                     .with_message("couldn't allocate the data block")
                     .into());
@@ -1207,14 +1259,18 @@ impl ArrayBuffer {
             .array_buffer()
             .prototype();
 
+        let new_data = Some(Block::Owned(bytes));
+        let immutable = MODE == 2;
+        let new_jit_ptr = Self::init_jit_data_ptr(new_data.as_ref(), new_max_len, immutable);
         Ok(JsObject::from_proto_and_data_with_shared_shape(
             context.root_shape(),
             prototype,
             ArrayBuffer {
-                data: Some(Block::Owned(bytes)),
+                data: new_data,
                 max_byte_len: new_max_len,
                 detach_key: JsValue::undefined(),
-                immutable: MODE == 2,
+                immutable,
+                jit_data_ptr: new_jit_ptr,
             },
         )
         .into())
@@ -1259,18 +1315,21 @@ impl ArrayBuffer {
         //        throw if, for example, virtual memory cannot be reserved up front.
         let block = create_byte_data_block(byte_len, max_byte_len, context)?;
 
+        let data = Some(Block::Owned(block));
+        let jit_data_ptr = Self::init_jit_data_ptr(data.as_ref(), max_byte_len, false);
         let obj = JsObject::new(
             context.root_shape(),
             prototype,
             Self {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
-                data: Some(Block::Owned(block)),
+                data,
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,
                 detach_key: JsValue::undefined(),
                 immutable: false,
+                jit_data_ptr,
             },
         );
 

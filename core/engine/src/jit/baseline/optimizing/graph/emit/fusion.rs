@@ -516,15 +516,6 @@ impl Emitter<'_, '_> {
         };
         let func_val = self.word(function_ptr);
         let meta_val = self.word(meta_ptr);
-        let bits = self.helper(
-            self.signatures.fetch_captured_batch,
-            new_object_literal_2 as *const () as usize,
-            &[self.activation, func_val, meta_val, a, b],
-        );
-        let def1_miss = self.builder.create_block();
-        self.builder.set_cold_block(def1_miss);
-        self.require_nonzero(bits, def1_miss);
-        cold_misses.push((def1_miss, frame.misses[&def1_op.pc], true));
         let t0 = frame.types.register(fusion.def0_index, fusion.src0);
         let t1 = frame.types.register(fusion.def1_index, fusion.src1);
         let pair_tys = if fusion.slot0 == 0 {
@@ -532,6 +523,40 @@ impl Emitter<'_, '_> {
         } else {
             [t1, t0]
         };
+        #[cfg(not(feature = "trace"))]
+        let inlined = unsafe { &*(meta_ptr as *const ObjectLiteralMeta) }
+            .get_or_init(frame.function)
+            .and_then(|(_, tpl)| tpl.as_ref())
+            .and_then(|tpl| {
+                self.emit_inline_nursery_alloc(
+                    tpl,
+                    lit_shape.as_ref(),
+                    &[a, b],
+                    pair_tys.iter().all(|t| t.is_non_owning()),
+                    Some(&pair_tys),
+                    false,
+                    |this| {
+                        this.helper(
+                            this.signatures.fetch_captured_batch,
+                            new_object_literal_2 as *const () as usize,
+                            &[this.activation, func_val, meta_val, a, b],
+                        )
+                    },
+                )
+            });
+        #[cfg(feature = "trace")]
+        let inlined: Option<Value> = None;
+        let bits = inlined.unwrap_or_else(|| {
+            self.helper(
+                self.signatures.fetch_captured_batch,
+                new_object_literal_2 as *const () as usize,
+                &[self.activation, func_val, meta_val, a, b],
+            )
+        });
+        let def1_miss = self.builder.create_block();
+        self.builder.set_cold_block(def1_miss);
+        self.require_nonzero(bits, def1_miss);
+        cold_misses.push((def1_miss, frame.misses[&def1_op.pc], true));
         self.mark_field_rep_dirty_shape_if_widening(lit_shape, &pair_tys);
 
         self.invalidate_slot_cache_gc();

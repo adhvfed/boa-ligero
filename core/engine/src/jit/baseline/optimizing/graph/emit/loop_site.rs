@@ -164,7 +164,12 @@ impl Emitter<'_, '_> {
             .brif(slow_resume, reloaded, &[slow_resume.into()], interpret, &[]);
 
         self.builder.switch_to_block(reloaded);
-        self.clobber();
+        let may_mutate = site.may_mutate_const_deps();
+        if may_mutate {
+            self.clobber();
+        } else {
+            self.clobber_local();
+        }
         let resume = self.builder.block_params(reloaded)[0];
         let reload_regs_ptr = self.builder.ins().stack_addr(WORD, regs_slot, 0);
         if let Some(loop_iterations) = frame.loop_iterations {
@@ -213,8 +218,10 @@ impl Emitter<'_, '_> {
                     slot.set_pair(self.builder, value);
                 }
             }
-            self.emit_field_rep_check_point(frame.misses[&first_exit], &FieldRepDirty::Any);
-            self.emit_const_deps_check_point(frame.misses[&first_exit]);
+            if may_mutate {
+                self.emit_field_rep_check_point(frame.misses[&first_exit], &FieldRepDirty::Any);
+                self.emit_const_deps_check_point(frame.misses[&first_exit]);
+            }
             self.builder.ins().jump(frame.blocks[&first_exit], &[]);
 
             self.builder.switch_to_block(slow_dispatch);
@@ -286,8 +293,10 @@ impl Emitter<'_, '_> {
         }
         let deopt_dispatch = self.builder.create_block();
         self.builder.set_cold_block(deopt_dispatch);
-        self.emit_field_rep_check_point(deopt_dispatch, &FieldRepDirty::Any);
-        self.emit_const_deps_check_point(deopt_dispatch);
+        if may_mutate {
+            self.emit_field_rep_check_point(deopt_dispatch, &FieldRepDirty::Any);
+            self.emit_const_deps_check_point(deopt_dispatch);
+        }
         dispatch.emit(self.builder, resume, interpret);
 
         self.builder.switch_to_block(deopt_dispatch);

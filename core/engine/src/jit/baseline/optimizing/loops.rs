@@ -2868,6 +2868,19 @@ impl Site {
         self.has_calls
     }
 
+    /// True if executing this loop site can mutate any object property, indexed
+    /// element, or run JS (which could invalidate `ConstDeps` or `FieldRepDeps`).
+    pub(super) fn may_mutate_const_deps(&self) -> bool {
+        self.has_calls
+            || self.use_deopt
+            || self.operations.iter().any(|op| {
+                matches!(
+                    op.step,
+                    Step::Store(..) | Step::StoreNamed(..) | Step::StoreBinding(..) | Step::Call(_)
+                )
+            })
+    }
+
     pub(super) fn has_indexed_access(&self) -> bool {
         self.operations
             .iter()

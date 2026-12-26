@@ -243,6 +243,554 @@ impl Emitter<'_, '_> {
         self.materialize_fields_inner(template, fields, all_primitive, field_types, miss, load)
     }
 
+    /// Emits an inline bump-pointer / bitmap nursery allocation for a fixed-shape
+    /// ordinary object with `field_vals.len()` initial inline properties, falling
+    /// back to the cold `slow_helper` on nursery refill, `MAX_ROOTS` exhaustion,
+    /// `gc-stress`/null `fast_gc`, string/symbol/bigint fields, or `SlotRep` /
+    /// `slot_shape` widening.
+    #[cfg(not(feature = "trace"))]
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
+    pub(super) fn emit_inline_nursery_alloc(
+        &mut self,
+        tpl: &crate::object::JitInlineTemplate<crate::builtins::OrdinaryObject>,
+        shape: Option<&SharedShape>,
+        field_vals: &[Value],
+        all_primitive: bool,
+        field_types: Option<&[KnownType]>,
+        skip_slot_rep_checks: bool,
+        emit_slow: impl FnOnce(&mut Self) -> Value,
+    ) -> Option<Value> {
+        use crate::object::shape::shared_shape::SlotRep;
+
+        #[derive(Clone, Copy)]
+        enum SlotCheck {
+            None,
+            Bounds(u64, u64),
+            ObjectShape {
+                min_u: u64,
+                span: u64,
+                allow_null: bool,
+                expected_shape: usize,
+                need_bounds: bool,
+            },
+        }
+
+        let n = field_vals.len();
+        if n == 0 || n > 8 || tpl.inline_capacity() < n {
+            return None;
+        }
+
+        let mut checks = [SlotCheck::None; 8];
+        let mut non_string_indices = [false; 8];
+        let mut any_non_string_check = false;
+
+        if !skip_slot_rep_checks {
+            let shared = shape?;
+            let observed = shared.owning_slots() | shared.non_object_slots();
+            let mask = (1u64 << n) - 1;
+            if (observed & mask) != mask {
+                return None;
+            }
+
+            for i in 0..n {
+                let rep = shared.slot_rep(i as u32);
+                let ty = field_types.and_then(|tys| tys.get(i).copied());
+                match rep {
+                    SlotRep::Any => {
+                        checks[i] = SlotCheck::None;
+                        let known_no_str = all_primitive
+                            || ty.is_some_and(|t| {
+                                t.is_non_owning()
+                                    || matches!(
+                                        t,
+                                        KnownType::Object
+                                            | KnownType::ObjectShape(_)
+                                            | KnownType::ObjectOrNull
+                                            | KnownType::ObjectShapeOrNull(_)
+                                    )
+                            });
+                        if !known_no_str {
+                            non_string_indices[i] = true;
+                            any_non_string_check = true;
+                        }
+                    }
+                    SlotRep::Int32 | SlotRep::Number | SlotRep::Bool | SlotRep::NonOwning => {
+                        let satisfied = ty.is_some_and(|t| match rep {
+                            SlotRep::Int32 => matches!(t, KnownType::Int32),
+                            SlotRep::Number => {
+                                matches!(t, KnownType::Int32 | KnownType::Float | KnownType::Number)
+                            }
+                            SlotRep::Bool => matches!(t, KnownType::Bool),
+                            SlotRep::NonOwning => t.is_non_owning(),
+                            _ => false,
+                        });
+                        if !satisfied {
+                            let (lo, hi) = rep.jit_signed_bounds();
+                            let min_u = lo.cast_unsigned();
+                            let span = hi.cast_unsigned().wrapping_sub(min_u);
+                            checks[i] = SlotCheck::Bounds(min_u, span);
+                        }
+                    }
+                    SlotRep::Object | SlotRep::ObjectOrNull => {
+                        let raw_ss = shared.raw_slot_shape(i as u32);
+                        if raw_ss == 0 {
+                            // Shape not yet observed on this slot; let helper observe it first.
+                            return None;
+                        }
+                        let expected_shape = if raw_ss == usize::MAX { 0 } else { raw_ss };
+                        let allow_null = matches!(rep, SlotRep::ObjectOrNull);
+                        let bounds_satisfied = ty.is_some_and(|t| match rep {
+                            SlotRep::Object => {
+                                matches!(t, KnownType::Object | KnownType::ObjectShape(_))
+                            }
+                            SlotRep::ObjectOrNull => matches!(
+                                t,
+                                KnownType::Object
+                                    | KnownType::ObjectShape(_)
+                                    | KnownType::ObjectOrNull
+                                    | KnownType::ObjectShapeOrNull(_)
+                            ),
+                            _ => false,
+                        });
+                        let shape_satisfied = expected_shape == 0
+                            || ty.is_some_and(|t| match t {
+                                KnownType::ObjectShape(s) => {
+                                    (s & (expected_shape | !Shape::JIT_INLINE_STORAGE_BIT))
+                                        == expected_shape
+                                }
+                                KnownType::ObjectShapeOrNull(s) if allow_null => {
+                                    (s & (expected_shape | !Shape::JIT_INLINE_STORAGE_BIT))
+                                        == expected_shape
+                                }
+                                _ => false,
+                            });
+                        if bounds_satisfied && shape_satisfied {
+                            checks[i] = SlotCheck::None;
+                        } else if shape_satisfied {
+                            let (lo, hi) = rep.jit_signed_bounds();
+                            let min_u = lo.cast_unsigned();
+                            let span = hi.cast_unsigned().wrapping_sub(min_u);
+                            checks[i] = SlotCheck::Bounds(min_u, span);
+                        } else {
+                            let (lo, hi) = rep.jit_signed_bounds();
+                            let min_u = lo.cast_unsigned();
+                            let span = hi.cast_unsigned().wrapping_sub(min_u);
+                            checks[i] = SlotCheck::ObjectShape {
+                                min_u,
+                                span,
+                                allow_null,
+                                expected_shape,
+                                need_bounds: !bounds_satisfied,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, WORD);
+
+        // 1. Check `ObjectRoots` capacity.
+        let obj_idx = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.objects,
+            offset_of!(ObjectRoots, len) as i32,
+        );
+        let roots_full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            obj_idx,
+            crate::jit::baseline::optimizing::MAX_ROOTS as i64,
+        );
+        self.check(roots_full, slow);
+
+        // 2. Check no SlotRep::Any field is a Symbol / BigInt; strings are retained inline below.
+        let mut candidate_max_val: Option<Value> = None;
+        if any_non_string_check {
+            for i in 0..n {
+                if non_string_indices[i] {
+                    candidate_max_val = Some(match candidate_max_val {
+                        None => field_vals[i],
+                        Some(prev) => self.builder.ins().smax(prev, field_vals[i]),
+                    });
+                }
+            }
+            if let Some(mv) = candidate_max_val {
+                let is_sym_or_above = self.builder.ins().icmp_imm(
+                    IntCC::SignedGreaterThanOrEqual,
+                    mv,
+                    JsValue::JIT_SYMBOL_TAG.cast_signed(),
+                );
+                self.check(is_sym_or_above, slow);
+            }
+        }
+
+        // 3. Per-slot SlotRep bounds & object-shape checks.
+        for i in 0..n {
+            let val = field_vals[i];
+            match checks[i] {
+                SlotCheck::None => {}
+                SlotCheck::Bounds(min_u, span) => {
+                    let diff = self
+                        .builder
+                        .ins()
+                        .iadd_imm(val, min_u.wrapping_neg().cast_signed());
+                    let oob = self.builder.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThan,
+                        diff,
+                        span.cast_signed(),
+                    );
+                    self.check(oob, slow);
+                }
+                SlotCheck::ObjectShape {
+                    min_u,
+                    span,
+                    allow_null,
+                    expected_shape,
+                    need_bounds,
+                } => {
+                    if need_bounds {
+                        let diff = self
+                            .builder
+                            .ins()
+                            .iadd_imm(val, min_u.wrapping_neg().cast_signed());
+                        let oob = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedGreaterThan,
+                            diff,
+                            span.cast_signed(),
+                        );
+                        self.check(oob, slow);
+                    }
+                    let after_shape = if allow_null {
+                        let check_blk = self.create_block();
+                        let skip_blk = self.create_block();
+                        let is_null = self.builder.ins().icmp_imm(
+                            IntCC::Equal,
+                            val,
+                            JsValue::JIT_NULL_BITS.cast_signed(),
+                        );
+                        self.builder
+                            .ins()
+                            .brif(is_null, skip_blk, &[], check_blk, &[]);
+                        self.builder.seal_block(check_blk);
+                        self.builder.switch_to_block(check_blk);
+                        Some(skip_blk)
+                    } else {
+                        None
+                    };
+                    let obj_ptr = self
+                        .builder
+                        .ins()
+                        .band_imm(val, JsValue::JIT_POINTER_MASK.cast_signed());
+                    let actual_shape = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        obj_ptr,
+                        JsObject::JIT_SHAPE_OFFSET as i32,
+                    );
+                    let mask_bits = (expected_shape | !Shape::JIT_INLINE_STORAGE_BIT) as i64;
+                    let masked = self.builder.ins().band_imm(actual_shape, mask_bits);
+                    let mismatch =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, masked, expected_shape as i64);
+                    self.check(mismatch, slow);
+                    if let Some(skip_blk) = after_shape {
+                        self.builder.ins().jump(skip_blk, &[]);
+                        self.builder.seal_block(skip_blk);
+                        self.builder.switch_to_block(skip_blk);
+                    }
+                }
+            }
+        }
+
+        // 4. Load `fast_gc` pointer from `Activation` (invariant across activation).
+        let fast_gc = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted().with_readonly(),
+            self.activation,
+            offset_of!(Activation, fast_gc) as i32,
+        );
+        let gc_null = self.builder.ins().icmp_imm(IntCC::Equal, fast_gc, 0);
+        self.check(gc_null, slow);
+
+        // 5. Locate `BoaGc::arena::nursery_alloc[class]` and verify `head_size`.
+        let class = tpl.class();
+        let stride = (class * boa_gc::jit::BOX_ALIGNMENT) as i64;
+        let alloc_off =
+            (boa_gc::jit::NURSERY_ALLOC_OFFSET + class * boa_gc::jit::NURSERY_ALLOC_STRIDE) as i64;
+        let alloc_ptr = self.builder.ins().iadd_imm(fast_gc, alloc_off);
+        let head_size = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            alloc_ptr,
+            boa_gc::jit::NURSERY_HEAD_SIZE_OFFSET as i32,
+        );
+        let wrong_head = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            head_size,
+            crate::object::JitInlineTemplate::<crate::builtins::OrdinaryObject>::head_size() as i64,
+        );
+        self.check(wrong_head, slow);
+
+        // 6. Pop a slot from bump nursery (`ptr < end`) or recycled bitmap (`bits != 0`).
+        let ptr = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            alloc_ptr,
+            boa_gc::jit::NURSERY_PTR_OFFSET as i32,
+        );
+        let end = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            alloc_ptr,
+            boa_gc::jit::NURSERY_END_OFFSET as i32,
+        );
+        let is_bump = self.builder.ins().icmp(IntCC::UnsignedLessThan, ptr, end);
+
+        let bump_blk = self.create_block();
+        let init_blk = self.create_block();
+        self.builder.append_block_param(init_blk, WORD);
+
+        if class >= boa_gc::jit::BITMAP_MIN_CLASS {
+            let bitmap_blk = self.create_block();
+            self.builder
+                .ins()
+                .brif(is_bump, bump_blk, &[], bitmap_blk, &[]);
+            self.builder.seal_block(bump_blk);
+            self.builder.seal_block(bitmap_blk);
+
+            self.builder.switch_to_block(bump_blk);
+            let next_ptr = self.builder.ins().iadd_imm(ptr, stride);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                next_ptr,
+                alloc_ptr,
+                boa_gc::jit::NURSERY_PTR_OFFSET as i32,
+            );
+            self.builder.ins().jump(init_blk, &[ptr.into()]);
+
+            self.builder.switch_to_block(bitmap_blk);
+            let bits = self.builder.ins().load(
+                WORD,
+                MemFlags::trusted(),
+                alloc_ptr,
+                boa_gc::jit::NURSERY_BITS_OFFSET as i32,
+            );
+            let no_bits = self.builder.ins().icmp_imm(IntCC::Equal, bits, 0);
+            self.check(no_bits, slow);
+            let bit = self.builder.ins().ctz(bits);
+            let bits_m1 = self.builder.ins().iadd_imm(bits, -1);
+            let next_bits = self.builder.ins().band(bits, bits_m1);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                next_bits,
+                alloc_ptr,
+                boa_gc::jit::NURSERY_BITS_OFFSET as i32,
+            );
+            let slot_off = if (stride as u64).is_power_of_two() {
+                self.builder
+                    .ins()
+                    .ishl_imm(bit, i64::from(stride.trailing_zeros()))
+            } else {
+                self.builder.ins().imul_imm(bit, stride)
+            };
+            let bitmap_slot = self.builder.ins().iadd(ptr, slot_off);
+            self.builder.ins().jump(init_blk, &[bitmap_slot.into()]);
+        } else {
+            self.builder.ins().brif(is_bump, bump_blk, &[], slow, &[]);
+            self.builder.seal_block(bump_blk);
+
+            self.builder.switch_to_block(bump_blk);
+            let next_ptr = self.builder.ins().iadd_imm(ptr, stride);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                next_ptr,
+                alloc_ptr,
+                boa_gc::jit::NURSERY_PTR_OFFSET as i32,
+            );
+            self.builder.ins().jump(init_blk, &[ptr.into()]);
+        }
+
+        // 7. Initialize template header, inline payload pointer, fields, and root slot.
+        self.builder.seal_block(init_blk);
+        self.builder.switch_to_block(init_blk);
+        let slot = self.builder.block_params(init_blk)[0];
+        let payload = self
+            .builder
+            .ins()
+            .iadd_imm(slot, JsObject::JIT_PAYLOAD_OFFSET as i64);
+        let words = tpl.words();
+        let big_word_count = words
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &w)| {
+                idx * size_of::<u64>() != JsObject::JIT_STORAGE_DATA_OFFSET && w > 0xffff
+            })
+            .count();
+        let tpl_words_ptr = (big_word_count >= 2).then(|| self.word(words.as_ptr() as usize));
+        let zero_word = words
+            .iter()
+            .enumerate()
+            .any(|(idx, &w)| idx * size_of::<u64>() != JsObject::JIT_STORAGE_DATA_OFFSET && w == 0)
+            .then(|| self.word(0));
+        for (word_idx, &word_val) in words.iter().enumerate() {
+            let byte_off = word_idx * size_of::<u64>();
+            if byte_off == JsObject::JIT_STORAGE_DATA_OFFSET {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), payload, slot, byte_off as i32);
+            } else if word_val == 0 {
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    zero_word.expect("checked above"),
+                    slot,
+                    byte_off as i32,
+                );
+            } else if let Some(src_ptr) = tpl_words_ptr.filter(|_| word_val > 0xffff) {
+                let w = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted().with_readonly(),
+                    src_ptr,
+                    byte_off as i32,
+                );
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), w, slot, byte_off as i32);
+            } else {
+                let w = self.builder.ins().iconst(WORD, word_val.cast_signed());
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), w, slot, byte_off as i32);
+            }
+        }
+        for (i, &val) in field_vals.iter().enumerate() {
+            let off = (JsObject::JIT_PAYLOAD_OFFSET + i * size_of::<u64>()) as i32;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), val, slot, off);
+        }
+        if let Some(mv) = candidate_max_val {
+            let has_str = self.builder.ins().icmp_imm(
+                IntCC::SignedGreaterThanOrEqual,
+                mv,
+                JsValue::JIT_STRING_TAG.cast_signed(),
+            );
+            let retain_blk = self.create_block();
+            let after_retain = self.create_block();
+            self.builder.set_cold_block(retain_blk);
+            self.builder
+                .ins()
+                .brif(has_str, retain_blk, &[], after_retain, &[]);
+            self.builder.seal_block(retain_blk);
+            self.builder.switch_to_block(retain_blk);
+            let has_heap = self.builder.declare_var(types::I8);
+            let zero_i8 = self.builder.ins().iconst(types::I8, 0);
+            let one_i8 = self.builder.ins().iconst(types::I8, 1);
+            self.builder.def_var(has_heap, zero_i8);
+            for i in 0..n {
+                if !non_string_indices[i] {
+                    continue;
+                }
+                let val = field_vals[i];
+                let is_str = self.builder.ins().icmp_imm(
+                    IntCC::SignedGreaterThanOrEqual,
+                    val,
+                    JsValue::JIT_STRING_TAG.cast_signed(),
+                );
+                let str_blk = self.create_block();
+                let next_blk = self.create_block();
+                self.builder.set_cold_block(str_blk);
+                self.builder.ins().brif(is_str, str_blk, &[], next_blk, &[]);
+                self.builder.seal_block(str_blk);
+                self.builder.switch_to_block(str_blk);
+                let sptr = self
+                    .builder
+                    .ins()
+                    .band_imm(val, JsValue::JIT_POINTER_MASK.cast_signed());
+                let shdr = self.builder.ins().load(WORD, MemFlags::trusted(), sptr, 0);
+                let is_static = self
+                    .builder
+                    .ins()
+                    .band_imm(shdr, JsString::JIT_STATIC_FLAG.cast_signed());
+                let inc_blk = self.create_block();
+                self.builder.set_cold_block(inc_blk);
+                self.builder
+                    .ins()
+                    .brif(is_static, next_blk, &[], inc_blk, &[]);
+                self.builder.seal_block(inc_blk);
+                self.builder.switch_to_block(inc_blk);
+                let rc = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    sptr,
+                    JsString::JIT_REFCOUNT_OFFSET as i32,
+                );
+                let next_rc = self.builder.ins().iadd_imm(rc, 1);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    next_rc,
+                    sptr,
+                    JsString::JIT_REFCOUNT_OFFSET as i32,
+                );
+                self.builder.def_var(has_heap, one_i8);
+                self.builder.ins().jump(next_blk, &[]);
+                self.builder.seal_block(next_blk);
+                self.builder.switch_to_block(next_blk);
+            }
+            let any_heap = self.builder.use_var(has_heap);
+            let mark_blk = self.create_block();
+            self.builder.set_cold_block(mark_blk);
+            self.builder
+                .ins()
+                .brif(any_heap, mark_blk, &[], after_retain, &[]);
+            self.builder.seal_block(mark_blk);
+            self.builder.switch_to_block(mark_blk);
+            self.invoke(
+                self.signatures.write_barrier,
+                mark_object_storage_non_gc_owned_jit as *const () as usize,
+                &[slot],
+            );
+            self.builder.ins().jump(after_retain, &[]);
+            self.builder.seal_block(after_retain);
+            self.builder.switch_to_block(after_retain);
+        }
+        let obj_bits = self
+            .builder
+            .ins()
+            .bor_imm(slot, JsValue::JIT_FIRST_POINTER_TAG.cast_signed());
+        let slots_base = self
+            .builder
+            .ins()
+            .iadd_imm(self.objects, offset_of!(ObjectRoots, slots) as i64);
+        let root_off = self.builder.ins().ishl_imm(obj_idx, 3);
+        let root_addr = self.builder.ins().iadd(slots_base, root_off);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), obj_bits, root_addr, 0);
+        let next_idx = self.builder.ins().iadd_imm(obj_idx, 1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            next_idx,
+            self.objects,
+            offset_of!(ObjectRoots, len) as i32,
+        );
+        self.builder.ins().jump(done, &[obj_bits.into()]);
+
+        // 8. Cold fallback helper.
+        self.builder.seal_block(slow);
+        self.builder.switch_to_block(slow);
+        let slow_bits = emit_slow(self);
+        self.builder.ins().jump(done, &[slow_bits.into()]);
+
+        self.builder.seal_block(done);
+        self.builder.switch_to_block(done);
+        Some(self.builder.block_params(done)[0])
+    }
+
     fn materialize_fields_inner<T: Copy>(
         &mut self,
         template_addr: usize,
@@ -264,11 +812,33 @@ impl Emitter<'_, '_> {
         let bits = match *fields {
             [a] => {
                 let a = load(a, self.builder).bits;
-                self.helper(
-                    self.signatures.construct_receiver,
-                    materialize_live_virtual_object_1 as *const () as usize,
-                    &[self.activation, template, a],
-                )
+                #[cfg(not(feature = "trace"))]
+                let inlined = template_ref.inline_alloc.as_ref().and_then(|tpl| {
+                    self.emit_inline_nursery_alloc(
+                        tpl,
+                        template_shape.as_ref(),
+                        &[a],
+                        all_primitive,
+                        field_types,
+                        false,
+                        |this| {
+                            this.helper(
+                                this.signatures.construct_receiver,
+                                materialize_live_virtual_object_1 as *const () as usize,
+                                &[this.activation, template, a],
+                            )
+                        },
+                    )
+                });
+                #[cfg(feature = "trace")]
+                let inlined: Option<Value> = None;
+                inlined.unwrap_or_else(|| {
+                    self.helper(
+                        self.signatures.construct_receiver,
+                        materialize_live_virtual_object_1 as *const () as usize,
+                        &[self.activation, template, a],
+                    )
+                })
             }
             [a, b] => {
                 let a = load(a, self.builder).bits;
@@ -302,11 +872,33 @@ impl Emitter<'_, '_> {
                         }
                     }
                 };
-                self.helper(
-                    self.signatures.read,
-                    helper,
-                    &[self.activation, template, a, b],
-                )
+                #[cfg(not(feature = "trace"))]
+                let inlined = template_ref.inline_alloc.as_ref().and_then(|tpl| {
+                    self.emit_inline_nursery_alloc(
+                        tpl,
+                        template_shape.as_ref(),
+                        &[a, b],
+                        all_primitive,
+                        field_types,
+                        false,
+                        |this| {
+                            this.helper(
+                                this.signatures.read,
+                                helper,
+                                &[this.activation, template, a, b],
+                            )
+                        },
+                    )
+                });
+                #[cfg(feature = "trace")]
+                let inlined: Option<Value> = None;
+                inlined.unwrap_or_else(|| {
+                    self.helper(
+                        self.signatures.read,
+                        helper,
+                        &[self.activation, template, a, b],
+                    )
+                })
             }
             [a, b, c] => {
                 let a = load(a, self.builder).bits;
@@ -317,20 +909,72 @@ impl Emitter<'_, '_> {
                 } else {
                     materialize_live_virtual_object_3 as *const () as usize
                 };
-                self.helper(
-                    self.signatures.fetch_captured_batch,
-                    helper,
-                    &[self.activation, template, a, b, c],
-                )
+                #[cfg(not(feature = "trace"))]
+                let inlined = template_ref.inline_alloc.as_ref().and_then(|tpl| {
+                    self.emit_inline_nursery_alloc(
+                        tpl,
+                        template_shape.as_ref(),
+                        &[a, b, c],
+                        all_primitive,
+                        field_types,
+                        false,
+                        |this| {
+                            this.helper(
+                                this.signatures.fetch_captured_batch,
+                                helper,
+                                &[this.activation, template, a, b, c],
+                            )
+                        },
+                    )
+                });
+                #[cfg(feature = "trace")]
+                let inlined: Option<Value> = None;
+                inlined.unwrap_or_else(|| {
+                    self.helper(
+                        self.signatures.fetch_captured_batch,
+                        helper,
+                        &[self.activation, template, a, b, c],
+                    )
+                })
             }
             _ => {
-                let values = self.spill_borrowed_values(fields, load);
-                let count = self.word(fields.len());
-                self.helper(
-                    self.signatures.read,
-                    materialize_live_virtual_object as *const () as usize,
-                    &[self.activation, template, values, count],
-                )
+                #[cfg(not(feature = "trace"))]
+                let inlined = if fields.len() <= 8
+                    && let Some(tpl) = template_ref.inline_alloc.as_ref()
+                {
+                    let loaded_vals: Vec<Value> =
+                        fields.iter().map(|&f| load(f, self.builder).bits).collect();
+                    self.emit_inline_nursery_alloc(
+                        tpl,
+                        template_shape.as_ref(),
+                        &loaded_vals,
+                        all_primitive,
+                        field_types,
+                        false,
+                        |this| {
+                            let values = this.spill_borrowed_values(fields, &load);
+                            let count = this.word(fields.len());
+                            this.helper(
+                                this.signatures.read,
+                                materialize_live_virtual_object as *const () as usize,
+                                &[this.activation, template, values, count],
+                            )
+                        },
+                    )
+                } else {
+                    None
+                };
+                #[cfg(feature = "trace")]
+                let inlined: Option<Value> = None;
+                inlined.unwrap_or_else(|| {
+                    let values = self.spill_borrowed_values(fields, load);
+                    let count = self.word(fields.len());
+                    self.helper(
+                        self.signatures.read,
+                        materialize_live_virtual_object as *const () as usize,
+                        &[self.activation, template, values, count],
+                    )
+                })
             }
         };
         self.require_nonzero(bits, miss);

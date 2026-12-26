@@ -9820,6 +9820,12 @@ unsafe fn mark_object_storage_non_gc_owned(gc_box: *mut u8) {
     }
 }
 
+#[cold]
+pub(super) extern "C" fn mark_object_storage_non_gc_owned_jit(gc_box: *mut u8) {
+    // SAFETY: JIT caller passes a freshly nursery-allocated `GcBox<VTableObject<OrdinaryObject>>`.
+    unsafe { mark_object_storage_non_gc_owned(gc_box) };
+}
+
 /// Writes `fields` into a freshly allocated heap-owned inline `ObjectStorage` payload,
 /// converting `JsObject` values to uncounted edges and setting `HAS_NON_GC_OWNED_TAG` if any
 /// field owns a `JsString`, `JsSymbol`, or `JsBigInt`.
