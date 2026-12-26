@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::{cell::Cell, mem::ManuallyDrop, ptr::NonNull};
 
+pub(crate) mod object_probe;
 mod baseline;
 mod compile_clock;
 mod native;

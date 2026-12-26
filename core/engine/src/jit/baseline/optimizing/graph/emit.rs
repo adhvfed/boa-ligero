@@ -137,6 +137,7 @@ pub(in super::super) fn compile(
         .sum();
     tier.work = tier.work.saturating_add(work);
     if work > MAX_IR || tier.work > runtime::MAX_WORK {
+        crate::jit::object_probe::note(function.code(), if work > MAX_IR { "artifact-ir-cap" } else { "tier-ir-cap" }, work as u32);
         return None;
     }
     let result = (|| {

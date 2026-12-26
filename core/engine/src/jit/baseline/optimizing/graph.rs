@@ -17,6 +17,7 @@ use crate::{
 use super::super::primitive::Primitive;
 use super::{Activation, Artifact, Feedback, Function, MAX_ARGUMENTS, MAX_FRAMES, Tier, Value};
 
+use crate::jit::object_probe::note as probe;
 mod emit;
 pub(super) use emit::{Dependencies, compile};
 
@@ -249,19 +250,22 @@ impl Plan {
     }
 
     pub(super) fn new(code: &CodeBlock) -> Option<Self> {
-        if !code.is_ordinary()
-            || code.is_class_constructor()
-            || !code.handlers.is_empty()
-            || code.has_function_scope()
-            || code.has_binding_identifier()
-            || code.this_mode == ThisMode::Lexical
-            || code.register_count as usize > MAX_REGISTERS
-        {
+        let rejection = if !code.is_ordinary() { "function-kind" }
+            else if code.is_class_constructor() { "class-constructor" }
+            else if !code.handlers.is_empty() { "handlers" }
+            else if code.has_function_scope() { "function-scope" }
+            else if code.has_binding_identifier() { "binding-identifier" }
+            else if code.this_mode == ThisMode::Lexical { "lexical-this" }
+            else if code.register_count as usize > MAX_REGISTERS { "register-cap" }
+            else { "" };
+        if !rejection.is_empty() {
+            probe(code, rejection, code.register_count);
             return None;
         }
 
         let baseline = super::super::Plan::new(code).ok()?;
         if baseline.operations.len() > MAX_BYTECODES {
+            probe(code, "bytecode-cap", baseline.operations.len() as u32);
             return None;
         }
         let mut pending = vec![(0, 0)];
@@ -290,6 +294,9 @@ impl Plan {
             // A cold, unsupported path can resume at the original bytecode.
             // Its register map must retain every value for the interpreter.
             let step = Step::decode(&op.instruction, code).unwrap_or(Step::Interpret);
+            if matches!(step, Step::Interpret) {
+                probe(code, "unsupported", op.pc);
+            }
             let after = step.stack_effect(depth)?;
             if after > MAX_OPERANDS || (op.targets.len() > 1 && !matches!(step, Step::Interpret)) {
                 return None;
@@ -327,6 +334,7 @@ impl Plan {
             .iter()
             .any(|op| matches!(op.step, Step::Return))
         {
+            probe(code, "no-return", 0);
             return None;
         }
         plan.compute_liveness();
