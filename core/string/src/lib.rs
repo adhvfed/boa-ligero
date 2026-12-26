@@ -536,9 +536,25 @@ impl JsString {
     #[doc(hidden)]
     pub const JIT_STATIC_FLAG: u64 = StringHeader::STATIC;
 
+    /// Bit shift of the code unit length stored in `StringHeader`.
+    #[doc(hidden)]
+    pub const JIT_TAG_BITS: u32 = StringHeader::TAG_BITS;
+
+    /// Mask of `StringHeader` tag bits that must be zero for a Latin1 sequence or static string.
+    #[doc(hidden)]
+    pub const JIT_NON_SIMPLE_LATIN1_MASK: u64 = StringHeader::NON_SIMPLE_LATIN1_MASK;
+
     /// Byte offset of the `usize` refcount word in a non-static `JsString` allocation.
     #[doc(hidden)]
     pub const JIT_REFCOUNT_OFFSET: usize = std::mem::offset_of!(HeapHeader, refcount);
+
+    /// Byte offset of the raw byte pointer in a [`StaticString`] allocation.
+    #[doc(hidden)]
+    pub const JIT_STATIC_DATA_OFFSET: usize = std::mem::offset_of!(StaticString, data);
+
+    /// Byte offset of the inline code unit buffer in a `SequenceString` allocation.
+    #[doc(hidden)]
+    pub const JIT_SEQUENCE_DATA_OFFSET: usize = size_of::<HeapHeader>();
 
     /// Check if this is a static string.
     #[inline]

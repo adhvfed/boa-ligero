@@ -30,7 +30,8 @@ impl StringHeader {
     pub(crate) const STATIC: u64 = 4;
     const GROWABLE: u64 = 8;
     const GROWTH_CANDIDATE: u64 = 16;
-    const TAG_BITS: u32 = 5;
+    pub(crate) const NON_SIMPLE_LATIN1_MASK: u64 = Self::SLICE | Self::GROWABLE | Self::UTF16;
+    pub(crate) const TAG_BITS: u32 = 5;
     pub(crate) const MAX_LEN: usize = (u64::MAX >> Self::TAG_BITS) as usize;
 
     #[inline]

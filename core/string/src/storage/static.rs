@@ -1,5 +1,5 @@
 use super::StringHeader;
-use crate::{JsStr, JsStringKind};
+use crate::{JsStr, JsStrVariant, JsStringKind};
 use std::hash::{Hash, Hasher};
 
 /// A string backed by immutable data with a static lifetime.
@@ -7,15 +7,27 @@ use std::hash::{Hash, Hasher};
 #[repr(C, align(8))]
 pub struct StaticString {
     header: StringHeader,
+    pub(crate) data: *const u8,
     pub(crate) str: JsStr<'static>,
 }
+
+// SAFETY: `data` points into the immutable `'static` slice owned by `str`.
+unsafe impl Sync for StaticString {}
+
+// SAFETY: `data` points into the immutable `'static` slice owned by `str`.
+unsafe impl Send for StaticString {}
 
 impl StaticString {
     /// Create a new static string.
     #[must_use]
     pub const fn new(str: JsStr<'static>) -> Self {
+        let data = match str.variant() {
+            JsStrVariant::Latin1(bytes) => bytes.as_ptr(),
+            JsStrVariant::Utf16(units) => units.as_ptr().cast(),
+        };
         Self {
             header: StringHeader::new(str.len(), JsStringKind::Static, str.is_latin1()),
+            data,
             str,
         }
     }

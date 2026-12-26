@@ -6911,60 +6911,119 @@ impl<'a> Emitter<'a, '_> {
                     }
                 }
                 Source::Binding(binding) | Source::CalleeBinding { binding, .. } => {
-                    let (block, owner) = match input.source {
-                        Source::CalleeBinding { code, callee, .. } => {
-                            let block = &*self.layout.callee_codes[usize::from(code - 1)];
-                            (block, pairs[usize::from(callee)].1)
-                        }
-                        _ => (function.code(), callee_owner),
-                    };
-                    let bits_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        size_of::<u64>() as u32,
-                        3,
-                    ));
-                    let owner_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        size_of::<usize>() as u32,
-                        3,
-                    ));
-                    let bits_ptr = self.builder.ins().stack_addr(types::I64, bits_slot, 0);
-                    let owner_ptr = self.builder.ins().stack_addr(types::I64, owner_slot, 0);
-                    let realm_val = self.builder.ins().iconst(types::I64, realm_ptr as i64);
-                    let code_val = self
-                        .builder
-                        .ins()
-                        .iconst(types::I64, ptr::from_ref(block) as usize as i64);
-                    let binding_val = self.builder.ins().iconst(types::I32, i64::from(binding));
-                    let helper = self
-                        .builder
-                        .ins()
-                        .iconst(types::I64, read_fast_binding as *const () as usize as i64);
-                    let call = self.builder.ins().call_indirect(
-                        sig_binding,
-                        helper,
-                        &[
-                            opt_activation,
-                            realm_val,
-                            code_val,
-                            owner,
-                            binding_val,
-                            bits_ptr,
-                            owner_ptr,
-                        ],
-                    );
-                    let ok = self.builder.inst_results(call)[0];
-                    let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
-                    self.guard_fast(failed, miss);
-                    let bits =
-                        self.builder
+                    if let Source::Binding(binding_idx) = input.source
+                        && !matches!(input.kind, Kind::Int | Kind::Double)
+                        && let Some(locator) = function.code().bindings.get(binding_idx as usize)
+                        && matches!(
+                            locator.scope(),
+                            boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                        )
+                        && crate::environments::env_layout_gen() == function.realm.clean_env_gen()
+                        && let Some(slot_ptr) = function
+                            .realm
+                            .environment()
+                            .jit_slot(locator.binding_index())
+                    {
+                        let env_gen_ptr = self.builder.ins().iconst(
+                            types::I64,
+                            crate::environments::env_layout_gen_ptr() as usize as i64,
+                        );
+                        let cur_env_gen = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            env_gen_ptr,
+                            0,
+                        );
+                        let env_changed = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            cur_env_gen,
+                            function.realm.clean_env_gen() as i64,
+                        );
+                        self.guard_fast(env_changed, miss);
+
+                        let expected_resize = crate::realm::Realm::global_env_resize_gen();
+                        let resize_gen_ptr = self.builder.ins().iconst(
+                            types::I64,
+                            crate::realm::Realm::global_env_resize_gen_ptr() as usize as i64,
+                        );
+                        let cur_resize_gen = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            resize_gen_ptr,
+                            0,
+                        );
+                        let resized = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            cur_resize_gen,
+                            expected_resize as i64,
+                        );
+                        self.guard_fast(resized, miss);
+
+                        let slot = self
+                            .builder
                             .ins()
-                            .load(types::I64, MemFlags::trusted(), bits_ptr, 0);
-                    let owner =
-                        self.builder
+                            .iconst(types::I64, slot_ptr as usize as i64);
+                        let bits =
+                            self.builder
+                                .ins()
+                                .load(types::I64, MemFlags::trusted(), slot, 0);
+                        (bits, slot, false)
+                    } else {
+                        let (block, owner) = match input.source {
+                            Source::CalleeBinding { code, callee, .. } => {
+                                let block = &*self.layout.callee_codes[usize::from(code - 1)];
+                                (block, pairs[usize::from(callee)].1)
+                            }
+                            _ => (function.code(), callee_owner),
+                        };
+                        let bits_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            size_of::<u64>() as u32,
+                            3,
+                        ));
+                        let owner_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            size_of::<usize>() as u32,
+                            3,
+                        ));
+                        let bits_ptr = self.builder.ins().stack_addr(types::I64, bits_slot, 0);
+                        let owner_ptr = self.builder.ins().stack_addr(types::I64, owner_slot, 0);
+                        let realm_val = self.builder.ins().iconst(types::I64, realm_ptr as i64);
+                        let code_val = self
+                            .builder
                             .ins()
-                            .load(types::I64, MemFlags::trusted(), owner_ptr, 0);
-                    (bits, owner, false)
+                            .iconst(types::I64, ptr::from_ref(block) as usize as i64);
+                        let binding_val = self.builder.ins().iconst(types::I32, i64::from(binding));
+                        let helper = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, read_fast_binding as *const () as usize as i64);
+                        let call = self.builder.ins().call_indirect(
+                            sig_binding,
+                            helper,
+                            &[
+                                opt_activation,
+                                realm_val,
+                                code_val,
+                                owner,
+                                binding_val,
+                                bits_ptr,
+                                owner_ptr,
+                            ],
+                        );
+                        let ok = self.builder.inst_results(call)[0];
+                        let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
+                        self.guard_fast(failed, miss);
+                        let bits =
+                            self.builder
+                                .ins()
+                                .load(types::I64, MemFlags::trusted(), bits_ptr, 0);
+                        let owner =
+                            self.builder
+                                .ins()
+                                .load(types::I64, MemFlags::trusted(), owner_ptr, 0);
+                        (bits, owner, false)
+                    }
                 }
                 Source::StringProto { code, ic } => {
                     let block = if code == 0 {
@@ -7465,6 +7524,134 @@ impl<'a> Emitter<'a, '_> {
             // Layout assigns a single view per input, including repeated loads.
             for array in &self.layout.arrays {
                 if let ArrayStorage::Typed(kind) = array.storage {
+                    let expected_jit_kind =
+                        crate::builtins::typed_array::TypedArray::jit_kind_for(kind);
+                    if expected_jit_kind
+                        != crate::builtins::typed_array::TypedArray::JIT_KIND_UNSUPPORTED
+                    {
+                        let obj_bits = pairs[usize::from(array.input)].0;
+                        let obj_ptr = self
+                            .builder
+                            .ins()
+                            .band_imm(obj_bits, JsValue::JIT_POINTER_MASK as i64);
+                        let tag_borrow = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_TAG_BORROW_OFFSET as i32,
+                        );
+                        let not_ta = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            tag_borrow,
+                            i64::from(crate::object::internal_methods::VTABLE_TAG_TYPED_ARRAY),
+                        );
+                        self.guard_fast(not_ta, miss);
+
+                        let actual_kind = self.builder.ins().load(
+                            types::I8,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_TYPED_ARRAY_KIND_OFFSET as i32,
+                        );
+                        let wrong_kind = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            actual_kind,
+                            i64::from(expected_jit_kind),
+                        );
+                        self.guard_fast(wrong_kind, miss);
+
+                        let data_slot = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_TYPED_ARRAY_DATA_SLOT_OFFSET as i32,
+                        );
+                        let has_slot = self.builder.ins().icmp_imm(IntCC::NotEqual, data_slot, 0);
+                        let inline_view = self.builder.create_block();
+                        let fallback_view = self.builder.create_block();
+                        self.builder.set_cold_block(fallback_view);
+                        let ready_view = self.builder.create_block();
+                        self.builder.append_block_param(ready_view, types::I64);
+                        self.builder.append_block_param(ready_view, types::I64);
+                        self.builder
+                            .ins()
+                            .brif(has_slot, inline_view, &[], fallback_view, &[]);
+
+                        self.builder.switch_to_block(inline_view);
+                        let buf_ptr =
+                            self.builder
+                                .ins()
+                                .load(types::I64, MemFlags::trusted(), data_slot, 0);
+                        let detached = self.builder.ins().icmp_imm(IntCC::Equal, buf_ptr, 0);
+                        self.guard_fast(detached, miss);
+
+                        let len = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_TYPED_ARRAY_LENGTH_OFFSET as i32,
+                        );
+                        let too_big = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedGreaterThan,
+                            len,
+                            i64::from(i32::MAX),
+                        );
+                        self.guard_fast(too_big, miss);
+
+                        let byte_off = self.builder.ins().load(
+                            types::I64,
+                            MemFlags::trusted(),
+                            obj_ptr,
+                            JsObject::JIT_TYPED_ARRAY_BYTE_OFFSET_OFFSET as i32,
+                        );
+                        let data = self.builder.ins().iadd(buf_ptr, byte_off);
+                        self.builder
+                            .ins()
+                            .jump(ready_view, &[data.into(), len.into()]);
+
+                        self.builder.switch_to_block(fallback_view);
+                        let owner = pairs[usize::from(array.input)].1;
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            size_of::<View>() as u32,
+                            3,
+                        ));
+                        let out = self.builder.ins().stack_addr(types::I64, slot, 0);
+                        let helper = self.builder.ins().iconst(
+                            types::I64,
+                            read_fast_typed_view as *const () as usize as i64,
+                        );
+                        let call = self.builder.ins().call_indirect(
+                            sig_read_typed_view,
+                            helper,
+                            &[owner, out],
+                        );
+                        let actual = self.builder.inst_results(call)[0];
+                        let failed =
+                            self.builder
+                                .ins()
+                                .icmp_imm(IntCC::NotEqual, actual, kind as i64);
+                        self.guard_fast(failed, miss);
+                        let fb_data = self.builder.ins().stack_load(
+                            types::I64,
+                            slot,
+                            offset_of!(View, data) as i32,
+                        );
+                        let fb_len = self.builder.ins().stack_load(
+                            types::I64,
+                            slot,
+                            offset_of!(View, len) as i32,
+                        );
+                        self.builder
+                            .ins()
+                            .jump(ready_view, &[fb_data.into(), fb_len.into()]);
+
+                        self.builder.switch_to_block(ready_view);
+                        let params = self.builder.block_params(ready_view);
+                        self.views.push((params[0], params[1]));
+                        self.view_vars.push(None);
+                        continue;
+                    }
                     let owner = pairs[usize::from(array.input)].1;
                     let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
@@ -16265,13 +16452,18 @@ pub(super) fn compile(
         .inputs
         .iter()
         .any(|input| matches!(input.source, Source::Binding(_)));
+    let has_fp_inputs = layout
+        .inputs
+        .iter()
+        .any(|input| matches!(input.kind, Kind::Double));
+    let prefer_standard_fp_bindings = has_binding_inputs && has_fp_inputs;
     if site.has_calls
         || site.use_deopt
         || layout.phase_count > 1
         || !layout.mutable_props.is_empty()
         || !layout.array_aliases.is_empty()
         || layout.arrays.iter().any(|array| array.is_boxed())
-        || (!has_binding_inputs && function.is_some())
+        || (!prefer_standard_fp_bindings && function.is_some())
     {
         let function = function?;
         let realm_id = function.realm.jit_identity();

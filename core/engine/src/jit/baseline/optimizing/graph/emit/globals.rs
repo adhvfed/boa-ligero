@@ -237,6 +237,27 @@ impl Emitter<'_, '_> {
         )
     }
 
+    fn global_lexical_slot_fast(
+        &mut self,
+        function: &Function,
+        index: u32,
+        miss: Block,
+    ) -> Option<Value> {
+        let slot_ptr = function.realm.environment().jit_slot(index)?;
+        let expected = crate::realm::Realm::global_env_resize_gen();
+        let gen_ptr = self.word(crate::realm::Realm::global_env_resize_gen_ptr() as usize);
+        let cur = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), gen_ptr, 0);
+        let changed = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, cur, expected as i64);
+        self.check(changed, miss);
+        Some(self.word(slot_ptr as usize))
+    }
+
     /// Resolve slots once per invocation when the frame cannot re-enter the
     /// interpreter or change the bindings. Check for an uninitialized slot
     /// only at its actual read, which might be on an untaken branch.
@@ -273,12 +294,16 @@ impl Emitter<'_, '_> {
                 self.guard_binding_env(poison_flag, miss);
             }
             let index = function.code().bindings[binding].binding_index();
-            let slot = frame
-                .global_lexical_slots
-                .get(&index)
-                .copied()
-                .unwrap_or_else(|| self.global_lexical_slot(function, index));
-            self.require_nonzero(slot, miss);
+            let slot = if let Some(&cached) = frame.global_lexical_slots.get(&index) {
+                self.require_nonzero(cached, miss);
+                cached
+            } else if let Some(fast) = self.global_lexical_slot_fast(function, index, miss) {
+                fast
+            } else {
+                let slow = self.global_lexical_slot(function, index);
+                self.require_nonzero(slow, miss);
+                slow
+            };
             self.event(8);
             return (
                 self.load_binding_slot(slot, transient, no_gc_object, miss),

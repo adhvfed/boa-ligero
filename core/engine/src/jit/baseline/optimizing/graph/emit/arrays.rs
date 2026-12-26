@@ -1283,8 +1283,14 @@ impl Emitter<'_, '_> {
             self.builder.switch_to_block(joined);
             return Pair::block_params(self.builder, joined);
         }
+        let try_typed_array = !matches!(
+            known_array,
+            Some(KnownArray::Static | KnownArray::HoistedDense { .. })
+        ) && observed_kind.is_none();
         let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
+        if !try_typed_array {
+            self.builder.set_cold_block(fallback);
+        }
 
         if speculate_ic
             && let Some(
@@ -1491,6 +1497,12 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(fallback);
+        if try_typed_array {
+            let slow_read = self.builder.create_block();
+            self.builder.set_cold_block(slow_read);
+            self.emit_typed_array_load(object.bits, known_object, index, joined, slow_read);
+            self.builder.switch_to_block(slow_read);
+        }
         self.with_cold(|this| {
             let out = this.call_result.values(this.builder, 1);
             let ok = this.helper(
@@ -1505,6 +1517,267 @@ impl Emitter<'_, '_> {
 
         self.builder.switch_to_block(joined);
         Pair::block_params(self.builder, joined)
+    }
+
+    /// Inline fast path for fixed-length, attached, non-external `TypedArray` indexed loads.
+    /// Falls back to `slow` on non-TypedArray objects, detached/shared/resizable buffers,
+    /// out-of-bounds/negative indices, or unsupported element kinds (`BigInt64`/`Float16`).
+    #[allow(clippy::similar_names)]
+    fn emit_typed_array_load(
+        &mut self,
+        object_bits: Value,
+        known_object: bool,
+        index: Value,
+        joined: Block,
+        slow: Block,
+    ) {
+        use crate::builtins::typed_array::TypedArray;
+        use crate::object::internal_methods::VTABLE_TAG_TYPED_ARRAY;
+
+        if !known_object {
+            let shifted = self
+                .builder
+                .ins()
+                .iadd_imm(object_bits, -(JsValue::JIT_FIRST_POINTER_TAG as i64));
+            let not_obj = self.builder.ins().icmp_imm(
+                IntCC::UnsignedGreaterThan,
+                shifted,
+                JsValue::JIT_POINTER_MASK as i64,
+            );
+            self.check(not_obj, slow);
+        }
+        let obj_ptr = self
+            .builder
+            .ins()
+            .band_imm(object_bits, JsValue::JIT_POINTER_MASK as i64);
+        let tag_borrow = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_TAG_BORROW_OFFSET as i32,
+        );
+        // Packed little-endian `(vtable_tag: u32, borrow: u32)`: equality checks both
+        // `vtable_tag == VTABLE_TAG_TYPED_ARRAY` and `borrow == 0`.
+        let not_ta = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            tag_borrow,
+            i64::from(VTABLE_TAG_TYPED_ARRAY),
+        );
+        self.check(not_ta, slow);
+
+        let data_slot = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_TYPED_ARRAY_DATA_SLOT_OFFSET as i32,
+        );
+        let no_slot = self.builder.ins().icmp_imm(IntCC::Equal, data_slot, 0);
+        self.check(no_slot, slow);
+
+        let buf_ptr = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), data_slot, 0);
+        let detached = self.builder.ins().icmp_imm(IntCC::Equal, buf_ptr, 0);
+        self.check(detached, slow);
+
+        let len = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_TYPED_ARRAY_LENGTH_OFFSET as i32,
+        );
+        let idx64 = self.builder.ins().sextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, slow);
+
+        let byte_off = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_TYPED_ARRAY_BYTE_OFFSET_OFFSET as i32,
+        );
+        let base = self.builder.ins().iadd(buf_ptr, byte_off);
+        let kind = self.builder.ins().load(
+            types::I8,
+            MemFlags::trusted(),
+            obj_ptr,
+            JsObject::JIT_TYPED_ARRAY_KIND_OFFSET as i32,
+        );
+
+        let k_i32 = self.builder.create_block();
+        let not_i32 = self.builder.create_block();
+        let is_i32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(TypedArray::JIT_KIND_INT32));
+        self.builder.ins().brif(is_i32, k_i32, &[], not_i32, &[]);
+
+        self.builder.switch_to_block(k_i32);
+        let off = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(base, off);
+        let val = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), addr, 0);
+        let boxed = self.integer_value(val);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
+
+        self.builder.switch_to_block(not_i32);
+        let k_u8 = self.builder.create_block();
+        let not_u8 = self.builder.create_block();
+        const {
+            assert!(TypedArray::JIT_KIND_UINT8 == 1);
+            assert!(TypedArray::JIT_KIND_UINT8_CLAMPED == 2);
+        }
+        let u8_delta = self.builder.ins().iadd_imm(kind, -1);
+        let is_u8 = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThanOrEqual, u8_delta, 1);
+        self.builder.ins().brif(is_u8, k_u8, &[], not_u8, &[]);
+
+        self.builder.switch_to_block(k_u8);
+        let addr = self.builder.ins().iadd(base, idx64);
+        let val = self
+            .builder
+            .ins()
+            .uload8(types::I32, MemFlags::trusted(), addr, 0);
+        let boxed = self.integer_value(val);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
+
+        self.builder.switch_to_block(not_u8);
+        let k_f64 = self.builder.create_block();
+        let not_f64 = self.builder.create_block();
+        let is_f64 = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            kind,
+            i64::from(TypedArray::JIT_KIND_FLOAT64),
+        );
+        self.builder.ins().brif(is_f64, k_f64, &[], not_f64, &[]);
+
+        self.builder.switch_to_block(k_f64);
+        let off = self.builder.ins().ishl_imm(idx64, 3);
+        let addr = self.builder.ins().iadd(base, off);
+        let val = self
+            .builder
+            .ins()
+            .load(types::F64, MemFlags::trusted(), addr, 0);
+        let bits = self.float_bits(val);
+        self.builder.ins().jump(joined, &[bits.into()]);
+
+        self.builder.switch_to_block(not_f64);
+        let k_u32 = self.builder.create_block();
+        let not_u32 = self.builder.create_block();
+        let is_u32 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(TypedArray::JIT_KIND_UINT32));
+        self.builder.ins().brif(is_u32, k_u32, &[], not_u32, &[]);
+
+        self.builder.switch_to_block(k_u32);
+        let off = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(base, off);
+        let val = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), addr, 0);
+        let fits_i32 = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedGreaterThanOrEqual, val, 0);
+        let u32_i32 = self.builder.create_block();
+        let u32_f64 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(fits_i32, u32_i32, &[], u32_f64, &[]);
+        self.builder.switch_to_block(u32_i32);
+        let boxed = self.integer_value(val);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
+        self.builder.switch_to_block(u32_f64);
+        let val_u64 = self.builder.ins().uextend(WORD, val);
+        let f = self.builder.ins().fcvt_from_uint(types::F64, val_u64);
+        let bits = self.float_bits(f);
+        self.builder.ins().jump(joined, &[bits.into()]);
+
+        self.builder.switch_to_block(not_u32);
+        let k_f32 = self.builder.create_block();
+        let not_f32 = self.builder.create_block();
+        let is_f32 = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            kind,
+            i64::from(TypedArray::JIT_KIND_FLOAT32),
+        );
+        self.builder.ins().brif(is_f32, k_f32, &[], not_f32, &[]);
+
+        self.builder.switch_to_block(k_f32);
+        let off = self.builder.ins().ishl_imm(idx64, 2);
+        let addr = self.builder.ins().iadd(base, off);
+        let val32 = self
+            .builder
+            .ins()
+            .load(types::F32, MemFlags::trusted(), addr, 0);
+        let val64 = self.builder.ins().fpromote(types::F64, val32);
+        let bits = self.float_bits(val64);
+        self.builder.ins().jump(joined, &[bits.into()]);
+
+        self.builder.switch_to_block(not_f32);
+        let k_i16 = self.builder.create_block();
+        let not_i16 = self.builder.create_block();
+        let is_i16 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(TypedArray::JIT_KIND_INT16));
+        self.builder.ins().brif(is_i16, k_i16, &[], not_i16, &[]);
+
+        self.builder.switch_to_block(k_i16);
+        let off = self.builder.ins().ishl_imm(idx64, 1);
+        let addr = self.builder.ins().iadd(base, off);
+        let val = self
+            .builder
+            .ins()
+            .sload16(types::I32, MemFlags::trusted(), addr, 0);
+        let boxed = self.integer_value(val);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
+
+        self.builder.switch_to_block(not_i16);
+        let k_u16 = self.builder.create_block();
+        let not_u16 = self.builder.create_block();
+        let is_u16 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(TypedArray::JIT_KIND_UINT16));
+        self.builder.ins().brif(is_u16, k_u16, &[], not_u16, &[]);
+
+        self.builder.switch_to_block(k_u16);
+        let off = self.builder.ins().ishl_imm(idx64, 1);
+        let addr = self.builder.ins().iadd(base, off);
+        let val = self
+            .builder
+            .ins()
+            .uload16(types::I32, MemFlags::trusted(), addr, 0);
+        let boxed = self.integer_value(val);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
+
+        self.builder.switch_to_block(not_u16);
+        let k_i8 = self.builder.create_block();
+        let is_i8 =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(TypedArray::JIT_KIND_INT8));
+        self.builder.ins().brif(is_i8, k_i8, &[], slow, &[]);
+
+        self.builder.switch_to_block(k_i8);
+        let addr = self.builder.ins().iadd(base, idx64);
+        let val = self
+            .builder
+            .ins()
+            .sload8(types::I32, MemFlags::trusted(), addr, 0);
+        let boxed = self.integer_value(val);
+        self.builder.ins().jump(joined, &[boxed.bits.into()]);
     }
 
     #[allow(clippy::too_many_arguments)]

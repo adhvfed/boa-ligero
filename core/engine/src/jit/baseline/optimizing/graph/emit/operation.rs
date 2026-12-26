@@ -773,13 +773,45 @@ impl Emitter<'_, '_> {
                     let lit_shape = meta
                         .get_or_init(frame.function)
                         .and_then(|(shape, _)| shape.with_shared(Clone::clone));
-                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                    let meta_ptr_raw = std::ptr::from_ref(&*meta) as usize;
+                    let meta_ptr = self.word(meta_ptr_raw);
                     self.dependencies.object_literals.push(meta);
-                    let bits = self.helper(
-                        self.signatures.captured,
-                        new_object_literal as *const () as usize,
-                        &[self.activation, function, meta_ptr],
-                    );
+                    #[cfg(not(feature = "trace"))]
+                    let inlined = if keys.len() <= 8 {
+                        unsafe { &*(meta_ptr_raw as *const ObjectLiteralMeta) }
+                            .get_or_init(frame.function)
+                            .and_then(|(_, tpl)| tpl.as_ref())
+                            .and_then(|tpl| {
+                                let undef = self.immediate(JsValue::undefined().jit_bits()).bits;
+                                let vals = [undef; 8];
+                                self.emit_inline_nursery_alloc(
+                                    tpl,
+                                    lit_shape.as_ref(),
+                                    &vals[..keys.len()],
+                                    true,
+                                    None,
+                                    true,
+                                    |this| {
+                                        this.helper(
+                                            this.signatures.captured,
+                                            new_object_literal as *const () as usize,
+                                            &[this.activation, function, meta_ptr],
+                                        )
+                                    },
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "trace")]
+                    let inlined: Option<Value> = None;
+                    let bits = inlined.unwrap_or_else(|| {
+                        self.helper(
+                            self.signatures.captured,
+                            new_object_literal as *const () as usize,
+                            &[self.activation, function, meta_ptr],
+                        )
+                    });
                     self.require_nonzero(bits, miss);
                     self.mark_field_rep_dirty_shape(lit_shape);
                     Pair { bits }

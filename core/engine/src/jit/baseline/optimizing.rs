@@ -1909,6 +1909,7 @@ struct PreparedEntry {
     max_frame_stack: Rc<Cell<usize>>,
     profile: *const Profile,
     const_gen: *mut u64,
+    last_obj_epoch: *mut u64,
     const_watch: *const ConstWatch,
     #[cfg(test)]
     collect: bool,
@@ -2992,8 +2993,7 @@ fn try_fast_call(
                 environments,
             );
         }
-        // SAFETY: `activation` stays live for the duration of `call_boundary`.
-        unsafe { (&*activation).bump_const_gen() };
+        let before_obj_epoch = JsObject::object_mutation_epoch();
         let status = {
             let _suspend = boa_gc::jit::suspend_borrow_scope();
             if ctx.vm.frames.len() > depth {
@@ -3003,7 +3003,10 @@ fn try_fast_call(
                 ctx.jit_call_result(depth, caller_code_id, pc, next, exec_result)
             }
         };
-        unsafe { (&*activation).bump_const_gen() };
+        if JsObject::object_mutation_epoch() != before_obj_epoch {
+            // SAFETY: `activation` stays live for the duration of `call_boundary`.
+            unsafe { (&*activation).bump_const_gen() };
+        }
         if status > u64::from(u32::MAX) {
             boundary.outcome = Some(Outcome::Status(status));
             return Some(BoundaryStatus::Unwound);
@@ -3768,6 +3771,7 @@ pub(in crate::jit) struct Tier {
     /// boundary exit, and mutation that could invalidate cached const globals,
     /// inherited prototype slots, or `instanceof` prototype chains.
     const_gen: Box<Cell<u64>>,
+    last_obj_epoch: Box<Cell<u64>>,
     const_watch: Box<ConstWatch>,
     /// `SharedShape` pointers depended on by any compiled artifact's `ConstMaskCache`.
     const_shared_shapes: FxHashSet<usize>,
@@ -3835,6 +3839,11 @@ impl Tier {
     }
 
     #[inline]
+    pub(super) fn last_obj_epoch_ptr(&self) -> *mut u64 {
+        self.last_obj_epoch.as_ptr()
+    }
+
+    #[inline]
     pub(super) fn const_watch_ptr(&self) -> *const ConstWatch {
         ptr::from_ref(&*self.const_watch)
     }
@@ -3883,6 +3892,7 @@ impl Tier {
             warm_loop_heat: FxHashMap::default(),
             max_frame_stack: Rc::new(Cell::new(1)),
             const_gen: Box::new(Cell::new(1)),
+            last_obj_epoch: Box::new(Cell::new(0)),
             const_watch: Box::default(),
             const_shared_shapes: FxHashSet::default(),
             written_shared_shapes: FxHashSet::default(),
@@ -5103,6 +5113,7 @@ impl Tier {
                         max_frame_stack: Rc::clone(&self.max_frame_stack),
                         profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
                         const_gen: self.const_gen_ptr(),
+                        last_obj_epoch: self.last_obj_epoch_ptr(),
                         const_watch: self.const_watch_ptr(),
                         #[cfg(test)]
                         collect: self.collect,
@@ -5269,6 +5280,7 @@ impl Tier {
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             const_gen: self.const_gen_ptr(),
+            last_obj_epoch: self.last_obj_epoch_ptr(),
             const_watch: self.const_watch_ptr(),
             #[cfg(test)]
             collect: self.collect,
@@ -5590,6 +5602,7 @@ impl Tier {
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             const_gen: self.const_gen_ptr(),
+            last_obj_epoch: self.last_obj_epoch_ptr(),
             const_watch: self.const_watch_ptr(),
             #[cfg(test)]
             collect: self.collect,
@@ -5737,6 +5750,7 @@ impl Tier {
             max_frame_stack: Rc::clone(&self.max_frame_stack),
             profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
             const_gen: self.const_gen_ptr(),
+            last_obj_epoch: self.last_obj_epoch_ptr(),
             const_watch: self.const_watch_ptr(),
             #[cfg(test)]
             collect: self.collect,
@@ -6277,8 +6291,12 @@ impl PreparedEntry {
             (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
             (&raw mut (*ptr).deopted_input_code).write(0);
             (&raw mut (*ptr).deopted_input_argc).write(0);
-            let next_gen = (*self.const_gen).wrapping_add(1);
-            *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
+            let cur_obj_epoch = JsObject::object_mutation_epoch();
+            if cur_obj_epoch != *self.last_obj_epoch {
+                let next_gen = (*self.const_gen).wrapping_add(1);
+                *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
+                *self.last_obj_epoch = cur_obj_epoch;
+            }
             (&raw mut (*ptr).const_gen).write(self.const_gen);
             (&raw mut (*ptr).const_watch).write(self.const_watch);
             (&raw mut (*ptr).fast_gc).write(boa_gc::jit::fast_gc_ptr());
@@ -6332,22 +6350,28 @@ impl PreparedEntry {
         drop(jit_scope);
         let finish = |execution: Execution,
                       activation: &Activation,
-                      deopted_input: Option<(Key, Vec<JsValue>)>| RunResult {
-            execution,
-            loop_entries: activation.loop_entries.get(),
-            loop_iterations: activation.loop_iterations.get(),
-            loop_exits: activation.loop_exits.get(),
-            mutated_global: (activation.mutated_global_object != 0).then_some((
-                activation.mutated_global_object,
-                activation.mutated_global_index as u32,
-            )),
-            deopted_ic: (activation.deopted_ic_code != 0).then_some((
-                activation.deopted_ic_code,
-                activation.deopted_ic_pc as u32,
-                activation.deopted_ic_allow_retry,
-            )),
-            deopted_input,
-            tail_call_bounced: activation.tail_call_bounced,
+                      deopted_input: Option<(Key, Vec<JsValue>)>| {
+            // SAFETY: `last_obj_epoch` points to `Tier::last_obj_epoch`, which stays pinned
+            // for the duration of this entry. Any object mutations performed inside the JIT
+            // already updated `const_gen` directly when touching watched shapes/globals.
+            unsafe { *self.last_obj_epoch = JsObject::object_mutation_epoch() };
+            RunResult {
+                execution,
+                loop_entries: activation.loop_entries.get(),
+                loop_iterations: activation.loop_iterations.get(),
+                loop_exits: activation.loop_exits.get(),
+                mutated_global: (activation.mutated_global_object != 0).then_some((
+                    activation.mutated_global_object,
+                    activation.mutated_global_index as u32,
+                )),
+                deopted_ic: (activation.deopted_ic_code != 0).then_some((
+                    activation.deopted_ic_code,
+                    activation.deopted_ic_pc as u32,
+                    activation.deopted_ic_allow_retry,
+                )),
+                deopted_input,
+                tail_call_bounced: activation.tail_call_bounced,
+            }
         };
         let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {

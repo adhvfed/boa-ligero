@@ -32,9 +32,23 @@ use super::{AccessMode, ContentType, TypedArrayKind, is_valid_integer_index};
 pub struct TypedArray {
     viewed_array_buffer: BufferObject,
     kind: TypedArrayKind,
-    byte_offset: u64,
+    pub(crate) byte_offset: u64,
     byte_length: Option<u64>,
     array_length: Option<u64>,
+    /// Pointer to the backing `ArrayBuffer::jit_data_ptr` cell when this view is fixed-length,
+    /// naturally aligned, in-bounds, and backed by a fixed-length non-external `ArrayBuffer`;
+    /// null otherwise.
+    #[allow(dead_code)]
+    #[unsafe_ignore_trace]
+    pub(crate) jit_data_slot: *const *mut u8,
+    /// Fixed element count valid whenever `jit_data_slot` is non-null.
+    #[allow(dead_code)]
+    #[unsafe_ignore_trace]
+    pub(crate) jit_length: u64,
+    /// Compact JIT element kind tag (`JIT_KIND_*`).
+    #[allow(dead_code)]
+    #[unsafe_ignore_trace]
+    pub(crate) jit_kind: u8,
 }
 
 pub(crate) static TYPED_ARRAY_EXOTIC_INTERNAL_METHODS: InternalObjectMethods =
@@ -60,19 +74,74 @@ impl JsData for TypedArray {
 }
 
 impl TypedArray {
-    pub(crate) const fn new(
+    pub(crate) const JIT_KIND_INT32: u8 = 0;
+    pub(crate) const JIT_KIND_UINT8: u8 = 1;
+    pub(crate) const JIT_KIND_UINT8_CLAMPED: u8 = 2;
+    pub(crate) const JIT_KIND_INT8: u8 = 3;
+    pub(crate) const JIT_KIND_INT16: u8 = 4;
+    pub(crate) const JIT_KIND_UINT16: u8 = 5;
+    pub(crate) const JIT_KIND_UINT32: u8 = 6;
+    pub(crate) const JIT_KIND_FLOAT32: u8 = 7;
+    pub(crate) const JIT_KIND_FLOAT64: u8 = 8;
+    pub(crate) const JIT_KIND_UNSUPPORTED: u8 = 255;
+
+    pub(crate) const fn jit_kind_for(kind: TypedArrayKind) -> u8 {
+        match kind {
+            TypedArrayKind::Int32 => Self::JIT_KIND_INT32,
+            TypedArrayKind::Uint8 => Self::JIT_KIND_UINT8,
+            TypedArrayKind::Uint8Clamped => Self::JIT_KIND_UINT8_CLAMPED,
+            TypedArrayKind::Int8 => Self::JIT_KIND_INT8,
+            TypedArrayKind::Int16 => Self::JIT_KIND_INT16,
+            TypedArrayKind::Uint16 => Self::JIT_KIND_UINT16,
+            TypedArrayKind::Uint32 => Self::JIT_KIND_UINT32,
+            TypedArrayKind::Float32 => Self::JIT_KIND_FLOAT32,
+            TypedArrayKind::Float64 => Self::JIT_KIND_FLOAT64,
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => Self::JIT_KIND_UNSUPPORTED,
+            #[cfg(feature = "float16")]
+            TypedArrayKind::Float16 => Self::JIT_KIND_UNSUPPORTED,
+        }
+    }
+
+    pub(crate) fn new(
         viewed_array_buffer: BufferObject,
         kind: TypedArrayKind,
         byte_offset: u64,
         byte_length: Option<u64>,
         array_length: Option<u64>,
     ) -> Self {
+        let jit_kind = Self::jit_kind_for(kind);
+        let mut jit_data_slot: *const *mut u8 = std::ptr::null();
+        let mut jit_length: u64 = 0;
+        if jit_kind != Self::JIT_KIND_UNSUPPORTED
+            && let Some(len) = array_length
+            && let BufferObject::Buffer(buf) = &viewed_array_buffer
+            && let Ok(borrowed) = buf.try_borrow()
+        {
+            let ab = borrowed.data();
+            let elem_size = kind.element_size();
+            if ab.is_fixed_len()
+                && !ab.is_external()
+                && !ab.is_immutable()
+                && byte_offset.is_multiple_of(elem_size)
+                && let Some(bytes) = ab.bytes()
+                && let Some(end) = len
+                    .checked_mul(elem_size)
+                    .and_then(|span| byte_offset.checked_add(span))
+                && end <= bytes.len() as u64
+            {
+                jit_data_slot = ab.jit_data_ptr_slot();
+                jit_length = len;
+            }
+        }
         Self {
             viewed_array_buffer,
             kind,
             byte_offset,
             byte_length,
             array_length,
+            jit_data_slot,
+            jit_length,
+            jit_kind,
         }
     }
 

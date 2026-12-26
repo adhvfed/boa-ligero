@@ -32,6 +32,21 @@ use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_gc::{Finalize, Gc, GcRef, GcRefCell, GcRefMut, Trace};
 use rustc_hash::FxHashMap;
 
+thread_local! {
+    /// Monotonic generation bumped whenever any `GlobalEnvironment::bindings`
+    /// vector grows (and may reallocate), allowing JIT fast paths to read
+    /// pinned global declarative binding slots directly without a helper call.
+    static GLOBAL_ENV_RESIZE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+#[inline]
+fn bump_global_env_resize_gen() {
+    GLOBAL_ENV_RESIZE_GEN.with(|gen_cell| {
+        let next = gen_cell.get().wrapping_add(1);
+        gen_cell.set(if next == 0 { 1 } else { next });
+    });
+}
+
 /// Representation of a Realm.
 ///
 /// In the specification these are called Realm Records.
@@ -436,7 +451,22 @@ impl Realm {
 
         if bindings.len() < binding_number as usize {
             bindings.resize(binding_number as usize, None);
+            bump_global_env_resize_gen();
         }
+    }
+
+    #[cfg(all(feature = "jit", not(feature = "jsvalue-enum")))]
+    #[inline]
+    pub(crate) fn global_env_resize_gen() -> u64 {
+        GLOBAL_ENV_RESIZE_GEN.with(std::cell::Cell::get)
+    }
+
+    #[cfg(all(feature = "jit", not(feature = "jsvalue-enum")))]
+    #[inline]
+    pub(crate) fn global_env_resize_gen_ptr() -> *const u64 {
+        GLOBAL_ENV_RESIZE_GEN
+            .with(std::cell::Cell::as_ptr)
+            .cast_const()
     }
 
     pub(crate) fn push_template(&self, site: u64, template: JsObject) {
