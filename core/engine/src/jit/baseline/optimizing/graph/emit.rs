@@ -50,21 +50,23 @@ use super::{
         Value as NativeValue, WrittenGlobals, WrittenProperties,
     },
     ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache, ClassOrigin,
-    ConcatThird, ConstructKind, ConstructSite, DirectConstructMeta, DirectInitConstructMeta,
-    Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FloatDemandHint,
-    FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic, KnownType, LazyEnvArgs,
-    LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, ObjectLiteralMeta, Operation, OrdinaryConstructSite,
-    RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache, UniqueOwnSlot, VClosureAbs,
-    ValueClasses, ValueTypes, VirtualClosureSite, VirtualConstructGuard, VirtualConstructMeta,
-    VirtualStateTable, VirtualTypeContext, VirtualTypeTarget, array_pop, array_push,
-    array_push_dense_grow, binding_env_poison_flag, captured_slot, concat_strings,
-    concat_strings_3, concat_strings_3_into_slot, construct_initialized_direct,
-    construct_initialized_direct_2, construct_ordinary_receiver, def_var_binding,
-    define_own_property, drop_lazy_vm_env, equal, fetch_captured_slots_batch_cached, float_rem,
-    frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function, global,
-    init_frame_binding, init_frame_bindings_batch, instance_of, is_speculative_store_ic,
-    is_tail_return_after_call, length, materialize_lazy_vm_env, materialize_live_virtual_object,
-    materialize_live_virtual_object_2, materialize_live_virtual_object_3,
+    Concat3Cache, ConcatThird, ConstructKind, ConstructSite, DirectConstructMeta,
+    DirectInitConstructMeta, Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT,
+    FloatDemandHint, FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic, KnownType,
+    LazyEnvArgs, LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, ObjectLiteralMeta, Operation,
+    OrdinaryConstructSite, RegUnboxedKind, Selected, Step, StoreCache, UniqueOwnCache,
+    UniqueOwnSlot, VClosureAbs, ValueClasses, ValueTypes, VirtualClosureSite,
+    VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable, VirtualTypeContext,
+    VirtualTypeTarget, array_pop, array_push, array_push_dense_grow, binding_env_poison_flag,
+    captured_slot, concat_strings, concat_strings_3, concat_strings_3_into_slot,
+    construct_initialized_direct, construct_initialized_direct_2, construct_ordinary_receiver,
+    def_var_binding, define_own_property, drop_lazy_vm_env, equal,
+    fetch_captured_slots_batch_cached, float_rem, frame_binding_env_poison_flag,
+    frame_captured_slot, frame_write_captured, get_function, global, init_frame_binding,
+    init_frame_bindings_batch, instance_of, is_speculative_store_ic, is_tail_return_after_call,
+    length, materialize_lazy_vm_env, materialize_live_virtual_object,
+    materialize_live_virtual_object_2, materialize_live_virtual_object_2_prim,
+    materialize_live_virtual_object_3, materialize_live_virtual_object_3_prim,
     materialize_live_virtual_object_state, materialize_virtual_arguments,
     materialize_virtual_closure, materialize_virtual_object, materialize_virtual_object_state,
     math_pow, math_random, new_array, new_array_one, new_empty_object, new_i32_array,
@@ -177,6 +179,12 @@ pub(in super::super) struct Dependencies {
         reason = "each cache address is embedded in generated code before the vec finishes growing"
     )]
     fast_call_caches: Vec<Box<FastCallCache>>,
+    #[unsafe_ignore_trace]
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    concat3_caches: Vec<Box<Concat3Cache>>,
     #[unsafe_ignore_trace]
     targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
@@ -784,6 +792,7 @@ struct Signatures {
     call_native_vm_frame: SigRef,
     construct_init_2: SigRef,
     new_object_literal_leaf: SigRef,
+    concat_3_into_slot: SigRef,
     materialize_live_2: SigRef,
     materialize_live_3: SigRef,
     runtime_call: SigRef,
@@ -841,6 +850,7 @@ impl Signatures {
             call_native_vm_frame: signature(&[WORD; 6], Some(types::I8)),
             construct_init_2: signature(&[WORD; 7], Some(WORD)),
             new_object_literal_leaf: signature(&[WORD; 9], Some(WORD)),
+            concat_3_into_slot: signature(&[WORD; 8], Some(types::I8)),
             materialize_live_2: signature(&[WORD; 6], Some(WORD)),
             materialize_live_3: signature(&[WORD; 8], Some(WORD)),
             runtime_call: signature(&[WORD; 5], Some(types::I8)),
@@ -1293,6 +1303,7 @@ enum VConstructGuardKey {
     Direct(Box<VConstructDirectKey>),
     #[cfg(not(feature = "trace"))]
     ApplyForward(Box<VConstructApplyForwardKey>),
+    ObjectLiteral,
 }
 
 fn vconstruct_guard_key(guard: &VirtualConstructGuard) -> VConstructGuardKey {
@@ -1334,6 +1345,7 @@ fn vconstruct_guard_key(guard: &VirtualConstructGuard) -> VConstructGuardKey {
             fn_proto_slot: fn_proto_apply_field.index,
             expected_apply_bits: *expected_apply_bits,
         })),
+        VirtualConstructGuard::ObjectLiteral => VConstructGuardKey::ObjectLiteral,
     }
 }
 
@@ -1376,6 +1388,7 @@ fn vconstruct_guard_watches(guard: &VirtualConstructGuard) -> Vec<(HolderKey, u3
                 fn_proto_apply_name.clone(),
             ),
         ],
+        VirtualConstructGuard::ObjectLiteral => Vec::new(),
     }
 }
 
@@ -4894,7 +4907,9 @@ fn forgets_facts(helper: usize) -> bool {
         materialize_virtual_object_state as *const () as usize,
         materialize_live_virtual_object as *const () as usize,
         materialize_live_virtual_object_2 as *const () as usize,
+        materialize_live_virtual_object_2_prim as *const () as usize,
         materialize_live_virtual_object_3 as *const () as usize,
+        materialize_live_virtual_object_3_prim as *const () as usize,
         materialize_live_virtual_object_state as *const () as usize,
         materialize_virtual_arguments as *const () as usize,
         write_global as *const () as usize,
@@ -5862,7 +5877,10 @@ fn find_escaped_classes(
 
         // Guard against self-clobbering: if an op produces a virtual class `res`
         // that is still live in `state` before the op runs, escape it.
-        if matches!(op.step, Step::Construct(_) | Step::Call(_)) {
+        if matches!(
+            op.step,
+            Step::Construct(_) | Step::Call(_) | Step::EmptyObject(_)
+        ) {
             let res = classes.result(op_index, 0);
             if candidates.contains_key(&res) {
                 let live_regs = function.plan.live_registers(op.pc);
@@ -5881,6 +5899,7 @@ fn find_escaped_classes(
             | Step::Argument(_, _)
             | Step::Accumulator(_)
             | Step::FromAccumulator(_)
+            | Step::EmptyObject(_)
             | Step::Push(_)
             | Step::Pop(_)
             | Step::PopBinding
@@ -5952,6 +5971,21 @@ fn find_escaped_classes(
                             escaped.insert(target_class);
                         }
                     } else if !spec.keys.contains(&key) {
+                        escaped.insert(target_class);
+                    }
+                }
+            }
+            Step::DefineOwnProperty(target, src, _) => {
+                escape(&mut escaped, classes.register(op_index, src));
+                let target_class = classes.register(op_index, target);
+                if let Some(spec) = candidates.get(&target_class) {
+                    let valid_slot = !spec.growing
+                        && function
+                            .plan
+                            .literal_slots
+                            .get(&op.pc)
+                            .is_some_and(|&slot| (slot as usize) < spec.keys.len());
+                    if !valid_slot {
                         escaped.insert(target_class);
                     }
                 }
@@ -10777,6 +10811,9 @@ impl Emitter<'_, '_> {
                     && !frame.merge_resets.contains_key(&next_op.pc)
                     && frame.blocks.contains_key(&next_op.next)
                     && let Step::DefineOwnProperty(target, src, _) = next_op.step
+                    && frame
+                        .virtual_of(frame.classes.register(op_index + 1, target))
+                        .is_none()
                     && let Some(&slot_index) = frame.function.plan.literal_slots.get(&next_op.pc)
                 {
                     let dead_after = (frame.function.plan.live_registers(next_op.next)
@@ -11117,6 +11154,9 @@ impl Emitter<'_, '_> {
         let Step::EmptyObject(obj_reg) = op.step else {
             return None;
         };
+        if frame.virtual_of(frame.classes.result(op_index, 0)).is_some() {
+            return None;
+        }
         let keys = frame.function.plan.literals.get(&op.pc)?;
         if keys.len() != 2 {
             return None;
@@ -11418,11 +11458,15 @@ impl Emitter<'_, '_> {
                         (Pair { bits, owner }, Some(c))
                     }
                 };
+                let cache = Box::new(Concat3Cache::default());
+                let cache_ptr = self.word(std::ptr::from_ref(&*cache) as usize);
+                self.dependencies.concat3_caches.push(cache);
                 let ok = self.helper(
-                    self.signatures.call,
+                    self.signatures.concat_3_into_slot,
                     concat_strings_3_into_slot as *const () as usize,
                     &[
                         slot_ptr,
+                        cache_ptr,
                         first.bits,
                         first.owner,
                         second.bits,
@@ -11895,6 +11939,35 @@ impl Emitter<'_, '_> {
                 continue;
             }
             match op.step {
+                Step::EmptyObject(_) => {
+                    if let Some(keys) = function.plan.literals.get(&op.pc)
+                        && !keys.is_empty()
+                        && keys.len() <= MAX_VIRTUAL_FIELDS
+                    {
+                        let ops = &function.plan.operations;
+                        let is_leaf_fusion = keys.len() == 2
+                            && ops[op_index + 1..(op_index + 9).min(ops.len())]
+                                .iter()
+                                .any(|o| matches!(o.step, Step::NewI32Array(..)));
+                        if !is_leaf_fusion
+                            && let Some(meta) =
+                                VirtualConstructMeta::prepare_object_literal(&function.realm, keys)
+                        {
+                            let class = classes.result(op_index, 0);
+                            let spec = VirtualSpec {
+                                base_shape_addr: meta.base_shape_addr,
+                                final_shape_addr: meta.template.final_shape_addr,
+                                keys: Rc::clone(&meta.template.keys),
+                                deferred_key: None,
+                                deferred_field_count: 0,
+                                growing: false,
+                            };
+                            init_state_lists.insert(class, vec![meta.template.keys.to_vec()]);
+                            candidates.insert(class, spec);
+                            local_metas.insert(class, (op.pc, false, meta, None));
+                        }
+                    }
+                }
                 Step::Construct(_) => {
                     if let Some(ConstructSite::Ordinary(site)) = selected.constructs.get(&op.pc)
                         && let Some(meta) = VirtualConstructMeta::prepare(site)
@@ -12312,9 +12385,13 @@ impl Emitter<'_, '_> {
                 mark_clique(&before_set, &mut interferes);
 
                 let after = &afters[op_idx];
-                // Any virtual produced by this op (e.g. Call/Construct) executes while
-                // live-before virtuals are active and thus interferes with all of them.
-                if matches!(op.step, Step::Call(_) | Step::Construct(_)) {
+                // Any virtual produced by this op (e.g. Call/Construct/EmptyObject)
+                // executes while live-before virtuals are active and thus interferes
+                // with all of them.
+                if matches!(
+                    op.step,
+                    Step::Call(_) | Step::Construct(_) | Step::EmptyObject(_)
+                ) {
                     let res = classes.result(op_idx, 0);
                     if let Some(&res_idx) = spec_idx.get(&res) {
                         for &b in &before_set {
@@ -13727,70 +13804,102 @@ impl Emitter<'_, '_> {
                 }
             }
             S::EmptyObject(dst) => {
-                let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let owner = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
-                    let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
-                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
-                    self.dependencies.object_literals.push(meta);
-                    self.helper(
-                        self.signatures.captured,
-                        new_object_literal as *const () as usize,
-                        &[self.activation, function, meta_ptr],
-                    )
-                } else {
-                    self.helper(
-                        self.signatures.clone,
-                        new_empty_object as *const () as usize,
-                        &[self.activation, function],
-                    )
-                };
-                self.require_nonzero(owner, miss);
-                self.invalidate_slot_cache_gc();
-                let value = self.root_value(owner);
-                reg(dst).set_pair(self.builder, value);
-            }
-            S::DefineOwnProperty(target, src, index) => {
-                let target = reg(target).get_pair(self.builder);
-                let src_ty = reg_ty(src);
-                let src_non_owning = src_ty.is_non_owning();
-                let src_kind = WriteSrcKind::from_reg_type(src_ty);
-                let src = reg(src).get_pair(self.builder);
-                if let Some(&slot) = frame.function.plan.literal_slots.get(&op.pc) {
-                    // The literal's object has its final shape and no other
-                    // code has seen it, so the slot exists and holds
-                    // `undefined`.
-                    let data = verified_storage_data(self.builder, target.bits);
-                    let slot = self
-                        .builder
-                        .ins()
-                        .iadd_imm(data, i64::from(slot) * size_of::<u64>() as i64);
-                    if src_non_owning {
-                        self.builder
-                            .ins()
-                            .store(MemFlags::trusted(), src.bits, slot, 0);
-                    } else {
-                        let done = self.builder.create_block();
-                        self.emit_write_slot(slot, src, src_kind, true, done);
-                        self.builder.switch_to_block(done);
+                if let Some(vobj) = frame.virtual_of(frame.classes.result(op_index, 0)) {
+                    let undefined = self.immediate(JsValue::undefined().jit_bits());
+                    let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
+                    for slot in vfields {
+                        match slot {
+                            FieldSlot::Boxed(s) => s.set(self.builder, undefined),
+                            FieldSlot::F64(var) => {
+                                let zero = self.builder.ins().f64const(0.0);
+                                self.builder.def_var(var, zero);
+                            }
+                        }
                     }
                 } else {
                     let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                    let index = self.word(index);
-                    let defined = self.helper(
-                        self.signatures.write,
-                        define_own_property as *const () as usize,
-                        &[
-                            self.activation,
-                            function,
-                            index,
-                            target.owner,
-                            src.bits,
-                            src.owner,
-                        ],
-                    );
-                    self.require_nonzero(defined, miss);
-                    self.clobber_global_values();
-                    self.invalidate_slot_cache_all();
+                    let owner = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
+                        let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
+                        let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
+                        self.dependencies.object_literals.push(meta);
+                        self.helper(
+                            self.signatures.captured,
+                            new_object_literal as *const () as usize,
+                            &[self.activation, function, meta_ptr],
+                        )
+                    } else {
+                        self.helper(
+                            self.signatures.clone,
+                            new_empty_object as *const () as usize,
+                            &[self.activation, function],
+                        )
+                    };
+                    self.require_nonzero(owner, miss);
+                    self.invalidate_slot_cache_gc();
+                    let value = self.root_value(owner);
+                    reg(dst).set_pair(self.builder, value);
+                }
+            }
+            S::DefineOwnProperty(target, src, index) => {
+                if let Some(&slot) = frame.function.plan.literal_slots.get(&op.pc)
+                    && let Some(vobj) = frame.virtual_of(frame.classes.register(op_index, target))
+                {
+                    let slot_idx = slot as usize;
+                    let field_slot = vobj.fields.borrow()[slot_idx];
+                    match field_slot {
+                        FieldSlot::Boxed(s) => {
+                            let val = reg(src).get_pair(self.builder);
+                            s.set(self.builder, val);
+                        }
+                        FieldSlot::F64(var) => {
+                            let val = reg(src).get_pair(self.builder);
+                            let f = self.number_unchecked(val);
+                            self.builder.def_var(var, f);
+                        }
+                    }
+                } else {
+                    let target = reg(target).get_pair(self.builder);
+                    let src_ty = reg_ty(src);
+                    let src_non_owning = src_ty.is_non_owning();
+                    let src_kind = WriteSrcKind::from_reg_type(src_ty);
+                    let src = reg(src).get_pair(self.builder);
+                    if let Some(&slot) = frame.function.plan.literal_slots.get(&op.pc) {
+                        // The literal's object has its final shape and no other
+                        // code has seen it, so the slot exists and holds
+                        // `undefined`.
+                        let data = verified_storage_data(self.builder, target.bits);
+                        let slot = self
+                            .builder
+                            .ins()
+                            .iadd_imm(data, i64::from(slot) * size_of::<u64>() as i64);
+                        if src_non_owning {
+                            self.builder
+                                .ins()
+                                .store(MemFlags::trusted(), src.bits, slot, 0);
+                        } else {
+                            let done = self.builder.create_block();
+                            self.emit_write_slot(slot, src, src_kind, true, done);
+                            self.builder.switch_to_block(done);
+                        }
+                    } else {
+                        let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
+                        let index = self.word(index);
+                        let defined = self.helper(
+                            self.signatures.write,
+                            define_own_property as *const () as usize,
+                            &[
+                                self.activation,
+                                function,
+                                index,
+                                target.owner,
+                                src.bits,
+                                src.owner,
+                            ],
+                        );
+                        self.require_nonzero(defined, miss);
+                        self.clobber_global_values();
+                        self.invalidate_slot_cache_all();
+                    }
                 }
             }
             S::NewArray(dst) => {
@@ -13853,11 +13962,15 @@ impl Emitter<'_, '_> {
                         (Pair { bits, owner }, Some(c))
                     }
                 };
+                let cache = Box::new(Concat3Cache::default());
+                let cache_ptr = self.word(std::ptr::from_ref(&*cache) as usize);
+                self.dependencies.concat3_caches.push(cache);
                 let owner = self.helper(
-                    self.signatures.construct_init_2,
+                    self.signatures.materialize_live_3,
                     concat_strings_3 as *const () as usize,
                     &[
                         self.activation,
+                        cache_ptr,
                         first.bits,
                         first.owner,
                         second.bits,
@@ -14891,39 +15004,70 @@ impl Emitter<'_, '_> {
             )
         } else if count == 2 {
             let template_word = self.word(vobj.template_ptr);
-            let v0 = vfields[0].get_pair(self.builder);
-            let v1 = vfields[1].get_pair(self.builder);
-            self.helper(
-                self.signatures.materialize_live_2,
-                materialize_live_virtual_object_2 as *const () as usize,
-                &[
-                    self.activation,
-                    template_word,
-                    v0.bits,
-                    v0.owner,
-                    v1.bits,
-                    v1.owner,
-                ],
-            )
+            let all_prim = vobj
+                .field_types
+                .borrow()
+                .iter()
+                .all(|ty| ty.is_non_owning());
+            if all_prim {
+                let v0 = vfields[0].get_pair(self.builder);
+                let v1 = vfields[1].get_pair(self.builder);
+                self.helper(
+                    self.signatures.read,
+                    materialize_live_virtual_object_2_prim as *const () as usize,
+                    &[self.activation, template_word, v0.bits, v1.bits],
+                )
+            } else {
+                let v0 = vfields[0].get_pair(self.builder);
+                let v1 = vfields[1].get_pair(self.builder);
+                self.helper(
+                    self.signatures.materialize_live_2,
+                    materialize_live_virtual_object_2 as *const () as usize,
+                    &[
+                        self.activation,
+                        template_word,
+                        v0.bits,
+                        v0.owner,
+                        v1.bits,
+                        v1.owner,
+                    ],
+                )
+            }
         } else if count == 3 {
             let template_word = self.word(vobj.template_ptr);
-            let v0 = vfields[0].get_pair(self.builder);
-            let v1 = vfields[1].get_pair(self.builder);
-            let v2 = vfields[2].get_pair(self.builder);
-            self.helper(
-                self.signatures.materialize_live_3,
-                materialize_live_virtual_object_3 as *const () as usize,
-                &[
-                    self.activation,
-                    template_word,
-                    v0.bits,
-                    v0.owner,
-                    v1.bits,
-                    v1.owner,
-                    v2.bits,
-                    v2.owner,
-                ],
-            )
+            let all_prim = vobj
+                .field_types
+                .borrow()
+                .iter()
+                .all(|ty| ty.is_non_owning());
+            if all_prim {
+                let v0 = vfields[0].get_pair(self.builder);
+                let v1 = vfields[1].get_pair(self.builder);
+                let v2 = vfields[2].get_pair(self.builder);
+                self.helper(
+                    self.signatures.global,
+                    materialize_live_virtual_object_3_prim as *const () as usize,
+                    &[self.activation, template_word, v0.bits, v1.bits, v2.bits],
+                )
+            } else {
+                let v0 = vfields[0].get_pair(self.builder);
+                let v1 = vfields[1].get_pair(self.builder);
+                let v2 = vfields[2].get_pair(self.builder);
+                self.helper(
+                    self.signatures.materialize_live_3,
+                    materialize_live_virtual_object_3 as *const () as usize,
+                    &[
+                        self.activation,
+                        template_word,
+                        v0.bits,
+                        v0.owner,
+                        v1.bits,
+                        v1.owner,
+                        v2.bits,
+                        v2.owner,
+                    ],
+                )
+            }
         } else {
             let values_ptr = self.values(count);
             for (index, slot) in vfields.iter().enumerate() {
@@ -17121,6 +17265,9 @@ impl Emitter<'_, '_> {
                     );
                     self.check(wrong_wrapper, miss);
                 }
+                VirtualConstructGuard::ObjectLiteral => {
+                    unreachable!("object literal cannot be a deferred construct child")
+                }
             }
             self.emit_virtual_construct_guard(child_meta_idx, miss);
             let cur_depth = frame.current_depth(self.builder);
@@ -17231,6 +17378,9 @@ impl Emitter<'_, '_> {
                         wrapper_bits as i64,
                     );
                     self.check(wrong_wrapper, miss);
+                }
+                VirtualConstructGuard::ObjectLiteral => {
+                    unreachable!("object literal cannot be a virtual construct site")
                 }
             }
             self.emit_virtual_construct_guard(meta_idx, miss);
@@ -17549,6 +17699,7 @@ impl Emitter<'_, '_> {
                     VirtualConstructGuard::Direct { ctor_bits, .. } => Some(*ctor_bits),
                     #[cfg(not(feature = "trace"))]
                     VirtualConstructGuard::ApplyForward { .. } => None,
+                    VirtualConstructGuard::ObjectLiteral => None,
                 };
                 self.dependencies.virtual_construct_metas.push(boxed);
                 let emit_fast_materialize = |this: &mut Self| {
@@ -20043,6 +20194,7 @@ impl Emitter<'_, '_> {
                         .load(types::I8, MemFlags::trusted(), fn_valid_ptr, 0);
                 self.require_nonzero(fn_valid, miss);
             }
+            VirtualConstructGuard::ObjectLiteral => {}
         }
     }
 

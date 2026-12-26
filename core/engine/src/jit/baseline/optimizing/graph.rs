@@ -1,7 +1,7 @@
 //! Bytecode subset, control flow and guarded call targets for optimized code.
 
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     ptr,
     rc::Rc,
 };
@@ -32,10 +32,14 @@ use crate::{
             prototype::{has_fixed_builtin, ordinary_chain_contains},
         },
         shape::{
-            Shape, SharedShape, chain::ChainCell, shared_shape::TransitionKey, slot::SlotAttributes,
+            Shape, SharedShape,
+            chain::ChainCell,
+            shared_shape::{TransitionKey, template::ObjectTemplate},
+            slot::SlotAttributes,
         },
     },
     property::{PropertyDescriptor, PropertyKey},
+    realm::Realm,
     string::StaticJsStrings,
     value::IntegerOrInfinity,
     vm::{
@@ -244,7 +248,7 @@ pub(super) struct ArrayProtoMeta {
 }
 
 impl ArrayProtoMeta {
-    pub(super) fn new(realm: &crate::realm::Realm) -> Self {
+    pub(super) fn new(realm: &Realm) -> Self {
         let array_shape = realm.intrinsics().templates().array().shape();
         let array_shape_addr = array_shape.to_addr_usize();
         let fast_chain = (|| -> Option<ArrayProtoChain> {
@@ -3607,8 +3611,31 @@ impl Plan {
                 Step::FromAccumulator(dst) => state[reg(dst)] = state[ACCUMULATOR_LOCATION],
                 Step::Push(src) => state[MAX_REGISTERS + op.depth] = state[reg(src)],
                 Step::Pop(Some(dst)) => state[reg(dst)] = state[MAX_REGISTERS + op.depth - 1],
-                Step::EmptyObject(dst)
-                | Step::NewArray(dst)
+                Step::EmptyObject(dst) => {
+                    if let Some(ref mut vc) = vctx {
+                        let res_class = vc.classes.result(index, 0);
+                        if let Some(vt) = vc.class_to_vobj.get(&res_class)
+                            && !vt.growing
+                            && let Some(fields) = vc.field_types.get_mut(&vt.id)
+                        {
+                            let mut changed = false;
+                            for field in fields.iter_mut() {
+                                changed |= join_vfield(field, undefined, false);
+                            }
+                            if changed {
+                                requeue_vobj(
+                                    vt.id,
+                                    &vdependents,
+                                    &reached,
+                                    &mut queued,
+                                    &mut pending,
+                                );
+                            }
+                        }
+                    }
+                    state[reg(dst)] = KnownType::Object;
+                }
+                Step::NewArray(dst)
                 | Step::GetFunction(dst, _)
                 | Step::VirtualArguments(dst, _) => {
                     state[reg(dst)] = KnownType::Object;
@@ -3670,6 +3697,30 @@ impl Plan {
                                         &mut pending,
                                     );
                                 }
+                            }
+                        }
+                    }
+                }
+                Step::DefineOwnProperty(target, src, _) => {
+                    if let Some(ref mut vc) = vctx
+                        && let Some(&slot_idx) = self.literal_slots.get(&op.pc)
+                    {
+                        let slot_idx = slot_idx as usize;
+                        let target_class = vc.classes.register(index, target);
+                        if let Some(vt) = vc.class_to_vobj.get(&target_class)
+                            && !vt.growing
+                            && let Some(fields) = vc.field_types.get_mut(&vt.id)
+                            && slot_idx < fields.len()
+                        {
+                            let val_ty = state[reg(src)];
+                            if join_vfield(&mut fields[slot_idx], val_ty, false) {
+                                requeue_vobj(
+                                    vt.id,
+                                    &vdependents,
+                                    &reached,
+                                    &mut queued,
+                                    &mut pending,
+                                );
                             }
                         }
                     }
@@ -8390,10 +8441,52 @@ extern "C" fn new_empty_object(
     unsafe { (&*activation).push_object(object) }
 }
 
+/// Maximum result length (in UTF-16 code units / Latin-1 bytes) eligible for
+/// 1-entry pure 3-part string concatenation memoization. Keeps cache RSS tiny
+/// while eliminating repeated identical concatenations (e.g. shared tag/prefix
+/// builders in trees or loops).
+const MAX_CACHED_CONCAT3_LEN: usize = 128;
+
+enum Concat3Part {
+    Str(JsString),
+    I32(i32),
+}
+
+impl Concat3Part {
+    #[inline(always)]
+    fn matches_str(&self, other: &JsString) -> bool {
+        matches!(self, Self::Str(cached) if JsString::ptr_eq(cached, other))
+    }
+
+    #[inline(always)]
+    fn matches_i32(&self, other: i32) -> bool {
+        matches!(self, Self::I32(cached) if *cached == other)
+    }
+}
+
+struct Concat3CacheEntry {
+    a: Concat3Part,
+    b: Concat3Part,
+    c: Concat3Part,
+    result: JsString,
+}
+
+/// Bounded 1-entry pure memoization cache for 3-part string concatenation.
+///
+/// Soundness: `JsString` values are immutable and refcounted; retaining strong
+/// clones of the cached input strings keeps their buffer addresses alive so
+/// `JsString::ptr_eq` is immune to ABA address reuse.
+#[derive(Default)]
+pub(super) struct Concat3Cache {
+    entry: RefCell<Option<Concat3CacheEntry>>,
+}
+
 /// The final shape of one object literal, built on first use.
 pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     shape: OnceCell<Shape>,
+    array_template: OnceCell<ObjectTemplate>,
+    concat_cache: Concat3Cache,
     array_values: *const i32,
     array_len: usize,
     array_slot: u8,
@@ -8401,11 +8494,15 @@ pub(super) struct ObjectLiteralMeta {
 
 impl Finalize for ObjectLiteralMeta {}
 
-// SAFETY: `keys` and `array_values` contain no GC pointers; `shape` is traced if initialized.
+// SAFETY: `keys`, `concat_cache`, and `array_values` contain no GC pointers;
+// `shape` and `array_template` are traced if initialized.
 unsafe impl Trace for ObjectLiteralMeta {
     boa_gc::custom_trace!(this, mark, {
         if let Some(shape) = this.shape.get() {
             mark(shape);
+        }
+        if let Some(array_template) = this.array_template.get() {
+            mark(array_template);
         }
     });
 }
@@ -8415,6 +8512,8 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             shape: OnceCell::new(),
+            array_template: OnceCell::new(),
+            concat_cache: Concat3Cache::default(),
             array_values: ptr::null(),
             array_len: 0,
             array_slot: 0,
@@ -8430,6 +8529,8 @@ impl ObjectLiteralMeta {
         Self {
             keys,
             shape: OnceCell::new(),
+            array_template: OnceCell::new(),
+            concat_cache: Concat3Cache::default(),
             array_values,
             array_len,
             array_slot,
@@ -8498,14 +8599,22 @@ extern "C" fn new_object_literal_i32_array_concat3(
     if unsafe { (*activation).objects_is_full() } {
         return ptr::null();
     }
+    let meta = unsafe { &*meta };
     // Validate and build the concatenated string before allocating any GC
     // objects so a deopt leaves VM state untouched.
-    let Some(string) =
-        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
-    else {
+    let Some(string) = (unsafe {
+        build_concat_strings_3_cached(
+            &meta.concat_cache,
+            a_bits,
+            a_owner,
+            b_bits,
+            b_owner,
+            c_bits,
+            c_owner,
+        )
+    }) else {
         return ptr::null();
     };
-    let meta = unsafe { &*meta };
     let func = unsafe { &*function };
     let object = (|| {
         let shape = if let Some(shape) = meta.shape.get() {
@@ -8524,16 +8633,14 @@ extern "C" fn new_object_literal_i32_array_concat3(
         };
         let slice = unsafe { std::slice::from_raw_parts(meta.array_values, meta.array_len) };
         let dense = ThinVec::from(slice);
-        let array = func
-            .realm
-            .intrinsics()
-            .templates()
-            .array()
-            .create_with_indexed_properties(
-                Array,
-                [JsValue::new(slice.len() as u32)],
-                IndexedProperties::DenseI32(dense),
-            );
+        let array_template = meta
+            .array_template
+            .get_or_init(|| func.realm.intrinsics().templates().array().clone());
+        let array = array_template.create_with_indexed_properties(
+            Array,
+            [JsValue::new(slice.len() as u32)],
+            IndexedProperties::DenseI32(dense),
+        );
         let values = if meta.array_slot == 0 {
             [JsValue::from(array), JsValue::from(string)]
         } else {
@@ -8903,7 +9010,8 @@ fn concat_3_js_strs(sa: JsStr<'_>, sb: JsStr<'_>, sc: JsStr<'_>) -> JsString {
 }
 
 #[inline]
-unsafe fn build_concat_strings_3(
+unsafe fn build_concat_strings_3_cached(
+    cache: &Concat3Cache,
     a_bits: u64,
     a_owner: *const JsValue,
     b_bits: u64,
@@ -8917,51 +9025,112 @@ unsafe fn build_concat_strings_3(
         let a_str = a_owner.as_ref().and_then(JsValue::as_string_borrowed);
         let b_str = b_owner.as_ref().and_then(JsValue::as_string_borrowed);
         let c_str = c_owner.as_ref().and_then(JsValue::as_string_borrowed);
-        if let (Some(sa), Some(sb), Some(sc)) = (&a_str, &b_str, &c_str) {
-            return Some(concat_3_js_strs(sa.as_str(), sb.as_str(), sc.as_str()));
+        if let (Some(sa), Some(sb), Some(sc)) = (a_str.as_ref(), b_str.as_ref(), c_str.as_ref()) {
+            if let Ok(slot) = cache.entry.try_borrow()
+                && let Some(entry) = slot.as_ref()
+                && entry.a.matches_str(sa)
+                && entry.b.matches_str(sb)
+                && entry.c.matches_str(sc)
+            {
+                return Some(entry.result.clone());
+            }
+            let result = concat_3_js_strs(sa.as_str(), sb.as_str(), sc.as_str());
+            if result.len() <= MAX_CACHED_CONCAT3_LEN
+                && let Ok(mut slot) = cache.entry.try_borrow_mut()
+            {
+                *slot = Some(Concat3CacheEntry {
+                    a: Concat3Part::Str(JsString::clone(sa)),
+                    b: Concat3Part::Str(JsString::clone(sb)),
+                    c: Concat3Part::Str(JsString::clone(sc)),
+                    result: result.clone(),
+                });
+            }
+            return Some(result);
         }
         let mut buf_a = [0u8; 16];
         let mut buf_b = [0u8; 16];
         let mut buf_c = [0u8; 16];
         let mut a_or_b_string = false;
-        let sa = if let Some(s) = &a_str {
+        let (sa, a_i32) = if let Some(s) = a_str.as_ref() {
             a_or_b_string = true;
-            s.as_str()
+            (s.as_str(), None)
         } else if a_owner.is_null()
             && let Some(n) = JsValue::from_jit_primitive(a_bits).as_i32()
         {
-            JsStr::latin1(format_i32_latin1(n, &mut buf_a))
+            (JsStr::latin1(format_i32_latin1(n, &mut buf_a)), Some(n))
         } else {
             return None;
         };
-        let sb = if let Some(s) = &b_str {
+        let (sb, b_i32) = if let Some(s) = b_str.as_ref() {
             a_or_b_string = true;
-            s.as_str()
+            (s.as_str(), None)
         } else if b_owner.is_null()
             && let Some(n) = JsValue::from_jit_primitive(b_bits).as_i32()
         {
-            JsStr::latin1(format_i32_latin1(n, &mut buf_b))
+            (JsStr::latin1(format_i32_latin1(n, &mut buf_b)), Some(n))
         } else {
             return None;
         };
         if !a_or_b_string {
             return None;
         }
-        let sc = if let Some(s) = &c_str {
-            s.as_str()
+        let (sc, c_i32) = if let Some(s) = c_str.as_ref() {
+            (s.as_str(), None)
         } else if c_owner.is_null()
             && let Some(n) = JsValue::from_jit_primitive(c_bits).as_i32()
         {
-            JsStr::latin1(format_i32_latin1(n, &mut buf_c))
+            (JsStr::latin1(format_i32_latin1(n, &mut buf_c)), Some(n))
         } else {
             return None;
         };
-        Some(concat_3_js_strs(sa, sb, sc))
+        if let Ok(slot) = cache.entry.try_borrow()
+            && let Some(entry) = slot.as_ref()
+            && a_str.as_ref().map_or_else(
+                || a_i32.is_some_and(|n| entry.a.matches_i32(n)),
+                |s| entry.a.matches_str(s),
+            )
+            && b_str.as_ref().map_or_else(
+                || b_i32.is_some_and(|n| entry.b.matches_i32(n)),
+                |s| entry.b.matches_str(s),
+            )
+            && c_str.as_ref().map_or_else(
+                || c_i32.is_some_and(|n| entry.c.matches_i32(n)),
+                |s| entry.c.matches_str(s),
+            )
+        {
+            return Some(entry.result.clone());
+        }
+        let result = concat_3_js_strs(sa, sb, sc);
+        if result.len() <= MAX_CACHED_CONCAT3_LEN
+            && let Ok(mut slot) = cache.entry.try_borrow_mut()
+        {
+            let a = a_str.as_ref().map_or_else(
+                || Concat3Part::I32(a_i32.unwrap_or_default()),
+                |s| Concat3Part::Str(JsString::clone(s)),
+            );
+            let b = b_str.as_ref().map_or_else(
+                || Concat3Part::I32(b_i32.unwrap_or_default()),
+                |s| Concat3Part::Str(JsString::clone(s)),
+            );
+            let c = c_str.as_ref().map_or_else(
+                || Concat3Part::I32(c_i32.unwrap_or_default()),
+                |s| Concat3Part::Str(JsString::clone(s)),
+            );
+            *slot = Some(Concat3CacheEntry {
+                a,
+                b,
+                c,
+                result: result.clone(),
+            });
+        }
+        Some(result)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 extern "C" fn concat_strings_3(
     activation: *mut Activation,
+    cache: *const Concat3Cache,
     a_bits: u64,
     a_owner: *const JsValue,
     b_bits: u64,
@@ -8969,21 +9138,23 @@ extern "C" fn concat_strings_3(
     c_bits: u64,
     c_owner: *const JsValue,
 ) -> *const JsValue {
-    // SAFETY: non-null owners stay live for the activation; null owners hold
-    // valid non-owning primitives.
+    // SAFETY: non-null owners and boxed cache stay live for the activation;
+    // null owners hold valid non-owning primitives.
     if unsafe { (*activation).roots.len.get() } >= MAX_ROOTS {
         return ptr::null();
     }
-    let Some(result) =
-        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
-    else {
+    let Some(result) = (unsafe {
+        build_concat_strings_3_cached(&*cache, a_bits, a_owner, b_bits, b_owner, c_bits, c_owner)
+    }) else {
         return ptr::null();
     };
     unsafe { (&*activation).roots.push(JsValue::from(result)) }
 }
 
+#[allow(clippy::too_many_arguments)]
 extern "C" fn concat_strings_3_into_slot(
     slot: *mut JsValue,
+    cache: *const Concat3Cache,
     a_bits: u64,
     a_owner: *const JsValue,
     b_bits: u64,
@@ -8991,12 +9162,12 @@ extern "C" fn concat_strings_3_into_slot(
     c_bits: u64,
     c_owner: *const JsValue,
 ) -> u8 {
-    // SAFETY: non-null owners stay live for the activation; null owners hold
-    // valid non-owning primitives; `slot` points into an unescaped object
-    // literal rooted by the activation.
-    let Some(result) =
-        (unsafe { build_concat_strings_3(a_bits, a_owner, b_bits, b_owner, c_bits, c_owner) })
-    else {
+    // SAFETY: non-null owners and boxed cache stay live for the activation;
+    // null owners hold valid non-owning primitives; `slot` points into an
+    // unescaped object literal rooted by the activation.
+    let Some(result) = (unsafe {
+        build_concat_strings_3_cached(&*cache, a_bits, a_owner, b_bits, b_owner, c_bits, c_owner)
+    }) else {
         return 0;
     };
     unsafe {
@@ -9804,7 +9975,7 @@ extern "C" fn init_frame_bindings_batch(
 
 fn fill_captured_slots_from(
     code: &CodeBlock,
-    realm: &crate::realm::Realm,
+    realm: &Realm,
     environments: &crate::environments::EnvironmentStack,
     binding_ids: &[u32],
     out: &mut [*const JsValue],
@@ -11796,6 +11967,10 @@ pub(super) enum VirtualConstructGuard {
         _expected_fn_proto: JsObject,
         _expected_apply: JsValue,
     },
+    /// Fixed-shape object literal (`{ k0: e0, ... }`): `DefineOwnProperty`
+    /// creates own data properties directly without consulting prototypes, so
+    /// no runtime prototype-chain guard is required.
+    ObjectLiteral,
 }
 
 #[derive(Finalize, Trace)]
@@ -11824,6 +11999,32 @@ pub(super) struct VirtualConstructMeta {
 }
 
 impl VirtualConstructMeta {
+    pub(super) fn prepare_object_literal(realm: &Realm, keys: &[PropertyKey]) -> Option<Self> {
+        let base_shape = Shape::from(
+            realm
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .shape()
+                .clone(),
+        );
+        let final_shape = build_final_shape(&base_shape, keys)?;
+        let final_shape_addr =
+            final_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+        let base_shape_addr =
+            base_shape.as_shared()?.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+        Some(Self {
+            template: MaterializeTemplate {
+                final_shape,
+                final_shape_addr,
+                keys: Rc::from(keys),
+            },
+            base_shape,
+            base_shape_addr,
+            guard: VirtualConstructGuard::ObjectLiteral,
+        })
+    }
+
     fn prepare(site: &OrdinaryConstructSite) -> Option<Self> {
         if !site.pure {
             return None;
@@ -12101,6 +12302,7 @@ impl VirtualConstructMeta {
                 _expected_proto: expected_proto,
                 ..
             } => expected_proto.clone(),
+            VirtualConstructGuard::ObjectLiteral => return None,
         };
         let wide_chain = chain_without_setters(&expected_proto, union_keys)?;
         if !wide_chain.is_valid() {
@@ -12127,6 +12329,7 @@ impl VirtualConstructMeta {
             VirtualConstructGuard::Direct { chain_cell, .. } => *chain_cell = wide_chain,
             #[cfg(not(feature = "trace"))]
             VirtualConstructGuard::ApplyForward { chain_cell, .. } => *chain_cell = wide_chain,
+            VirtualConstructGuard::ObjectLiteral => return None,
         }
         Some(VirtualStateTable {
             entries: entries.into_boxed_slice(),
@@ -12146,6 +12349,7 @@ impl VirtualConstructMeta {
                 _expected_proto: expected_proto,
                 ..
             } => expected_proto.clone(),
+            VirtualConstructGuard::ObjectLiteral => return None,
         };
         let wide_chain = chain_without_setters(&expected_proto, union_keys)?;
         if !wide_chain.is_valid() {
@@ -12155,6 +12359,7 @@ impl VirtualConstructMeta {
             VirtualConstructGuard::Direct { chain_cell, .. } => *chain_cell = wide_chain,
             #[cfg(not(feature = "trace"))]
             VirtualConstructGuard::ApplyForward { chain_cell, .. } => *chain_cell = wide_chain,
+            VirtualConstructGuard::ObjectLiteral => return None,
         }
         Some(())
     }
@@ -12315,6 +12520,63 @@ pub(super) extern "C" fn materialize_live_virtual_object_3(
         }
         .clone_value()
     };
+    let obj = JsObject::from_shape_and_values(
+        template.final_shape.clone(),
+        [v0, v1, v2].into_iter(),
+        OrdinaryObject,
+    );
+    activation_ref.push_object(obj)
+}
+
+/// Primitive-only specialization of [`materialize_live_virtual_object_2`],
+/// skipping owner arguments and `Value::clone_value` tag dispatch when every
+/// field is statically known to be a non-owning primitive.
+pub(super) extern "C" fn materialize_live_virtual_object_2_prim(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    v0_bits: u64,
+    v1_bits: u64,
+) -> *const JsValue {
+    // SAFETY: activation and template stay live; caller statically proves
+    // `v0_bits` and `v1_bits` are valid non-owning primitive `JsValue` bit
+    // patterns.
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return ptr::null();
+    }
+    let template = unsafe { &*template };
+    let v0 = unsafe { JsValue::from_jit_primitive(v0_bits) };
+    let v1 = unsafe { JsValue::from_jit_primitive(v1_bits) };
+    let obj = JsObject::from_shape_and_values(
+        template.final_shape.clone(),
+        [v0, v1].into_iter(),
+        OrdinaryObject,
+    );
+    activation_ref.push_object(obj)
+}
+
+/// Primitive-only specialization of [`materialize_live_virtual_object_3`],
+/// skipping owner arguments and `Value::clone_value` tag dispatch when every
+/// field is statically known to be a non-owning primitive (e.g. `Vector(x,y,z)`,
+/// `Color(r,g,b)`).
+pub(super) extern "C" fn materialize_live_virtual_object_3_prim(
+    activation: *mut Activation,
+    template: *const MaterializeTemplate,
+    v0_bits: u64,
+    v1_bits: u64,
+    v2_bits: u64,
+) -> *const JsValue {
+    // SAFETY: activation and template stay live; caller statically proves
+    // `v0_bits`, `v1_bits`, and `v2_bits` are valid non-owning primitive
+    // `JsValue` bit patterns.
+    let activation_ref = unsafe { &*activation };
+    if activation_ref.objects_is_full() {
+        return ptr::null();
+    }
+    let template = unsafe { &*template };
+    let v0 = unsafe { JsValue::from_jit_primitive(v0_bits) };
+    let v1 = unsafe { JsValue::from_jit_primitive(v1_bits) };
+    let v2 = unsafe { JsValue::from_jit_primitive(v2_bits) };
     let obj = JsObject::from_shape_and_values(
         template.final_shape.clone(),
         [v0, v1, v2].into_iter(),

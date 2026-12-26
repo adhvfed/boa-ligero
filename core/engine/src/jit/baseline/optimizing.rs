@@ -82,16 +82,18 @@ impl Value {
 
     /// A non-null owner points to an initialized value held live by its
     /// owner or the activation. A null owner denotes a non-owning primitive.
-    #[inline]
+    #[inline(always)]
     unsafe fn clone_value(self) -> JsValue {
-        if (self.bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG {
+        let kind = self.bits & JsValue::JIT_KIND_MASK;
+        if kind < JsValue::JIT_FIRST_POINTER_TAG {
+            return unsafe { JsValue::from_jit_primitive(self.bits) };
+        }
+        if kind == JsValue::JIT_FIRST_POINTER_TAG {
             // SAFETY: `bits` is the exact bit pattern of a live `JsObject`-tagged `JsValue`
             // (identical to what `borrow_object` writes into `ObjectRoots`).
             return unsafe { (&*ptr::from_ref(&self.bits).cast::<JsValue>()).clone() };
         }
-        if self.owner.is_null()
-            || (self.bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG
-        {
+        if self.owner.is_null() {
             return unsafe { JsValue::from_jit_primitive(self.bits) };
         }
         unsafe { (&*self.owner).clone() }
