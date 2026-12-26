@@ -454,6 +454,13 @@ impl JsObject {
         this: &JsValue,
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        if crate::vm::opcode::try_forwarded_initializer(self, this, context).is_some() {
+            #[cfg(test)]
+            {
+                context.vm.forwarded_initializer_calls += 1;
+            }
+            return Ok(JsValue::undefined());
+        }
         let arguments = context.vm.frame().arguments_range();
         let count = arguments.len();
         context.vm.stack.push(this.clone());

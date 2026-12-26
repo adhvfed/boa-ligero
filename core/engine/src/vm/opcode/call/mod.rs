@@ -517,7 +517,9 @@ impl Call {
                             return Ok(false);
                         }
                     }
-                    super::short_methods::Plan::Body(_) | super::short_methods::Plan::Apply(_) => {}
+                    super::short_methods::Plan::Body(_)
+                    | super::short_methods::Plan::Apply(_)
+                    | super::short_methods::Plan::Initializer(_) => {}
                 }
             }
             if Self::try_emotion_hash(&function, argument_count, context)? {

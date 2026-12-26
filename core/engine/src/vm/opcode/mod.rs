@@ -40,6 +40,11 @@ mod register_blocks;
 pub(crate) use register_blocks::RegisterRun;
 
 #[cfg(not(feature = "trace"))]
+mod initializer;
+#[cfg(not(feature = "trace"))]
+pub(crate) use initializer::try_forwarded_initializer;
+
+#[cfg(not(feature = "trace"))]
 mod short_methods;
 
 #[cfg(not(feature = "trace"))]

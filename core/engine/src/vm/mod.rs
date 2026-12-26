@@ -198,6 +198,8 @@ pub struct Vm {
 
     #[cfg(all(test, not(feature = "trace")))]
     pub(crate) forwarded_apply_calls: u64,
+    #[cfg(all(test, not(feature = "trace")))]
+    pub(crate) forwarded_initializer_calls: u64,
 
     #[cfg(test)]
     pub(crate) pure_affine_loop_reductions: u64,
@@ -725,6 +727,8 @@ impl Vm {
             forward_apply_arguments: false,
             #[cfg(all(test, not(feature = "trace")))]
             forwarded_apply_calls: 0,
+            #[cfg(all(test, not(feature = "trace")))]
+            forwarded_initializer_calls: 0,
             #[cfg(test)]
             pure_affine_loop_reductions: 0,
             #[cfg(test)]
