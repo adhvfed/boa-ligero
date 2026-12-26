@@ -305,13 +305,18 @@ impl RegisterBlocks {
             steps.clear();
         };
 
+        let image = code.interpreter_bytes();
         let mut iter = InstructionIterator::new(code);
         while let Some((pc, _, instruction)) = iter.next() {
             // The VM can enter directly after installing the arguments.
             if pc == argument_prologue_end as usize {
                 finish(&mut steps, pc);
             }
-            if let Some(step) = Step::from_instruction(pc as u32, &instruction) {
+            // A method read that the run of call operands evaluates with its
+            // transfers to the stack stays out of blocks, so that its marker
+            // is dispatched.
+            let method = super::call_operands::reads_method(Opcode::decode(image[pc]));
+            if !method && let Some(step) = Step::from_instruction(pc as u32, &instruction) {
                 steps.push(step);
                 if steps.len() == MAX_RUN_LENGTH {
                     finish(&mut steps, iter.pc());
