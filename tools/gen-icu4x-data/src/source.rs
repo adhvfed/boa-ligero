@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use boa_icu_data::{
-    BoaCurrencyAccountingPatternsV1, BoaNumberSpecialSymbolsV2, BoaUnitsDisplayNamesV1,
+    BoaCurrencyAccountingPatternsV1, BoaCurrencyDisplayNamesV1, BoaDisplayNamesV1,
+    BoaNumberSpecialSymbolsV2, BoaUnitsDisplayNamesV1,
 };
 use icu_decimal::provider::DecimalDigitsV1;
 use icu_provider::{
@@ -188,6 +189,36 @@ impl DynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
                     ),
             });
         }
+        if marker.id == BoaDisplayNamesV1::INFO.id {
+            let Some(names) = self
+                .supplemental_numbers
+                .display_names()
+                .get(request.id.locale)
+            else {
+                return Err(DataErrorKind::IdentifierNotFound.with_req(marker, request));
+            };
+            let payload = DataPayload::<BoaDisplayNamesV1>::from_owned(names.clone());
+            return Ok(DataResponse {
+                metadata: DataResponseMetadata::default(),
+                payload: <ExportMarker as UpcastDataPayload<BoaDisplayNamesV1>>::upcast(payload),
+            });
+        }
+        if marker.id == BoaCurrencyDisplayNamesV1::INFO.id {
+            let Some(names) = self
+                .supplemental_numbers
+                .currency_display_names()
+                .get(request.id.locale)
+            else {
+                return Err(DataErrorKind::IdentifierNotFound.with_req(marker, request));
+            };
+            let payload = DataPayload::<BoaCurrencyDisplayNamesV1>::from_owned(names.clone());
+            return Ok(DataResponse {
+                metadata: DataResponseMetadata::default(),
+                payload: <ExportMarker as UpcastDataPayload<BoaCurrencyDisplayNamesV1>>::upcast(
+                    payload,
+                ),
+            });
+        }
 
         match self.inner.load_data(marker, request) {
             Err(error)
@@ -238,6 +269,24 @@ impl IterableDynamicDataProvider<ExportMarker> for Ecma402SourceProvider<'_> {
                 .map(DataIdentifierCow::from_locale)
                 .collect());
         }
+        if marker.id == BoaDisplayNamesV1::INFO.id {
+            return Ok(self
+                .supplemental_numbers
+                .display_names()
+                .keys()
+                .copied()
+                .map(DataIdentifierCow::from_locale)
+                .collect());
+        }
+        if marker.id == BoaCurrencyDisplayNamesV1::INFO.id {
+            return Ok(self
+                .supplemental_numbers
+                .currency_display_names()
+                .keys()
+                .copied()
+                .map(DataIdentifierCow::from_locale)
+                .collect());
+        }
 
         let mut identifiers = self.inner.iter_ids_for_marker(marker)?;
         if marker.id == DecimalDigitsV1::INFO.id {
@@ -265,6 +314,8 @@ impl ExportableProvider for Ecma402SourceProvider<'_> {
         markers.insert(BoaNumberSpecialSymbolsV2::INFO);
         markers.insert(BoaUnitsDisplayNamesV1::INFO);
         markers.insert(BoaCurrencyAccountingPatternsV1::INFO);
+        markers.insert(BoaDisplayNamesV1::INFO);
+        markers.insert(BoaCurrencyDisplayNamesV1::INFO);
         markers
     }
 }

@@ -11,7 +11,8 @@ use std::{
 
 use boa_icu_data::{
     CurrencyAccountingPattern, CurrencyAccountingPatterns, CurrencyAccountingPlaceholderOrder,
-    NumberSpecialSymbols,
+    CurrencyDisplayNames, DateTimeFieldDisplayNames, DisplayNamesSupplemental,
+    NumberSpecialSymbols, SUPPORTED_CURRENCIES,
 };
 use icu_provider::{DataIdentifierCow, DataLocale, DataMarkerAttributes};
 use icu_provider_source::SourceDataProvider;
@@ -20,6 +21,30 @@ use zip::ZipArchive;
 
 const CLDR_NUMBERS_PREFIX: &str = "cldr-numbers-full/main/";
 const NUMBERS_SUFFIX: &str = "/numbers.json";
+const CURRENCIES_SUFFIX: &str = "/currencies.json";
+const CLDR_LOCALENAMES_PREFIX: &str = "cldr-localenames-full/main/";
+const LOCALE_DISPLAY_NAMES_SUFFIX: &str = "/localeDisplayNames.json";
+const CLDR_DATES_PREFIX: &str = "cldr-dates-full/main/";
+const DATE_FIELDS_SUFFIX: &str = "/dateFields.json";
+
+/// CLDR no-symbol marker (U+200B ZERO WIDTH SPACE, CLDR-19771).
+const CLDR_NO_SYMBOL_MARKER: &str = "\u{200B}";
+
+/// The 12 ECMA-402 `dateTimeField` codes mapped to their CLDR `dateFields.json` base keys.
+const DATE_TIME_FIELD_CLDR_KEYS: [&str; 12] = [
+    "era",
+    "year",
+    "quarter",
+    "month",
+    "week",
+    "weekday",
+    "day",
+    "dayperiod",
+    "hour",
+    "minute",
+    "second",
+    "zone",
+];
 
 #[derive(Deserialize)]
 struct NumbersResource {
@@ -62,11 +87,13 @@ struct CurrencyFormats {
     accounting_alpha_next_to_number: Option<String>,
 }
 
-/// Supplemental number-format data indexed by CLDR locale and numbering system.
+/// Supplemental CLDR data indexed by locale (and optional attributes).
 pub(crate) struct SupplementalNumberData {
     unit_patterns: HashMap<DataIdentifierCow<'static>, boa_icu_data::UnitsDisplayNames<'static>>,
     special_symbols: HashMap<DataIdentifierCow<'static>, NumberSpecialSymbols<'static>>,
     accounting_patterns: HashMap<DataLocale, CurrencyAccountingPatterns<'static>>,
+    display_names: HashMap<DataLocale, DisplayNamesSupplemental<'static>>,
+    currency_display_names: HashMap<DataLocale, CurrencyDisplayNames<'static>>,
 }
 
 impl SupplementalNumberData {
@@ -74,6 +101,8 @@ impl SupplementalNumberData {
         let archive_path = cldr_archive_path()?;
         let mut archive = ZipArchive::new(File::open(archive_path)?)?;
         let unit_patterns = load_unit_patterns(&mut archive)?;
+        let display_names = load_display_names_supplemental(&mut archive)?;
+        let currency_display_names = load_currency_display_names(&mut archive)?;
         let mut special_symbols = HashMap::new();
         let mut accounting_patterns = HashMap::new();
 
@@ -110,11 +139,7 @@ impl SupplementalNumberData {
             };
             let currency_formats: CurrencyFormats =
                 serde_json::from_value(currency_formats.clone())?;
-            let locale = if locale_name == "root" {
-                DataLocale::default()
-            } else {
-                DataLocale::try_from_str(locale_name)?
-            };
+            let locale = parse_cldr_locale(locale_name)?;
             for (section, value) in &numbers.sections {
                 let Some(numbering_system) = section.strip_prefix("symbols-numberSystem-") else {
                     continue;
@@ -158,6 +183,8 @@ impl SupplementalNumberData {
             unit_patterns,
             special_symbols,
             accounting_patterns,
+            display_names,
+            currency_display_names,
         })
     }
 
@@ -178,6 +205,309 @@ impl SupplementalNumberData {
     ) -> &HashMap<DataLocale, CurrencyAccountingPatterns<'static>> {
         &self.accounting_patterns
     }
+
+    pub(crate) const fn display_names(
+        &self,
+    ) -> &HashMap<DataLocale, DisplayNamesSupplemental<'static>> {
+        &self.display_names
+    }
+
+    pub(crate) const fn currency_display_names(
+        &self,
+    ) -> &HashMap<DataLocale, CurrencyDisplayNames<'static>> {
+        &self.currency_display_names
+    }
+}
+
+fn parse_cldr_locale(locale_name: &str) -> Result<DataLocale, Box<dyn Error>> {
+    if locale_name == "root" {
+        Ok(DataLocale::default())
+    } else {
+        Ok(DataLocale::try_from_str(locale_name)?)
+    }
+}
+
+fn canonical_calendar_key(key: &str) -> Option<&str> {
+    if key.contains("-alt-") {
+        return None;
+    }
+    Some(match key {
+        "gregorian" => "gregory",
+        "ethiopic-amete-alem" => "ethioaa",
+        "islamicc" => "islamic-civil",
+        other => other,
+    })
+}
+
+type LocalePatternAndCalendars = (String, String, String);
+
+fn parse_locale_display_names_entry(
+    resource: &serde_json::Value,
+    locale_name: &str,
+) -> Result<Option<LocalePatternAndCalendars>, Box<dyn Error>> {
+    let Some(ldn) = resource
+        .get("main")
+        .and_then(|m| m.get(locale_name))
+        .and_then(|e| e.get("localeDisplayNames"))
+    else {
+        return Ok(None);
+    };
+    let pattern = ldn
+        .get("localeDisplayPattern")
+        .and_then(|p| p.get("localePattern"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("{0} ({1})")
+        .to_owned();
+    let separator = ldn
+        .get("localeDisplayPattern")
+        .and_then(|p| p.get("localeSeparator"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("{0}, {1}")
+        .to_owned();
+    let mut calendars_map = BTreeMap::new();
+    if let Some(cals) = ldn
+        .get("types")
+        .and_then(|t| t.get("calendar"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (raw_key, val) in cals {
+            let Some(key) = canonical_calendar_key(raw_key) else {
+                continue;
+            };
+            if let Some(display_name) = val.as_str()
+                && !display_name.is_empty()
+            {
+                if key.contains(['\0', '\n']) || display_name.contains(['\0', '\n']) {
+                    return Err(format!(
+                        "CLDR calendar entry contains control delimiter: {key:?} => {display_name:?}"
+                    )
+                    .into());
+                }
+                calendars_map.insert(key.to_owned(), display_name.to_owned());
+            }
+        }
+    }
+    let mut calendars = String::new();
+    for (i, (k, v)) in calendars_map.into_iter().enumerate() {
+        if i > 0 {
+            calendars.push('\n');
+        }
+        calendars.push_str(&k);
+        calendars.push('\0');
+        calendars.push_str(&v);
+    }
+    Ok(Some((pattern, separator, calendars)))
+}
+
+fn parse_short_region_identities_entry(
+    resource: &serde_json::Value,
+    locale_name: &str,
+) -> Option<String> {
+    let territories = resource
+        .get("main")
+        .and_then(|m| m.get(locale_name))
+        .and_then(|e| e.get("localeDisplayNames"))
+        .and_then(|l| l.get("territories"))
+        .and_then(serde_json::Value::as_object)?;
+    let mut identities: Vec<&str> = territories
+        .iter()
+        .filter_map(|(k, v)| {
+            let code = k.strip_suffix("-alt-short")?;
+            (v.as_str() == Some(code)).then_some(code)
+        })
+        .collect();
+    if identities.is_empty() {
+        return None;
+    }
+    identities.sort_unstable();
+    Some(identities.join(","))
+}
+
+fn parse_date_fields_entry(
+    resource: &serde_json::Value,
+    locale_name: &str,
+) -> Option<[DateTimeFieldDisplayNames<'static>; 12]> {
+    let fields = resource
+        .get("main")
+        .and_then(|m| m.get(locale_name))
+        .and_then(|e| e.get("dates"))
+        .and_then(|d| d.get("fields"))
+        .and_then(serde_json::Value::as_object)?;
+
+    let mut parsed: Vec<DateTimeFieldDisplayNames<'static>> = Vec::with_capacity(12);
+    for base_key in DATE_TIME_FIELD_CLDR_KEYS {
+        let get_name = |k: &str| -> Option<String> {
+            fields
+                .get(k)
+                .and_then(|f| f.get("displayName"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let long = get_name(base_key)?;
+        let short_key = format!("{base_key}-short");
+        let narrow_key = format!("{base_key}-narrow");
+        let short = get_name(&short_key).filter(|s| s != &long);
+        let effective_short = short.as_deref().unwrap_or(&long);
+        let narrow = get_name(&narrow_key).filter(|n| n != effective_short);
+        parsed.push(DateTimeFieldDisplayNames {
+            long: Cow::Owned(long),
+            short: short.map(Cow::Owned),
+            narrow: narrow.map(Cow::Owned),
+        });
+    }
+    <[DateTimeFieldDisplayNames<'static>; 12]>::try_from(parsed).ok()
+}
+
+fn load_display_names_supplemental(
+    archive: &mut ZipArchive<File>,
+) -> Result<HashMap<DataLocale, DisplayNamesSupplemental<'static>>, Box<dyn Error>> {
+    const TERRITORIES_SUFFIX: &str = "/territories.json";
+
+    let mut patterns_and_calendars: HashMap<DataLocale, LocalePatternAndCalendars> = HashMap::new();
+    let mut date_fields_map: HashMap<DataLocale, [DateTimeFieldDisplayNames<'static>; 12]> =
+        HashMap::new();
+    let mut short_region_identities_map: HashMap<DataLocale, String> = HashMap::new();
+
+    for index in 0..archive.len() {
+        let name = archive.by_index_raw(index)?.name()?.into_owned();
+        if let Some(locale_name) = name
+            .strip_prefix(CLDR_LOCALENAMES_PREFIX)
+            .and_then(|n| n.strip_suffix(LOCALE_DISPLAY_NAMES_SUFFIX))
+        {
+            let locale = parse_cldr_locale(locale_name)?;
+            let resource: serde_json::Value = serde_json::from_reader(archive.by_index(index)?)?;
+            if let Some(entry) = parse_locale_display_names_entry(&resource, locale_name)? {
+                patterns_and_calendars.insert(locale, entry);
+            }
+        } else if let Some(locale_name) = name
+            .strip_prefix(CLDR_LOCALENAMES_PREFIX)
+            .and_then(|n| n.strip_suffix(TERRITORIES_SUFFIX))
+        {
+            let locale = parse_cldr_locale(locale_name)?;
+            let resource: serde_json::Value = serde_json::from_reader(archive.by_index(index)?)?;
+            if let Some(identities) = parse_short_region_identities_entry(&resource, locale_name) {
+                short_region_identities_map.insert(locale, identities);
+            }
+        } else if let Some(locale_name) = name
+            .strip_prefix(CLDR_DATES_PREFIX)
+            .and_then(|n| n.strip_suffix(DATE_FIELDS_SUFFIX))
+        {
+            let locale = parse_cldr_locale(locale_name)?;
+            let resource: serde_json::Value = serde_json::from_reader(archive.by_index(index)?)?;
+            if let Some(array) = parse_date_fields_entry(&resource, locale_name) {
+                date_fields_map.insert(locale, array);
+            }
+        }
+    }
+
+    let mut result = HashMap::new();
+    for (locale, (locale_pattern, locale_separator, calendars)) in patterns_and_calendars {
+        let Some(date_time_fields) = date_fields_map.remove(&locale) else {
+            continue;
+        };
+        let short_region_identities = short_region_identities_map
+            .remove(&locale)
+            .unwrap_or_default();
+        result.insert(
+            locale,
+            DisplayNamesSupplemental {
+                locale_pattern: Cow::Owned(locale_pattern),
+                locale_separator: Cow::Owned(locale_separator),
+                calendars: Cow::Owned(calendars),
+                date_time_fields,
+                short_region_identities: Cow::Owned(short_region_identities),
+            },
+        );
+    }
+
+    Ok(result)
+}
+
+fn load_currency_display_names(
+    archive: &mut ZipArchive<File>,
+) -> Result<HashMap<DataLocale, CurrencyDisplayNames<'static>>, Box<dyn Error>> {
+    let mut result = HashMap::new();
+
+    for index in 0..archive.len() {
+        let name = archive.by_index_raw(index)?.name()?.into_owned();
+        let Some(locale_name) = name
+            .strip_prefix(CLDR_NUMBERS_PREFIX)
+            .and_then(|n| n.strip_suffix(CURRENCIES_SUFFIX))
+        else {
+            continue;
+        };
+        let locale = parse_cldr_locale(locale_name)?;
+        let resource: serde_json::Value = serde_json::from_reader(archive.by_index(index)?)?;
+        let Some(currencies) = resource
+            .get("main")
+            .and_then(|m| m.get(locale_name))
+            .and_then(|e| e.get("numbers"))
+            .and_then(|n| n.get("currencies"))
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+
+        let mut entries = String::new();
+        for &code_str in SUPPORTED_CURRENCIES {
+            let Some(entry) = currencies
+                .get(code_str)
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            let Some(display_name) = entry
+                .get("displayName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let short = entry
+                .get("symbol")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty() && *s != CLDR_NO_SYMBOL_MARKER && *s != code_str);
+            let effective_short = short.unwrap_or(code_str);
+            let narrow = entry
+                .get("symbol-alt-narrow")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty() && *s != CLDR_NO_SYMBOL_MARKER && *s != effective_short);
+            if display_name.contains(['\0', '\n'])
+                || short.is_some_and(|s| s.contains(['\0', '\n']))
+                || narrow.is_some_and(|s| s.contains(['\0', '\n']))
+            {
+                return Err(format!(
+                    "CLDR currency entry for {code_str} in {locale_name} contains control delimiter"
+                )
+                .into());
+            }
+            if !entries.is_empty() {
+                entries.push('\n');
+            }
+            entries.push_str(code_str);
+            entries.push('\0');
+            entries.push_str(display_name);
+            entries.push('\0');
+            if let Some(s) = short {
+                entries.push_str(s);
+            }
+            entries.push('\0');
+            if let Some(n) = narrow {
+                entries.push_str(n);
+            }
+        }
+        if !entries.is_empty() {
+            result.insert(
+                locale,
+                CurrencyDisplayNames {
+                    entries: Cow::Owned(entries),
+                },
+            );
+        }
+    }
+
+    Ok(result)
 }
 
 fn range_pattern_infix(pattern: &str) -> Result<String, Box<dyn Error>> {

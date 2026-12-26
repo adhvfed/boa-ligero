@@ -271,9 +271,9 @@ mod tests {
     fn bundled_provider_includes_every_relative_time_width_and_unit() {
         let provider = super::buffer();
         let locale = "nb".parse().unwrap();
-        // The five dimension markers lead the table; the remaining 24 are
-        // relative-time data (three widths for each of eight units).
-        let relative_time_markers = &super::EXPERIMENTAL_MARKERS[5..];
+        // The five dimension markers lead the table, followed by 24 relative-time
+        // markers (three widths for each of eight units), then 5 display-names markers.
+        let relative_time_markers = &super::EXPERIMENTAL_MARKERS[5..29];
         let mut loaded = 0;
         for marker in relative_time_markers {
             provider
@@ -288,5 +288,98 @@ mod tests {
             loaded += 1;
         }
         assert_eq!(loaded, 24);
+    }
+
+    #[test]
+    fn bundled_provider_includes_display_names_markers() {
+        let provider = super::buffer();
+        let en = "en".parse().unwrap();
+
+        // All 5 icu_experimental display-names markers.
+        let display_names_markers = &super::EXPERIMENTAL_MARKERS[29..];
+        assert_eq!(display_names_markers.len(), 5);
+        for marker in display_names_markers {
+            provider
+                .load_data(
+                    *marker,
+                    DataRequest {
+                        id: DataIdentifierBorrowed::for_locale(&en),
+                        ..DataRequest::default()
+                    },
+                )
+                .unwrap_or_else(|error| panic!("missing {marker:?} for en: {error}"));
+        }
+
+        // Supplemental display names (locale patterns, calendars, dateTimeFields).
+        let supp: DataResponse<boa_icu_data::BoaDisplayNamesV1> = provider
+            .as_deserializing()
+            .load(DataRequest {
+                id: DataIdentifierBorrowed::for_locale(&en),
+                ..DataRequest::default()
+            })
+            .unwrap();
+        let supp = supp.payload.get();
+        assert_eq!(supp.locale_pattern, "{0} ({1})");
+        assert_eq!(supp.locale_separator, "{0}, {1}");
+        for cal in [
+            "buddhist",
+            "chinese",
+            "coptic",
+            "dangi",
+            "ethioaa",
+            "ethiopic",
+            "gregory",
+            "hebrew",
+            "indian",
+            "islamic-civil",
+            "islamic-tbla",
+            "islamic-umalqura",
+            "iso8601",
+            "japanese",
+            "persian",
+            "roc",
+        ] {
+            assert!(
+                supp.calendar_name(cal).is_some(),
+                "missing English calendar display name for {cal}"
+            );
+        }
+        for (idx, field) in supp.date_time_fields.iter().enumerate() {
+            assert!(
+                !field.long.is_empty(),
+                "empty long dateTimeField at index {idx}"
+            );
+            if let Some(short) = &field.short {
+                assert!(
+                    !short.is_empty(),
+                    "empty short dateTimeField at index {idx}"
+                );
+            }
+            if let Some(narrow) = &field.narrow {
+                assert!(
+                    !narrow.is_empty(),
+                    "empty narrow dateTimeField at index {idx}"
+                );
+            }
+        }
+
+        // Currency display names: every SUPPORTED_CURRENCIES code must exist in English.
+        let currencies: DataResponse<boa_icu_data::BoaCurrencyDisplayNamesV1> = provider
+            .as_deserializing()
+            .load(DataRequest {
+                id: DataIdentifierBorrowed::for_locale(&en),
+                ..DataRequest::default()
+            })
+            .unwrap();
+        let currencies = currencies.payload.get();
+        for &code in boa_icu_data::SUPPORTED_CURRENCIES {
+            let entry = currencies
+                .get(code)
+                .unwrap_or_else(|| panic!("missing English currency display name for {code}"));
+            assert!(
+                !entry.long.is_empty(),
+                "empty long currency name for {code}"
+            );
+        }
     }
 }

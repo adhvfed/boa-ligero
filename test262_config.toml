@@ -5,11 +5,6 @@ commit = "5c8206929d81b2d3d727ca6aac56c18358c8d790"
 flags = []
 
 features = [
-    ### Unimplemented features:
-
-    "Intl.DisplayNames",
-    "Intl.DisplayNames-v2",
-
     ### Pending proposals
 
     # https://github.com/tc39/proposal-decorators

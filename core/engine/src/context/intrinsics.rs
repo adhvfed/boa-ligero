@@ -230,6 +230,8 @@ pub struct StandardConstructors {
     number_format: StandardConstructor,
     #[cfg(feature = "intl")]
     duration_format: StandardConstructor,
+    #[cfg(feature = "intl")]
+    display_names: StandardConstructor,
     #[cfg(feature = "temporal")]
     instant: StandardConstructor,
     #[cfg(feature = "temporal")]
@@ -335,6 +337,8 @@ impl Default for StandardConstructors {
             number_format: StandardConstructor::default(),
             #[cfg(feature = "intl")]
             duration_format: StandardConstructor::default(),
+            #[cfg(feature = "intl")]
+            display_names: StandardConstructor::default(),
             #[cfg(feature = "temporal")]
             instant: StandardConstructor::default(),
             #[cfg(feature = "temporal")]
@@ -1082,6 +1086,19 @@ impl StandardConstructors {
     #[cfg(feature = "intl")]
     pub const fn duration_format(&self) -> &StandardConstructor {
         &self.duration_format
+    }
+
+    /// Returns the `Intl.DisplayNames` constructor.
+    ///
+    /// More information:
+    ///  - [ECMAScript reference][spec]
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-intl.displaynames
+    #[inline]
+    #[must_use]
+    #[cfg(feature = "intl")]
+    pub const fn display_names(&self) -> &StandardConstructor {
+        &self.display_names
     }
 
     /// Returns the `Temporal.Instant` constructor.
