@@ -19253,7 +19253,9 @@ impl Emitter<'_, '_> {
         #[cfg(test)]
         if !self.no_gc
             && !matches!(target, Call::Inline(_, sub) if !sub.may_allocate_gc)
-            && !matches!(target, Call::Native(_, _, _, _, true))
+            && !matches!(target, Call::Native(_, _, _, Some(_), true))
+            && !(self.caller_has_unrooted_objects
+                && matches!(target, Call::Native(_, _, _, None, true)))
         {
             let marker = self.builder.ins().iconst(types::I8, 0);
             self.invoke(
@@ -19289,7 +19291,7 @@ impl Emitter<'_, '_> {
                     )
                 } else if *callee_materializes {
                     (self.word(target.entry_ptr() as usize), CallClobber::Full)
-                } else if *callee_no_gc {
+                } else if *callee_no_gc && (self.no_gc || self.caller_has_unrooted_objects) {
                     self.dependencies.no_gc_targets.push(Rc::clone(target));
                     (
                         self.word(target.no_gc_entry_ptr() as usize),

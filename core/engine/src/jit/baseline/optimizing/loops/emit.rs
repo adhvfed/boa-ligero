@@ -5945,17 +5945,8 @@ impl<'a> Emitter<'a, '_> {
             GcRefCell::<ErasedObject>::UNBORROWED as i64,
         );
         self.guard_fast(borrowed, miss);
-        let (tag, identity) = shape_id;
+        let (_tag, identity) = shape_id;
         let shape_offset = JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape);
-        let actual_tag =
-            self.builder
-                .ins()
-                .load(types::I8, MemFlags::trusted(), holder, shape_offset as i32);
-        let wrong_tag = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::NotEqual, actual_tag, tag);
-        self.guard_fast(wrong_tag, miss);
         let actual_shape = self.builder.ins().load(
             types::I64,
             MemFlags::trusted(),

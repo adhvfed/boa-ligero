@@ -45,7 +45,7 @@ const MAX_FRAMES: usize = 24;
 const MAX_ROOTS: usize = 2048;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_SITES: usize = 1024;
-const MAX_WORK: usize = 320_000;
+const MAX_WORK: usize = 640_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const CUMULATIVE_LOOP_ITERATIONS: u64 = 512;
 const WARM_LOOP_ITERATIONS: u64 = 256;
@@ -54,7 +54,7 @@ const MAX_VERSIONS: u8 = 2;
 const MAX_FEEDBACK_REFRESHES: u8 = 6;
 /// Project this much IR work per completed entry when considering a retry.
 const RETRY_IR_PER_COMPLETED_ENTRY: u64 = 16;
-const MAX_CODE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
 const EXIT_RESERVE: usize = 64 * 1024;
 const _: () = assert!(MAX_ROOTS > MAX_ARGUMENTS + 1);
 

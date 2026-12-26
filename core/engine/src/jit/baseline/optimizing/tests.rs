@@ -6360,3 +6360,55 @@ fn native_callee_no_gc_invalidation_keeps_live_objects_rooted() {
         "expected optimizing JIT execution, got {stats:?}"
     );
 }
+
+#[test]
+fn loop_kernel_verified_holder_shape_guard_and_invalidation() {
+    // Exercises `emit_verified_holder_data` inside a compiled loop kernel reading
+    // fixed global slots (UniqueShape holder on globalThis) and verifies both that
+    // the tagged Shape guard passes without false misses and that replacing the
+    // global property with an accessor invalidates cleanly.
+    let source = r#"
+        var GLOBAL_MASK = 0x3fff;
+        globalThis.GLOBAL_SHIFT = 14;
+        function accumulate(arr, n) {
+            var sum = 0;
+            for (var i = 0; i < n; i++) {
+                var v = arr[i];
+                sum = ((sum + (v & GLOBAL_MASK)) + (v >> GLOBAL_SHIFT)) | 0;
+            }
+            return sum;
+        }
+        var data = new Array(2048);
+        for (var i = 0; i < data.length; i++) {
+            data[i] = (i * 37 + 13) | 0;
+        }
+        var r1 = 0;
+        for (var k = 0; k < 20; k++) {
+            r1 = (r1 + accumulate(data, data.length)) | 0;
+        }
+        GLOBAL_MASK = 0xff;
+        var r2 = accumulate(data, 64);
+        var getterCalls = 0;
+        Object.defineProperty(globalThis, "GLOBAL_SHIFT", {
+            get: function() {
+                getterCalls++;
+                return 3;
+            },
+            configurable: true
+        });
+        var r3 = accumulate(data, 16);
+        String(r1) + ":" + String(r2) + ":" + String(r3) + ":" + String(getterCalls);
+    "#;
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let expected = interpreter
+        .eval(Source::from_bytes(source))
+        .expect("interpreted")
+        .as_string()
+        .expect("string")
+        .to_std_string_escaped();
+    let stats = differential(source, &expected);
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0 && stats.loop_iterations >= 2_000,
+        "expected compiled loop kernel to execute fixed-holder guard without false misses, got {stats:?}"
+    );
+}
