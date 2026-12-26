@@ -328,12 +328,7 @@ impl Emitter<'_, '_> {
                             .entry(recv_alias)
                             .or_insert(KnownArray::Static);
                     }
-                    self.slot_cache_mutated.record_index_or_length();
-                    self.slot_cache_allocated = true;
-                    self.downgrade_hoisted_dense_arrays();
-                    self.slot_cache.retain(|_, entry| {
-                        entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                    });
+                    self.invalidate_indexed_mutation(recv_alias);
                     out
                 }
             }
@@ -391,12 +386,7 @@ impl Emitter<'_, '_> {
                             .entry(recv_alias)
                             .or_insert(KnownArray::Static);
                     }
-                    self.slot_cache_mutated.record_index_or_length();
-                    self.slot_cache_allocated = true;
-                    self.downgrade_hoisted_dense_arrays();
-                    self.slot_cache.retain(|_, entry| {
-                        entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                    });
+                    self.invalidate_indexed_mutation(recv_alias);
                     out
                 }
             }

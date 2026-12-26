@@ -211,7 +211,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let first = self.eval_leaf_operand(frame, fusion.concat_a);
@@ -408,7 +408,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let keys = &frame.function.plan.literals[&op.pc];
@@ -596,7 +596,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let target_pair = frame.registers[usize::from(target)].get_pair(self.builder);
@@ -866,7 +866,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let receiver = frame.registers[usize::from(src)].get_pair(self.builder);
@@ -952,7 +952,7 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let items_slot = self.stack(init_count * size_of::<FrameBindingInit>());
@@ -1590,7 +1590,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let pick_a = match fusion.cond {
@@ -1757,7 +1757,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let target_dest = frame.blocks[&target_pc];
@@ -2024,7 +2024,7 @@ impl Emitter<'_, '_> {
         }
         if let Some(site) = loop_site {
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
 
@@ -2144,12 +2144,7 @@ impl Emitter<'_, '_> {
                         .entry(obj_alias)
                         .or_insert(KnownArray::Static);
                 }
-                self.slot_cache_mutated.record_index_or_length();
-                self.slot_cache_allocated = true;
-                self.downgrade_hoisted_dense_arrays();
-                self.slot_cache.retain(|_, entry| {
-                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                });
+                self.invalidate_indexed_mutation(obj_alias);
             }
             _ => unreachable!("indexed arith fusion ends with LoadIndexed or StoreIndexed"),
         }

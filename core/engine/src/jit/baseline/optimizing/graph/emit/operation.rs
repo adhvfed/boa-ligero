@@ -75,9 +75,11 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            // The kernel runs arbitrary code before it resumes here.
+            // Only the cold kernel-entry paths inside `emit_loop_site` can run
+            // loop code and bump `const_gen`; keep the fallthrough countdown path
+            // from trashing `Tier::const_gen` while preserving SSA clobbering.
             self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
+            self.clobber_local();
             self.emit_loop_site(frame, site, callers);
         }
         let reg =
@@ -446,7 +448,19 @@ impl Emitter<'_, '_> {
                             };
                             let is_index_or_length = *name == StaticJsStrings::LENGTH
                                 || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
-                            let dst_alias = self.alias_for_class(frame, dst_class);
+                            let dst_alias = if let Some(&existing) =
+                                self.known_field_aliases.get(&(src_alias, name.clone()))
+                            {
+                                if dst_class != 0 {
+                                    frame
+                                        .class_aliases
+                                        .borrow_mut()
+                                        .insert(dst_class, existing);
+                                }
+                                existing
+                            } else {
+                                self.alias_for_class(frame, dst_class)
+                            };
                             self.slot_cache.insert(
                                 (src_alias, name.clone()),
                                 CachedSlot {
@@ -729,6 +743,8 @@ impl Emitter<'_, '_> {
                     if is_len {
                         self.downgrade_hoisted_dense_arrays();
                     }
+                    self.known_field_aliases
+                        .retain(|(_, entry_name), _| entry_name != name);
                     self.slot_cache.retain(|(_, entry_name), entry| {
                         entry_name != name
                             && (entry.kind == SlotCacheKind::Rooted
@@ -961,12 +977,7 @@ impl Emitter<'_, '_> {
                     &[array.bits, src.bits],
                 );
                 self.require_nonzero(pushed, miss);
-                self.slot_cache_mutated.record_index_or_length();
-                self.slot_cache_allocated = true;
-                self.downgrade_hoisted_dense_arrays();
-                self.slot_cache.retain(|_, entry| {
-                    entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                });
+                self.invalidate_indexed_mutation(0);
             }
             S::LoadIndexed(dst, object, index, ic_index) => {
                 let obj_class = frame.classes.register(op_index, object);
@@ -1097,12 +1108,7 @@ impl Emitter<'_, '_> {
                             .entry(obj_alias)
                             .or_insert(KnownArray::Static);
                     }
-                    self.slot_cache_mutated.record_index_or_length();
-                    self.slot_cache_allocated = true;
-                    self.downgrade_hoisted_dense_arrays();
-                    self.slot_cache.retain(|_, entry| {
-                        entry.kind == SlotCacheKind::Rooted && !entry.is_index_or_length
-                    });
+                    self.invalidate_indexed_mutation(obj_alias);
                 }
             }
             S::Global(dst, binding, cache) | S::CaptureGlobalLocator(Some(dst), binding, cache) => {
@@ -1149,6 +1155,8 @@ impl Emitter<'_, '_> {
                     if is_len {
                         self.downgrade_hoisted_dense_arrays();
                     }
+                    self.known_field_aliases
+                        .retain(|(_, entry_name), _| entry_name != name);
                     self.slot_cache.retain(|(_, entry_name), entry| {
                         entry_name != name
                             && matches!(

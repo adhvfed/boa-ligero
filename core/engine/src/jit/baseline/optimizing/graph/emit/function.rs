@@ -1380,14 +1380,18 @@ impl Emitter<'_, '_> {
             FxHashMap::default();
         let mut saved_known_arrays: FxHashMap<u32, FxHashMap<u32, KnownArray>> =
             FxHashMap::default();
+        let mut saved_field_aliases: FxHashMap<u32, FxHashMap<(u32, JsString), u32>> =
+            FxHashMap::default();
         let mut saved_value_knowledge: FxHashMap<u32, ValueKnowledge> = FxHashMap::default();
         if opaque.contains(&0) {
             self.slot_cache.clear();
             self.known_arrays.clear();
+            self.known_field_aliases.clear();
             self.value_knowledge.clear();
         } else {
             saved_caches.insert(0, std::mem::take(&mut self.slot_cache));
             saved_known_arrays.insert(0, std::mem::take(&mut self.known_arrays));
+            saved_field_aliases.insert(0, std::mem::take(&mut self.known_field_aliases));
             saved_value_knowledge.insert(0, std::mem::take(&mut self.value_knowledge));
         }
         let (
@@ -1573,7 +1577,15 @@ impl Emitter<'_, '_> {
                     if let Some((mutated, clobbers_shapes, loop_alloc)) =
                         loop_slot_effects.get(&operation.pc)
                     {
-                        mutated.apply_to(&mut incoming, *loop_alloc);
+                        let peeled_arrays = peeled_incoming.as_ref().map(|p| &p.known_arrays);
+                        let peeled_excluded =
+                            peeled_incoming.as_ref().and_then(|p| p.excluded_mut_alias);
+                        mutated.apply_to_with_arrays(
+                            &mut incoming,
+                            *loop_alloc,
+                            peeled_arrays,
+                            peeled_excluded,
+                        );
                         let drop_owning =
                             frame.root_bases.is_some() && (*loop_alloc || peel_emitted_roots);
                         if drop_owning {
@@ -1621,13 +1633,14 @@ impl Emitter<'_, '_> {
                     } else {
                         saved_known_arrays.remove(&operation.pc).unwrap_or_default()
                     };
-                    let mutates_indexed = loop_slot_effects.get(&operation.pc).is_none_or(
-                        |(mutated, clobbers_shapes, _)| {
-                            *clobbers_shapes || mutated.has_index_or_length()
-                        },
-                    );
-                    if mutates_indexed {
-                        Self::downgrade_hoisted_dense_map(&mut incoming);
+                    match loop_slot_effects.get(&operation.pc) {
+                        Some((mutated, false, _)) if mutated.has_index_or_length() => {
+                            let excluded =
+                                peeled_incoming.as_ref().and_then(|p| p.excluded_mut_alias);
+                            Self::downgrade_hoisted_dense_map_for(&mut incoming, excluded);
+                        }
+                        Some((_, false, _)) => {}
+                        _ => Self::downgrade_hoisted_dense_map(&mut incoming),
                     }
                     incoming
                 } else {
@@ -1635,6 +1648,32 @@ impl Emitter<'_, '_> {
                 }
             } else {
                 saved_known_arrays.remove(&operation.pc).unwrap_or_default()
+            };
+            self.known_field_aliases = if opaque.contains(&operation.pc) {
+                FxHashMap::default()
+            } else if backward_targets.contains(&operation.pc) {
+                if reducible_loops.contains(&operation.pc) {
+                    let mut incoming = if let Some(ref peeled) = peeled_incoming {
+                        peeled.known_field_aliases.clone()
+                    } else if let Some(&cond_pc) = for_loop_entries.get(&operation.pc) {
+                        saved_field_aliases
+                            .get(&cond_pc)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        saved_field_aliases.remove(&operation.pc).unwrap_or_default()
+                    };
+                    if let Some((mutated, false, _)) = loop_slot_effects.get(&operation.pc) {
+                        incoming.retain(|(_, k), _| !mutated.mutates_key(k));
+                    } else {
+                        incoming.clear();
+                    }
+                    incoming
+                } else {
+                    FxHashMap::default()
+                }
+            } else {
+                saved_field_aliases.remove(&operation.pc).unwrap_or_default()
             };
             self.value_knowledge = if opaque.contains(&operation.pc) {
                 ValueKnowledge::default()
@@ -1908,6 +1947,7 @@ impl Emitter<'_, '_> {
             let mut equal_branch_const_refinement: Option<(EqKey, bool)> = None;
             let mut equal_branch_non_null: Option<(Value, bool)> = None;
             let mut peel_body_known_arrays: Option<FxHashMap<u32, KnownArray>> = None;
+            let mut peel_body_field_aliases: Option<FxHashMap<(u32, JsString), u32>> = None;
             let (end_index, end_op, jumped_target, fell_through) = if init_count >= 2 {
                 skip_until = batch_end;
                 let fell = self.emit_frame_binding_init_batch(
@@ -2023,12 +2063,12 @@ impl Emitter<'_, '_> {
                     loop_site,
                 );
                 (end_idx, &ops[end_idx], None, fell)
-            } else if let Some(&peel) = for_loop_peels.get(&op_index) {
+            } else if let Some(peel) = for_loop_peels.get(&op_index).cloned() {
                 let pre_peel_roots = (self.object_roots_emitted, self.owned_roots_emitted);
                 let pre_peel_vk = self.value_knowledge.clone();
-                let prev_recording_lengths = peel
-                    .bounded_index
-                    .map(|_| self.recording_length_aliases.replace(FxHashSet::default()));
+                let prev_recording_lengths = (peel.bounded_index.is_some()
+                    || peel.excluded_index_mut.is_some())
+                .then(|| self.recording_length_aliases.replace(FxHashSet::default()));
                 let mut ok = true;
                 for (k, peel_op) in ops
                     .iter()
@@ -2092,111 +2132,301 @@ impl Emitter<'_, '_> {
                         self.value_knowledge.non_null.insert(bits);
                     }
                     let mut body_known_arrays = self.known_arrays.clone();
+                    let mut body_field_aliases = self.known_field_aliases.clone();
+                    let mut peel_excluded_mut_alias: Option<u32> = None;
                     if let Some(kind) = peel.hoist_indexed_kind
                         && !body_known_arrays.is_empty()
                     {
-                        let bce_target = if peel_length_aliases.len() == 1
-                            && let Some((r_i, r_bound)) = peel.bounded_index
-                            && self.allow_speculate_ic
+                        let live_body = frame.function.plan.live_registers(peel.body_pc);
+                        let body_miss = frame
+                            .construct_miss
+                            .unwrap_or_else(|| frame.misses[&peel.body_pc]);
+                        let can_speculate_body = self.allow_speculate_ic
                             && !self
                                 .ic_fallback_sites
-                                .contains(&(frame.function.code().debug_id, peel.body_pc))
-                        {
-                            let idx_alias = self.alias_for_class(
-                                &frame,
-                                frame.classes.register(peel.branch_idx, r_i),
-                            );
-                            if idx_alias != 0 {
-                                let arr_alias = *peel_length_aliases.iter().next().expect("len 1");
-                                Some((arr_alias, idx_alias, r_i, r_bound))
-                            } else {
-                                None
+                                .contains(&(frame.function.code().debug_id, peel.body_pc));
+                        let find_bits_for_alias = |this: &mut Self, alias: u32, cls_hint: u32| {
+                            if alias == 0 {
+                                return None;
                             }
-                        } else {
-                            None
-                        };
-                        let live_body = frame.function.plan.live_registers(peel.body_pc);
-                        let candidates: Vec<(u32, KnownArray)> = body_known_arrays
-                            .iter()
-                            .filter(|(_, ka)| {
-                                matches!(ka, KnownArray::Static | KnownArray::Guarded(_))
-                            })
-                            .map(|(&alias, &ka)| (alias, ka))
-                            .collect();
-                        for (alias, ka) in candidates {
-                            let bits = self
+                            if let Some(bits) = this
                                 .slot_cache
                                 .values()
                                 .find(|e| e.dst_alias == alias)
                                 .map(|e| e.value.bits)
-                                .or_else(|| {
-                                    for r in 0..frame.registers.len().min(64) {
-                                        if (live_body & (1_u64 << r)) == 0 {
-                                            continue;
+                            {
+                                return Some(bits);
+                            }
+                            for r in 0..frame.registers.len().min(64) {
+                                if (live_body & (1_u64 << r)) == 0 {
+                                    continue;
+                                }
+                                let reg_op = crate::vm::opcode::RegisterOperand::from(r as u32);
+                                let cls = frame.classes.register(peel.branch_idx, reg_op);
+                                if this.alias_for_class(&frame, cls) == alias {
+                                    return Some(frame.registers[r].get_pair(this.builder).bits);
+                                }
+                            }
+                            if cls_hint != 0
+                                && let Some(ClassOrigin::Input(idx)) =
+                                    frame.classes.origin(cls_hint)
+                                && let Some(pair) = frame.input(this.builder, idx)
+                            {
+                                return Some(pair.bits);
+                            }
+                            None
+                        };
+                        let raw_candidates: Vec<(u32, KnownArray)> = body_known_arrays
+                            .iter()
+                            .filter(|&(alias, ka)| {
+                                matches!(ka, KnownArray::Static | KnownArray::Guarded(_))
+                                    && (peel.excluded_index_mut.is_none()
+                                        || peel_length_aliases.contains(alias))
+                            })
+                            .map(|(&alias, &ka)| (alias, ka))
+                            .collect();
+                        let excluded_mut: Option<(u32, Value)> =
+                            if let Some(ref target) = peel.excluded_index_mut {
+                                if !can_speculate_body || raw_candidates.is_empty() {
+                                    None
+                                } else {
+                                    match target {
+                                        LoopIndexTarget::Direct(mut_cls) => {
+                                            let mut_alias = self.alias_for_class(&frame, *mut_cls);
+                                            find_bits_for_alias(self, mut_alias, *mut_cls)
+                                                .map(|bits| (mut_alias, bits))
                                         }
-                                        let reg_op =
-                                            crate::vm::opcode::RegisterOperand::from(r as u32);
-                                        let cls = frame.classes.register(peel.branch_idx, reg_op);
-                                        if self.alias_for_class(&frame, cls) == alias {
-                                            return Some(
-                                                frame.registers[r].get_pair(self.builder).bits,
-                                            );
+                                        LoopIndexTarget::Field(field) => {
+                                            let LoopIndexField {
+                                                container_class,
+                                                prop,
+                                                snapshot,
+                                            } = &**field;
+                                            let container_alias =
+                                                self.alias_for_class(&frame, *container_class);
+                                            if let Some(entry) = self
+                                                .slot_cache
+                                                .get_mut(&(container_alias, prop.clone()))
+                                            {
+                                                let mut_bits = entry.value.bits;
+                                                let mut_alias = if entry.dst_alias != 0 {
+                                                    entry.dst_alias
+                                                } else {
+                                                    let a = self.fresh_alias();
+                                                    if let Some(e) = self
+                                                        .slot_cache
+                                                        .get_mut(&(container_alias, prop.clone()))
+                                                    {
+                                                        e.dst_alias = a;
+                                                    }
+                                                    a
+                                                };
+                                                body_field_aliases.insert(
+                                                    (container_alias, prop.clone()),
+                                                    mut_alias,
+                                                );
+                                                Some((mut_alias, mut_bits))
+                                            } else if let Some(snap) = snapshot
+                                                && snap.is_ordinary_named_reads()
+                                                && let Some(exact_shape) = snap.exact_shape()
+                                                && let Some(container_bits) = find_bits_for_alias(
+                                                    self,
+                                                    container_alias,
+                                                    *container_class,
+                                                )
+                                            {
+                                                const SHAPE_OFFSET: i32 =
+                                                    (JsObject::JIT_PROPERTIES_OFFSET
+                                                        + offset_of!(PropertyMap, shape)
+                                                        + Shape::JIT_SHARED_POINTER_OFFSET)
+                                                        as i32;
+                                                const STORAGE_OFFSET: i32 =
+                                                    (JsObject::JIT_PROPERTIES_OFFSET
+                                                        + offset_of!(PropertyMap, storage))
+                                                        as i32;
+                                                let guard_miss = self.builder.create_block();
+                                                self.builder.set_cold_block(guard_miss);
+                                                let obj_ptr = unbox_object(
+                                                    self.builder,
+                                                    guard_miss,
+                                                    container_bits,
+                                                    false,
+                                                    self.cold,
+                                                );
+                                                let raw_shape = self.builder.ins().load(
+                                                    WORD,
+                                                    MemFlags::trusted(),
+                                                    obj_ptr,
+                                                    SHAPE_OFFSET,
+                                                );
+                                                let wrong_shape = self.builder.ins().icmp_imm(
+                                                    IntCC::NotEqual,
+                                                    raw_shape,
+                                                    exact_shape as i64,
+                                                );
+                                                self.check(wrong_shape, guard_miss);
+                                                let slot_off = (snap.index as usize) * 8;
+                                                let mut_bits = if snap.is_inline_storage() {
+                                                    self.builder.ins().load(
+                                                        WORD,
+                                                        MemFlags::trusted(),
+                                                        obj_ptr,
+                                                        (JsObject::JIT_PAYLOAD_OFFSET + slot_off)
+                                                            as i32,
+                                                    )
+                                                } else {
+                                                    let data = self.builder.ins().load(
+                                                        WORD,
+                                                        MemFlags::trusted(),
+                                                        obj_ptr,
+                                                        STORAGE_OFFSET
+                                                            + ObjectStorage::DATA_OFFSET as i32,
+                                                    );
+                                                    self.builder.ins().load(
+                                                        WORD,
+                                                        MemFlags::trusted(),
+                                                        data,
+                                                        slot_off as i32,
+                                                    )
+                                                };
+                                                let after_guard = self.builder.create_block();
+                                                self.builder.ins().jump(after_guard, &[]);
+
+                                                self.builder.switch_to_block(guard_miss);
+                                                self.emit_single_site_deopt(
+                                                    frame.function,
+                                                    peel.body_pc,
+                                                    body_miss,
+                                                );
+
+                                                self.builder.switch_to_block(after_guard);
+                                                self.dependencies.own_snapshots.push(snap.clone());
+                                                let mut_alias = body_field_aliases
+                                                    .get(&(container_alias, prop.clone()))
+                                                    .copied()
+                                                    .unwrap_or_else(|| self.fresh_alias());
+                                                body_field_aliases.insert(
+                                                    (container_alias, prop.clone()),
+                                                    mut_alias,
+                                                );
+                                                Some((mut_alias, mut_bits))
+                                            } else {
+                                                None
+                                            }
                                         }
                                     }
+                                }
+                            } else {
+                                None
+                            };
+                        let hoist_allowed =
+                            peel.excluded_index_mut.is_none() || excluded_mut.is_some();
+                        if hoist_allowed && !raw_candidates.is_empty() {
+                            peel_excluded_mut_alias = excluded_mut.map(|(a, _)| a);
+                            for ((owner_alias, prop), entry) in &self.slot_cache {
+                                if entry.dst_alias != 0 && !entry.non_owning {
+                                    body_field_aliases
+                                        .insert((*owner_alias, prop.clone()), entry.dst_alias);
+                                }
+                            }
+                            let bce_target = if peel_length_aliases.len() == 1
+                                && let Some((r_i, r_bound)) = peel.bounded_index
+                                && can_speculate_body
+                            {
+                                let idx_alias = self.alias_for_class(
+                                    &frame,
+                                    frame.classes.register(peel.branch_idx, r_i),
+                                );
+                                if idx_alias != 0 {
+                                    let arr_alias =
+                                        *peel_length_aliases.iter().next().expect("len 1");
+                                    Some((arr_alias, idx_alias, r_i, r_bound))
+                                } else {
                                     None
-                                });
-                            if let Some(bits) = bits {
-                                let mut hoisted = self.hoist_dense_array(bits, ka, kind);
-                                if let Some((bce_arr, idx_alias, r_i, r_bound)) = bce_target
-                                    && bce_arr == alias
-                                    && let KnownArray::HoistedDense {
-                                        len,
-                                        ref mut bce_index_alias,
+                                }
+                            } else {
+                                None
+                            };
+                            for (alias, ka) in raw_candidates {
+                                if peel_excluded_mut_alias == Some(alias) {
+                                    continue;
+                                }
+                                let bits = find_bits_for_alias(self, alias, 0);
+                                if let Some(bits) = bits {
+                                    if let Some((_, mut_bits)) = excluded_mut {
+                                        let alias_miss = self.builder.create_block();
+                                        self.builder.set_cold_block(alias_miss);
+                                        let same =
+                                            self.builder.ins().icmp(IntCC::Equal, bits, mut_bits);
+                                        self.check(same, alias_miss);
+                                        let after_alias = self.builder.create_block();
+                                        self.builder.ins().jump(after_alias, &[]);
+
+                                        self.builder.switch_to_block(alias_miss);
+                                        self.emit_single_site_deopt(
+                                            frame.function,
+                                            peel.body_pc,
+                                            body_miss,
+                                        );
+
+                                        self.builder.switch_to_block(after_alias);
+                                    }
+                                    let mut hoisted = self.hoist_dense_array(bits, ka, kind);
+                                    if let KnownArray::HoistedDense {
+                                        ref mut excluded_mut_alias,
                                         ..
                                     } = hoisted
-                                {
-                                    let body_miss = frame
-                                        .construct_miss
-                                        .unwrap_or_else(|| frame.misses[&peel.body_pc]);
-                                    let bce_miss = self.builder.create_block();
-                                    self.builder.set_cold_block(bce_miss);
-                                    let init_i = self.read_i32(
-                                        frame.registers[usize::from(r_i)],
-                                        frame.reg_type(peel.branch_idx, r_i),
-                                        body_miss,
-                                    );
-                                    let bound_i = self.read_i32(
-                                        frame.registers[usize::from(r_bound)],
-                                        frame.reg_type(peel.branch_idx, r_bound),
-                                        body_miss,
-                                    );
-                                    let neg = self.builder.ins().icmp_imm(
-                                        IntCC::SignedLessThan,
-                                        init_i,
-                                        0,
-                                    );
-                                    let bound64 = self.builder.ins().sextend(WORD, bound_i);
-                                    let oob = self.builder.ins().icmp(
-                                        IntCC::UnsignedGreaterThan,
-                                        bound64,
-                                        len,
-                                    );
-                                    let fail = self.builder.ins().bor(neg, oob);
-                                    self.check(fail, bce_miss);
-                                    let after_bce = self.builder.create_block();
-                                    self.builder.ins().jump(after_bce, &[]);
+                                    {
+                                        *excluded_mut_alias = peel_excluded_mut_alias;
+                                    }
+                                    if let Some((bce_arr, idx_alias, r_i, r_bound)) = bce_target
+                                        && bce_arr == alias
+                                        && let KnownArray::HoistedDense {
+                                            len,
+                                            ref mut bce_index_alias,
+                                            ..
+                                        } = hoisted
+                                    {
+                                        let bce_miss = self.builder.create_block();
+                                        self.builder.set_cold_block(bce_miss);
+                                        let init_i = self.read_i32(
+                                            frame.registers[usize::from(r_i)],
+                                            frame.reg_type(peel.branch_idx, r_i),
+                                            body_miss,
+                                        );
+                                        let bound_i = self.read_i32(
+                                            frame.registers[usize::from(r_bound)],
+                                            frame.reg_type(peel.branch_idx, r_bound),
+                                            body_miss,
+                                        );
+                                        let neg = self.builder.ins().icmp_imm(
+                                            IntCC::SignedLessThan,
+                                            init_i,
+                                            0,
+                                        );
+                                        let bound64 = self.builder.ins().sextend(WORD, bound_i);
+                                        let oob = self.builder.ins().icmp(
+                                            IntCC::UnsignedGreaterThan,
+                                            bound64,
+                                            len,
+                                        );
+                                        let fail = self.builder.ins().bor(neg, oob);
+                                        self.check(fail, bce_miss);
+                                        let after_bce = self.builder.create_block();
+                                        self.builder.ins().jump(after_bce, &[]);
 
-                                    self.builder.switch_to_block(bce_miss);
-                                    self.emit_single_site_deopt(
-                                        frame.function,
-                                        peel.body_pc,
-                                        body_miss,
-                                    );
+                                        self.builder.switch_to_block(bce_miss);
+                                        self.emit_single_site_deopt(
+                                            frame.function,
+                                            peel.body_pc,
+                                            body_miss,
+                                        );
 
-                                    self.builder.switch_to_block(after_bce);
-                                    *bce_index_alias = Some(idx_alias);
+                                        self.builder.switch_to_block(after_bce);
+                                        *bce_index_alias = Some(idx_alias);
+                                    }
+                                    body_known_arrays.insert(alias, hoisted);
                                 }
-                                body_known_arrays.insert(alias, hoisted);
                             }
                         }
                     }
@@ -2207,12 +2437,15 @@ impl Emitter<'_, '_> {
                         PeeledLoopState {
                             slot_cache: self.slot_cache.clone(),
                             known_arrays: body_known_arrays.clone(),
+                            known_field_aliases: body_field_aliases.clone(),
+                            excluded_mut_alias: peel_excluded_mut_alias,
                             known_valid_masks: self.known_valid_masks,
                             value_knowledge: peel_vk,
                             peel_emitted_roots,
                         },
                     );
                     peel_body_known_arrays = Some(body_known_arrays);
+                    peel_body_field_aliases = Some(body_field_aliases);
                     self.builder.ins().jump(frame.blocks[&peel.body_pc], &[]);
                     let _ = peel.exit_pc;
                     (
@@ -2378,6 +2611,32 @@ impl Emitter<'_, '_> {
                         }
                     }
                 };
+            let push_field_aliases =
+                |saved_aliases: &mut FxHashMap<u32, FxHashMap<(u32, JsString), u32>>,
+                 succ_pc: u32,
+                 owned: Option<FxHashMap<(u32, JsString), u32>>,
+                 aliases_ref: Option<&FxHashMap<(u32, JsString), u32>>| {
+                    let clear = frame.virtual_edges.contains_key(&(end_index, succ_pc));
+                    match saved_aliases.entry(succ_pc) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(if clear {
+                                FxHashMap::default()
+                            } else if let Some(owned) = owned {
+                                owned
+                            } else {
+                                aliases_ref.cloned().unwrap_or_default()
+                            });
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            let aliases = owned.as_ref().or(aliases_ref);
+                            if clear || aliases.is_none_or(FxHashMap::is_empty) {
+                                slot.get_mut().clear();
+                            } else if let Some(aliases) = aliases {
+                                Self::intersect_field_aliases(slot.get_mut(), aliases);
+                            }
+                        }
+                    }
+                };
             let push_value_knowledge =
                 |saved_vk: &mut FxHashMap<u32, ValueKnowledge>,
                  succ_pc: u32,
@@ -2456,6 +2715,17 @@ impl Emitter<'_, '_> {
                         .unwrap_or_else(|| std::mem::take(&mut self.known_arrays));
                     self.known_arrays.clear();
                     push_known_arrays(&mut saved_known_arrays, n_pc, Some(owned_arrays), None);
+                    push_field_aliases(
+                        &mut saved_field_aliases,
+                        t_pc,
+                        None,
+                        Some(&self.known_field_aliases),
+                    );
+                    let owned_aliases = peel_body_field_aliases
+                        .take()
+                        .unwrap_or_else(|| std::mem::take(&mut self.known_field_aliases));
+                    self.known_field_aliases.clear();
+                    push_field_aliases(&mut saved_field_aliases, n_pc, Some(owned_aliases), None);
                     push_value_knowledge(
                         &mut saved_value_knowledge,
                         t_pc,
@@ -2485,6 +2755,8 @@ impl Emitter<'_, '_> {
                     );
                     let owned_arrays = std::mem::take(&mut self.known_arrays);
                     push_known_arrays(&mut saved_known_arrays, t_pc, Some(owned_arrays), None);
+                    let owned_aliases = std::mem::take(&mut self.known_field_aliases);
+                    push_field_aliases(&mut saved_field_aliases, t_pc, Some(owned_aliases), None);
                     let owned_vk = std::mem::take(&mut self.value_knowledge);
                     push_value_knowledge(
                         &mut saved_value_knowledge,
@@ -2506,6 +2778,8 @@ impl Emitter<'_, '_> {
                     );
                     let owned_arrays = std::mem::take(&mut self.known_arrays);
                     push_known_arrays(&mut saved_known_arrays, n_pc, Some(owned_arrays), None);
+                    let owned_aliases = std::mem::take(&mut self.known_field_aliases);
+                    push_field_aliases(&mut saved_field_aliases, n_pc, Some(owned_aliases), None);
                     let owned_vk = std::mem::take(&mut self.value_knowledge);
                     push_value_knowledge(
                         &mut saved_value_knowledge,
@@ -2519,12 +2793,14 @@ impl Emitter<'_, '_> {
                 (None, None) => {
                     self.slot_cache.clear();
                     self.known_arrays.clear();
+                    self.known_field_aliases.clear();
                     self.value_knowledge.clear();
                 }
             }
         }
         self.slot_cache.clear();
         self.known_arrays.clear();
+        self.known_field_aliases.clear();
         self.known_valid_masks = KnownValidMasks::default();
         self.value_knowledge = outer_value_knowledge;
         if construct_miss.is_none() {

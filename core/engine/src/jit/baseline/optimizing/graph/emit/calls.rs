@@ -530,6 +530,12 @@ impl Emitter<'_, '_> {
             self.slot_cache.clear();
             FxHashMap::default()
         };
+        let mut saved_field_aliases = if preserve_inline_cache {
+            std::mem::take(&mut self.known_field_aliases)
+        } else {
+            self.known_field_aliases.clear();
+            FxHashMap::default()
+        };
         let mut saved_known_arrays = std::mem::take(&mut self.known_arrays);
         if !preserve_inline_cache {
             Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
@@ -610,6 +616,14 @@ impl Emitter<'_, '_> {
                 self.slot_cache = saved_cache.clone();
             } else {
                 self.slot_cache.clear();
+            }
+            if preserve_inline_cache
+                && matches!(target, Call::Inline(..))
+                && !saved_field_aliases.is_empty()
+            {
+                self.known_field_aliases = saved_field_aliases.clone();
+            } else {
+                self.known_field_aliases.clear();
             }
             if matches!(target, Call::Inline(..)) && !saved_known_arrays.is_empty() {
                 self.known_arrays = saved_known_arrays.clone();
@@ -761,7 +775,14 @@ impl Emitter<'_, '_> {
             KnownValidMasks::default()
         };
         if preserve_inline_cache {
-            any_mutated.apply_to(&mut saved_cache, any_allocated);
+            any_mutated.apply_to_with_arrays(
+                &mut saved_cache,
+                any_allocated,
+                Some(&saved_known_arrays),
+                None,
+            );
+            saved_field_aliases.retain(|(_, k), _| !any_mutated.mutates_key(k));
+            self.known_field_aliases = saved_field_aliases;
             if let Some(exported) = exported_cache {
                 for ((alias, name), entry) in exported {
                     if let Some(facts) = entry.source_facts {
@@ -801,7 +822,10 @@ impl Emitter<'_, '_> {
             }
             self.slot_cache = saved_cache;
             if any_mutated.has_index_or_length() {
-                Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
+                Self::downgrade_hoisted_dense_map_for(
+                    &mut saved_known_arrays,
+                    any_mutated.index_mut_alias(),
+                );
             }
             if let Some(exported) = exported_known_arrays {
                 for (alias, entry) in exported {
@@ -818,6 +842,7 @@ impl Emitter<'_, '_> {
             self.known_arrays = saved_known_arrays;
         } else {
             self.slot_cache.clear();
+            self.known_field_aliases.clear();
             self.known_arrays = saved_known_arrays;
         }
         if let Some(exported) = exported_value_knowledge {
@@ -1384,6 +1409,7 @@ impl Emitter<'_, '_> {
         self.event(0);
 
         self.slot_cache.clear();
+        self.known_field_aliases.clear();
         let mut saved_known_arrays = std::mem::take(&mut self.known_arrays);
         Self::downgrade_hoisted_dense_map(&mut saved_known_arrays);
         self.slot_cache_mutated = SlotCacheMutation::All;
@@ -1427,6 +1453,7 @@ impl Emitter<'_, '_> {
         frame.operands[first].set(self.builder, value);
         self.known_valid_masks = KnownValidMasks::default();
         self.slot_cache.clear();
+        self.known_field_aliases.clear();
         self.slot_cache_mutated = SlotCacheMutation::All;
         self.slot_cache_allocated = true;
         self.clobber_local();

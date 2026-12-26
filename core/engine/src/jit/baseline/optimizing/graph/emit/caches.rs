@@ -21,6 +21,10 @@ pub(super) enum KnownArray {
         /// canonical alias is proven `0 <= index < len` by a dominating loop
         /// preheader check, so both the bounds check and fallback are omitted.
         bce_index_alias: Option<u32>,
+        /// When `Some(mut_alias)`, this array was proven pointer-distinct from
+        /// `mut_alias` at the loop preheader, so indexed/length mutations on
+        /// `mut_alias` alone preserve this hoisted backing and its `length`.
+        excluded_mut_alias: Option<u32>,
     },
 }
 
@@ -216,6 +220,10 @@ pub(super) enum SlotCacheMutation {
     Partial {
         keys: FxHashSet<JsString>,
         index_or_length: bool,
+        /// When `index_or_length` is `true`, `Some(alias)` (`alias != 0`) iff
+        /// every recorded indexed/length mutation targeted that single
+        /// canonical array alias.
+        index_mut_alias: Option<u32>,
     },
     All,
 }
@@ -230,6 +238,17 @@ impl SlotCacheMutation {
                 index_or_length, ..
             } => *index_or_length,
             Self::All => true,
+        }
+    }
+
+    pub(super) fn index_mut_alias(&self) -> Option<u32> {
+        match self {
+            Self::Partial {
+                index_or_length: true,
+                index_mut_alias,
+                ..
+            } => *index_mut_alias,
+            _ => None,
         }
     }
 
@@ -248,13 +267,18 @@ impl SlotCacheMutation {
                 *self = Self::Partial {
                     keys,
                     index_or_length: is_len,
+                    index_mut_alias: None,
                 };
             }
             Self::Partial {
                 keys,
                 index_or_length,
+                index_mut_alias,
             } => {
-                *index_or_length |= is_len;
+                if is_len {
+                    *index_or_length = true;
+                    *index_mut_alias = None;
+                }
                 keys.insert(key.clone());
                 if keys.len() > Self::MAX_TRACKED_KEYS {
                     *self = Self::All;
@@ -264,18 +288,33 @@ impl SlotCacheMutation {
     }
 
     pub(super) fn record_index_or_length(&mut self) {
+        self.record_index_or_length_for(0);
+    }
+
+    pub(super) fn record_index_or_length_for(&mut self, alias: u32) {
+        let incoming = (alias != 0).then_some(alias);
         match self {
             Self::All => {}
             Self::None => {
                 *self = Self::Partial {
                     keys: FxHashSet::default(),
                     index_or_length: true,
+                    index_mut_alias: incoming,
                 };
             }
             Self::Partial {
-                index_or_length, ..
+                index_or_length,
+                index_mut_alias,
+                ..
             } => {
-                *index_or_length = true;
+                if *index_or_length {
+                    if *index_mut_alias != incoming {
+                        *index_mut_alias = None;
+                    }
+                } else {
+                    *index_or_length = true;
+                    *index_mut_alias = incoming;
+                }
             }
         }
     }
@@ -298,19 +337,31 @@ impl SlotCacheMutation {
             Self::Partial {
                 keys: other_keys,
                 index_or_length: other_idx,
+                index_mut_alias: other_alias,
             } => match self {
                 Self::All => {}
                 Self::None => {
                     *self = Self::Partial {
                         keys: other_keys.clone(),
                         index_or_length: *other_idx,
+                        index_mut_alias: *other_alias,
                     };
                 }
                 Self::Partial {
                     keys,
                     index_or_length,
+                    index_mut_alias,
                 } => {
-                    *index_or_length |= *other_idx;
+                    if *other_idx {
+                        if *index_or_length {
+                            if *index_mut_alias != *other_alias {
+                                *index_mut_alias = None;
+                            }
+                        } else {
+                            *index_or_length = true;
+                            *index_mut_alias = *other_alias;
+                        }
+                    }
                     keys.extend(other_keys.iter().cloned());
                     if keys.len() > Self::MAX_TRACKED_KEYS {
                         *self = Self::All;
@@ -327,6 +378,7 @@ impl SlotCacheMutation {
             Self::Partial {
                 keys,
                 index_or_length,
+                ..
             } => {
                 keys.contains(key)
                     || (*index_or_length
@@ -341,6 +393,16 @@ impl SlotCacheMutation {
         cache: &mut FxHashMap<(u32, JsString), CachedSlot>,
         allocated: bool,
     ) {
+        self.apply_to_with_arrays(cache, allocated, None, None);
+    }
+
+    pub(super) fn apply_to_with_arrays(
+        &self,
+        cache: &mut FxHashMap<(u32, JsString), CachedSlot>,
+        allocated: bool,
+        known_arrays: Option<&FxHashMap<u32, KnownArray>>,
+        override_index_mut_alias: Option<u32>,
+    ) {
         match self {
             Self::All => cache.clear(),
             Self::None => {
@@ -352,17 +414,36 @@ impl SlotCacheMutation {
             Self::Partial {
                 keys,
                 index_or_length,
+                index_mut_alias,
             } => {
-                cache.retain(|(_, entry_name), entry| {
-                    (entry.kind == SlotCacheKind::Rooted
+                let effective_mut_alias = override_index_mut_alias.or(*index_mut_alias);
+                cache.retain(|&(owner_alias, ref entry_name), entry| {
+                    let kind_ok = entry.kind == SlotCacheKind::Rooted
                         || entry.non_owning
                         || (!allocated
                             && matches!(
                                 entry.kind,
                                 SlotCacheKind::TransientShared | SlotCacheKind::NoGcObject
-                            )))
-                        && !keys.contains(entry_name)
-                        && (!*index_or_length || !entry.is_index_or_length)
+                            ));
+                    if !kind_ok {
+                        return false;
+                    }
+                    let preserved_by_non_alias = entry.is_index_or_length
+                        && effective_mut_alias.is_some_and(|mut_alias| {
+                            known_arrays.is_some_and(|arrays| {
+                                matches!(
+                                    arrays.get(&owner_alias),
+                                    Some(KnownArray::HoistedDense {
+                                        excluded_mut_alias: Some(ex),
+                                        ..
+                                    }) if *ex == mut_alias
+                                )
+                            })
+                        });
+                    if preserved_by_non_alias {
+                        return true;
+                    }
+                    !keys.contains(entry_name) && (!*index_or_length || !entry.is_index_or_length)
                 });
             }
         }
@@ -420,7 +501,45 @@ impl WriteSrcKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(super) struct LoopIndexField {
+    pub(super) container_class: u32,
+    pub(super) prop: JsString,
+    pub(super) snapshot: Option<NativeOwnSnapshot>,
+}
+
+/// Single loop-invariant array target mutated by indexed/length operations in
+/// a peeled `for` loop (e.g., `dst.push(x)` or `coll.add(x)` -> `this.elms.push(x)`).
+#[derive(Clone)]
+pub(super) enum LoopIndexTarget {
+    /// Direct array value class in the enclosing frame.
+    Direct(u32),
+    /// Property `prop` of a container value class in the enclosing frame,
+    /// optionally paired with the monomorphic own-slot snapshot observed in
+    /// the mutating helper for preheader non-aliasing verification.
+    Field(Box<LoopIndexField>),
+}
+
+impl LoopIndexTarget {
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct(a), Self::Direct(b)) => a == b,
+            (Self::Field(a), Self::Field(b)) => {
+                a.container_class == b.container_class && a.prop == b.prop
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) const fn root_class(&self) -> u32 {
+        match self {
+            Self::Direct(cls) => *cls,
+            Self::Field(field) => field.container_class,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct ForLoopPeel {
     pub(super) header_pc: u32,
     pub(super) cond_idx: usize,
@@ -435,11 +554,17 @@ pub(super) struct ForLoopPeel {
         crate::vm::opcode::RegisterOperand,
         crate::vm::opcode::RegisterOperand,
     )>,
+    /// When `Some`, every indexed/length mutation inside the loop targets this
+    /// single loop-invariant array (or container field), so any hoisted array
+    /// proven pointer-distinct from it at `peel_body_entry` remains valid.
+    pub(super) excluded_index_mut: Option<LoopIndexTarget>,
 }
 
 pub(super) struct PeeledLoopState {
     pub(super) slot_cache: FxHashMap<(u32, JsString), CachedSlot>,
     pub(super) known_arrays: FxHashMap<u32, KnownArray>,
+    pub(super) known_field_aliases: FxHashMap<(u32, JsString), u32>,
+    pub(super) excluded_mut_alias: Option<u32>,
     pub(super) known_valid_masks: KnownValidMasks,
     pub(super) value_knowledge: ValueKnowledge,
     pub(super) peel_emitted_roots: bool,

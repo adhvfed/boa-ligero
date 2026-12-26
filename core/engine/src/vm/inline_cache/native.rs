@@ -115,7 +115,7 @@ impl NativeInheritedSlot {
 
 /// A snapshot of an own data slot at one receiver layout. The shape owner
 /// protects the numeric identity from reuse.
-#[derive(Trace, Finalize)]
+#[derive(Clone, Trace, Finalize)]
 pub(crate) struct NativeOwnSnapshot {
     owner: SharedShape,
     #[unsafe_ignore_trace]

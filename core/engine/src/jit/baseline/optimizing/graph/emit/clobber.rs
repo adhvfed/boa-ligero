@@ -200,6 +200,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn invalidate_slot_cache_all(&mut self) {
         self.slot_cache.clear();
+        self.known_field_aliases.clear();
         self.downgrade_hoisted_dense_arrays();
         self.slot_cache_mutated.record_all();
         self.slot_cache_allocated = true;
@@ -212,13 +213,64 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn downgrade_hoisted_dense_map(map: &mut FxHashMap<u32, KnownArray>) {
+        Self::downgrade_hoisted_dense_map_for(map, None);
+    }
+
+    pub(super) fn downgrade_hoisted_dense_map_for(
+        map: &mut FxHashMap<u32, KnownArray>,
+        mut_alias: Option<u32>,
+    ) {
         for entry in map.values_mut() {
+            if let (
+                Some(m),
+                KnownArray::HoistedDense {
+                    excluded_mut_alias: Some(ex),
+                    ..
+                },
+            ) = (mut_alias, *entry)
+                && m == ex
+            {
+                continue;
+            }
             *entry = entry.downgrade_hoisted();
         }
     }
 
     pub(super) fn downgrade_hoisted_dense_arrays(&mut self) {
         Self::downgrade_hoisted_dense_map(&mut self.known_arrays);
+    }
+
+    pub(super) fn invalidate_indexed_mutation(&mut self, recv_alias: u32) {
+        let mut_alias = (recv_alias != 0).then_some(recv_alias);
+        self.slot_cache_mutated
+            .record_index_or_length_for(recv_alias);
+        self.slot_cache_allocated = true;
+        Self::downgrade_hoisted_dense_map_for(&mut self.known_arrays, mut_alias);
+        let known_arrays = &self.known_arrays;
+        self.slot_cache.retain(|&(owner_alias, _), entry| {
+            if entry.kind != SlotCacheKind::Rooted && !entry.non_owning {
+                return false;
+            }
+            if !entry.is_index_or_length {
+                return true;
+            }
+            mut_alias.is_some_and(|m| {
+                matches!(
+                    known_arrays.get(&owner_alias),
+                    Some(KnownArray::HoistedDense {
+                        excluded_mut_alias: Some(ex),
+                        ..
+                    }) if *ex == m
+                )
+            })
+        });
+    }
+
+    pub(super) fn intersect_field_aliases(
+        existing: &mut FxHashMap<(u32, JsString), u32>,
+        current: &FxHashMap<(u32, JsString), u32>,
+    ) {
+        existing.retain(|key, alias| current.get(key) == Some(alias));
     }
 
     pub(super) fn intersect_known_arrays(

@@ -1182,6 +1182,7 @@ impl Emitter<'_, '_> {
             data_ptr: params[0],
             len: params[1],
             bce_index_alias: None,
+            excluded_mut_alias: None,
         }
     }
 

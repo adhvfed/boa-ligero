@@ -9,6 +9,45 @@ enum LoopIndexedKind {
     Mixed,
 }
 
+pub(super) enum LoopIndexMutation {
+    None,
+    Single(LoopIndexTarget),
+    Unknown,
+}
+
+impl LoopIndexMutation {
+    fn record_target(&mut self, target: LoopIndexTarget) {
+        match self {
+            Self::None => *self = Self::Single(target),
+            Self::Single(prev) => {
+                if !prev.same_target(&target) {
+                    *self = Self::Unknown;
+                } else if let (LoopIndexTarget::Field(prev_f), LoopIndexTarget::Field(new_f)) =
+                    (prev, target)
+                    && prev_f.snapshot.is_none()
+                {
+                    prev_f.snapshot = new_f.snapshot;
+                }
+            }
+            Self::Unknown => {}
+        }
+    }
+
+    fn record_unknown(&mut self) {
+        *self = Self::Unknown;
+    }
+}
+
+fn written_properties_mutates_index(written: &WrittenProperties) -> bool {
+    match written {
+        WrittenProperties::All => true,
+        WrittenProperties::Names(names) => names.iter().any(|k| {
+            *k == StaticJsStrings::LENGTH
+                || matches!(PropertyKey::from(k.clone()), PropertyKey::Index(_))
+        }),
+    }
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn clobbered_masks_for_written(
         &self,
@@ -410,6 +449,113 @@ impl Emitter<'_, '_> {
         true
     }
 
+    fn class_invariant_in_loop(classes: &ValueClasses, visited: &[bool], cls: u32) -> bool {
+        match classes.origin(cls) {
+            Some(ClassOrigin::Input(_)) => true,
+            Some(ClassOrigin::Result(def_idx) | ClassOrigin::Merge(def_idx)) => !visited[def_idx],
+            None => false,
+        }
+    }
+
+    fn callee_single_array_mutator(
+        callee: &Function,
+        callee_sel: &Selected,
+        op_index: usize,
+        first: usize,
+        argc: usize,
+        frame: &Frame<'_>,
+    ) -> Option<LoopIndexTarget> {
+        let opaque = plan_opaque_pcs(callee, callee_sel);
+        if !opaque.is_empty()
+            || callee_sel.materializes
+            || !callee_sel.preserves_shapes
+            || !callee_sel.written_globals.is_empty()
+        {
+            return None;
+        }
+        let c_classes = callee.plan.value_classes(callee.key.arguments + 2, &opaque);
+        let mut c_field_origins: FxHashMap<u32, (usize, JsString, Option<NativeOwnSnapshot>)> =
+            FxHashMap::default();
+        for (idx, op) in callee.plan.operations.iter().enumerate() {
+            if let Step::Load(_, src, ic_index) = op.step {
+                let src_cls = c_classes.register(idx, src);
+                if let Some(ClassOrigin::Input(input_idx)) = c_classes.origin(src_cls)
+                    && input_idx != 1
+                    && input_idx < argc + 2
+                {
+                    let dst = c_classes.result(idx, 0);
+                    if dst != 0 {
+                        let ic = &callee.code().ic[ic_index];
+                        let snaps = ic.native_own_snapshots();
+                        let snapshot = (snaps.len() == 1
+                            && snaps[0].is_ordinary_named_reads()
+                            && snaps[0].exact_shape().is_some())
+                        .then(|| snaps[0].clone());
+                        c_field_origins.insert(dst, (input_idx, ic.name.clone(), snapshot));
+                    }
+                }
+            }
+        }
+        let mut found: Option<LoopIndexTarget> = None;
+        for (idx, op) in callee.plan.operations.iter().enumerate() {
+            let recv_cls = match op.step {
+                Step::This(_)
+                | Step::Argument(..)
+                | Step::Accumulator(_)
+                | Step::FromAccumulator(_)
+                | Step::Push(_)
+                | Step::Pop(_)
+                | Step::Load(..)
+                | Step::Length(..)
+                | Step::Primitive(_)
+                | Step::Jump
+                | Step::LoopIteration
+                | Step::CheckReturn
+                | Step::Return => continue,
+                Step::StoreIndexed(obj, ..) => c_classes.register(idx, obj),
+                Step::Call(c_argc) => {
+                    let Some((_, Intrinsic::ArrayPush | Intrinsic::ArrayPop)) =
+                        callee_sel.intrinsics.get(&op.pc)
+                    else {
+                        return None;
+                    };
+                    c_classes.operand(idx, op.depth - c_argc - 2)
+                }
+                _ => return None,
+            };
+            let cand = if let Some(ClassOrigin::Input(input_idx)) = c_classes.origin(recv_cls)
+                && input_idx != 1
+                && input_idx < argc + 2
+            {
+                let caller_cls = frame.classes.operand(op_index, first + input_idx);
+                if caller_cls == 0 {
+                    return None;
+                }
+                LoopIndexTarget::Direct(caller_cls)
+            } else if let Some((input_idx, prop, snapshot)) = c_field_origins.get(&recv_cls) {
+                let caller_cls = frame.classes.operand(op_index, first + *input_idx);
+                if caller_cls == 0 {
+                    return None;
+                }
+                LoopIndexTarget::Field(Box::new(LoopIndexField {
+                    container_class: caller_cls,
+                    prop: prop.clone(),
+                    snapshot: snapshot.clone(),
+                }))
+            } else {
+                return None;
+            };
+            if let Some(prev) = &found {
+                if !prev.same_target(&cand) {
+                    return None;
+                }
+            } else {
+                found = Some(cand);
+            }
+        }
+        found
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_loop_slot_mutation(
         &self,
@@ -421,14 +567,17 @@ impl Emitter<'_, '_> {
         loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
         mutated: &mut SlotCacheMutation,
         clobbers_shapes: &mut bool,
+        index_mut: &mut LoopIndexMutation,
     ) {
         if matches!(mutated, SlotCacheMutation::All) {
             *clobbers_shapes = true;
+            index_mut.record_unknown();
             return;
         }
         if loop_sites.contains_key(&op.pc) {
             mutated.record_all();
             *clobbers_shapes = true;
+            index_mut.record_unknown();
             return;
         }
         match op.step {
@@ -477,18 +626,28 @@ impl Emitter<'_, '_> {
                 if self.allow_speculate_ic
                     && is_speculative_store_ic(&self.ic_fallback_sites, function, op.pc, index)
                 {
-                    mutated.record_key(&function.code().ic[index].name);
+                    let name = &function.code().ic[index].name;
+                    mutated.record_key(name);
+                    if *name == StaticJsStrings::LENGTH
+                        || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_))
+                    {
+                        index_mut.record_unknown();
+                    }
                 } else {
                     mutated.record_all();
                     *clobbers_shapes = true;
+                    index_mut.record_unknown();
                 }
             }
             Step::StoreIndexed(obj, ..) => {
-                if frame
-                    .virtual_array_of(frame.classes.register(op_index, obj))
-                    .is_none()
-                {
+                let obj_cls = frame.classes.register(op_index, obj);
+                if frame.virtual_array_of(obj_cls).is_none() {
                     mutated.record_index_or_length();
+                    if obj_cls != 0 {
+                        index_mut.record_target(LoopIndexTarget::Direct(obj_cls));
+                    } else {
+                        index_mut.record_unknown();
+                    }
                 }
             }
             Step::StoreGlobal(_, _, Some(cache)) => {
@@ -498,10 +657,17 @@ impl Emitter<'_, '_> {
                         .contains(&(function.code().debug_id, op.pc))
                     && function.global_writable_slot(cache).is_some()
                 {
-                    mutated.record_key(&function.code().ic[cache].name);
+                    let name = &function.code().ic[cache].name;
+                    mutated.record_key(name);
+                    if *name == StaticJsStrings::LENGTH
+                        || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_))
+                    {
+                        index_mut.record_unknown();
+                    }
                 } else {
                     mutated.record_all();
                     *clobbers_shapes = true;
+                    index_mut.record_unknown();
                 }
             }
             Step::StoreCapturedGlobal(_, BindingRef::Global { ic_index }) => {
@@ -512,10 +678,17 @@ impl Emitter<'_, '_> {
                         .contains(&(function.code().debug_id, op.pc))
                     && function.global_writable_slot(ic_index).is_some()
                 {
-                    mutated.record_key(&function.code().ic[ic_index].name);
+                    let name = &function.code().ic[ic_index].name;
+                    mutated.record_key(name);
+                    if *name == StaticJsStrings::LENGTH
+                        || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_))
+                    {
+                        index_mut.record_unknown();
+                    }
                 } else {
                     mutated.record_all();
                     *clobbers_shapes = true;
+                    index_mut.record_unknown();
                 }
             }
             Step::Call(argc) => {
@@ -524,6 +697,7 @@ impl Emitter<'_, '_> {
                     if site.boundary || site.targets.is_empty() {
                         mutated.record_all();
                         *clobbers_shapes = true;
+                        index_mut.record_unknown();
                         return;
                     }
                     for target in &site.targets {
@@ -541,6 +715,19 @@ impl Emitter<'_, '_> {
                                 } else {
                                     mutated
                                         .record_written_properties(&callee_sel.written_properties);
+                                    if written_properties_mutates_index(
+                                        &callee_sel.written_properties,
+                                    ) {
+                                        if site.fn_call.is_none()
+                                            && let Some(t) = Self::callee_single_array_mutator(
+                                                callee, callee_sel, op_index, first, argc, frame,
+                                            )
+                                        {
+                                            index_mut.record_target(t);
+                                        } else {
+                                            index_mut.record_unknown();
+                                        }
+                                    }
                                 }
                             }
                             Call::SelfRecursive(..)
@@ -549,28 +736,40 @@ impl Emitter<'_, '_> {
                                     && self.self_written_globals.is_empty() =>
                             {
                                 mutated.record_written_properties(&self.self_written_properties);
+                                if written_properties_mutates_index(&self.self_written_properties) {
+                                    index_mut.record_unknown();
+                                }
                             }
                             Call::Native(_, _, _, Some(st), _) if st.written_globals.is_empty() => {
                                 mutated.record_written_properties(&st.written_properties);
+                                if written_properties_mutates_index(&st.written_properties) {
+                                    index_mut.record_unknown();
+                                }
                             }
                             _ => {
                                 mutated.record_all();
                                 *clobbers_shapes = true;
+                                index_mut.record_unknown();
                                 return;
                             }
                         }
                     }
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop)
-                        && frame
-                            .virtual_array_of(frame.classes.operand(op_index, first))
-                            .is_none()
-                    {
-                        mutated.record_index_or_length();
+                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                        let recv_cls = frame.classes.operand(op_index, first);
+                        if frame.virtual_array_of(recv_cls).is_none() {
+                            mutated.record_index_or_length();
+                            if recv_cls != 0 {
+                                index_mut.record_target(LoopIndexTarget::Direct(recv_cls));
+                            } else {
+                                index_mut.record_unknown();
+                            }
+                        }
                     }
                 } else {
                     mutated.record_all();
                     *clobbers_shapes = true;
+                    index_mut.record_unknown();
                 }
             }
             Step::Construct(_) => {
@@ -580,9 +779,13 @@ impl Emitter<'_, '_> {
                     && callee_sel.written_globals.is_empty()
                 {
                     mutated.record_written_properties(&callee_sel.written_properties);
+                    if written_properties_mutates_index(&callee_sel.written_properties) {
+                        index_mut.record_unknown();
+                    }
                 } else {
                     mutated.record_all();
                     *clobbers_shapes = true;
+                    index_mut.record_unknown();
                 }
             }
             Step::DefineOwnProperty(..) if function.plan.literal_slots.contains_key(&op.pc) => {}
@@ -596,6 +799,7 @@ impl Emitter<'_, '_> {
             | Step::Interpret => {
                 mutated.record_all();
                 *clobbers_shapes = true;
+                index_mut.record_unknown();
             }
         }
     }
@@ -765,12 +969,15 @@ impl Emitter<'_, '_> {
         cond_idx: usize,
         b_idx: usize,
         slot_mutated: &SlotCacheMutation,
+        allow_excluded_index_mut: bool,
         loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
     ) -> Option<(
         crate::vm::opcode::RegisterOperand,
         crate::vm::opcode::RegisterOperand,
     )> {
-        if slot_mutated.has_index_or_length() || ops[header_idx].next != ops[cond_idx].pc {
+        if (slot_mutated.has_index_or_length() && !allow_excluded_index_mut)
+            || ops[header_idx].next != ops[cond_idx].pc
+        {
             return None;
         }
         let Step::Primitive(Primitive::Update(r_i, r_i_src, 1)) = ops[header_idx].step else {
@@ -1078,6 +1285,7 @@ impl Emitter<'_, '_> {
             let mut clobbered = KnownValidMasks::default();
             let mut slot_mutated = SlotCacheMutation::None;
             let mut clobbers_shapes = false;
+            let mut loop_index_mut = LoopIndexMutation::None;
             let mut loop_may_allocate_gc = false;
             let mut max_pc = header_pc;
             for (idx, &in_loop) in visited.iter().enumerate() {
@@ -1095,6 +1303,7 @@ impl Emitter<'_, '_> {
                         loop_sites,
                         &mut slot_mutated,
                         &mut clobbers_shapes,
+                        &mut loop_index_mut,
                     );
                     let virtual_array_no_gc = match ops[idx].step {
                         Step::Call(argc) => {
@@ -1226,22 +1435,40 @@ impl Emitter<'_, '_> {
                     }
                 }
                 if has_cacheable_read && let Some((b_idx, body_pc, exit_pc)) = branch_idx {
-                    let hoist_indexed_kind = if slot_mutated.has_index_or_length() {
+                    let excluded_index_mut = if !slot_mutated.has_index_or_length() {
                         None
-                    } else {
-                        let mut found = LoopIndexedKind::Unseen;
-                        Self::collect_loop_indexed_kind(
-                            function,
-                            selected,
-                            Some(&visited),
-                            0,
-                            &mut found,
-                        );
-                        match found {
-                            LoopIndexedKind::Single(k) => Some(k),
-                            LoopIndexedKind::Unseen | LoopIndexedKind::Mixed => None,
+                    } else if let LoopIndexMutation::Single(ref target) = loop_index_mut
+                        && Self::class_invariant_in_loop(
+                            &frame.classes,
+                            &visited,
+                            target.root_class(),
+                        )
+                        && match target {
+                            LoopIndexTarget::Direct(_) => true,
+                            LoopIndexTarget::Field(field) => !slot_mutated.mutates_key(&field.prop),
                         }
+                    {
+                        Some(target.clone())
+                    } else {
+                        None
                     };
+                    let hoist_indexed_kind =
+                        if slot_mutated.has_index_or_length() && excluded_index_mut.is_none() {
+                            None
+                        } else {
+                            let mut found = LoopIndexedKind::Unseen;
+                            Self::collect_loop_indexed_kind(
+                                function,
+                                selected,
+                                Some(&visited),
+                                0,
+                                &mut found,
+                            );
+                            match found {
+                                LoopIndexedKind::Single(k) => Some(k),
+                                LoopIndexedKind::Unseen | LoopIndexedKind::Mixed => None,
+                            }
+                        };
                     let bounded_index = hoist_indexed_kind.and_then(|_| {
                         Self::peel_bounded_index(
                             function,
@@ -1255,6 +1482,7 @@ impl Emitter<'_, '_> {
                             cond_idx,
                             b_idx,
                             &slot_mutated,
+                            excluded_index_mut.is_some(),
                             loop_sites,
                         )
                     });
@@ -1268,6 +1496,7 @@ impl Emitter<'_, '_> {
                             exit_pc,
                             hoist_indexed_kind,
                             bounded_index,
+                            excluded_index_mut,
                         },
                     );
                 }

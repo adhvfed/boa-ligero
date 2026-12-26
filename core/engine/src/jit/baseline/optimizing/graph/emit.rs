@@ -1181,6 +1181,7 @@ pub(in super::super) fn compile(
         collect_next_return_slot_cache: false,
         last_return_slot_cache: None,
         known_arrays: FxHashMap::default(),
+        known_field_aliases: FxHashMap::default(),
         return_known_arrays: ReturnMerge::Disabled,
         last_return_known_arrays: None,
         slot_cache_mutated: SlotCacheMutation::None,
@@ -2235,6 +2236,11 @@ struct Emitter<'a, 'b> {
     /// Canonical value aliases known (statically or via a guarded I8 flag) to be
     /// unborrowed JS Array objects on the current CFG path.
     known_arrays: FxHashMap<u32, KnownArray>,
+    /// Persistent `(owner_alias, property_name) -> value_alias` identity map
+    /// surviving GC/root compaction (invalidated only on property writes or
+    /// shape clobbers) so loop-reloaded container fields (e.g. `this.elms`)
+    /// preserve hoisted-array and non-aliasing identities.
+    known_field_aliases: FxHashMap<(u32, JsString), u32>,
     /// Intersected `known_arrays` observed across all `Step::Return` paths of
     /// a single-arm inlined callee.
     return_known_arrays: ReturnMerge<FxHashMap<u32, KnownArray>>,
