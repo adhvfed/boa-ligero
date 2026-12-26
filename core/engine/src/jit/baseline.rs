@@ -23,6 +23,8 @@ mod linear;
 
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 mod primitive;
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+mod property;
 
 pub(super) type Entry = extern "C" fn(*mut Context, u32, *mut JsValue) -> u64;
 
@@ -143,6 +145,7 @@ impl Plan {
     pub(super) fn compile(
         &self,
         backend: &mut JitBackend,
+        _code: &CodeBlock,
         budgeted: bool,
     ) -> Result<(Entry, usize), JitModuleFailureStage> {
         let ptr = backend.module.target_config().pointer_type();
@@ -213,6 +216,10 @@ impl Plan {
         };
         #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
         let primitive_store = primitive::store_signature(&mut builder, &*backend.module, ptr);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let property_copy = property::copy_signature(&mut builder, &*backend.module);
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let mut property_caches = Vec::new();
 
         let mut entries = Switch::new();
         entries.set_entry(0, blocks[&0]);
@@ -232,6 +239,8 @@ impl Plan {
         let status = builder.ins().iconst(types::I64, 0);
         builder.ins().jump(exit, &[status.into()]);
 
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        let mut end_of_integer_chain = 0;
         for (index, operation) in self.operations.iter().enumerate() {
             builder.switch_to_block(blocks[&operation.pc]);
             if let Some(linear) = &linear
@@ -262,6 +271,19 @@ impl Plan {
 
             #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
             if let Some(slot) = register_slot
+                && index >= end_of_integer_chain
+                && let Some(chain) = primitive::IntegerChain::collect(&self.operations[index..])
+                && let Some(&next) = blocks.get(&chain.next_pc())
+            {
+                let registers = builder.ins().stack_load(ptr, slot, 0);
+                let slow = builder.create_block();
+                end_of_integer_chain = index + chain.len();
+                chain.emit(&mut builder, registers, next, slow, &blocks);
+                builder.switch_to_block(slow);
+            }
+
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(slot) = register_slot
                 && let Some(primitive) =
                     primitive::Primitive::from_instruction(&operation.instruction)
                 && let Some(&next) = blocks.get(&operation.next)
@@ -271,6 +293,24 @@ impl Plan {
                 let target = operation.targets.first().map(|pc| blocks[pc]);
                 primitive.emit(&mut builder, registers, slow, next, target, primitive_store);
                 builder.switch_to_block(slow);
+            }
+
+            #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+            if let Some(slot) = register_slot
+                && let Some(access) = property::Access::from_instruction(&operation.instruction)
+                && let Some(&next) = blocks.get(&operation.next)
+            {
+                let registers = builder.ins().stack_load(ptr, slot, 0);
+                let miss = builder.create_block();
+                property_caches.push(access.emit(
+                    &mut builder,
+                    _code,
+                    property_copy,
+                    registers,
+                    miss,
+                    next,
+                ));
+                builder.switch_to_block(miss);
             }
 
             if let Some(linear) = &linear
@@ -390,6 +430,8 @@ impl Plan {
         // SAFETY: the artifact has the signature declared above. The backend
         // owns the executable allocation until all nested calls have returned.
         let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        backend.property_caches.extend(property_caches);
         Ok((entry, code_bytes))
     }
 }
