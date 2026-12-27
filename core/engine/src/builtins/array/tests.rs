@@ -2567,3 +2567,116 @@ fn splice_and_unshift_respect_arrays_that_cannot_change() {
         TestAction::assert("holey.length === 5 && !(3 in holey) && holey[4] === 3"),
     ]);
 }
+
+#[test]
+fn growing_dense_arrays_observe_inherited_indexed_properties() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            // A setter can stop an edit even if it consumes the value normally.
+            const empty = [];
+            let calls = 0;
+            let error;
+            Object.defineProperty(Array.prototype, "0", {
+                configurable: true,
+                set(value) {
+                    if (this === empty && value === "new") ++calls;
+                    Object.freeze(this);
+                }
+            });
+            try { empty.unshift("new"); } catch (e) { error = e; }
+            finally { delete Array.prototype[0]; }
+        "#}),
+        TestAction::assert("calls === 1 && error instanceof TypeError"),
+        TestAction::assert("empty.length === 0 && !Object.hasOwn(empty, 0)"),
+        TestAction::run(indoc! {r#"
+            const array = [10, 20];
+            let moved;
+            Object.defineProperty(Object.prototype, "2", {
+                configurable: true,
+                set(value) { if (this === array) moved = value; }
+            });
+            try { array.splice(1, 0, 15); } finally { delete Object.prototype[2]; }
+        "#}),
+        TestAction::assert(
+            "moved === 20 && array.length === 3 && array[1] === 15 && !(2 in array)",
+        ),
+        TestAction::run(indoc! {r#"
+            const values = [1, 2, 3];
+            let failed = false;
+            Object.defineProperty(Array.prototype, "3", { configurable: true, value: 4 });
+            try { values.unshift(8, 9); } catch (e) { failed = e instanceof TypeError; }
+            finally { delete Array.prototype[3]; }
+        "#}),
+        // Writes proceed from right to left. Index 4 is set before index 3 throws.
+        TestAction::assert("failed && values.length === 5 && values.join() === '1,2,3,,3'"),
+    ]);
+}
+
+#[test]
+fn dense_tail_moves_respect_native_limits_before_mutation() {
+    run_test_actions([
+        TestAction::inspect_context(|context| {
+            context.runtime_limits_mut().set_loop_iteration_limit(3);
+        }),
+        TestAction::assert_runtime_limit_error(
+            "[1, 2, 3, 4].unshift(0)",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert_runtime_limit_error(
+            "[1, 2, 3, 4].splice(0, 0, 0)",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert_runtime_limit_error(
+            "[1, 2, 3, 4].splice(0, 1)",
+            RuntimeLimitError::LoopIteration,
+        ),
+    ]);
+    let mut context = Context::default();
+    let array = Array::create_array_from_list((0..1024).map(JsValue::new), &context);
+    context.set_instruction_budget(0);
+    let error = Array::unshift(&array.clone().into(), &[JsValue::new(9)], &mut context)
+        .expect_err("the move must charge the native work before changing the array");
+    assert_eq!(
+        error.as_engine(),
+        Some(&crate::error::EngineError::NoInstructionsRemain)
+    );
+    assert_eq!(array.get(0, &mut context).unwrap(), JsValue::new(0));
+    assert_eq!(array.length_of_array_like(&mut context).unwrap(), 1024);
+}
+
+#[test]
+fn splice_copies_holes_and_observes_species_before_reading_or_moving() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const a = [1, , 3, 4];
+            const removed = a.splice(0, 3);
+            const src = [10, 20, 30];
+            let log = "";
+            Object.defineProperty(Array, Symbol.species, {
+                configurable: true,
+                get() {
+                    log += "get ";
+                    return function Result(n) {
+                        log += "make(" + n + ") ";
+                        src[1] = 42;
+                        Object.defineProperty(Array.prototype, "3", {
+                            set(value) { log += "set(" + value + ")"; },
+                            configurable: true,
+                        });
+                    };
+                },
+            });
+            let result;
+            try { result = src.splice(1, 1, 8, 9); } finally { delete Array.prototype[3]; }
+        "#}),
+        TestAction::assert(
+            "removed.length === 3 && removed[0] === 1 && !(1 in removed) && removed[2] === 3",
+        ),
+        TestAction::assert("a.length === 1 && a[0] === 4"),
+        TestAction::assert("log === 'get make(1) set(30)'"),
+        TestAction::assert("result[0] === 42 && result.length === 1 && !Array.isArray(result)"),
+        TestAction::assert("src.join() === '10,8,9,'"),
+        TestAction::run("const emptyResult = src.splice(0, 0); delete Array.prototype[3];"),
+        TestAction::assert("log.endsWith('get make(0) ') && !Array.isArray(emptyResult)"),
+    ]);
+}

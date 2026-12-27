@@ -377,28 +377,41 @@ impl Array {
         true
     }
 
-    /// Moves the elements of an array with `len` elements from index `from` on,
-    /// so that they start at index `to`. The caller must then set the elements
-    /// `from..to` and the length.
-    /// Returns `false`, and changes nothing, if a script could observe the
-    /// moves or stop them. The array must have its original prototype and a
-    /// writable length, and hold all of its elements in dense storage.
-    fn move_tail(o: &JsObject, len: u64, from: u64, to: u64, intrinsics: &Intrinsics) -> bool {
+    /// Moves a dense tail in place for splice and unshift. The caller writes
+    /// the inserted items and sets the length. A miss leaves the array intact.
+    fn move_tail(
+        o: &JsObject,
+        len: u64,
+        from: u64,
+        to: u64,
+        context: &mut Context,
+    ) -> JsResult<bool> {
         if !o.is_array() || u32::try_from(len - from + to).is_err() {
-            return false;
+            return Ok(false);
+        }
+        // Growing writes past the last own element. An inherited setter or
+        // read-only property can intercept any such Set. With an empty tail
+        // let the caller append the items directly, without placeholders.
+        if to > from && (from == len || !Self::has_index_free_array_prototypes(o, context)) {
+            return Ok(false);
         }
         let mut array = o.borrow_mut();
-        let is_original =
-            array.shape().to_addr_usize() == intrinsics.templates().array().shape().to_addr_usize();
-        if !is_original || !array.extensible() {
-            return false;
+        let template = context.intrinsics().templates().array();
+        if array.shape().to_addr_usize() != template.shape().to_addr_usize()
+            || !array.extensible()
+            || array.properties().indexed_properties().dense_len() != Some(len as usize)
+        {
+            return Ok(false);
         }
-        let properties = array.properties_mut();
-        properties
-            .indexed_properties()
-            .dense_len()
-            .is_some_and(|dense_len| dense_len as u64 == len)
-            && properties.move_dense_indexed_tail(from as usize, to as usize)
+
+        // Count the moves and trailing deletions of the ordinary algorithm.
+        // The storage operation also initializes any newly allocated slots.
+        let iterations = len - from.min(to);
+        context.consume_loop_iterations(iterations)?;
+        context.charge_native_work(iterations + to.saturating_sub(from))?;
+        Ok(array
+            .properties_mut()
+            .move_dense_indexed_tail(from as usize, to as usize))
     }
 
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
@@ -1598,7 +1611,7 @@ impl Array {
                     .into());
             }
             // b. Let k be len.
-            let moved = Self::move_tail(&o, len, 0, arg_count, context.intrinsics());
+            let moved = Self::move_tail(&o, len, 0, arg_count, context)?;
             let mut k = if moved { 0 } else { len };
             // c. Repeat, while k > 0,
             while k > 0 {
@@ -2620,7 +2633,7 @@ impl Array {
         // 4. If relativeStart is -∞, let k be 0.
         // 5. Else if relativeStart < 0, let k be max(len + relativeStart, 0).
         // 6. Else, let k be min(relativeStart, len).
-        let mut k = Self::get_relative_start(context, args.get_or_undefined(0), len)?;
+        let k = Self::get_relative_start(context, args.get_or_undefined(0), len)?;
 
         // 7. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
         // 8. If relativeEnd is -∞, let final be 0.
@@ -2631,40 +2644,36 @@ impl Array {
         // 11. Let count be max(final - k, 0).
         let count = final_.saturating_sub(k);
 
-        if count != 0
-            && let Some(array) = Self::slice_own_data(&o, k as usize, final_ as usize, context)?
-        {
-            return Ok(array.into());
-        }
+        Ok(Self::copy_range(&o, k, count, context)?.into())
+    }
 
-        // 12. Let A be ? ArraySpeciesCreate(O, count).
-        let a = Self::array_species_create(&o, count, context)?;
-
-        // 13. Let n be 0.
-        let mut n: u64 = 0;
-        // 14. Repeat, while k < final,
-        while k < final_ {
-            context.consume_native_loop_iterations(1)?;
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let pk = k;
-            // b. Let kPresent be ? HasProperty(O, Pk).
-            // c. If kPresent is true, then
-            // c.i. Let kValue be ? Get(O, Pk).
-            if let Some(k_value) = o.try_get(pk, context)? {
-                // ii. Perform ? CreateDataPropertyOrThrow(A, ! ToString(𝔽(n)), kValue).
-                a.create_data_property_or_throw(n, k_value, context)?;
+    /// Array.prototype.slice steps 12–16 and splice steps 12–15. The species
+    /// constructor runs before the first read, and holes are preserved.
+    fn copy_range(
+        source: &JsObject,
+        start: u64,
+        count: u64,
+        context: &mut Context,
+    ) -> JsResult<JsObject> {
+        if count == 0 {
+            if Self::has_pristine_species(source, context) {
+                return Self::array_create(0, None, context);
             }
-            // d. Set k to k + 1.
-            k += 1;
-            // e. Set n to n + 1.
-            n += 1;
+        } else if let Some(array) =
+            Self::slice_own_data(source, start as usize, (start + count) as usize, context)?
+        {
+            return Ok(array);
         }
 
-        // 15. Perform ? Set(A, "length", 𝔽(n), true).
-        Self::set_length(&a, n, context)?;
-
-        // 16. Return A.
-        Ok(a.into())
+        let result = Self::array_species_create(source, count, context)?;
+        for index in 0..count {
+            context.consume_native_loop_iterations(1)?;
+            if let Some(value) = source.try_get(start + index, context)? {
+                result.create_data_property_or_throw(index, value, context)?;
+            }
+        }
+        Self::set_length(&result, count, context)?;
+        Ok(result)
     }
 
     /// Copy a range of own indexed data. Missing elements bypass the generic
@@ -2708,20 +2717,15 @@ impl Array {
 
     fn has_index_free_array_prototypes(source: &JsObject, context: &Context) -> bool {
         let constructors = context.intrinsics().constructors();
-        let array_prototype = constructors.array().prototype();
-        let object_prototype = constructors.object().prototype();
-        let has_no_elements = |object: &JsObject| {
-            object
-                .borrow()
-                .properties()
-                .indexed_properties()
-                .is_known_empty()
-        };
-        source.prototype().as_ref() == Some(&array_prototype)
-            && array_prototype.prototype().as_ref() == Some(&object_prototype)
-            && object_prototype.prototype().is_none()
-            && has_no_elements(&array_prototype)
-            && has_no_elements(&object_prototype)
+        let array_prototype = constructors.array().prototype_ref();
+        let object_prototype = constructors.object().prototype_ref();
+        let array = array_prototype.borrow();
+        let object = object_prototype.borrow();
+        source.borrow().shape().has_prototype(array_prototype)
+            && array.shape().has_prototype(object_prototype)
+            && object.prototype().is_none()
+            && array.properties().indexed_properties().is_known_empty()
+            && object.properties().indexed_properties().is_known_empty()
     }
 
     /// [`Array.prototype.toLocaleString ( [ locales [ , options ] ] )`][spec].
@@ -2874,28 +2878,8 @@ impl Array {
                 .into());
         }
 
-        // 12. Let A be ? ArraySpeciesCreate(O, actualDeleteCount).
-        let arr = Self::array_species_create(&o, actual_delete_count, context)?;
-
-        // 13. Let k be 0.
-        // 14. Repeat, while k < actualDeleteCount,
-        for k in 0..actual_delete_count {
-            context.consume_native_loop_iterations(1)?;
-
-            // a. Let from be ! ToString(𝔽(actualStart + k)).
-            // b. If ? HasProperty(O, from) is true, then
-            // b.i. Let fromValue be ? Get(O, from).
-            if let Some(from_value) = o.try_get(actual_start + k, context)? {
-                // ii. Perform ? CreateDataPropertyOrThrow(A, ! ToString(𝔽(k)), fromValue).
-                arr.create_data_property_or_throw(k, from_value, context)?;
-            }
-            // c. Set k to k + 1.
-        }
-
-        // 15. Perform ? Set(A, "length", 𝔽(actualDeleteCount), true).
-        Self::set_length(&arr, actual_delete_count, context)?;
-
-        let item_count = items.len() as u64;
+        // 12–15. Copy the deleted elements before moving the tail.
+        let arr = Self::copy_range(&o, actual_start, actual_delete_count, context)?;
 
         match item_count.cmp(&actual_delete_count) {
             Ordering::Equal => {}
@@ -2904,8 +2888,8 @@ impl Array {
                 len,
                 actual_start + actual_delete_count,
                 actual_start + item_count,
-                context.intrinsics(),
-            ) => {}
+                context,
+            )? => {}
             // 16. If itemCount < actualDeleteCount, then
             Ordering::Less => {
                 // a. Set k to actualStart.

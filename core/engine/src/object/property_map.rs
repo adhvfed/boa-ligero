@@ -2175,13 +2175,6 @@ impl IndexedProperties {
         to: usize,
         owner: Option<NonNull<u8>>,
     ) -> bool {
-        fn shift<T>(elements: &mut [T], from: usize, to: usize) {
-            if from < to {
-                elements[from..].rotate_right(to - from);
-            } else {
-                elements[to..].rotate_left(from - to);
-            }
-        }
         let Some(len) = self.dense_len() else {
             return false;
         };
@@ -2189,9 +2182,18 @@ impl IndexedProperties {
         let longer = len + to.saturating_sub(from);
         self.fill_dense_range(len, longer, &JsValue::new(0), owner);
         match self.as_mut() {
-            IndexedPropertiesMut::DenseI32(vec) => shift(vec, from, to),
-            IndexedPropertiesMut::DenseF64(mut vec) => shift(&mut vec, from, to),
-            IndexedPropertiesMut::DenseElement(mut vec) => shift(vec.as_mut_slots(), from, to),
+            IndexedPropertiesMut::DenseI32(vec) => vec.copy_within(from..len, to),
+            IndexedPropertiesMut::DenseF64(mut vec) => vec.copy_within(from..len, to),
+            // Rotate owned slots so a moved reference is never duplicated and
+            // each displaced value is dropped once, by the overwrite or truncate.
+            IndexedPropertiesMut::DenseElement(mut vec) => {
+                let slots = vec.as_mut_slots();
+                if from < to {
+                    slots[from..].rotate_right(to - from);
+                } else {
+                    slots[to..].rotate_left(from - to);
+                }
+            }
             _ => unreachable!("writable dense storage"),
         }
         self.as_mut().truncate_dense(len - from + to);
