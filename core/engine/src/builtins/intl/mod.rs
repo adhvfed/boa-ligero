@@ -93,6 +93,7 @@ pub(crate) mod duration_format;
 pub(crate) mod list_format;
 pub(crate) mod locale;
 pub(crate) mod number_format;
+mod numbering_system;
 pub(crate) mod plural_rules;
 pub(crate) mod relative_time_format;
 pub(crate) mod segmenter;

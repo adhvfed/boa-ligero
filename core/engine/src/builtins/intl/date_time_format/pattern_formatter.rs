@@ -107,7 +107,14 @@ pub(super) struct PatternFormatter {
 impl PatternFormatter {
     /// The formatter for `request`, or `None` when its calendar is not
     /// Gregorian or the data provider has no patterns.
-    pub(super) fn for_request(request: Request<'_>, context: &Context) -> Option<Rc<Self>> {
+    pub(super) fn for_request(
+        calendar: AnyCalendarKind,
+        request: Request<'_>,
+        context: &Context,
+    ) -> Option<Rc<Self>> {
+        if calendar != AnyCalendarKind::Gregorian {
+            return None;
+        }
         context
             .intl_provider()
             .date_pattern_formatters()
@@ -116,11 +123,6 @@ impl PatternFormatter {
 
     fn try_new(request: Request<'_>, context: &Context) -> Option<Self> {
         let provider = context.intl_provider().erased_provider().as_deserializing();
-        let calendar =
-            AnyCalendarKind::try_new_unstable(&provider, (&request.preferences).into()).ok()?;
-        if calendar != AnyCalendarKind::Gregorian {
-            return None;
-        }
         let pattern = find_pattern(request, context)?;
         let pattern = DateTimePattern::try_from_pattern_str(&pattern).ok()?;
         let shows_zone_name =

@@ -4,7 +4,7 @@ use crate::{
     Context, JsNativeError, JsObject, JsResult, JsValue,
     builtins::{
         intl::{
-            ServicePreferences, date_time_format::FormatType, locale::validate_extension_attribute,
+            ServicePreferences, date_time_format::FormatType, numbering_system,
             options::get_number_option,
         },
         options::{OptionType, get_option},
@@ -24,10 +24,9 @@ use icu_datetime::{
     scaffold::CldrCalendar,
 };
 
-use icu_decimal::provider::DecimalDigitsV1;
 use icu_locale::extensions::unicode::Value;
 use icu_provider::{
-    DataMarker, DataMarkerAttributes, DryDataProvider,
+    DataMarker, DryDataProvider,
     prelude::icu_locale_core::{
         LanguageIdentifier, extensions::unicode, preferences::LocalePreferences,
     },
@@ -918,10 +917,7 @@ impl From<&icu_locale::Locale> for DtfServicePreferences {
 impl ServicePreferences for DtfServicePreferences {
     fn validate(&mut self, id: &LanguageIdentifier, provider: &IntlProvider) {
         // Handle LDML unicode key "nu", Numbering system
-        self.inner.numbering_system = self.inner.numbering_system.take().filter(|nu| {
-            let attr = DataMarkerAttributes::from_str_or_panic(nu.as_str());
-            validate_extension_attribute::<DecimalDigitsV1>(attr, provider)
-        });
+        numbering_system::validate(&mut self.inner.numbering_system, provider);
 
         // Handle LDML unicode key "ca", Calendar algorithm
         self.inner.calendar_algorithm =
@@ -949,13 +945,12 @@ impl ServicePreferences for DtfServicePreferences {
                 }
                 CalendarAlgorithm::Persian => has_calendar_data_for_locale::<Persian>(id, provider),
                 CalendarAlgorithm::Roc => has_calendar_data_for_locale::<Roc>(id, provider),
-                CalendarAlgorithm::Hijri(Some(
-                    HijriCalendarAlgorithm::Civil | HijriCalendarAlgorithm::Tbla,
-                )) => has_calendar_data_for_locale::<Hijri<hijri::TabularAlgorithm>>(id, provider),
+                CalendarAlgorithm::Hijri(
+                    None | Some(HijriCalendarAlgorithm::Civil | HijriCalendarAlgorithm::Tbla),
+                ) => has_calendar_data_for_locale::<Hijri<hijri::TabularAlgorithm>>(id, provider),
                 CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Umalqura)) => {
                     has_calendar_data_for_locale::<Hijri<hijri::UmmAlQura>>(id, provider)
                 }
-                CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Rgsa) | None) => true,
                 _ => false,
             });
 

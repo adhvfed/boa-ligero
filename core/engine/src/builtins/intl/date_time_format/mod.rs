@@ -20,6 +20,7 @@ use crate::{
                 DateStyle, DtfServicePreferences, FormatMatcher, FormatOptions, TimeStyle,
             },
             locale::{canonicalize_locale_list, filter_locales, resolve_locale},
+            numbering_system::{self, DigitProvider},
             options::{IntlOptions, coerce_options_to_object},
         },
         options::get_option,
@@ -38,7 +39,7 @@ use crate::{
 
 use boa_gc::{Finalize, Trace};
 use icu_calendar::{
-    Gregorian, Iso,
+    Calendar, Gregorian, Iso,
     preferences::{CalendarAlgorithm, HijriCalendarAlgorithm},
     types::RataDie,
 };
@@ -99,8 +100,8 @@ impl FormatTimeZone {
 #[allow(dead_code)]
 pub(crate) struct DateTimeFormat {
     locale: Locale,
-    calendar_algorithm: Option<CalendarAlgorithm>, // TODO: Potentially remove ?
-    numbering_system: Option<NumberingSystem>,
+    calendar_algorithm: CalendarAlgorithm,
+    numbering_system: NumberingSystem,
     hour_cycle: Option<options::HourCycle>,
     date_style: Option<DateStyle>,
     time_style: Option<TimeStyle>,
@@ -499,21 +500,16 @@ impl DateTimeFormat {
                 Attribute::all(),
             );
 
-            if let Some(ca) = &dtf.calendar_algorithm {
-                options.property(
-                    js_string!("calendar"),
-                    js_string!(ca.as_str()),
-                    Attribute::all(),
-                );
-            }
-
-            if let Some(nu) = &dtf.numbering_system {
-                options.property(
-                    js_string!("numberingSystem"),
-                    js_string!(nu.as_str()),
-                    Attribute::all(),
-                );
-            }
+            options.property(
+                js_string!("calendar"),
+                js_string!(dtf.calendar_algorithm.as_str()),
+                Attribute::all(),
+            );
+            options.property(
+                js_string!("numberingSystem"),
+                js_string!(dtf.numbering_system.as_str()),
+                Attribute::all(),
+            );
 
             options.property(
                 js_string!("timeZone"),
@@ -629,9 +625,7 @@ pub(crate) fn create_date_time_format_with_tz(
         });
 
     // { [[Key]]: "nu", [[Property]]: "numberingSystem" }
-    preferences.inner.numbering_system =
-        get_option::<Value>(&options, js_string!("numberingSystem"), context)?
-            .and_then(|nu| NumberingSystem::try_from(nu).ok());
+    preferences.inner.numbering_system = numbering_system::option(&options, context)?;
 
     // { [[Key]]: "hour12", [[Property]]: "hour12", [[Type]]: boolean }
     let hour_12 = get_option::<bool>(&options, js_string!("hour12"), context)?;
@@ -659,32 +653,13 @@ pub(crate) fn create_date_time_format_with_tz(
         context.intl_provider(),
     )?;
 
-    // CreateDateTimeFormat step 9:
-    // If resolvedCalendar is "islamic" or "islamic-rgsa", fall back to a supported calendar.
-    if matches!(
-        intl_options.preferences.inner.calendar_algorithm,
-        Some(CalendarAlgorithm::Hijri(
-            None | Some(HijriCalendarAlgorithm::Rgsa)
-        ))
-    ) {
-        intl_options.preferences.inner.calendar_algorithm =
-            Some(CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Tbla)));
-    }
-
-    // Pass the resolved preferences to ICU before the legacy reporting defaults
-    // below fill absent values. Explicit options must reach the formatter, while
-    // absent options must retain ICU's locale-specific defaults.
+    // Only the generic "islamic" request selects a concrete tabular calendar.
+    // Unsupported algorithms (including "islamic-rgsa") were ignored during
+    // locale resolution, before they could override a supported extension.
     let mut formatter_preferences = intl_options.preferences.inner;
-
-    if intl_options.preferences.inner.calendar_algorithm.is_none() {
-        intl_options.preferences.inner.calendar_algorithm = Some(CalendarAlgorithm::Gregory);
-    }
-
-    if intl_options.preferences.inner.numbering_system.is_none() {
-        intl_options.preferences.inner.numbering_system = NumberingSystem::try_from(
-            Value::try_from_str("latn").expect("'latn' is a valid BCP 47 value"),
-        )
-        .ok();
+    if formatter_preferences.calendar_algorithm == Some(CalendarAlgorithm::Hijri(None)) {
+        formatter_preferences.calendar_algorithm =
+            Some(CalendarAlgorithm::Hijri(Some(HijriCalendarAlgorithm::Tbla)));
     }
 
     // 15. Let timeZone be ? Get(options, "timeZone").
@@ -813,12 +788,20 @@ pub(crate) fn create_date_time_format_with_tz(
         }
     };
 
-    let formatter = DateTimeFormatter::try_new_with_buffer_provider(
-        context.intl_provider().erased_provider(),
-        formatter_preferences,
-        fieldset,
-    )
-    .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
+    let digits = DigitProvider::new(context.intl_provider());
+    let formatter =
+        DateTimeFormatter::try_new_with_buffer_provider(&digits, formatter_preferences, fieldset)
+            .map_err(|e| {
+            JsNativeError::range().with_message(format!("failed to load formatter: {e}"))
+        })?;
+
+    let calendar_algorithm = formatter_preferences
+        .calendar_algorithm
+        .or_else(|| formatter.calendar().calendar_algorithm())
+        .ok_or_else(
+            || js_error!(TypeError: "could not obtain resolved calendar from Intl provider"),
+        )?;
+    let numbering_system = digits.resolve_or_load((&formatter_preferences).into())?;
 
     let weekday_formatter = if date_style.is_none()
         && let Some(wd) = format_options.week_day
@@ -844,6 +827,7 @@ pub(crate) fn create_date_time_format_with_tz(
     };
 
     let pattern_formatter = PatternFormatter::for_request(
+        formatter.calendar().kind(),
         Request {
             locale: &resolved_locale,
             preferences: formatter_preferences,
@@ -857,8 +841,8 @@ pub(crate) fn create_date_time_format_with_tz(
 
     Ok(DateTimeFormat {
         locale: resolved_locale,
-        calendar_algorithm: intl_options.preferences.inner.calendar_algorithm,
-        numbering_system: intl_options.preferences.inner.numbering_system,
+        calendar_algorithm,
+        numbering_system,
         hour_cycle: resolved_hour_cycle,
         date_style,
         time_style,
@@ -1423,11 +1407,7 @@ fn normalize_fractional_second_separator(
     dtf: &DateTimeFormat,
     parts: &mut [(&'static str, &'static str, String)],
 ) {
-    let uses_arabic_decimal = dtf
-        .numbering_system
-        .as_ref()
-        .is_some_and(|nu| matches!(nu.as_str(), "arab" | "arabext"));
-    if !uses_arabic_decimal {
+    if !matches!(dtf.numbering_system.as_str(), "arab" | "arabext") {
         return;
     }
     for i in 1..parts.len() {
@@ -1788,7 +1768,7 @@ fn partition_date_time_range_parts(
 
         let is_gregorian = matches!(
             dtf.calendar_algorithm,
-            None | Some(CalendarAlgorithm::Gregory | CalendarAlgorithm::Iso8601)
+            CalendarAlgorithm::Gregory | CalendarAlgorithm::Iso8601
         );
         let has_named_month = matches!(
             dtf.format_options.month,
@@ -2078,10 +2058,7 @@ fn check_temporal_calendar(
     temporal_cal: &str,
     allow_iso_wildcard: bool,
 ) -> JsResult<()> {
-    let dtf_cal = dtf
-        .calendar_algorithm
-        .as_ref()
-        .map_or("gregory", CalendarAlgorithm::as_str);
+    let dtf_cal = dtf.calendar_algorithm.as_str();
     if temporal_cal == dtf_cal || (allow_iso_wildcard && temporal_cal == "iso8601") {
         Ok(())
     } else {
@@ -2324,6 +2301,7 @@ fn build_temporal_dtf(
         None
     } else {
         PatternFormatter::for_request(
+            formatter.calendar().kind(),
             Request {
                 locale: &dtf.locale,
                 preferences: dtf.formatter_preferences,

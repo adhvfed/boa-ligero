@@ -1,22 +1,16 @@
-use std::{cell::Cell, fmt, str::FromStr};
+use std::{cell::OnceCell, fmt, str::FromStr};
 
 use boa_gc::{Finalize, Trace};
 use fixed_decimal::{Decimal, FloatPrecision, Sign};
-use icu_decimal::{
-    DecimalFormatter, DecimalFormatterPreferences, options::DecimalFormatterOptions,
-    preferences::NumberingSystem, provider::DecimalDigitsV1,
-};
+use icu_decimal::{DecimalFormatter, preferences::NumberingSystem};
 use icu_experimental::relativetime::{
     RelativeTimeFormatter as NativeRelativeTimeFormatter, RelativeTimeFormatterOptions,
     RelativeTimeFormatterPreferences, options::Numeric as NativeNumeric,
     provider::DatetimeRelativeSecondLongV1,
 };
-use icu_locale::{
-    LanguageIdentifier, Locale,
-    extensions::unicode::{self, Value},
-};
+use icu_locale::{LanguageIdentifier, Locale, extensions::unicode};
 use icu_provider::{
-    DataMarker, DataMarkerAttributes, DynamicDataProvider, buf::BufferMarker,
+    DynamicDataProvider, buf::BufferMarker,
     prelude::icu_locale_core::preferences::LocalePreferences,
 };
 use writeable::Writeable;
@@ -25,7 +19,7 @@ use crate::{
     Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
     builtins::{
         BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject,
-        options::{OptionType, ParsableOptionType, get_option},
+        options::{ParsableOptionType, get_option},
     },
     context::{
         icu::IntlProvider,
@@ -40,9 +34,8 @@ use crate::{
 
 use super::{
     Service, ServicePreferences,
-    locale::{
-        canonicalize_locale_list, filter_locales, resolve_locale, validate_extension_attribute,
-    },
+    locale::{canonicalize_locale_list, filter_locales, resolve_locale},
+    numbering_system::{self, DigitProvider},
     options::{IntlOptions, coerce_options_to_object},
     parts::{FormattedPart, PartsCollector, UnmarkedStyle, relative_time_parts_into_js_array},
 };
@@ -120,31 +113,6 @@ impl FromStr for RelativeTimeNumeric {
 
 impl ParsableOptionType for RelativeTimeNumeric {}
 
-/// ECMA-402 accepts every syntactically valid Unicode locale type for the
-/// `numberingSystem` option, even when the provider does not implement it.
-/// ICU4X's `NumberingSystem` can represent only known systems, so retain the
-/// supported value and otherwise let locale resolution fall back normally.
-struct NumberingSystemOption(Option<NumberingSystem>);
-
-impl OptionType for NumberingSystemOption {
-    fn from_value(value: JsValue, context: &mut Context) -> JsResult<Self> {
-        let source = value.to_string(context)?.to_std_string_escaped();
-        let well_formed = source.split('-').all(|subtag| {
-            (3..=8).contains(&subtag.len())
-                && subtag.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        });
-        let unicode_value = well_formed
-            .then(|| Value::try_from_str(&source).ok())
-            .flatten();
-        let Some(unicode_value) = unicode_value else {
-            return Err(JsNativeError::range()
-                .with_message(format!("provided numbering system `{source}` is invalid"))
-                .into());
-        };
-        Ok(Self(NumberingSystem::try_from(unicode_value).ok()))
-    }
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum RelativeTimeUnit {
     Year,
@@ -158,6 +126,8 @@ enum RelativeTimeUnit {
 }
 
 impl RelativeTimeUnit {
+    const COUNT: usize = Self::Second as usize + 1;
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Year => "year",
@@ -204,10 +174,7 @@ impl fmt::Display for RelativeTimeOptionError {
 
 impl ServicePreferences for RelativeTimeFormatterPreferences {
     fn validate(&mut self, _id: &LanguageIdentifier, provider: &IntlProvider) {
-        self.numbering_system = self.numbering_system.take().filter(|numbering_system| {
-            let attributes = DataMarkerAttributes::from_str_or_panic(numbering_system.as_str());
-            validate_extension_attribute::<DecimalDigitsV1>(attributes, provider)
-        });
+        numbering_system::validate(&mut self.numbering_system, provider);
     }
 
     impl_service_preferences!(numbering_system);
@@ -220,6 +187,9 @@ pub(crate) struct RelativeTimeFormat {
     numbering_system: NumberingSystem,
     style: RelativeTimeStyle,
     numeric: RelativeTimeNumeric,
+    decimal: DecimalFormatter,
+    // Only ICU data is cached. Plural spellings share their singular unit.
+    formatters: [OnceCell<Box<NativeRelativeTimeFormatter>>; RelativeTimeUnit::COUNT],
 }
 
 impl Service for RelativeTimeFormat {
@@ -278,9 +248,7 @@ impl BuiltInConstructor for RelativeTimeFormat {
         let options = coerce_options_to_object(args.get_or_undefined(1), context)?;
         let matcher =
             get_option(&options, js_string!("localeMatcher"), context)?.unwrap_or_default();
-        let numbering_system =
-            get_option::<NumberingSystemOption>(&options, js_string!("numberingSystem"), context)?
-                .and_then(|option| option.0);
+        let numbering_system = numbering_system::option(&options, context)?;
         let style: RelativeTimeStyle =
             get_option(&options, js_string!("style"), context)?.unwrap_or_default();
         let numeric: RelativeTimeNumeric =
@@ -300,14 +268,9 @@ impl BuiltInConstructor for RelativeTimeFormat {
             context.intl_provider(),
         )?;
 
-        let mut native_options = RelativeTimeFormatterOptions::default();
-        native_options.numeric = Some(numeric.to_native());
-        let preferences = intl_options.preferences;
-        let numbering_system = resolved_numbering_system(
-            context.intl_provider().erased_provider(),
-            preferences,
-            native_options,
-        )?;
+        let digits = DigitProvider::new(context.intl_provider());
+        let decimal = digits.decimal((&intl_options.preferences).into())?;
+        let numbering_system = digits.resolved()?;
 
         let prototype = get_prototype_from_constructor(
             new_target,
@@ -322,6 +285,8 @@ impl BuiltInConstructor for RelativeTimeFormat {
                 numbering_system,
                 style,
                 numeric,
+                decimal,
+                formatters: Default::default(),
             },
         )
         .into())
@@ -360,20 +325,17 @@ impl RelativeTimeFormat {
         let object = require_relative_time_format(this, "formatToParts")?;
         let mut value = finite_decimal(args.get_or_undefined(0), context)?;
         let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
-        let (relative_time_text, locale) = {
-            let relative_time = object
-                .downcast_ref::<Self>()
-                .expect("relative time format type was checked");
-            if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
-                value.set_sign(Sign::None);
-            }
-            let formatter = relative_time.formatter(unit, context)?;
-            let relative_time_text = formatter
-                .format(value.clone())
-                .write_to_string()
-                .into_owned();
-            (relative_time_text, relative_time.locale.clone())
-        };
+        let relative_time = object
+            .downcast_ref::<Self>()
+            .expect("relative time format type was checked");
+        if relative_time.numeric == RelativeTimeNumeric::Auto && value.is_zero() {
+            value.set_sign(Sign::None);
+        }
+        let relative_time_text = relative_time
+            .formatter(unit, context)?
+            .format(value.clone())
+            .write_to_string()
+            .into_owned();
 
         // ICU4X's experimental relative-time Writeable currently marks the
         // whole numeric phrase as a literal. ECMA-402 instead preserves the
@@ -381,15 +343,9 @@ impl RelativeTimeFormat {
         // the canonical unit to each numeric part. Reuse the same locale and
         // numbering-system preferences as the relative-time formatter, then
         // splice those structured number parts into the localized phrase.
-        let decimal = DecimalFormatter::try_new_with_buffer_provider(
-            context.intl_provider().erased_provider(),
-            DecimalFormatterPreferences::from(&locale),
-            DecimalFormatterOptions::default(),
-        )
-        .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
         let mut absolute = value;
         absolute.set_sign(Sign::None);
-        let formatted_number = decimal.format(&absolute);
+        let formatted_number = relative_time.decimal.format(&absolute);
         let number = formatted_number.write_to_string().into_owned();
         let mut number_parts = PartsCollector::new(UnmarkedStyle::Literal);
         formatted_number
@@ -454,18 +410,24 @@ impl RelativeTimeFormat {
     fn formatter(
         &self,
         unit: RelativeTimeUnit,
-        context: &mut Context,
-    ) -> JsResult<NativeRelativeTimeFormatter> {
-        let preferences = RelativeTimeFormatterPreferences::from(&self.locale);
+        context: &Context,
+    ) -> JsResult<&NativeRelativeTimeFormatter> {
+        let slot = &self.formatters[unit as usize];
+        if let Some(formatter) = slot.get() {
+            return Ok(formatter);
+        }
+        let mut preferences = RelativeTimeFormatterPreferences::from(&self.locale);
+        preferences.numbering_system = Some(self.numbering_system);
         let mut options = RelativeTimeFormatterOptions::default();
         options.numeric = Some(self.numeric.to_native());
-        new_formatter(
+        let formatter = new_formatter(
             context.intl_provider().erased_provider(),
             preferences,
             options,
             self.style,
             unit,
-        )
+        )?;
+        Ok(slot.get_or_init(|| Box::new(formatter)))
     }
 }
 
@@ -497,53 +459,6 @@ fn finite_decimal(value: &JsValue, context: &mut Context) -> JsResult<Decimal> {
             .with_message(error.to_string())
             .into()
     })
-}
-
-fn resolved_numbering_system(
-    provider: &dyn DynamicDataProvider<BufferMarker>,
-    preferences: RelativeTimeFormatterPreferences,
-    options: RelativeTimeFormatterOptions,
-) -> JsResult<NumberingSystem> {
-    struct RequestInspector<'a> {
-        inner: &'a dyn DynamicDataProvider<BufferMarker>,
-        numbering_system: Cell<Option<Box<DataMarkerAttributes>>>,
-    }
-
-    impl DynamicDataProvider<BufferMarker> for RequestInspector<'_> {
-        fn load_data(
-            &self,
-            marker: icu_provider::DataMarkerInfo,
-            request: icu_provider::DataRequest<'_>,
-        ) -> Result<icu_provider::DataResponse<BufferMarker>, icu_provider::DataError> {
-            if marker.id == DecimalDigitsV1::INFO.id {
-                self.numbering_system
-                    .set(Some(request.id.marker_attributes.to_owned()));
-            }
-            self.inner.load_data(marker, request)
-        }
-    }
-
-    let inspector = RequestInspector {
-        inner: provider,
-        numbering_system: Cell::new(None),
-    };
-    NativeRelativeTimeFormatter::try_new_long_second_with_buffer_provider(
-        &inspector,
-        preferences,
-        options,
-    )
-    .map_err(|error| JsNativeError::typ().with_message(error.to_string()))?;
-
-    let numbering_system = inspector
-        .numbering_system
-        .into_inner()
-        .and_then(|attributes| Value::try_from_str(&attributes).ok())
-        .and_then(|value| NumberingSystem::try_from(value).ok())
-        .ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("could not obtain resolved numbering system from Intl provider")
-        })?;
-    Ok(numbering_system)
 }
 
 fn new_formatter(

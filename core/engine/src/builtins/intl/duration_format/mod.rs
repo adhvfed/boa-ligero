@@ -40,6 +40,7 @@ use super::{
     Service,
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
     number_format::{IntlMathematicalValue, NumberFormat},
+    numbering_system::{self, DigitProvider},
     options::{IntlOptions, get_number_option},
 };
 
@@ -700,8 +701,7 @@ impl DurationFormat {
             get_option(&options, js_string!("localeMatcher"), context)?.unwrap_or_default();
 
         // 6. Let numberingSystem be ? GetOption(options, "numberingSystem", string, empty, undefined).
-        let numbering_system =
-            get_option::<NumberingSystem>(&options, js_string!("numberingSystem"), context)?;
+        let numbering_system = numbering_system::option(&options, context)?;
 
         let mut intl_options = IntlOptions {
             matcher,
@@ -719,10 +719,8 @@ impl DurationFormat {
             context.intl_provider(),
         )?;
 
-        let resolved_nu = NumberFormat::resolve_numbering_system(
-            context.intl_provider(),
-            intl_options.preferences,
-        )?;
+        let resolved_nu = DigitProvider::new(context.intl_provider())
+            .resolve_or_load(intl_options.preferences)?;
 
         // 13. Let style be ? GetOption(options, "style", string, « "long", "short", "narrow", "digital" », "short").
         let style = get_option::<DurationFormatStyle>(&options, js_string!("style"), context)?

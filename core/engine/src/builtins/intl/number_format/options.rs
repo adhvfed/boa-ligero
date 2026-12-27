@@ -6,15 +6,9 @@ use fixed_decimal::{
 };
 
 use boa_macros::js_str;
-use icu_decimal::{
-    DecimalFormatterPreferences, preferences::NumberingSystem, provider::DecimalDigitsV1,
-};
-use icu_locale::extensions::unicode::Value;
-use icu_provider::{
-    DataMarkerAttributes,
-    prelude::icu_locale_core::{
-        LanguageIdentifier, extensions::unicode, preferences::LocalePreferences,
-    },
+use icu_decimal::DecimalFormatterPreferences;
+use icu_provider::prelude::icu_locale_core::{
+    LanguageIdentifier, extensions::unicode, preferences::LocalePreferences,
 };
 use tinystr::TinyAsciiStr;
 
@@ -22,8 +16,7 @@ use crate::{
     Context, JsExpect, JsNativeError, JsObject, JsResult, JsStr, JsString, JsValue,
     builtins::{
         intl::{
-            ServicePreferences,
-            locale::validate_extension_attribute,
+            ServicePreferences, numbering_system,
             options::{default_number_option, get_number_option},
         },
         options::{OptionType, ParsableOptionType, get_option},
@@ -65,21 +58,6 @@ pub(crate) fn rounding_mode_to_js_string(rounding_mode: SignedRoundingMode) -> J
         SignedRoundingMode::HalfCeil => js_string!("halfCeil"),
         SignedRoundingMode::HalfFloor => js_string!("halfFloor"),
         _ => unreachable!("unhandled variant of `SignedRoundingMode`"),
-    }
-}
-
-impl OptionType for NumberingSystem {
-    fn from_value(value: JsValue, context: &mut Context) -> JsResult<Self> {
-        let s = value.to_string(context)?.to_std_string_escaped();
-        Value::try_from_str(&s)
-            .ok()
-            .and_then(|v| NumberingSystem::try_from(v).ok())
-            .filter(|nu| nu.as_str().len() >= 3)
-            .ok_or_else(|| {
-                JsNativeError::range()
-                    .with_message(format!("provided numbering system `{s}` is invalid"))
-                    .into()
-            })
     }
 }
 
@@ -1292,10 +1270,7 @@ impl RoundingType {
 
 impl ServicePreferences for DecimalFormatterPreferences {
     fn validate(&mut self, _id: &LanguageIdentifier, provider: &IntlProvider) {
-        self.numbering_system = self.numbering_system.take().filter(|nu| {
-            let attr = DataMarkerAttributes::from_str_or_panic(nu.as_str());
-            validate_extension_attribute::<DecimalDigitsV1>(attr, provider)
-        });
+        numbering_system::validate(&mut self.numbering_system, provider);
     }
 
     impl_service_preferences!(numbering_system);

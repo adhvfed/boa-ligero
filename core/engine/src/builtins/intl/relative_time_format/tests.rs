@@ -124,3 +124,31 @@ fn rejects_invalid_calls_options_values_and_units() {
         ),
     ]);
 }
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn numbering_system_override_reaches_text_and_parts_in_every_unit() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const formatter = new Intl.RelativeTimeFormat("en-u-nu-arab", {
+                numberingSystem: "deva", numeric: "auto"
+            });
+            const options = formatter.resolvedOptions();
+            const units = ["year", "quarter", "month", "week", "day", "hour", "minute", "second"];
+            function matches(unit) {
+                const text = formatter.format(-12.5, unit + "s");
+                const parts = formatter.formatToParts(-12.5, unit);
+                return text.includes("१२.५") && parts.map(p => p.value).join("") === text &&
+                    parts.some(p => p.type === "integer" && p.value === "१२" && p.unit === unit) &&
+                    parts.some(p => p.type === "fraction" && p.value === "५" && p.unit === unit);
+            }
+            "#,
+        ),
+        TestAction::assert("options.locale === 'en' && options.numberingSystem === 'deva'"),
+        TestAction::assert("units.every(matches)"),
+        TestAction::assert("formatter.format(-1, 'day') === 'yesterday'"),
+        TestAction::assert("formatter.formatToParts(-1, 'day').every(p => p.type === 'literal')"),
+        TestAction::assert("units.reverse().every(matches)"),
+    ]);
+}

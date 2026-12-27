@@ -22,7 +22,7 @@ use crate::{
     symbol::JsSymbol,
 };
 
-use super::{number_format::NumberFormat, options::coerce_options_to_object};
+use super::{numbering_system::DigitProvider, options::coerce_options_to_object};
 use options::{FirstDayOfWeek, LocaleHourCycle, LocaleLanguage};
 
 #[derive(Debug, Clone)]
@@ -996,7 +996,7 @@ impl Locale {
         }
 
         let prefs = icu_decimal::DecimalFormatterPreferences::from(loc);
-        let ns = NumberFormat::resolve_numbering_system(context.intl_provider(), prefs)?;
+        let ns = DigitProvider::new(context.intl_provider()).resolve_or_load(prefs)?;
         let default_ns = ns.as_str();
         let mut systems = vec![js_string!(default_ns).into()];
         if let Some(native_ns) = info::native_numbering_system(loc)

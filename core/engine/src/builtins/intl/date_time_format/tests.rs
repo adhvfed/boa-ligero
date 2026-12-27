@@ -322,6 +322,60 @@ fn format_to_parts_rejects_a_non_finite_date() {
 
 #[cfg(feature = "intl_bundled")]
 #[test]
+fn calendar_options_only_override_a_locale_when_supported() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function resolve(locale, calendar) {
+                const formatter = new Intl.DateTimeFormat(locale, { calendar, timeZone: "UTC" });
+                const options = formatter.resolvedOptions();
+                return [options.locale, options.calendar, formatter.format(0)].join("|");
+            }
+        "#}),
+        TestAction::assert(r#"resolve("en-u-ca-islamic-rgsa", undefined) === resolve("en")"#),
+        TestAction::assert(
+            r#"resolve("en-u-ca-hebrew-nu-arab", "ISLAMIC-RGSA") === resolve("en-u-ca-hebrew-nu-arab")"#,
+        ),
+        TestAction::assert(
+            r#"resolve("en-u-ca-hebrew", "islamic") === resolve("en", "islamic-tbla")"#,
+        ),
+        TestAction::assert(
+            r#"resolve("en-u-ca-islamic-rgsa", "islamic-civil") === resolve("en", "islamic-civil")"#,
+        ),
+    ]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn resolved_date_preferences_match_the_calendar_and_digits_used() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function year(locale, options) {
+                const formatter = new Intl.DateTimeFormat(locale, {
+                    timeZone: "UTC", year: "numeric", ...options
+                });
+                const { calendar, numberingSystem } = formatter.resolvedOptions();
+                const parts = formatter.formatToParts(Date.UTC(2020, 11, 20));
+                return [calendar, numberingSystem, parts.find(p => p.type === "year").value].join("|");
+            }
+        "#}),
+        TestAction::assert_eq(r#"year("th-TH")"#, js_string!("buddhist|latn|2563")),
+        TestAction::assert_eq(
+            r#"year("fa-IR")"#,
+            js_string!("persian|arabext|\u{6f1}\u{6f3}\u{6f9}\u{6f9}"),
+        ),
+        TestAction::assert_eq(
+            r#"year("fa-IR", { calendar: "gregory", numberingSystem: "latn" })"#,
+            js_string!("gregory|latn|2020"),
+        ),
+        TestAction::assert(
+            r#"new Intl.DateTimeFormat("ar-EG", { weekday: "long" }).resolvedOptions().numberingSystem
+                === new Intl.NumberFormat("ar-EG").resolvedOptions().numberingSystem"#,
+        ),
+    ]);
+}
+
+#[cfg(feature = "intl_bundled")]
+#[test]
 fn bundled_calendar_data_formats_non_gregorian_years() {
     run_test_actions([
         TestAction::run(

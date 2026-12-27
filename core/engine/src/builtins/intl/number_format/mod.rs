@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use boa_gc::{Finalize, Trace, custom_trace};
 use boa_icu_data::{
@@ -11,7 +11,7 @@ use icu_decimal::{
     FormattedDecimal, FormattedSign,
     options::{DecimalFormatterOptions, GroupingStrategy},
     preferences::{CompactDecimalFormatterPreferences, NumberingSystem},
-    provider::{DecimalDigitsV1, DecimalSymbolsV1},
+    provider::DecimalSymbolsV1,
 };
 
 use icu_experimental::dimension::currency::CurrencyType;
@@ -22,12 +22,9 @@ use icu_experimental::dimension::provider::{
     },
     percent::DecimalPercentV1,
 };
-use icu_locale::{Locale, extensions::unicode::Value};
+use icu_locale::Locale;
 use icu_plurals::PluralOperands;
-use icu_provider::{
-    DataErrorKind, DataMarker, DataMarkerAttributes, DataPayload, DataProvider,
-    DynamicDataProvider, buf::BufferMarker,
-};
+use icu_provider::{DataErrorKind, DataMarker, DataMarkerAttributes, DataPayload, DataProvider};
 use num_bigint::BigInt;
 use num_traits::Num;
 use writeable::Writeable;
@@ -35,6 +32,7 @@ use writeable::Writeable;
 use super::{
     Service,
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
+    numbering_system::{self, DigitProvider},
     options::{IntlOptions, coerce_options_to_object},
     parts::{PartsCollector, UnmarkedStyle, range_parts_into_js_array},
 };
@@ -528,52 +526,6 @@ impl NumberFormat {
         Ok(parts)
     }
 
-    /// Resolves the effective numbering system for the given decimal preferences.
-    pub(crate) fn resolve_numbering_system(
-        provider: &crate::context::icu::IntlProvider,
-        preferences: DecimalFormatterPreferences,
-    ) -> JsResult<NumberingSystem> {
-        struct RequestInspector<'a> {
-            inner: &'a dyn DynamicDataProvider<BufferMarker>,
-            nu: Cell<Option<Box<DataMarkerAttributes>>>,
-        }
-        impl DynamicDataProvider<BufferMarker> for RequestInspector<'_> {
-            fn load_data(
-                &self,
-                marker: icu_provider::DataMarkerInfo,
-                req: icu_provider::DataRequest<'_>,
-            ) -> Result<icu_provider::DataResponse<BufferMarker>, icu_provider::DataError>
-            {
-                if marker.id == DecimalDigitsV1::INFO.id {
-                    self.nu.set(Some(req.id.marker_attributes.to_owned()));
-                }
-                self.inner.load_data(marker, req)
-            }
-        }
-
-        let inspector = RequestInspector {
-            inner: provider.erased_provider(),
-            nu: Cell::new(None),
-        };
-        let _formatter = DecimalFormatter::try_new_with_buffer_provider(
-            &inspector,
-            preferences,
-            DecimalFormatterOptions::default(),
-        )
-        .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?;
-
-        (|| {
-            let nu = inspector.nu.into_inner()?;
-            let nu = Value::try_from_str(&nu).ok()?;
-            NumberingSystem::try_from(nu).ok()
-        })()
-        .ok_or_else(|| {
-            js_error!(
-                TypeError: "could not obtain resolved numbering system from Intl provider"
-            )
-        })
-    }
-
     /// Constructs a `NumberFormat` tailored for formatting a single duration unit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_duration_unit(
@@ -894,8 +846,7 @@ impl NumberFormat {
         // 7. If numberingSystem is not undefined, then
         //     a. If numberingSystem cannot be matched by the type Unicode locale nonterminal, throw a RangeError exception.
         // 8. Set opt.[[nu]] to numberingSystem.
-        let numbering_system =
-            get_option::<NumberingSystem>(&options, js_string!("numberingSystem"), context)?;
+        let numbering_system = numbering_system::option(&options, context)?;
 
         let mut intl_options = IntlOptions {
             matcher,
@@ -1183,29 +1134,7 @@ impl NumberFormat {
         };
 
         let (formatter, numbering_system) = {
-            struct RequestInspector<'a> {
-                inner: &'a dyn DynamicDataProvider<BufferMarker>,
-                nu: Cell<Option<Box<DataMarkerAttributes>>>,
-            }
-            impl DynamicDataProvider<BufferMarker> for RequestInspector<'_> {
-                fn load_data(
-                    &self,
-                    marker: icu_provider::DataMarkerInfo,
-                    req: icu_provider::DataRequest<'_>,
-                ) -> Result<icu_provider::DataResponse<BufferMarker>, icu_provider::DataError>
-                {
-                    if marker.id == DecimalDigitsV1::INFO.id {
-                        self.nu.set(Some(req.id.marker_attributes.to_owned()));
-                    }
-                    self.inner.load_data(marker, req)
-                }
-            }
-
-            let inspector = RequestInspector {
-                inner: context.intl_provider().erased_provider(),
-                nu: Cell::new(None),
-            };
-
+            let inspector = DigitProvider::new(context.intl_provider());
             let formatter = match (notation, compact_display) {
                 (NotationKind::Standard, _) => Formatter::Standard(
                     DecimalFormatter::try_new_with_buffer_provider(
@@ -1268,17 +1197,7 @@ impl NumberFormat {
                 },
             };
 
-            let nu = (|| {
-                let nu = inspector.nu.into_inner()?;
-                let nu = Value::try_from_str(&nu).ok()?;
-                NumberingSystem::try_from(nu).ok()
-            })()
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "could not obtain resolved numbering system from Intl provider"
-                )
-            })?;
-
+            let nu = inspector.resolved()?;
             (formatter, nu)
         };
 
