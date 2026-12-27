@@ -90,7 +90,7 @@ a commit to run that revision alone. Both options bypass the fixture update.
 
 ```shell
 cargo run --release --bin boa_tester -- run --test262-path ./test262
-cargo run --release --bin boa_tester -- run --test262-commit 2d7b22ad527737bf5017469aacffb5fa7ba19c60
+cargo run --release --bin boa_tester -- run --test262-commit 3bdf15a6e251c469fea90cc613486b84272785a7
 ```
 
 When updating the main revision, remove `[fixture_update]` if the upstream

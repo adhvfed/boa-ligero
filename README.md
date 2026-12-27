@@ -86,11 +86,11 @@ node tools/bench-compare/v8-suite.mjs crypto --rounds 3
 
 ## ECMAScript Conformance (`test262`)
 
-On Linux x86-64 with Rust 1.100, the interpreter, default JIT and immediate JIT each passed **54,118 of 54,118** tests with zero ignored tests and zero panics.
+On Linux x86-64 with Rust 1.100, the interpreter, default JIT and immediate JIT each passed **54,119 of 54,119** tests with zero ignored tests and zero panics.
 
-The [suite configuration](test262_config.toml) combines [Test262 `2d7b22ad52`](https://github.com/tc39/test262/commit/2d7b22ad527737bf5017469aacffb5fa7ba19c60) with the [upstream Unicode 18 tests](https://github.com/tc39/test262/pull/5141) at `f4b28e1194`. The update refreshes case mappings, regular expressions and identifiers, and adds eight tests. The runner verifies the combined Git tree and records both revisions in its JSON output.
+The [suite configuration](test262_config.toml) combines [Test262 `3bdf15a6e2`](https://github.com/tc39/test262/commit/3bdf15a6e251c469fea90cc613486b84272785a7) with the [upstream Unicode 18 tests](https://github.com/tc39/test262/pull/5141) at `f4b28e1194`. The update refreshes case mappings, regular expressions and identifiers, and adds eight tests. The runner verifies the combined Git tree and records both revisions in its JSON output.
 
-Running the base revision alone gives 54,109 passes out of 54,110. Its `string-upper-lower-mapping.js` still expects Unicode 17. See [running Test262](CONTRIBUTING.md) for commands to reproduce either run.
+Running the base revision alone gives 54,110 passes out of 54,111. Its `string-upper-lower-mapping.js` still expects Unicode 17. See [running Test262](CONTRIBUTING.md) for commands to reproduce either run.
 
 ---
 
