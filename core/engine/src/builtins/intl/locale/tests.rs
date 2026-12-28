@@ -228,3 +228,63 @@ fn the_host_can_choose_the_default_locale() {
         .expect("formats in the locale of the host");
     assert_eq!(result.as_string(), Some(crate::js_string!("de-AT 0,5")));
 }
+
+#[cfg(feature = "intl_bundled")]
+#[test]
+fn implicit_formatters_follow_the_exact_locale_and_keep_reading_objects() {
+    use crate::{TestAction, run_test_actions};
+
+    run_test_actions([
+        TestAction::assert(
+            r#"
+            ["sv", "sv", "de", "de", "sv", undefined].every(tag =>
+                Math.sign("ä".localeCompare("z", tag)) === Math.sign(new Intl.Collator(tag).compare("ä", "z"))
+            )
+        "#,
+        ),
+        TestAction::assert(
+            r#"
+            ["en", "en-u-kn", "en-u-kn", "en"].every(tag =>
+                ("2".localeCompare("10", tag) < 0) === (tag === "en-u-kn")
+            )
+        "#,
+        ),
+        TestAction::assert(
+            r#"
+            ["de-DE", "de-DE", "en", "ar-u-nu-arab", "ar-u-nu-latn", undefined].every(tag => {
+                const formatter = new Intl.NumberFormat(tag);
+                return (1234.5).toLocaleString(tag) === formatter.format(1234.5) &&
+                    (123456n).toLocaleString(tag) === formatter.format(123456n);
+            })
+        "#,
+        ),
+        TestAction::run(
+            r#"
+            let tags = 0, options = 0;
+            const list = {length: 1, get 0() {return tags++ % 2 ? "de" : "sv"}};
+            const numeric = {get numeric() {return ++options === 1}};
+            const group = {get useGrouping() { return ++options === 3 }};
+        "#,
+        ),
+        TestAction::assert(
+            r#""ä".localeCompare("z", list) > 0 && "ä".localeCompare("z", list) < 0"#,
+        ),
+        TestAction::assert(
+            r#""2".localeCompare("10", "en", numeric) < 0 && "2".localeCompare("10", "en", numeric) > 0"#,
+        ),
+        TestAction::assert(
+            r#"(1234).toLocaleString("en", group) === "1,234" && (1234n).toLocaleString("en", group) === "1234""#,
+        ),
+        TestAction::assert("tags === 2 && options === 4"),
+        TestAction::assert(
+            r#"
+            [() => "a".localeCompare("b", "bad_tag"), () => (1).toLocaleString("bad_tag")].every(call => {
+                for (let i = 0; i < 2; i++) {
+                    try { call(); return false; } catch (e) { if (!(e instanceof RangeError)) return false; }
+                }
+                return true;
+            })
+        "#,
+        ),
+    ]);
+}

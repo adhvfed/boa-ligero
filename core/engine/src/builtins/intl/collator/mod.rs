@@ -58,28 +58,19 @@ unsafe impl Trace for Collator {
 }
 
 impl Collator {
-    /// The collator that a call without a `Collator` object compares with. The
-    /// one for no locales and no options is kept, because a sort asks for it
-    /// with every comparison.
+    /// The collator for a call without an explicit formatter object.
     pub(crate) fn for_call(
         locales: &JsValue,
         options: &JsValue,
         context: &mut Context,
     ) -> JsResult<Rc<Self>> {
-        let is_default = locales.is_undefined() && options.is_undefined();
-        if is_default && let Some(collator) = context.intl_provider().default_collator().get() {
-            return Ok(Rc::clone(collator));
-        }
-        let collator = Rc::new(Self::new(locales, options, context)?);
-        if is_default {
-            return Ok(Rc::clone(
-                context
-                    .intl_provider()
-                    .default_collator()
-                    .get_or_init(|| collator),
-            ));
-        }
-        Ok(collator)
+        crate::context::icu::LocaleCache::for_call(
+            locales,
+            options,
+            context,
+            |provider| &provider.collators,
+            Self::new,
+        )
     }
 
     /// Abstract operation [`CompareStrings ( collator, x, y )`][spec].

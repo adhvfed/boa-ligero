@@ -20,7 +20,7 @@ use yoke::Yokeable;
 use zerofrom::ZeroFrom;
 
 use crate::{
-    JsError, JsNativeError, JsString,
+    Context, JsError, JsNativeError, JsResult, JsString, JsValue,
     builtins::{
         intl::{
             Collator, NumberFormat, date_time_format::pattern_formatter, locale::default_locale,
@@ -115,9 +115,64 @@ pub(crate) struct IntlProvider {
     /// The tag of the default locale, when the host chose one.
     host_locale: Option<String>,
     default_locale: OnceCell<Locale>,
-    default_collator: OnceCell<Rc<Collator>>,
-    default_number_format: OnceCell<Rc<NumberFormat>>,
+    pub(crate) collators: LocaleCache<Collator>,
+    pub(crate) number_formats: LocaleCache<NumberFormat>,
     date_pattern_formatters: pattern_formatter::Cache,
+}
+
+/// The implicit formatter used by e.g. `localeCompare` or `toLocaleString`.
+/// Keep the default and the most recent explicit language tag separately so a
+/// page can sort or format a whole table without rebuilding ICU data per row.
+pub(crate) struct LocaleCache<T> {
+    default: OnceCell<Rc<T>>,
+    last: RefCell<Option<(JsString, Rc<T>)>>,
+}
+
+impl<T> LocaleCache<T> {
+    const fn new() -> Self {
+        Self {
+            default: OnceCell::new(),
+            last: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn for_call(
+        locales: &JsValue,
+        options: &JsValue,
+        context: &mut Context,
+        cache: fn(&IntlProvider) -> &Self,
+        make: fn(&JsValue, &JsValue, &mut Context) -> JsResult<T>,
+    ) -> JsResult<Rc<T>> {
+        // A locale list or options object can have observable getters. Only a
+        // primitive string (or undefined) with no options is reusable.
+        if !options.is_undefined() {
+            return make(locales, options, context).map(Rc::new);
+        }
+        if locales.is_undefined() {
+            if let Some(value) = cache(context.intl_provider()).default.get() {
+                return Ok(Rc::clone(value));
+            }
+            let value = Rc::new(make(locales, options, context)?);
+            return Ok(Rc::clone(
+                cache(context.intl_provider()).default.get_or_init(|| value),
+            ));
+        }
+        // Long tags are still valid inputs. Keep retained keys small and take
+        // an independent copy so a substring cannot keep its source alive.
+        let Some(tag) = locales.as_string().filter(|tag| tag.len() <= 128) else {
+            return make(locales, options, context).map(Rc::new);
+        };
+        if let Some((key, value)) = &*cache(context.intl_provider()).last.borrow()
+            && *key == tag
+        {
+            return Ok(Rc::clone(value));
+        }
+        let value = Rc::new(make(locales, options, context)?);
+        cache(context.intl_provider())
+            .last
+            .replace(Some((JsString::from(tag.as_str()), Rc::clone(&value))));
+        Ok(value)
+    }
 }
 
 fn locale_independent_request(req: DataRequest<'_>) -> DataRequest<'_> {
@@ -215,8 +270,8 @@ impl IntlProvider {
             collations: RefCell::default(),
             host_locale: None,
             default_locale: OnceCell::new(),
-            default_collator: OnceCell::new(),
-            default_number_format: OnceCell::new(),
+            collators: LocaleCache::new(),
+            number_formats: LocaleCache::new(),
             date_pattern_formatters: pattern_formatter::Cache::default(),
             inner_provider: ProviderBacking::Bundled,
         }
@@ -239,8 +294,8 @@ impl IntlProvider {
             collations: RefCell::default(),
             host_locale: None,
             default_locale: OnceCell::new(),
-            default_collator: OnceCell::new(),
-            default_number_format: OnceCell::new(),
+            collators: LocaleCache::new(),
+            number_formats: LocaleCache::new(),
             date_pattern_formatters: pattern_formatter::Cache::default(),
             inner_provider: ProviderBacking::Custom(Box::new(provider)),
         }
@@ -287,16 +342,6 @@ impl IntlProvider {
         }
         let locale = default_locale(self.host_locale.as_deref(), self.locale_canonicalizer()?);
         Ok(self.default_locale.get_or_init(|| locale))
-    }
-
-    /// The collator for a call that gives no locales and no options.
-    pub(crate) const fn default_collator(&self) -> &OnceCell<Rc<Collator>> {
-        &self.default_collator
-    }
-
-    /// The number format for a call that gives no locales and no options.
-    pub(crate) const fn default_number_format(&self) -> &OnceCell<Rc<NumberFormat>> {
-        &self.default_number_format
     }
 
     /// The formatters of dates that were asked for last.
