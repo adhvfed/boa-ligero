@@ -31,6 +31,7 @@ use arrayvec::ArrayVec;
 #[cfg(feature = "annex-b")]
 use boa_macros::utf16;
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
+use std::borrow::Cow;
 use std::cmp::{max, min};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
@@ -50,6 +51,42 @@ pub(crate) struct StringNormalizers {
     pub(crate) nfkc: ComposingNormalizer,
     pub(crate) nfd: DecomposingNormalizer,
     pub(crate) nfkd: DecomposingNormalizer,
+}
+
+/// A lone surrogate is a normalization boundary in a JavaScript string. ICU
+/// replaces it with U+FFFD, so give ICU only the well-formed pieces. Borrow
+/// the input when the entire string is well-formed and already normalized.
+fn normalize_utf16(
+    input: &[u16],
+    normalize: impl Fn(&[u16]) -> Cow<'_, [u16]>,
+) -> JsResult<Cow<'_, [u16]>> {
+    let mut start = 0;
+    let mut output = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        let unit = input[i];
+        if !(0xd800..=0xdfff).contains(&unit) {
+            i += 1;
+            continue;
+        }
+        if unit <= 0xdbff && matches!(input.get(i + 1), Some(0xdc00..=0xdfff)) {
+            i += 2;
+            continue;
+        }
+        let part = normalize(&input[start..i]);
+        String::checked_concat_length(output.len(), part.len() + 1)?;
+        output.extend_from_slice(&part);
+        output.push(unit);
+        i += 1;
+        start = i;
+    }
+    let last = normalize(&input[start..]);
+    String::checked_concat_length(output.len(), last.len())?;
+    if start == 0 {
+        return Ok(last);
+    }
+    output.extend_from_slice(&last);
+    Ok(Cow::Owned(output))
 }
 
 #[cfg(test)]
@@ -2525,9 +2562,6 @@ impl String {
         // 2. Let S be ? ToString(O).
         let s = this.to_string(context)?;
 
-        // 6. Let ns be the String value that is the result of normalizing S
-        // into the normalization form named by f as specified in
-        // https://unicode.org/reports/tr15/.
         let first = args.get_or_undefined(0);
         // 3. If form is undefined, let f be "NFC".
         let normalization = if first.is_undefined() {
@@ -2550,6 +2584,18 @@ impl String {
             }
         };
 
+        // 6. Normalize S in the requested form. All Latin-1 strings are NFC,
+        // and all ASCII strings are in every form. Still coerce and validate
+        // the form above, even when the text cannot change.
+        let units = match s.as_str().variant() {
+            JsStrVariant::Latin1(bytes) => {
+                if matches!(normalization, Normalization::Nfc) || bytes.is_ascii() {
+                    return Ok(s.into());
+                }
+                Cow::Owned(bytes.iter().copied().map(u16::from).collect::<Vec<_>>())
+            }
+            JsStrVariant::Utf16(units) => Cow::Borrowed(units),
+        };
         let normalizers = {
             #[cfg(not(feature = "intl"))]
             {
@@ -2567,17 +2613,18 @@ impl String {
             }
         };
 
-        let s = s.iter().collect::<Vec<_>>();
-
-        let result = match normalization {
-            Normalization::Nfc => normalizers.nfc.as_borrowed().normalize_utf16(&s),
-            Normalization::Nfd => normalizers.nfd.as_borrowed().normalize_utf16(&s),
-            Normalization::Nfkc => normalizers.nfkc.as_borrowed().normalize_utf16(&s),
-            Normalization::Nfkd => normalizers.nfkd.as_borrowed().normalize_utf16(&s),
-        };
+        let result = normalize_utf16(&units, |part| match normalization {
+            Normalization::Nfc => normalizers.nfc.as_borrowed().normalize_utf16(part),
+            Normalization::Nfd => normalizers.nfd.as_borrowed().normalize_utf16(part),
+            Normalization::Nfkc => normalizers.nfkc.as_borrowed().normalize_utf16(part),
+            Normalization::Nfkd => normalizers.nfkd.as_borrowed().normalize_utf16(part),
+        })?;
 
         // 7. Return ns.
-        Ok(js_string!(&result[..]).into())
+        Ok(match result {
+            Cow::Borrowed(_) => s.into(),
+            Cow::Owned(normalized) => js_string!(&normalized[..]).into(),
+        })
     }
 
     /// `String.prototype.search( regexp )`

@@ -1182,3 +1182,39 @@ fn primitive_out_of_range_index_checks_prototype() {
         TestAction::assert_eq("s[6]", JsValue::undefined()),
     ]);
 }
+
+#[test]
+fn normalize_preserves_lone_surrogates_and_normalizes_both_sides() {
+    run_test_actions([
+        TestAction::assert(r#""\uD800e\u0301\uDC00Å😀".normalize() === "\uD800é\uDC00Å😀""#),
+        TestAction::assert(
+            r#""\uD800é\uDC00Å😀".normalize("NFD") === "\uD800e\u0301\uDC00A\u030A😀""#,
+        ),
+        TestAction::assert(
+            r#""\uD800\uD800\uDC00\uDC00\uFFFDﬃ²".normalize("NFKC") === "\uD800\uD800\uDC00\uDC00\uFFFDffi2""#,
+        ),
+        TestAction::assert(r#""\uDFFF½\uD800".normalize("NFKD") === "\uDFFF1⁄2\uD800""#),
+        TestAction::assert(r#""e\uD800\u0301".normalize() === "e\uD800\u0301""#),
+        TestAction::assert(r#""café".normalize("NFD") === "cafe\u0301""#),
+        TestAction::assert(r#""½".normalize("NFKC") === "1⁄2""#),
+        TestAction::assert(r#""\u{1D400}".normalize("NFKC") === "A""#),
+    ]);
+}
+
+#[test]
+fn normalize_still_reads_and_checks_the_form_for_ascii() {
+    run_test_actions([
+        TestAction::run(
+            r#"let order = [];
+            let text = {toString() {order.push('text'); return 'abc'}};
+            let form = {toString() {order.push('form'); return 'NFC'}};"#,
+        ),
+        TestAction::assert(r#"String.prototype.normalize.call(text, form) === 'abc'"#),
+        TestAction::assert(r#"order.join() === "text,form""#),
+        TestAction::assert_native_error(
+            r#""".normalize("bad")"#,
+            JsNativeErrorKind::Range,
+            "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+        ),
+    ]);
+}
