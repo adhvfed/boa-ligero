@@ -49,6 +49,14 @@ fn to_exponential() {
 fn to_fixed() {
     run_test_actions([
         TestAction::assert_eq("Number().toFixed()", js_str!("0")),
+        TestAction::assert_eq(
+            "(1.0451011728837722e-17).toFixed(14)",
+            js_str!("0.00000000000000"),
+        ),
+        TestAction::assert_eq(
+            "(4.1122750581655745e-35).toFixed(38)",
+            js_str!("0.00000000000000000000000000000000004112"),
+        ),
         TestAction::assert_eq("Number('3.456e+4').toFixed()", js_str!("34560")),
         TestAction::assert_eq("Number('3.456e-4').toFixed()", js_str!("0")),
         TestAction::assert_eq("Number(5).toFixed()", js_str!("5")),
