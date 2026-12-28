@@ -1780,7 +1780,46 @@ impl Allocator {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn alloc_boxed_init<T: Trace>(
+        non_resurrecting: bool,
+        can_resurrect: bool,
+        init: impl FnOnce(*mut T),
+    ) -> NonNull<GcBox<T>> {
+        let element_size = size_of::<GcBox<T>>();
+        // Run any pending collection before `init` executes so counted handles
+        // converted into uncounted GC edges inside `init` (such as `ObjectShape`)
+        // stay rooted across collection, matching the arena allocation path.
+        with_gc(|st| {
+            let mut gc = st.borrow_mut();
+            Self::manage_state(&mut gc);
+        });
+
+        let mut boxed = Box::<GcBox<T>>::new_uninit();
+        // SAFETY: `boxed` owns properly aligned uninitialized memory for `GcBox<T>`.
+        // `init` completely initializes `*value_ptr` without panicking or invoking the collector.
+        let ptr = unsafe {
+            let value_ptr = GcBox::write_header_boxed(boxed.as_mut_ptr(), non_resurrecting);
+            init(value_ptr);
+            NonNull::new_unchecked(Box::into_raw(boxed.assume_init()))
+        };
+
+        with_gc(|st| {
+            let mut gc = st.borrow_mut();
+            gc.strongs.push(ptr.cast());
+            gc.runtime.bytes_allocated += element_size;
+            if can_resurrect {
+                gc.has_resurrecting_young = true;
+            }
+        });
+
+        ptr
+    }
+
     /// Allocates a `GcBox<T>` and initializes `T` directly into its value slot.
+    ///
+    /// Any collection triggered by this allocation completes before `init` runs.
     ///
     /// # Safety
     ///
@@ -1806,23 +1845,15 @@ impl Allocator {
             }
             ptr
         } else {
-            let mut value = mem::MaybeUninit::<T>::uninit();
-            // SAFETY: `init` completely initializes `value`.
-            let value = unsafe {
-                init(value.as_mut_ptr());
-                value.assume_init()
-            };
-            let gc_box = if non_resurrecting {
-                GcBox::new_non_resurrecting(value)
-            } else {
-                GcBox::new(value)
-            };
-            Self::alloc_boxed(gc_box, can_resurrect)
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { Self::alloc_boxed_init(non_resurrecting, can_resurrect, init) }
         }
     }
 
     /// Allocates a non-resurrecting `GcBox<T>` whose GC vtable functions come from canonical type
     /// `C` when `T` fits in the arena, initializing `T` directly into its value slot.
+    ///
+    /// Any collection triggered by this allocation completes before `init` runs.
     ///
     /// # Safety
     ///
@@ -1844,13 +1875,8 @@ impl Allocator {
             }
             ptr
         } else {
-            let mut value = mem::MaybeUninit::<T>::uninit();
-            // SAFETY: `init` completely initializes `value`.
-            let value = unsafe {
-                init(value.as_mut_ptr());
-                value.assume_init()
-            };
-            Self::alloc_boxed(GcBox::new_non_resurrecting(value), false)
+            // SAFETY: Forwarded to caller's contract.
+            unsafe { Self::alloc_boxed_init(true, false, init) }
         }
     }
 

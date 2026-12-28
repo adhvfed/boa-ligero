@@ -587,3 +587,75 @@ fn final_references_survive_a_full_cascade_queue_until_consumed() {
         Harness::assert_empty_gc();
     });
 }
+
+#[test]
+fn new_init_runs_collection_before_init_even_when_boxed() {
+    use super::{Harness, run_test, without_stress};
+    use crate::{Gc, arena::Arena, force_collect, stats};
+
+    #[derive(crate::Trace, crate::Finalize)]
+    struct LargeBoxed {
+        #[unsafe_ignore_trace]
+        payload: [u64; 128],
+    }
+
+    assert!(!Arena::fits::<LargeBoxed>());
+
+    run_test(|| {
+        without_stress();
+        let seed = Gc::new(1_u64);
+        for non_resurrecting in [true, false] {
+            crate::BOA_GC.with(|gc| {
+                gc.borrow_mut().config.threshold = 1;
+            });
+            let before = stats().collections;
+            let mut during_init = 0;
+            // SAFETY: `init` fully initializes `*dst` without panicking or collecting.
+            let large = unsafe {
+                Gc::<LargeBoxed>::new_init(non_resurrecting, |dst| {
+                    during_init = stats().collections;
+                    dst.write(LargeBoxed { payload: [42; 128] });
+                })
+            };
+            assert!(
+                during_init > before,
+                "expected collection before init (non_resurrecting={non_resurrecting})"
+            );
+            assert_eq!(
+                stats().collections,
+                during_init,
+                "new_init must not collect after init (non_resurrecting={non_resurrecting})"
+            );
+            assert_eq!(large.payload[0], 42);
+            drop(large);
+        }
+
+        // Verify `new_init_canonical` on the non-arena boxed fallback as well.
+        crate::BOA_GC.with(|gc| {
+            gc.borrow_mut().config.threshold = 1;
+        });
+        let before = stats().collections;
+        let mut during_init = 0;
+        // SAFETY: `LargeBoxed` is non-resurrecting and matches itself canonically.
+        let large = unsafe {
+            Gc::<LargeBoxed>::new_init_canonical::<LargeBoxed>(|dst| {
+                during_init = stats().collections;
+                dst.write(LargeBoxed { payload: [7; 128] });
+            })
+        };
+        assert!(
+            during_init > before,
+            "expected collection before canonical init"
+        );
+        assert_eq!(
+            stats().collections,
+            during_init,
+            "new_init_canonical must not collect after init"
+        );
+        assert_eq!(large.payload[0], 7);
+        drop(large);
+        drop(seed);
+        force_collect();
+        Harness::assert_empty_gc();
+    });
+}

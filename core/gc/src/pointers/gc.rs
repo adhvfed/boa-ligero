@@ -443,6 +443,9 @@ impl<T: Trace + ?Sized> Gc<T> {
 
     /// Allocates a `Gc<T>` and initializes `T` directly into the allocation slot.
     ///
+    /// Any garbage collection triggered by this allocation runs before `init` executes,
+    /// regardless of whether `T` fits in the arena or is heap-boxed.
+    ///
     /// # Safety
     ///
     /// - `init` must completely initialize `*dst` without panicking or invoking the collector.
@@ -465,6 +468,9 @@ impl<T: Trace + ?Sized> Gc<T> {
 
     /// Allocates a non-resurrecting `Gc<T>` sharing GC vtable function pointers with `C` while
     /// keeping `T`'s own [`TypeId`].
+    ///
+    /// Any garbage collection triggered by this allocation runs before `init` executes,
+    /// regardless of whether `T` fits in the arena or is heap-boxed.
     ///
     /// # Safety
     ///

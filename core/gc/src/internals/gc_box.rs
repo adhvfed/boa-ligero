@@ -72,6 +72,28 @@ impl<T: Trace> GcBox<T> {
         }
     }
 
+    /// Initializes the header and vtable of an uninitialized heap-boxed `GcBox<T>` and returns
+    /// a raw pointer to its uninitialized `value` field.
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to properly aligned, uninitialized memory valid for a `GcBox<T>`.
+    #[inline]
+    pub(crate) unsafe fn write_header_boxed(slot: *mut Self, non_resurrecting: bool) -> *mut T {
+        let vtable = if non_resurrecting {
+            vtable_of_non_resurrecting::<T>()
+        } else {
+            vtable_of::<T>()
+        };
+        // SAFETY: Caller guarantees `slot` is valid for writes of `GcBox<T>`.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot).header)
+                .write(GcHeader::new_with_resurrect(vtable.can_resurrect()));
+            std::ptr::addr_of_mut!((*slot).vtable).write(vtable);
+            std::ptr::addr_of_mut!((*slot).value)
+        }
+    }
+
     /// Initializes an uninitialized arena slot with an arena-backed `GcBox<T>` in place.
     ///
     /// # Safety

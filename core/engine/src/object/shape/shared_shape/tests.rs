@@ -619,3 +619,99 @@ fn deleting_from_a_large_object_gives_it_a_shape_of_its_own() {
         Some(0)
     );
 }
+
+#[test]
+fn large_native_object_preserves_shared_shape_across_gc_on_alloc() {
+    use crate::{JsData, object::shape::RootShape, property::PropertyDescriptor};
+    use boa_gc::{Finalize, Trace};
+
+    #[derive(Debug, Trace, Finalize, JsData)]
+    struct LargeEvent {
+        #[unsafe_ignore_trace]
+        _payload: [u64; 1024],
+    }
+
+    assert!(size_of::<LargeEvent>() >= 8192);
+    let root = RootShape::default();
+    let getter = JsObject::with_null_proto();
+    let proto = JsObject::with_null_proto();
+
+    // Populate `proto`'s SharedShape with a property transition so
+    // `forward_transitions.properties` is heap-allocated, then drop the event
+    // so only the unrooted shape transition chain remains.
+    let seed = JsObject::from_proto_and_data_with_shared_shape(
+        &root,
+        proto.clone(),
+        LargeEvent {
+            _payload: [0; 1024],
+        },
+    )
+    .upcast();
+    seed.insert_property(
+        string_key("isTrusted"),
+        PropertyDescriptor::builder()
+            .get(getter.clone())
+            .set(crate::JsValue::undefined())
+            .enumerable(true)
+            .configurable(false)
+            .build(),
+    );
+    let hold = root
+        .shape()
+        .forward_transitions()
+        .get_prototype(&Some(proto.clone()))
+        .and_then(|weak| weak.upgrade())
+        .expect("S_proto should be cached on root");
+    drop(seed);
+    // Reclaim `S_isTrusted` while keeping `S_proto` alive with its populated
+    // `forward_transitions.properties` map.
+    boa_gc::force_collect();
+
+    // Fill the heap past `major_threshold` while `hold` keeps `S_proto` alive
+    // so `change_prototype_transition` hits the cache without allocating or
+    // triggering GC early; dropping `hold` right before
+    // `from_proto_and_data_with_shared_shape` leaves `S_proto` with
+    // `ref_count == 0` when `alloc_boxed` triggers full GC.
+    let mut kept = Vec::new();
+    let major_threshold = 64 * 1024 * 1024;
+    while boa_gc::stats().bytes_allocated <= major_threshold
+        || boa_gc::stats().bytes_allocated <= boa_gc::stats().threshold
+    {
+        kept.push(Gc::new([0_u64; 1024]));
+    }
+    drop(hold);
+
+    let collections_before = boa_gc::stats().collections;
+    let event = JsObject::from_proto_and_data_with_shared_shape(
+        &root,
+        proto.clone(),
+        LargeEvent {
+            _payload: [0; 1024],
+        },
+    )
+    .upcast();
+    assert!(boa_gc::stats().collections > collections_before);
+    // `event` must keep its prototype SharedShape live across the GC triggered
+    // during `alloc_boxed`; if GC collected it prematurely, `root`'s weak
+    // prototype transition was cleared and `event` now holds a dangling shape.
+    assert!(
+        root.shape()
+            .forward_transitions()
+            .get_prototype(&Some(proto.clone()))
+            .and_then(|weak| weak.upgrade())
+            .is_some(),
+        "SharedShape was collected while constructing LargeEvent"
+    );
+    drop(kept);
+    assert_eq!(event.prototype(), Some(proto.clone()));
+    event.insert_property(
+        string_key("isTrusted"),
+        PropertyDescriptor::builder()
+            .get(getter)
+            .set(crate::JsValue::undefined())
+            .enumerable(true)
+            .configurable(false)
+            .build(),
+    );
+    assert_eq!(event.prototype(), Some(proto));
+}
