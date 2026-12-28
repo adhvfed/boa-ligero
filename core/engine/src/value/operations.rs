@@ -807,11 +807,17 @@ impl JsValue {
     /// Fast path for the binary `**` operator.
     #[inline]
     pub(crate) fn pow_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32())
-            && let Ok(y) = u32::try_from(y)
-            && let Some(exact) = x.checked_pow(y)
-        {
-            return Some(Self::new(exact));
+        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
+            // Only take a reciprocal when the positive power was exact.
+            // An overflowing intermediate could hide a subnormal result.
+            if let Some(exact) = x.checked_pow(y.unsigned_abs()) {
+                return Some(if y < 0 {
+                    Self::new(1.0 / f64::from(exact))
+                } else {
+                    Self::new(exact)
+                });
+            }
+            return Some(Self::new(Number::exponentiate(f64::from(x), f64::from(y))));
         }
         Some(Self::new(Number::exponentiate(
             self.as_number()?,

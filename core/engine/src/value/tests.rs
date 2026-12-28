@@ -393,6 +393,9 @@ fn exponentiation_agrees_for_constants_dynamic_operands_and_math_pow() {
         TestAction::assert("2 ** -1074 === Number.MIN_VALUE"),
         TestAction::assert("2 ** -1075 === 0 && Object.is((-2) ** -1075, -0)"),
         TestAction::assert("10 ** -310 === 1e-310"),
+        TestAction::assert("(-2) ** -3 === -0.125 && 0 ** -3 === Infinity"),
+        TestAction::assert("(-1) ** -2147483648 === 1"),
+        TestAction::assert("Object.is((-0) ** -3, -Infinity)"),
         TestAction::assert(indoc! {r"
             (function () {
                 function power(x, y) { return x ** y; }
