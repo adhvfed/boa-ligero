@@ -26,7 +26,6 @@ use crate::{
     value::{AbstractRelation, IntegerOrInfinity, JsValue},
 };
 use cow_utils::CowUtils;
-use num_bigint::BigUint;
 use num_traits::float::FloatCore;
 
 mod globals;
@@ -846,27 +845,49 @@ impl Number {
     }
 }
 
-/// Helper function that formats a float as a ES6-style exponential number string.
+/// Use the same shortest decimal digits as `Number::toString`. Rust's
+/// shortest exponential formatting can choose a different last digit
+/// when two representations round-trip and are equally close.
 fn f64_to_exponential(n: f64) -> JsString {
-    let s = format!("{n:e}");
-    match n.abs() {
-        x if x >= 1.0 || x == 0.0 => js_string!(s.cow_replace('e', "e+")),
-        _ => js_string!(s),
+    use std::fmt::Write as _;
+
+    if n == 0.0 {
+        return js_string!("0e+0");
     }
+    let mut buffer = ryu_js::Buffer::new();
+    let raw = buffer.format_finite(n);
+    if raw.contains('e') {
+        return js_string!(raw);
+    }
+    let magnitude = raw.trim_start_matches('-');
+    let point = magnitude.find('.').unwrap_or(magnitude.len());
+    let start = magnitude
+        .bytes()
+        .position(|digit| matches!(digit, b'1'..=b'9'))
+        .expect("a finite nonzero number has a significant digit");
+    let exponent = i32::try_from(point).expect("short decimal")
+        - i32::try_from(start).expect("short decimal")
+        - i32::from(start < point);
+    let digits = magnitude[start..].trim_end_matches('0');
+    let mut result = String::with_capacity(raw.len() + 5);
+    if n.is_sign_negative() {
+        result.push('-');
+    }
+    result.push(char::from(digits.as_bytes()[0]));
+    if digits.len() > 1 {
+        result.push('.');
+        result.extend(digits[1..].chars().filter(|&c| c != '.'));
+    }
+    write!(result, "e{exponent:+}").expect("writing into a string is infallible");
+    js_string!(result)
 }
 
-/// Helper function that formats a float as a ES6-style exponential number string with a given precision.
-// We can't use the same approach as in `f64_to_exponential`
-// because in cases like (0.999).toExponential(0) the result will be 1e0.
-// Instead we get the index of 'e', and if the next character is not '-' we insert the plus sign
+/// Format a finite number with an explicit number of fractional digits.
 fn format_exponential_with_precision(n: f64, prec: usize) -> String {
     let mut res = format!("{n:.prec$e}");
     let idx = res.find('e').expect("'e' not found in exponential string");
 
-    // Rust's formatter resolves an exact tie by choosing an even final digit. ECMAScript instead
-    // chooses the larger decimal significand. Compare the binary64 input with the midpoint using
-    // integers so that this correction cannot be perturbed by another floating-point rounding.
-    if is_lower_exponential_tie(n.abs(), &res, prec) {
+    if is_lower_exponential_tie(n.abs(), &res[idx + 1..], prec) {
         let digit_index = idx - 1;
         let digit = res.as_bytes()[digit_index];
         let incremented = match digit {
@@ -890,69 +911,41 @@ fn f64_to_exponential_with_precision(n: f64, prec: usize) -> JsString {
     js_string!(format_exponential_with_precision(n, prec))
 }
 
-/// Returns `true` when `formatted` is the lower of two equally close exponential forms of `n`.
-///
-/// Both sides of the midpoint comparison are represented as rational `BigUint`s. This matters for
-/// values whose exact binary representation is near a decimal midpoint: converting either side
-/// back through `f64` would lose the distinction this function exists to detect.
-fn is_lower_exponential_tie(n: f64, formatted: &str, precision: usize) -> bool {
-    let formatted = formatted.strip_prefix('-').unwrap_or(formatted);
-    let (coefficient, exponent) = formatted
-        .split_once('e')
-        .expect("exponential formatting must contain an exponent");
-
-    let last_digit = coefficient
-        .as_bytes()
-        .last()
-        .copied()
-        .expect("exponential formatting must contain a coefficient");
-    if n == 0.0 || !matches!(last_digit, b'0' | b'2' | b'4' | b'6' | b'8') {
+/// Rust rounds exact ties to even. ECMAScript chooses the larger
+/// significand. Check for a tie rounded down using the exact binary
+/// significand, without converting the formatted decimal back to f64.
+fn is_lower_exponential_tie(n: f64, exponent: &str, precision: usize) -> bool {
+    if n == 0.0 {
         return false;
     }
-
-    let coefficient = coefficient.cow_replace('.', "");
-    let coefficient = BigUint::parse_bytes(coefficient.as_bytes(), 10)
-        .expect("exponential formatting must contain decimal digits");
-    let exponent: i32 = exponent
-        .parse()
-        .expect("exponential formatting must contain a decimal exponent");
-
-    // The midpoint above the formatted coefficient C is
-    //     (2C + 1) * 10^(exponent - precision) / 2.
-    let midpoint_significand = (&coefficient << 1usize) + 1u8;
-    let decimal_exponent = exponent - i32::try_from(precision).expect("precision fits in i32");
-    let (midpoint_numerator, midpoint_denominator) = if decimal_exponent >= 0 {
-        (
-            midpoint_significand * BigUint::from(10u8).pow(decimal_exponent.unsigned_abs()),
-            BigUint::from(2u8),
-        )
-    } else {
-        (
-            midpoint_significand,
-            BigUint::from(2u8) * BigUint::from(10u8).pow(decimal_exponent.unsigned_abs()),
-        )
-    };
-
-    // Decode the finite binary64 input exactly as significand * 2^binary_exponent.
+    // Write the magnitude as odd * 2^power, including subnormals.
     let bits = n.to_bits();
-    let encoded_exponent = ((bits >> 52) & 0x7ff) as i32;
+    let biased = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & ((1u64 << 52) - 1);
-    let (significand, binary_exponent) = if encoded_exponent == 0 {
-        (fraction, -1022 - 52)
+    let significand = if biased == 0 {
+        fraction
     } else {
-        (fraction | (1u64 << 52), encoded_exponent - 1023 - 52)
+        fraction | (1u64 << 52)
     };
-    let (binary_numerator, binary_denominator) = if binary_exponent >= 0 {
-        (
-            BigUint::from(significand) << binary_exponent.unsigned_abs(),
-            BigUint::from(1u8),
-        )
-    } else {
-        (
-            BigUint::from(significand),
-            BigUint::from(1u8) << binary_exponent.unsigned_abs(),
-        )
-    };
+    let shift = significand.trailing_zeros();
+    let odd = significand >> shift;
+    let power = biased.max(1) - 1023 - 52 + i32::try_from(shift).expect("at most 52 trailing bits");
 
-    binary_numerator * midpoint_denominator == midpoint_numerator * binary_denominator
+    // At decimal step 10^d a midpoint has 2*n/10^d = 2*k+1.
+    // For a tie rounded down k is even, so this odd integer is 1 mod 4.
+    // Multiplication or exact division by 5 preserves that remainder.
+    if odd % 4 != 1 {
+        return false;
+    }
+    let d = exponent.parse::<i32>().expect("formatted decimal exponent")
+        - i32::try_from(precision).expect("at most 100 fraction digits");
+    if power + 1 != d {
+        return false;
+    }
+    // For positive d the odd part must also contain d factors of five.
+    // A power too large for u64 cannot divide a nonzero 53-bit significand.
+    d <= 0
+        || 5_u64
+            .checked_pow(d.unsigned_abs())
+            .is_some_and(|f| odd.is_multiple_of(f))
 }

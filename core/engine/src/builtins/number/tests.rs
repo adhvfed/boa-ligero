@@ -46,6 +46,47 @@ fn to_exponential() {
 }
 
 #[test]
+fn shortest_exponential_uses_the_same_digits_as_decimal_string_conversion() {
+    run_test_actions([
+        TestAction::assert_eq("(-0).toExponential()", js_str!("0e+0")),
+        TestAction::assert_eq("(12400).toExponential()", js_str!("1.24e+4")),
+        TestAction::assert_eq("(1.002003).toExponential()", js_str!("1.002003e+0")),
+        TestAction::assert_eq("(1e20).toExponential()", js_str!("1e+20")),
+        TestAction::assert_eq("(1e21).toExponential()", js_str!("1e+21")),
+        TestAction::assert_eq("(-1e-6).toExponential()", js_str!("-1e-6")),
+        TestAction::assert_eq("(0.000016).toExponential()", js_str!("1.6e-5")),
+        TestAction::assert_eq("Number.MIN_VALUE.toExponential()", js_str!("5e-324")),
+        // Both adjacent last digits would round-trip to the input.
+        TestAction::assert_eq(
+            "(1470746034759960.25).toExponential()",
+            js_str!("1.4707460347599602e+15"),
+        ),
+        TestAction::assert_eq(
+            "(-2077122255684747.25).toExponential(undefined)",
+            js_str!("-2.0771222556847472e+15"),
+        ),
+    ]);
+}
+
+#[test]
+fn explicit_precision_rounds_exact_decimal_midpoints_up_in_magnitude() {
+    run_test_actions([
+        TestAction::assert_eq("(1.125).toExponential(2)", js_str!("1.13e+0")),
+        TestAction::assert_eq("(-0.8125).toPrecision(3)", js_str!("-0.813")),
+        TestAction::assert_eq("(100.5).toPrecision(3)", js_str!("101")),
+        TestAction::assert_eq("(1250000).toExponential(1)", js_str!("1.3e+6")),
+        // A midpoint whose lower decimal digit is odd already rounded up.
+        TestAction::assert_eq("(3.5).toExponential(0)", js_str!("4e+0")),
+        TestAction::assert_eq("(9.5).toExponential(0)", js_str!("1e+1")),
+        // Its decimal spelling looks halfway, but the stored number is smaller.
+        TestAction::assert_eq("(2.5e22).toExponential(0)", js_str!("2e+22")),
+        TestAction::assert_eq("Number.MIN_VALUE.toPrecision(3)", js_str!("4.94e-324")),
+        TestAction::assert_eq("Number.MAX_VALUE.toExponential(2)", js_str!("1.80e+308")),
+        TestAction::assert("(1.125).toExponential(100) === '1.125' + '0'.repeat(97) + 'e+0'"),
+    ]);
+}
+
+#[test]
 fn to_fixed() {
     run_test_actions([
         TestAction::assert_eq("Number().toFixed()", js_str!("0")),
