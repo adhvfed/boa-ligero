@@ -35,7 +35,7 @@ use crate::{
     spanned_source_text::SourceText,
     vm::{
         CodeBlock, CodeBlockFlags, Constant, ElementIC, GlobalFunctionBinding, Handler,
-        InlineCache,
+        InlineCaches,
         opcode::Bytecode,
         source_info::{SourceInfo, SourceMap, SourcePath},
     },
@@ -328,8 +328,9 @@ impl CompiledCodeBlock {
 
         let ic_names = cb
             .ic
+            .names()
             .iter()
-            .map(|ic| PortableScopeName::from_js_string(&ic.name))
+            .map(PortableScopeName::from_js_string)
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -435,12 +436,12 @@ impl CompiledCodeBlock {
             .into_boxed_slice();
         cb.handlers = self.handlers.iter().copied().collect();
         cb.strict_ranges = self.strict_ranges.iter().copied().collect();
-        cb.ic = self
-            .ic_names
-            .iter()
-            .map(|ic_name| InlineCache::new(ic_name.to_js_string()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        cb.ic = InlineCaches::new(
+            self.ic_names
+                .iter()
+                .map(PortableScopeName::to_js_string)
+                .collect(),
+        );
         cb.element_ic = (0..self.element_ic_len)
             .map(|_| ElementIC::new())
             .collect::<Vec<_>>()

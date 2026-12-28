@@ -381,6 +381,38 @@ fn get_codeblock(value: &JsValue, context: &mut Context) -> Option<(JsObject, Gc
 }
 
 #[test]
+fn snapshot_instantiation_defers_feedback_and_keeps_it_local() -> JsResult<()> {
+    let snapshot =
+        crate::CompiledScript::parse(Source::from_bytes("(function (o) { return o.item; })"))?;
+    let context = &mut Context::default();
+    let first = snapshot.evaluate(context)?;
+    let second = snapshot.evaluate(context)?;
+    let (first, first_code) = get_codeblock(&first, context).unwrap();
+    let (second, second_code) = get_codeblock(&second, context).unwrap();
+
+    for code in [&first_code, &second_code] {
+        assert_eq!(code.ic.names(), &[js_string!("item")]);
+        assert_eq!(code.ic.len(), 1);
+        assert!(!code.ic.is_empty());
+        assert!(code.ic.sites.get().is_none());
+    }
+
+    let value = context.eval(Source::from_bytes("({item: 42})"))?;
+    let result = first.call(&JsValue::undefined(), std::slice::from_ref(&value), context)?;
+    assert_eq!(result, JsValue::from(42));
+    assert_eq!(
+        first_code.ic.sites.get().unwrap()[0].entries.borrow().len(),
+        1
+    );
+    assert!(second_code.ic.sites.get().is_none());
+    boa_gc::force_collect();
+    let result = second.call(&JsValue::undefined(), &[value], context)?;
+    assert_eq!(result, JsValue::from(42));
+    assert_ne!(first_code.ic.as_ptr(), second_code.ic.as_ptr());
+    Ok(())
+}
+
+#[test]
 fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let context = &mut Context::default();
     let function = context.eval(Source::from_bytes("(function (o) { return o.test; })"))?;

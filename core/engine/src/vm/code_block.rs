@@ -161,7 +161,7 @@ impl JitTieringCache {
 }
 
 use super::{
-    ElementIC, InlineCache,
+    ElementIC, InlineCaches,
     opcode::{Address, Bytecode, IndexOperand, Instruction, InstructionIterator, Opcode},
     pure_reader::{
         PureAffineLoopPlan, PureClosureAffineLoopPlan, PureClosureAffineStepPlan, PureFunctionPlan,
@@ -370,8 +370,8 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) strict_ranges: ThinVec<(u32, u32)>,
 
-    /// Named-property inline caches (by-name PIC, 4-way polymorphic).
-    pub(crate) ic: Box<[InlineCache]>,
+    /// Named-property sites and their per-block inline caches.
+    pub(crate) ic: InlineCaches,
 
     /// Source-free proof for one small pure numeric function subset, including
     /// cached rejection. The code block is immutable once published, so this
@@ -503,7 +503,7 @@ impl CodeBlock {
             call_entry: Cell::new(CallEntry::default()),
             handlers: ThinVec::default(),
             strict_ranges: ThinVec::default(),
-            ic: Box::default(),
+            ic: InlineCaches::default(),
             pure_function_plan: OnceCell::new(),
             pure_loop_plans: OnceCell::new(),
             pure_range_loop_observed: Cell::new(false),

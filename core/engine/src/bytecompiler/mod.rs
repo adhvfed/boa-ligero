@@ -48,7 +48,7 @@ use crate::{
     optimizer::OptimizerOptions,
     vm::{
         CallFrame, CodeBlock, CodeBlockFlags, Constant, ElementIC, GeneratorResumeKind,
-        GlobalFunctionBinding, Handler, InlineCache,
+        GlobalFunctionBinding, Handler, InlineCaches,
         opcode::{Address, BindingOpcode, BytecodeEmitter, InstructionIterator, RegisterOperand},
         source_info::{SourceInfo, SourceMap, SourceMapBuilder, SourcePath},
     },
@@ -537,7 +537,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) current_open_environments_count: u32,
     pub(crate) code_block_flags: CodeBlockFlags,
     handlers: ThinVec<Handler>,
-    pub(crate) ic: Vec<InlineCache>,
+    ic_names: Vec<JsString>,
     pub(crate) element_ic: Vec<ElementIC>,
 
     /// The caches of the private names that the code reads, writes or checks with `in`.
@@ -703,7 +703,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             register_allocator,
             code_block_flags,
             handlers: ThinVec::default(),
-            ic: Vec::default(),
+            ic_names: Vec::default(),
             element_ic: Vec::default(),
             private_name_caches: Vec::default(),
             private_name_caches_map: FxHashMap::default(),
@@ -1007,6 +1007,20 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.register_allocator.dealloc(src);
     }
 
+    /// Keep one site per operation even when several sites use the same key.
+    fn add_named_site(&mut self, name: JsString) -> u32 {
+        let index = self.ic_names.len() as u32;
+        self.ic_names.push(name);
+        index
+    }
+
+    fn add_property_site(&mut self, name_index: u32) -> u32 {
+        let Constant::String(name) = &self.constants[name_index as usize] else {
+            unreachable!("there should be a string at index")
+        };
+        self.add_named_site(name.clone())
+    }
+
     pub(crate) fn emit_binding_access(
         &mut self,
         opcode: BindingAccessOpcode,
@@ -1019,9 +1033,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                     self.bytecode.emit_set_name_by_locator(value.variable());
                 }
                 BindingAccessOpcode::GetName => {
-                    let ic_index = self.ic.len() as u32;
-                    let name = self.bindings[*index as usize].name().clone();
-                    self.ic.push(InlineCache::new(name));
+                    let ic_index =
+                        self.add_named_site(self.bindings[*index as usize].name().clone());
                     self.bytecode.emit_get_name_global(
                         value.variable(),
                         (*index).into(),
@@ -1029,9 +1042,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                     );
                 }
                 BindingAccessOpcode::GetLocator => {
-                    let ic_index = self.ic.len() as u32;
-                    let name = self.bindings[*index as usize].name().clone();
-                    self.ic.push(InlineCache::new(name));
+                    let ic_index =
+                        self.add_named_site(self.bindings[*index as usize].name().clone());
                     self.bytecode
                         .emit_get_locator_global((*index).into(), ic_index.into());
                 }
@@ -1046,9 +1058,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                     .bytecode
                     .emit_def_init_var(value.variable(), (*index).into()),
                 BindingAccessOpcode::SetName => {
-                    let ic_index = self.ic.len() as u32;
-                    let name = self.bindings[*index as usize].name().clone();
-                    self.ic.push(InlineCache::new(name));
+                    let ic_index =
+                        self.add_named_site(self.bindings[*index as usize].name().clone());
                     self.bytecode.emit_set_name_global(
                         value.variable(),
                         (*index).into(),
@@ -1056,9 +1067,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                     );
                 }
                 BindingAccessOpcode::GetNameAndLocator => {
-                    let ic_index = self.ic.len() as u32;
-                    let name = self.bindings[*index as usize].name().clone();
-                    self.ic.push(InlineCache::new(name));
+                    let ic_index =
+                        self.add_named_site(self.bindings[*index as usize].name().clone());
                     self.bytecode.emit_get_name_global_and_locator(
                         value.variable(),
                         (*index).into(),
@@ -1269,13 +1279,8 @@ impl<'ctx> ByteCompiler<'ctx> {
         value: RegisterOperand,
         ident: Sym,
     ) {
-        let ic_index = self.ic.len() as u32;
-
         let name_index = self.get_or_insert_name(ident);
-        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
-            unreachable!("there should be a string at index")
-        };
-        self.ic.push(InlineCache::new(name.clone()));
+        let ic_index = self.add_property_site(name_index);
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_get_property_by_name_with_this(
@@ -1284,7 +1289,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 value,
                 ic_index.into(),
             );
-        } else if name == &StaticJsStrings::LENGTH {
+        } else if self.ic_names[ic_index as usize] == StaticJsStrings::LENGTH {
             self.bytecode
                 .emit_get_length_property(dst, value, ic_index.into());
         } else {
@@ -1318,13 +1323,8 @@ impl<'ctx> ByteCompiler<'ctx> {
         object: RegisterOperand,
         ident: Sym,
     ) {
-        let ic_index = self.ic.len() as u32;
-
         let name_index = self.get_or_insert_name(ident);
-        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
-            unreachable!("there should be a string at index")
-        };
-        self.ic.push(InlineCache::new(name.clone()));
+        let ic_index = self.add_property_site(name_index);
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_set_property_by_name_with_this(
@@ -1347,11 +1347,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         value: RegisterOperand,
         name_index: u32,
     ) {
-        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
-            unreachable!("there should be a string at index")
-        };
-        let ic_index = self.ic.len() as u32;
-        self.ic.push(InlineCache::new(name.clone()));
+        let ic_index = self.add_property_site(name_index);
         self.bytecode
             .emit_define_own_property_by_name(object, value, ic_index.into());
     }
@@ -3536,7 +3532,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             handlers: self.handlers,
             strict_ranges: self.strict_ranges,
             flags: Cell::new(self.code_block_flags),
-            ic: self.ic.into_boxed_slice(),
+            ic: InlineCaches::new(self.ic_names.into_boxed_slice()),
             pure_function_plan: std::cell::OnceCell::new(),
             pure_loop_plans: std::cell::OnceCell::new(),
             pure_range_loop_observed: Cell::new(false),

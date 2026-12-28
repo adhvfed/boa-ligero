@@ -42,7 +42,7 @@ pub(crate) use {
         create_function_object_fast,
     },
     completion_record::CompletionRecord,
-    inline_cache::{DefinitionCache, ElementIC, IndexedKind, InlineCache},
+    inline_cache::{DefinitionCache, ElementIC, IndexedKind, InlineCaches},
 };
 
 pub use runtime_limits::RuntimeLimits;
@@ -78,7 +78,7 @@ pub(crate) use inline_cache::read_data_through_chain;
     not(feature = "jsvalue-enum")
 ))]
 pub(crate) use inline_cache::{
-    NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
+    InlineCache, NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
     NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
     NativeWriteTransition,
 };

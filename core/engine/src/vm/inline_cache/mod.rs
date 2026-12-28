@@ -1,6 +1,11 @@
 use arrayvec::ArrayVec;
 use itertools::Itertools;
-use std::{cell::Cell, fmt, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    fmt,
+    ops::Deref,
+    rc::Rc,
+};
 
 use boa_gc::GcRefCell;
 use boa_macros::{Finalize, Trace};
@@ -441,6 +446,62 @@ impl ChainEntry {
 /// How many chain entries a site keeps. A site that sees more receiver layouts walks the chain for
 /// the others, because each new entry can convert prototypes to unique layouts.
 const CHAIN_CAPACITY: usize = 8;
+
+/// Named property sites of one code block. Compiling and serializing a
+/// script needs only the property names. In particular, a page can install
+/// thousands of functions without ever calling most of them.
+///
+/// Materialize the feedback for a block together on its first access, keeping
+/// the interpreter's contiguous indexing and stable addresses for the JIT.
+/// The cell belongs to this code block, never to a shared script snapshot.
+#[derive(Clone, Debug, Default, Trace, Finalize)]
+pub(crate) struct InlineCaches {
+    names: Box<[JsString]>,
+    sites: OnceCell<Box<[InlineCache]>>,
+}
+
+impl InlineCaches {
+    pub(crate) fn new(names: Box<[JsString]>) -> Self {
+        Self {
+            names,
+            sites: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn names(&self) -> &[JsString] {
+        &self.names
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(feature = "jsvalue-enum")
+        )
+    ))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    #[cold]
+    fn create_sites(&self) -> Box<[InlineCache]> {
+        self.names.iter().cloned().map(InlineCache::new).collect()
+    }
+}
+
+impl Deref for InlineCaches {
+    type Target = [InlineCache];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.sites.get_or_init(|| self.create_sites())
+    }
+}
 
 /// An inline cache entry for a property access.
 #[derive(Clone, Debug, Trace, Finalize)]
