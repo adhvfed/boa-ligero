@@ -109,10 +109,7 @@ fn min(_: &JsValue, args: &[JsValue], _: &crate::Context) -> Option<JsValue> {
 fn pow(_: &JsValue, args: &[JsValue], _: &crate::Context) -> Option<JsValue> {
     let x = args.first()?.as_number()?;
     let y = args.get(1)?.as_number()?;
-    if y.is_nan() || (f64::abs(x) == 1f64 && y.is_infinite()) {
-        return Some(f64::NAN.into());
-    }
-    Some(x.powf(y).into())
+    Some(crate::builtins::Number::exponentiate(x, y).into())
 }
 
 /// Each leaf with its built-in.

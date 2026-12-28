@@ -12816,26 +12816,7 @@ extern "C" fn math_random() -> f64 {
 }
 
 extern "C" fn math_pow(base: f64, exponent: f64) -> f64 {
-    // Match ECMAScript Number::exponentiate edge cases where Rust's `f64::powf` differs.
-    if exponent.is_nan() || (base.abs().to_bits() == 1.0_f64.to_bits() && exponent.is_infinite()) {
-        return f64::NAN;
-    }
-    if base.is_finite() && (0.0..=1024.0).contains(&exponent) && exponent.fract() == 0.0 {
-        let mut exp = exponent as u32;
-        let mut acc = 1.0_f64;
-        let mut factor = base;
-        while exp != 0 {
-            if (exp & 1) != 0 {
-                acc *= factor;
-            }
-            exp >>= 1;
-            if exp != 0 {
-                factor *= factor;
-            }
-        }
-        return acc;
-    }
-    base.powf(exponent)
+    crate::builtins::Number::exponentiate(base, exponent)
 }
 
 fn chain_has_no_elements(array: &ErasedObject) -> bool {

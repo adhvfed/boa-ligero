@@ -388,6 +388,45 @@ fn pow_number_and_number() {
 }
 
 #[test]
+fn exponentiation_agrees_for_constants_dynamic_operands_and_math_pow() {
+    run_test_actions([
+        TestAction::assert("2 ** -1074 === Number.MIN_VALUE"),
+        TestAction::assert("2 ** -1075 === 0 && Object.is((-2) ** -1075, -0)"),
+        TestAction::assert("10 ** -310 === 1e-310"),
+        TestAction::assert(indoc! {r"
+            (function () {
+                function power(x, y) { return x ** y; }
+                for (let i = 0; i < 1000; ++i) {
+                    const x = [2, 10, -10, 7, -0, 1.1][i % 6];
+                    const y = [-1074, -309, 2, 42, -3][i % 5];
+                    if (!Object.is(power(x, y), Math.pow(x, y))) return false;
+                }
+                return power('2', -1074) === Number.MIN_VALUE;
+            })()
+        "}),
+    ]);
+}
+
+#[test]
+fn a_square_observes_one_operand_evaluation_and_one_conversion() {
+    run_test_actions([
+        TestAction::run(indoc! {r"
+            function square(x) { return x ** 2; }
+            let conversions = 0;
+            const object = { valueOf() { return ++conversions; } };
+        "}),
+        TestAction::assert_eq("square(object)", 1),
+        TestAction::assert_eq("conversions", 1),
+        TestAction::assert_eq("square(-3)", 9),
+        TestAction::assert("Object.is(square(-0), 0)"),
+        TestAction::assert(
+            "(() => { try { square(2n) } catch (e) { return e instanceof TypeError } })()",
+        ),
+        TestAction::assert("2n ** 2n === 4n"),
+    ]);
+}
+
+#[test]
 fn pow_number_and_nan() {
     run_test_actions([
         TestAction::assert_eq("1 ** NaN", f64::NAN),

@@ -243,49 +243,17 @@ impl JsValue {
     }
 
     /// Perform the binary `**` operator on the value and return the result.
-    // NOTE: There are some cases in the spec where we have to compare floats
-    #[allow(clippy::float_cmp)]
     pub fn pow(&self, other: &Self, context: &mut Context) -> JsResult<Self> {
-        Ok(match (self.variant(), other.variant()) {
-            // Fast path:
-            (JsVariant::Integer32(x), JsVariant::Integer32(y)) => u32::try_from(y)
-                .ok()
-                .and_then(|y| x.checked_pow(y))
-                .map_or_else(|| Self::new(f64::from(x).powi(y)), Self::new),
-            (JsVariant::Float64(x), JsVariant::Float64(y)) => {
-                if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
-                    Self::nan()
-                } else {
-                    Self::new(x.powf(y))
-                }
-            }
-            (JsVariant::Integer32(x), JsVariant::Float64(y)) => {
-                if y.is_nan() || (x.wrapping_abs() == 1 && y.is_infinite()) {
-                    Self::nan()
-                } else {
-                    Self::new(f64::from(x).powf(y))
-                }
-            }
-            (JsVariant::Float64(x), JsVariant::Integer32(y)) => Self::new(x.powi(y)),
-            (JsVariant::BigInt(a), JsVariant::BigInt(b)) => Self::new(JsBigInt::pow(&a, &b)?),
-
-            // Slow path:
-            (_, _) => match (self.to_numeric(context)?, other.to_numeric(context)?) {
-                (Numeric::Number(a), Numeric::Number(b)) => {
-                    if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
-                        Self::nan()
-                    } else {
-                        Self::new(a.powf(b))
-                    }
-                }
-                (Numeric::BigInt(ref a), Numeric::BigInt(ref b)) => Self::new(JsBigInt::pow(a, b)?),
-                (_, _) => {
-                    return Err(JsNativeError::typ()
-                        .with_message("cannot mix BigInt and other types, use explicit conversions")
-                        .into());
-                }
-            },
-        })
+        if let Some(result) = self.pow_fast(other) {
+            return Ok(result);
+        }
+        match (self.to_numeric(context)?, other.to_numeric(context)?) {
+            (Numeric::Number(x), Numeric::Number(y)) => Ok(Self::new(Number::exponentiate(x, y))),
+            (Numeric::BigInt(ref x), Numeric::BigInt(ref y)) => Ok(Self::new(JsBigInt::pow(x, y)?)),
+            (_, _) => Err(JsNativeError::typ()
+                .with_message("cannot mix BigInt and other types, use explicit conversions")
+                .into()),
+        }
     }
 
     /// Perform the binary `&` operator on the value and return the result.
@@ -838,23 +806,17 @@ impl JsValue {
 
     /// Fast path for the binary `**` operator.
     #[inline]
-    #[allow(clippy::float_cmp)]
     pub(crate) fn pow_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(
-                u32::try_from(y)
-                    .ok()
-                    .and_then(|y| x.checked_pow(y))
-                    .map_or_else(|| Self::new(f64::from(x).powi(y)), Self::new),
-            );
+        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32())
+            && let Ok(y) = u32::try_from(y)
+            && let Some(exact) = x.checked_pow(y)
+        {
+            return Some(Self::new(exact));
         }
-        let x = self.as_number()?;
-        let y = other.as_number()?;
-        if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
-            Some(Self::nan())
-        } else {
-            Some(Self::new(x.powf(y)))
-        }
+        Some(Self::new(Number::exponentiate(
+            self.as_number()?,
+            other.as_number()?,
+        )))
     }
 
     /// Fast path for the binary `&` operator (i32 only).

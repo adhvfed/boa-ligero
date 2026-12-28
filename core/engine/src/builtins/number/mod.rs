@@ -822,6 +822,24 @@ impl Number {
         (x < y).into()
     }
 
+    /// [Number::exponentiate](https://tc39.es/ecma262/#sec-numeric-types-number-exponentiate).
+    /// Called after operand evaluation and numeric conversion, so a square
+    /// can multiply the value without reading or coercing the operand twice.
+    #[inline]
+    #[allow(clippy::float_cmp)]
+    pub(crate) fn exponentiate(base: f64, exponent: f64) -> f64 {
+        if exponent == 2.0 {
+            return base * base;
+        }
+        // The host operation treats 1 ** NaN and (±1) ** (±∞) as one.
+        if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+            return f64::NAN;
+        }
+        // Taking the reciprocal of a positive integer power can overflow
+        // before division, losing representable results like 2 ** -1074.
+        base.powf(exponent)
+    }
+
     pub(crate) fn not(x: f64) -> i32 {
         let x = f64_to_int32(x);
         !x

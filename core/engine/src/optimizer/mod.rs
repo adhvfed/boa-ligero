@@ -134,7 +134,7 @@ impl<'context> Optimizer<'context> {
     /// after its children are final, and each pass leaves the node final too:
     /// constant folding returns a literal, a child that is already final, or a
     /// comma whose left side is `undefined`. Strength reduction rewrites `x / 2`
-    /// and `x ** 2` into `*`, which it never rewrites again. Neither pass turns
+    /// into `x * 0.5`, which it never rewrites again. Neither pass turns
     /// a non-literal into a literal or back, so running strength reduction on
     /// a child before constant folding sees the parent changes nothing.
     fn run_all(&mut self, expr: &mut Expression) {
