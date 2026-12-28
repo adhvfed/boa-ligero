@@ -24,6 +24,27 @@ fn create_shared_byte_data_block() {
 }
 
 #[test]
+fn transfer_preserves_resizability_until_fixed_length_is_requested() {
+    run_test_actions([
+        TestAction::run(
+            r"
+                const source = new ArrayBuffer(3, { maxByteLength: 6 });
+                const view = new Uint8Array(source);
+                view.set([7, 8, 9]);
+                const moved = source.transfer(5);
+            ",
+        ),
+        TestAction::assert("source.detached && source.byteLength === 0 && view.length === 0"),
+        TestAction::assert("!moved.detached && moved.resizable && moved.maxByteLength === 6"),
+        TestAction::assert("new Uint8Array(moved).join() === '7,8,9,0,0'"),
+        TestAction::run("const fixed = moved.transferToFixedLength(2);"),
+        TestAction::assert("moved.detached && !fixed.detached && !fixed.resizable"),
+        TestAction::assert("fixed.maxByteLength === 2 && new Uint8Array(fixed).join() === '7,8'"),
+        TestAction::assert("!new ArrayBuffer(0).detached"),
+    ]);
+}
+
+#[test]
 fn resize() {
     run_test_actions([TestAction::inspect_context(|context| {
         let data_block = super::create_byte_data_block(100, None, context).unwrap();
@@ -529,9 +550,7 @@ mod external {
             eval(context, "var view = new Uint8Array(external);");
 
             for (method, args) in [
-                #[cfg(feature = "experimental")]
                 ("transfer", ""),
-                #[cfg(feature = "experimental")]
                 ("transferToFixedLength", ""),
                 ("transferToImmutable", ""),
                 ("resize", "8"),

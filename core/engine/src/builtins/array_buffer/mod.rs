@@ -605,12 +605,11 @@ impl IntrinsicObject for ArrayBuffer {
             .name(js_string!("get immutable"))
             .build();
 
-        #[cfg(feature = "experimental")]
         let get_detached = BuiltInBuilder::callable(realm, Self::get_detached)
             .name(js_string!("get detached"))
             .build();
 
-        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        BuiltInBuilder::from_standard_constructor::<Self>(realm)
             .static_accessor(
                 JsSymbol::species(),
                 Some(get_species),
@@ -650,10 +649,7 @@ impl IntrinsicObject for ArrayBuffer {
                 JsSymbol::to_string_tag(),
                 Self::NAME,
                 Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
-            );
-
-        #[cfg(feature = "experimental")]
-        let builder = builder
+            )
             .accessor(
                 js_string!("detached"),
                 Some(get_detached),
@@ -661,9 +657,8 @@ impl IntrinsicObject for ArrayBuffer {
                 flag_attributes,
             )
             .method(Self::transfer::<0>, js_string!("transfer"), 0)
-            .method(Self::transfer::<1>, js_string!("transferToFixedLength"), 0);
-
-        builder.build();
+            .method(Self::transfer::<1>, js_string!("transferToFixedLength"), 0)
+            .build();
     }
 
     fn get(intrinsics: &Intrinsics) -> JsObject {
@@ -676,13 +671,8 @@ impl BuiltInObject for ArrayBuffer {
 }
 
 impl BuiltInConstructor for ArrayBuffer {
-    // Four accessors, four methods and `@@toStringTag`. The `experimental`
-    // feature adds one accessor and two methods.
-    const PROTOTYPE_STORAGE_SLOTS: usize = if cfg!(feature = "experimental") {
-        17
-    } else {
-        13
-    };
+    // Five accessor pairs, six methods and `@@toStringTag`.
+    const PROTOTYPE_STORAGE_SLOTS: usize = 17;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
     const CONSTRUCTOR_ARGUMENTS: usize = 1;
 
@@ -840,8 +830,7 @@ impl ArrayBuffer {
 
     /// [`get ArrayBuffer.prototype.detached`][spec].
     ///
-    /// [spec]: https://tc39.es/proposal-arraybuffer-transfer/#sec-get-arraybuffer.prototype.detached
-    #[cfg(feature = "experimental")]
+    /// [spec]: https://tc39.es/ecma262/#sec-get-arraybuffer.prototype.detached
     fn get_detached(
         this: &JsValue,
         _args: &[JsValue],
@@ -1131,8 +1120,8 @@ impl ArrayBuffer {
     ///
     /// `MODE`: `0` = preserve resizability, `1` = fixed-length, `2` = immutable.
     ///
-    /// [transfer]: https://tc39.es/proposal-arraybuffer-transfer/#sec-arraybuffer.prototype.transfer
-    /// [transferFL]: https://tc39.es/proposal-arraybuffer-transfer/#sec-arraybuffer.prototype.transfertofixedlength
+    /// [transfer]: https://tc39.es/ecma262/#sec-arraybuffer.prototype.transfer
+    /// [transferFL]: https://tc39.es/ecma262/#sec-arraybuffer.prototype.transfertofixedlength
     /// [transferImm]: https://tc39.es/proposal-immutable-arraybuffer/#sec-arraybuffer.prototype.transfertoimmutable
     fn transfer<const MODE: u8>(
         this: &JsValue,
@@ -1143,7 +1132,7 @@ impl ArrayBuffer {
         // 2. Return ? ArrayBufferCopyAndDetach(O, newLength, preserve-resizability / fixed-length).
 
         // Abstract operation `ArrayBufferCopyAndDetach ( arrayBuffer, newLength, preserveResizability )`
-        // https://tc39.es/proposal-arraybuffer-transfer/#sec-arraybuffercopyanddetach
+        // https://tc39.es/ecma262/#sec-arraybuffercopyanddetach
 
         let new_length = args.get_or_undefined(0);
 
