@@ -1636,6 +1636,12 @@ impl Emitter<'_, '_> {
                 self.check(deopt, miss);
                 reg(dst).set_bool(self.builder, res);
             }
+            S::Power(dst, left, right) => {
+                let base = self.read_f64(reg(left), reg_ty(left), miss);
+                let exponent = self.read_f64(reg(right), reg_ty(right), miss);
+                let value = self.power(base, exponent, reg_ty(right));
+                reg(dst).set_f64(self.builder, value);
+            }
             S::Remainder(dst, left, right) => {
                 let value =
                     self.remainder_typed(reg(left), reg_ty(left), reg(right), reg_ty(right), miss);

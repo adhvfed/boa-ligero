@@ -130,6 +130,7 @@ impl Emitter<'_, '_> {
             | Step::Literal(..)
             | Step::TypeOf(_)
             | Step::Remainder(..)
+            | Step::Power(..)
             | Step::Equal(..)
             | Step::Not(_)
             | Step::Negate(_)
@@ -462,6 +463,7 @@ impl Emitter<'_, '_> {
             | Step::TypeOf(_)
             | Step::InstanceOf(..)
             | Step::Remainder(..)
+            | Step::Power(..)
             | Step::Equal(..)
             | Step::Not(_)
             | Step::Negate(_)
@@ -653,6 +655,7 @@ impl Emitter<'_, '_> {
             | Step::Negate(..)
             | Step::Int32(..)
             | Step::Remainder(..)
+            | Step::Power(..)
             | Step::CaseBranch(..)
             | Step::Jump
             | Step::LoopIteration

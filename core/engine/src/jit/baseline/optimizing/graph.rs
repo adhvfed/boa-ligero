@@ -545,6 +545,7 @@ enum Step {
     TypeOf(RegisterOperand),
     InstanceOf(RegisterOperand, RegisterOperand, RegisterOperand),
     Remainder(RegisterOperand, RegisterOperand, RegisterOperand),
+    Power(RegisterOperand, RegisterOperand, RegisterOperand),
     Equal(
         RegisterOperand,
         RegisterOperand,
@@ -802,6 +803,7 @@ impl Step {
             I::TypeOf { value } => Self::TypeOf(value),
             I::InstanceOf { dst, lhs, rhs } => Self::InstanceOf(dst, lhs, rhs),
             I::Mod { dst, lhs, rhs } => Self::Remainder(dst, lhs, rhs),
+            I::Pow { dst, lhs, rhs } => Self::Power(dst, lhs, rhs),
             I::Eq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, false),
             I::NotEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Loose, true),
             I::StrictEq { dst, lhs, rhs } => Self::Equal(dst, lhs, rhs, Equality::Strict, false),
@@ -892,6 +894,7 @@ impl Step {
             | Self::InstanceOf(dst, lhs, rhs)
             | Self::Equal(dst, lhs, rhs, ..)
             | Self::Remainder(dst, lhs, rhs)
+            | Self::Power(dst, lhs, rhs)
             | Self::Primitive(Primitive::Binary(dst, lhs, rhs, _)) => {
                 (bit(lhs) | bit(rhs), bit(dst))
             }
@@ -2502,6 +2505,7 @@ impl Plan {
                 | Step::Negate(_)
                 | Step::Int32(..)
                 | Step::Remainder(..)
+                | Step::Power(..)
                 | Step::Equal(..) => {
                     if op.reads & may_this != 0 {
                         return None;
@@ -2825,6 +2829,7 @@ impl Plan {
                     | Step::TypeOf(_)
                     | Step::InstanceOf(_, _, _)
                     | Step::Remainder(_, _, _)
+                    | Step::Power(_, _, _)
                     | Step::Equal(_, _, _, _, _)
                     | Step::CaseBranch(_, _)
                     | Step::Not(_)
@@ -3704,6 +3709,7 @@ impl ValueTypes {
             Step::Primitive(Primitive::Constant(_, bits)) => KnownType::Const(bits),
             Step::Primitive(Primitive::Move(_, src)) => reg(src),
             Step::Primitive(Primitive::Update(..)) | Step::Int32(..) => KnownType::Int32,
+            Step::Power(..) => KnownType::Float,
             Step::Primitive(Primitive::Binary(_, lhs, rhs, operation)) => match operation {
                 Binary::And
                 | Binary::Or
@@ -4361,7 +4367,7 @@ impl Plan {
                     }
                     state[d] = KnownType::Int32;
                 }
-                Step::Remainder(dst, lhs, rhs) => {
+                Step::Remainder(dst, lhs, rhs) | Step::Power(dst, lhs, rhs) => {
                     let (d, l, r) = (reg(dst), reg(lhs), reg(rhs));
                     if l != d {
                         state[l] = state[l].refine_number();
@@ -4369,7 +4375,11 @@ impl Plan {
                     if r != d {
                         state[r] = state[r].refine_number();
                     }
-                    state[d] = KnownType::Number;
+                    state[d] = if matches!(op.step, Step::Power(..)) {
+                        KnownType::Float
+                    } else {
+                        KnownType::Number
+                    };
                 }
                 Step::LoadIndexed(dst, obj, key, _) => {
                     let (d, o, k) = (reg(dst), reg(obj), reg(key));
@@ -5437,6 +5447,10 @@ impl Plan {
             for (idx, op) in self.operations.iter().enumerate() {
                 let entry_ty = &entries[idx];
                 match op.step {
+                    Step::Power(..) => {
+                        has_seed = true;
+                        break;
+                    }
                     Step::Negate(val) => {
                         if entry_ty[u32::from(val) as usize].is_float() {
                             has_seed = true;
@@ -5686,6 +5700,11 @@ impl Plan {
                         }
                         state[reg(src)] = state[reg(src)].merge(src_dem);
                         state[reg(target)] = state[reg(target)].merge(FloatDemand::Blocked);
+                    }
+                    Step::Power(dst, lhs, rhs) => {
+                        state[reg(dst)] = FloatDemand::None;
+                        state[reg(lhs)] = state[reg(lhs)].merge(FloatDemand::Float);
+                        state[reg(rhs)] = state[reg(rhs)].merge(FloatDemand::Float);
                     }
                     Step::Primitive(primitive) => match primitive {
                         Primitive::Constant(dst, _) => {

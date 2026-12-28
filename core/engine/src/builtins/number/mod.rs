@@ -821,21 +821,78 @@ impl Number {
         (x < y).into()
     }
 
+    /// A conservative range where the cube and the correction to its
+    /// low bits stay clear of overflow and underflow on both execution paths.
+    pub(crate) const CUBE_RANGE: std::ops::RangeInclusive<f64> = 1e-90..=1e90;
+
+    #[inline]
+    fn cube(base: f64) -> f64 {
+        if !Self::CUBE_RANGE.contains(&base.abs()) {
+            return base.powf(3.0);
+        }
+        // Recover the rounding error of the square exactly, then include
+        // it in the last rounding. A plain (x * x) * x loses those bits.
+        let square = base * base;
+        let residual = base.mul_add(base, -square);
+        square.mul_add(base, residual * base)
+    }
+
+    /// Integer operands can keep an exact result in the VM's integer
+    /// representation. The optimized floating-point path needs the same
+    /// rounding when the power is a reciprocal.
+    #[inline]
+    pub(crate) fn exponentiate_integers<T: From<i32> + From<f64>>(base: i32, exponent: i32) -> T {
+        if let Some(exact) = base.checked_pow(exponent.unsigned_abs()) {
+            return if exponent < 0 {
+                T::from(1.0 / f64::from(exact))
+            } else {
+                T::from(exact)
+            };
+        }
+        // Taking the reciprocal of an overflowing positive power could
+        // lose representable results like 2 ** -1074.
+        let base = f64::from(base);
+        T::from(match exponent {
+            2 => base * base,
+            3 => Self::cube(base),
+            _ => base.powf(f64::from(exponent)),
+        })
+    }
+
     /// [Number::exponentiate](https://tc39.es/ecma262/#sec-numeric-types-number-exponentiate).
-    /// Called after operand evaluation and numeric conversion, so a square
-    /// can multiply the value without reading or coercing the operand twice.
+    /// Operands have already been evaluated and converted. Keep the small
+    /// constant cases in sync with the optimizing compiler's power emitter.
     #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn exponentiate(base: f64, exponent: f64) -> f64 {
-        if exponent == 2.0 {
-            return base * base;
+        match exponent {
+            0.0 => return 1.0,
+            1.0 => return base,
+            2.0 => return base * base,
+            3.0 => return Self::cube(base),
+            0.5 => {
+                return if base == f64::NEG_INFINITY {
+                    f64::INFINITY
+                } else {
+                    // Both signed zeros map to positive zero.
+                    (base + 0.0).sqrt()
+                };
+            }
+            _ => {}
         }
         // The host operation treats 1 ** NaN and (±1) ** (±∞) as one.
         if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
             return f64::NAN;
         }
-        // Taking the reciprocal of a positive integer power can overflow
-        // before division, losing representable results like 2 ** -1074.
+        // Beyond 31 the only bases with an exact i32 power are 0 and ±1.
+        // Leave signed zero to powf, which preserves the sign for odd powers.
+        if exponent.abs() <= 31.0
+            && exponent == f64::from(exponent as i32)
+            && base != 0.0
+            && base == f64::from(base as i32)
+        {
+            return Self::exponentiate_integers(base as i32, exponent as i32);
+        }
         base.powf(exponent)
     }
 

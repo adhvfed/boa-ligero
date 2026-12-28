@@ -808,16 +808,7 @@ impl JsValue {
     #[inline]
     pub(crate) fn pow_fast(&self, other: &Self) -> Option<Self> {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            // Only take a reciprocal when the positive power was exact.
-            // An overflowing intermediate could hide a subnormal result.
-            if let Some(exact) = x.checked_pow(y.unsigned_abs()) {
-                return Some(if y < 0 {
-                    Self::new(1.0 / f64::from(exact))
-                } else {
-                    Self::new(exact)
-                });
-            }
-            return Some(Self::new(Number::exponentiate(f64::from(x), f64::from(y))));
+            return Some(Number::exponentiate_integers(x, y));
         }
         Some(Self::new(Number::exponentiate(
             self.as_number()?,

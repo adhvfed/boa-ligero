@@ -6247,6 +6247,60 @@ fn math_pow_constant_and_dynamic_exponent_edge_cases() {
 }
 
 #[test]
+fn fractional_powers_keep_their_rounding_when_optimized() {
+    let stats = differential(
+        r#"
+        function builtin(x, y) { return Math.pow(x, y); }
+        function operator(x, y) { return x ** y; }
+        function cube(x) { return Math.pow(x, 3); }
+        function cubeOperator(x) { return x ** 3; }
+
+        const bases = [1.001, 1.01, 0.19294377067254687, -1.015625, 147, -147,
+            241.983, 1e-90, 1e90, -7.921244093333203e121, 1e-107, -0,
+            -Number.MIN_VALUE, NaN, Infinity, -Infinity, 2147483647];
+        const exps = [-3, 0.5, 3, 4, 5, 10, 1024, 65536];
+        const reference = bases.map(x => exps.map(y => Math.pow(x, y)));
+        for (let i = 0; i < 120; ++i) {
+            const x = bases[i % bases.length];
+            for (let j = 0; j < exps.length; ++j) {
+                const y = exps[j], value = reference[i % bases.length][j];
+                if (!Object.is(builtin(x, y), value) || !Object.is(operator(x, y), value))
+                    throw Error("power changed at " + x + " ** " + y);
+                if (y === 3 && (!Object.is(cube(x), value) || !Object.is(cubeOperator(x), value)))
+                    throw Error("cube changed at " + x);
+            }
+        }
+        "stable";
+        "#,
+        "stable",
+    );
+    assert!(stats.entries >= 80, "{stats:?}");
+}
+
+#[test]
+fn power_operator_exits_before_coercion_or_bigint_arithmetic() {
+    let stats = differential(
+        r#"
+        function power(x, y) { return x ** y; }
+        function square(x) { return x ** 2; }
+        for (let i = 1; i < 160; ++i) {
+            power(i + 0.5, i % 3);
+            square(i + 0.25);
+        }
+        let trace = "";
+        const x = {valueOf() { trace += "x"; return 3; }};
+        const y = {valueOf() { trace += "y"; return 2; }};
+        let result = [power(x, y), square(x), trace, power(3n, 4n)];
+        try { power(3n, 2); } catch (e) { result.push(e.name); }
+        try { power(3n, -2n); } catch (e) { result.push(e.name); }
+        result.join(",");
+        "#,
+        "9,9,xyx,81,TypeError,RangeError",
+    );
+    assert!(stats.entries >= 80, "{stats:?}");
+}
+
+#[test]
 fn write_slot_any_and_literal_prev_non_owning_all_value_kinds() {
     const SOURCE: &str = r#"
         function Cell(a, b) {

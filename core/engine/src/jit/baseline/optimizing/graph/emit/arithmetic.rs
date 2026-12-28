@@ -29,6 +29,73 @@ impl Emitter<'_, '_> {
         }
     }
 
+    /// Shared by the guarded `Math.pow` intrinsic and numeric `**`. Repeated
+    /// floating-point multiplication introduces extra rounding even for
+    /// cubes. Only inline operations identical to `Number::exponentiate`.
+    pub(super) fn power(&mut self, base: Value, exponent: Value, exp_ty: KnownType) -> Value {
+        let constant = exp_ty
+            .as_const_f64()
+            .or_else(|| exp_ty.as_const_i32().map(f64::from));
+        match constant {
+            Some(0.0) => self.builder.ins().f64const(1.0),
+            Some(1.0) => base,
+            Some(2.0) => self.builder.ins().fmul(base, base),
+            Some(3.0) => {
+                // Match Number::cube. Only use the two fused operations
+                // when even the low bits of the intermediate are in range.
+                let range = crate::builtins::Number::CUBE_RANGE;
+                let min = self.builder.ins().f64const(*range.start());
+                let max = self.builder.ins().f64const(*range.end());
+                let abs = self.builder.ins().fabs(base);
+                let above = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::GreaterThanOrEqual, abs, min);
+                let below = self.builder.ins().fcmp(FloatCC::LessThanOrEqual, abs, max);
+                let normal = self.builder.ins().band(above, below);
+                let fast = self.builder.create_block();
+                let slow = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                let join = self.builder.create_block();
+                self.builder.append_block_param(join, types::F64);
+                self.builder.ins().brif(normal, fast, &[], slow, &[]);
+
+                self.builder.switch_to_block(fast);
+                let square = self.builder.ins().fmul(base, base);
+                let neg_square = self.builder.ins().fneg(square);
+                let residual = self.builder.ins().fma(base, base, neg_square);
+                let low = self.builder.ins().fmul(residual, base);
+                let cube = self.builder.ins().fma(square, base, low);
+                self.builder.ins().jump(join, &[cube.into()]);
+
+                self.builder.switch_to_block(slow);
+                let result = self.call_math_pow(base, exponent);
+                self.builder.ins().jump(join, &[result.into()]);
+                self.builder.switch_to_block(join);
+                self.builder.block_params(join)[0]
+            }
+            Some(0.5) => {
+                // Both signed zeros map to +0, and -∞ maps to +∞.
+                let zero = self.builder.ins().f64const(0.0);
+                let neg_inf = self.builder.ins().f64const(f64::NEG_INFINITY);
+                let pos_inf = self.builder.ins().f64const(f64::INFINITY);
+                let is_neg_inf = self.builder.ins().fcmp(FloatCC::Equal, base, neg_inf);
+                let unsigned_zero = self.builder.ins().fadd(base, zero);
+                let root = self.builder.ins().sqrt(unsigned_zero);
+                self.builder.ins().select(is_neg_inf, pos_inf, root)
+            }
+            _ => self.call_math_pow(base, exponent),
+        }
+    }
+
+    fn call_math_pow(&mut self, base: Value, exponent: Value) -> Value {
+        self.helper(
+            self.signatures.math_pow,
+            math_pow as *const () as usize,
+            &[base, exponent],
+        )
+    }
+
     fn read_f64_pair(
         &mut self,
         lhs_slot: RegSlot,
