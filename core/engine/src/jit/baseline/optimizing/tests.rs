@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::{Context, JsValue, NativeFunction, Source, jit::JitThresholds, js_string};
 
 use super::{OptimizingStats, Tier};
@@ -2590,7 +2592,7 @@ fn global_locator_shadowed_before_native_compilation() {
 fn global_lexical_reads_follow_growth_and_keep_old_values_alive() {
     let mut script = String::new();
     for index in 0..512 {
-        script.push_str(&format!("let padding{index};"));
+        write!(script, "let padding{index};").expect("write to string");
     }
     script.push_str(
         r"
@@ -3666,6 +3668,49 @@ fn loop_kernel_fixed_holder_shape_guard_does_not_bail_on_pointer_low_byte() {
     assert!(stats.loop_compiled >= 1, "{stats:?}");
     assert!(stats.loop_iterations >= 1000, "{stats:?}");
     assert_eq!(stats.loop_exits, 0, "{stats:?}");
+}
+
+#[test]
+fn a_hot_loop_reads_updated_globals_and_invokes_a_replacement_getter() {
+    // Warm the same loop before changing a value, then replace the other
+    // property with a getter. Each iteration must observe its side effect.
+    const SOURCE: &str = r#"
+        var GLOBAL_MASK = 0x3fff;
+        globalThis.GLOBAL_SHIFT = 14;
+        function accumulate(arr, n) {
+            var sum = 0;
+            for (var i = 0; i < n; i++) {
+                var v = arr[i];
+                sum = ((sum + (v & GLOBAL_MASK)) + (v >> GLOBAL_SHIFT)) | 0;
+            }
+            return sum;
+        }
+        var data = new Array(2048);
+        for (var i = 0; i < data.length; i++) {
+            data[i] = (i * 37 + 13) | 0;
+        }
+        var r1 = 0;
+        for (var k = 0; k < 20; k++) {
+            r1 = (r1 + accumulate(data, data.length)) | 0;
+        }
+        GLOBAL_MASK = 0xff;
+        var r2 = accumulate(data, 64);
+        var getterCalls = 0;
+        Object.defineProperty(globalThis, "GLOBAL_SHIFT", {
+            get: function() {
+                getterCalls++;
+                return 3;
+            },
+            configurable: true
+        });
+        var r3 = accumulate(data, 16);
+        String(r1) + ":" + String(r2) + ":" + String(r3) + ":" + String(getterCalls);
+    "#;
+    let stats = differential(SOURCE, "318682620:8096:2406:16");
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_iterations >= 2_000,
+        "{stats:?}"
+    );
 }
 
 #[test]
@@ -8875,10 +8920,10 @@ fn slot_rep_signed_bounds_and_modular_range_cover_all_nan_boxed_kinds() {
                 SlotRep::Any
             }
         } else if nn {
-            if !nb {
-                SlotRep::Bool
-            } else {
+            if nb {
                 SlotRep::NonOwning
+            } else {
+                SlotRep::Bool
             }
         } else if ni {
             SlotRep::Number
@@ -9647,8 +9692,7 @@ fn finalize_leaking_borrow_during_jit_gc_panics_cleanly() {
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _scope = boa_gc::jit::enter_borrow_scope();
-            let _garbage = Gc::new(EvilFinalizer);
-            drop(_garbage);
+            drop(Gc::new(EvilFinalizer));
             boa_gc::force_collect();
         }));
         assert!(

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::{Context, Source, jit::JitThresholds, jit::OptimizingStats};
 
 /// Run a program in the interpreter and with loop kernels, and compare.
@@ -2895,7 +2897,7 @@ fn integer_sum_helpers_agree_on_unaligned_vector_tails() {
 fn inlined_global_lexical_writes_follow_environment_growth_and_type_changes() {
     let mut script = String::new();
     for i in 0..512 {
-        script.push_str(&format!("let padding{i};"));
+        write!(script, "let padding{i};").expect("write to string");
     }
     script.push_str(
         r#"
