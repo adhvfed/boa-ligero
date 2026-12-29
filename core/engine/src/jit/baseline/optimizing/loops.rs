@@ -1836,11 +1836,27 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalleeGuard {
+    None,
+    /// Native builtin or other callee requiring exact `JsObject` identity.
+    Exact,
+    /// Ordinary JS function validated by vtable/borrow, realm, and compiled
+    /// (or lazy-source) `CodeBlock` pointer.
+    Ordinary {
+        /// `1 + pos` into `Layout::callee_codes`.
+        code_index: u16,
+        /// Require `OrdinaryFunction::environments.depth == 0` because the
+        /// inlined body resolves globals against the realm environment only.
+        require_empty_env: bool,
+    },
+}
+
 struct Input {
     source: Source,
     kind: Kind,
-    /// The fast prologue must check this function's identity before using it.
-    guard_callee: bool,
+    /// Guard the fast prologue must emit before using this callee input.
+    callee_guard: CalleeGuard,
 }
 
 /// The representation a kernel must verify on each entry.

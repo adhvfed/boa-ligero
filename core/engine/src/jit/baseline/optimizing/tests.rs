@@ -5987,7 +5987,15 @@ fn loop_callee_checks_identity_and_reloads_captured_slots() {
         "#,
         "493490176,527044608,24580,108193,2",
     );
-    assert!(stats.inlined >= 16384, "{stats:?}");
+    // Graph inlining covers `run(a, a)` and the `a -> b` transition, while
+    // guarded ordinary-callee code+realm identity lets `run(b, a)` reuse the
+    // `(a, b)` loop kernel with reloaded captured slots.
+    assert!(
+        stats.inlined >= 12_000
+            && stats.loop_iterations >= 8_192
+            && stats.inlined + stats.loop_iterations >= 16_384,
+        "{stats:?}"
+    );
 }
 
 #[test]

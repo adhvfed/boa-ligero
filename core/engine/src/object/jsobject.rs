@@ -796,6 +796,9 @@ impl JsObject {
     pub(crate) const JIT_ORDINARY_REALM_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
         + std::mem::offset_of!(OrdinaryFunction, realm)
         + crate::realm::Realm::JIT_INNER_OFFSET;
+    pub(crate) const JIT_ORDINARY_ENV_DEPTH_OFFSET: usize = Self::JIT_ORDINARY_DATA_OFFSET
+        + std::mem::offset_of!(OrdinaryFunction, environments)
+        + crate::environments::EnvironmentStack::JIT_DEPTH_OFFSET;
     const JIT_TYPED_ARRAY_DATA_OFFSET: usize = {
         assert!(
             GcBox::<VTableObject<crate::builtins::typed_array::TypedArray>>::VALUE_OFFSET

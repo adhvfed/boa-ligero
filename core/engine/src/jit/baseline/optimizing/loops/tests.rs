@@ -802,6 +802,373 @@ fn inlined_helper_reloads_global_lexical_slots() {
 }
 
 #[test]
+fn fresh_local_closures_reuse_loop_kernel_past_kernel_limit() {
+    const SOURCE: &str = r"
+        const input = new Int32Array(256);
+        const output = new Float32Array(256);
+        for (let i = 0; i < 256; ++i) input[i] = i * 100;
+
+        function runArrow(day) {
+            const convert = v => v / 100;
+            let sum = 0;
+            for (let i = 0; i < 256; ++i) {
+                output[i] = convert(input[(i + day) & 255]);
+                sum += output[i];
+            }
+            return sum;
+        }
+
+        function runCaptured(divisor, offset) {
+            const scale = v => (v + offset) / divisor;
+            let sum = 0;
+            for (let i = 0; i < 256; ++i) sum += scale(input[i]);
+            return sum;
+        }
+
+        function runLocalFn(day) {
+            function convert(v) { return v / 100; }
+            let sum = 0;
+            for (let i = 0; i < 256; ++i) sum += convert(input[(i + day) & 255]);
+            return sum;
+        }
+
+        function makeLazy(k) { return v => v + k; }
+        function sumWith(fn) {
+            let sum = 0;
+            for (let i = 0; i < 128; ++i) sum += fn(i);
+            return sum;
+        }
+
+        const pre = [];
+        for (let k = 0; k < 8; ++k) pre.push(makeLazy(k));
+        let a = 0, b = 0, c = 0, d = 0;
+        for (let day = 0; day < 20; ++day) {
+            a += runArrow(day);
+            b += runCaptured(day % 2 === 0 ? 100 : 50, day * 100);
+            c += runLocalFn(day);
+        }
+        for (let k = 0; k < 8; ++k) d += sumWith(pre[k]);
+        for (let k = 8; k < 16; ++k) d += sumWith(makeLazy(k));
+        [a, b, c, d].join();
+    ";
+    const EXPECTED: &str = "652800,1053440,652800,145408";
+
+    let baseline = differential(SOURCE, EXPECTED);
+    assert!(
+        baseline.loop_iterations >= 15_000 && baseline.loop_compiled <= 6,
+        "{baseline:?}"
+    );
+    // In the optimizing tier, `runLocalFn` tiers up to graph virtual-closure
+    // inlining while `runArrow`, `runCaptured`, and `sumWith` reuse loop kernels.
+    let opt = differential_opt(SOURCE, EXPECTED);
+    assert!(
+        opt.loop_iterations >= 12_000
+            && opt.loop_iterations + opt.inlined >= 15_000
+            && opt.loop_compiled <= 8
+            && opt.loop_exits == 0,
+        "{opt:?}"
+    );
+}
+
+#[test]
+fn fresh_closures_guard_changed_captures_deopt_eval_and_code() {
+    let stats = differential(
+        r#"
+        function sumCapture(fn) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += fn(i);
+            return total;
+        }
+        function sumMutable(fn) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += fn(i);
+            return total;
+        }
+        function sumOverflow(fn) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += fn(i);
+            return total;
+        }
+        function sumEval(fn) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += fn(i);
+            return total;
+        }
+
+        function makeCapture(base) {
+            return x => x + base;
+        }
+        function makeMutable(start) {
+            let count = start;
+            return [
+                x => { count = count + 1; return x + count; },
+                () => count,
+            ];
+        }
+        function makeOverflow(addend, offset) {
+            return x => ((x + addend) - addend) + offset;
+        }
+        let shadow = 5;
+        function makeEval(poison) {
+            let local = 1;
+            if (poison) eval("var shadow = 1000;");
+            return x => x + shadow + local;
+        }
+
+        let capTotal = 0;
+        for (let k = 0; k < 10; ++k) capTotal += sumCapture(makeCapture(k));
+        capTotal += sumCapture(makeCapture(0.5));
+
+        let mutTotal = 0;
+        let lastCount = 0;
+        for (let k = 0; k < 10; ++k) {
+            const [inc, read] = makeMutable(k);
+            mutTotal += sumMutable(inc);
+            lastCount = read();
+        }
+
+        let deoptTotal = 0;
+        for (let k = 0; k < 9; ++k) deoptTotal += sumOverflow(makeOverflow(1, k));
+        deoptTotal += sumOverflow(makeOverflow(2147483600, 9));
+
+        let evalClean = 0;
+        for (let k = 0; k < 10; ++k) evalClean += sumEval(makeEval(false));
+        const evalPoisoned = sumEval(makeEval(true));
+
+        const baseFn = makeCapture(3);
+        let proxyHits = 0;
+        const proxied = new Proxy(baseFn, {
+            apply(target, thisArg, args) {
+                ++proxyHits;
+                return target(args[0]) + 10;
+            },
+        });
+        const bound = (function(x) { return x + this.bias; }).bind({ bias: 4 });
+        const regular = function(x) { return x + 2; };
+        const diffCode = x => x * 3;
+        const altResults = [
+            sumCapture(diffCode),
+            sumCapture(proxied),
+            proxyHits,
+            sumCapture(bound),
+            sumCapture(regular),
+        ];
+
+        let floorFn = Math.floor;
+        function sumFloor() {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += floorFn(i + 0.5);
+            return total;
+        }
+        const floorNative = sumFloor();
+        floorFn = x => (x | 0) + 1;
+        const floorReplaced = sumFloor();
+
+        [
+            capTotal,
+            mutTotal,
+            lastCount,
+            deoptTotal,
+            evalClean,
+            evalPoisoned,
+            ...altResults,
+            floorNative,
+            floorReplaced,
+        ].join();
+        "#,
+        "95232,169600,137,87040,88960,136256,24384,9792,128,8640,8384,8128,8256",
+    );
+    assert!(
+        stats.loop_iterations >= 3_500 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn fresh_closures_with_global_reads_guard_empty_env_and_eval_poison() {
+    let stats = differential(
+        r#"
+        var GLOBAL_DIV = 10;
+        function runGlobal(fn) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += fn(i * 100);
+            return total;
+        }
+        function makeGlobal() {
+            return v => v / GLOBAL_DIV;
+        }
+        function makeWith() {
+            with ({ GLOBAL_DIV: 100 }) {
+                return v => v / GLOBAL_DIV;
+            }
+        }
+        let clean = 0;
+        for (let k = 0; k < 12; ++k) clean += runGlobal(makeGlobal());
+        GLOBAL_DIV = 2;
+        const mutated = runGlobal(makeGlobal());
+        const viaWith = runGlobal(makeWith());
+        (0, eval)("var GLOBAL_DIV = 5;");
+        const afterEval = runGlobal(makeGlobal());
+        [clean, mutated, viaWith, afterEval].join();
+        "#,
+        "975360,406400,8128,162560",
+    );
+    assert!(stats.loop_iterations >= 1_400, "{stats:?}");
+}
+
+#[test]
+fn fresh_closure_guard_rejects_cross_realm_and_avoids_closure_roots() {
+    use crate::{JsValue, js_string, property::Attribute};
+
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = super::Tier::new(u32::MAX, false).expect("host optimizer");
+    tier.loops.threshold = 4;
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 2,
+        loop_backedges: 1,
+    });
+    context
+        .eval(Source::from_bytes(
+            r"
+            function make(k) { return x => x + k; }
+            function run(fn) {
+                let total = 0;
+                for (let i = 0; i < 128; ++i) total += fn(i);
+                return total;
+            }
+            ",
+        ))
+        .expect("define helpers");
+
+    // Even the closure that triggers kernel compilation must not become a root.
+    let compiler_fn = context
+        .eval(Source::from_bytes("make(0)"))
+        .expect("compiling closure");
+    let weak_compiler = compiler_fn.as_object().expect("closure object").downgrade();
+    context
+        .register_global_property(js_string!("compilerFn"), compiler_fn, Attribute::all())
+        .expect("register compilerFn");
+    let first_res = context
+        .eval(Source::from_bytes(
+            "{ const r = run(compilerFn); compilerFn = null; r }",
+        ))
+        .expect("run compilerFn");
+    assert_eq!(first_res, JsValue::from(8_128));
+    let compiled = context.jit_stats().expect("JIT counters").optimizing;
+    assert!(
+        compiled.loop_compiled == 1 && compiled.loop_iterations >= 120,
+        "{compiled:?}"
+    );
+    boa_gc::force_collect();
+    assert!(
+        weak_compiler.upgrade().is_none(),
+        "loop kernel retained a strong root to the compiling closure"
+    );
+
+    let warm = context
+        .eval(Source::from_bytes(
+            r"
+            let sum = 0;
+            for (let k = 0; k < 12; ++k) sum += run(make(k));
+            sum;
+            ",
+        ))
+        .expect("warmup");
+    assert_eq!(warm, JsValue::from(105_984));
+    let before = context.jit_stats().expect("JIT counters").optimizing;
+    assert!(
+        before.loop_iterations >= 1_500 && before.loop_compiled <= 2,
+        "{before:?}"
+    );
+
+    // Fresh closures passed into the kernel must not become strong roots.
+    let closure = context
+        .eval(Source::from_bytes("make(5)"))
+        .expect("fresh closure");
+    let weak_closure = closure.as_object().expect("closure object").downgrade();
+    context
+        .register_global_property(js_string!("candidate"), closure, Attribute::all())
+        .expect("register candidate");
+    let host_res = context
+        .eval(Source::from_bytes(
+            "{ const r = run(candidate); candidate = null; r }",
+        ))
+        .expect("run candidate");
+    assert_eq!(host_res, JsValue::from(8_768));
+    boa_gc::force_collect();
+    assert!(
+        weak_closure.upgrade().is_none(),
+        "loop kernel retained a strong root to a fresh closure"
+    );
+
+    // Cross-realm functions must miss the host kernel and not be retained.
+    let before_foreign = context.jit_stats().expect("JIT counters").optimizing;
+    let foreign = context.create_realm().expect("foreign realm");
+    let weak_realm = foreign.global_object().downgrade();
+    let parent = context.enter_realm(foreign);
+    let foreign_fn = context
+        .eval(Source::from_bytes(
+            "var FACTOR = 7; (function(x) { return x + FACTOR; })",
+        ))
+        .expect("foreign function");
+    let foreign_arrow = context
+        .eval(Source::from_bytes("x => x + 500"))
+        .expect("foreign arrow");
+    context.enter_realm(parent);
+    context
+        .register_global_property(js_string!("foreignFn"), foreign_fn, Attribute::all())
+        .expect("register foreignFn");
+    context
+        .register_global_property(js_string!("foreignArrow"), foreign_arrow, Attribute::all())
+        .expect("register foreignArrow");
+    let foreign_fn_res = context
+        .eval(Source::from_bytes(
+            "{ const r = run(foreignFn); foreignFn = null; r }",
+        ))
+        .expect("run foreignFn");
+    assert_eq!(foreign_fn_res, JsValue::from(9_024));
+    let foreign_arrow_res = context
+        .eval(Source::from_bytes(
+            "{ const r = run(foreignArrow); foreignArrow = null; r }",
+        ))
+        .expect("run foreignArrow");
+    assert_eq!(foreign_arrow_res, JsValue::from(72_128));
+    boa_gc::force_collect();
+    assert!(
+        weak_realm.upgrade().is_none(),
+        "loop kernel retained a foreign realm"
+    );
+
+    let after_foreign = context.jit_stats().expect("JIT counters").optimizing;
+    assert_eq!(
+        after_foreign.loop_iterations, before_foreign.loop_iterations,
+        "foreign closures must miss the host kernel: before={before_foreign:?} after={after_foreign:?}"
+    );
+    assert_eq!(
+        after_foreign.loop_compiled, before_foreign.loop_compiled,
+        "foreign closures must not compile a kernel: before={before_foreign:?} after={after_foreign:?}"
+    );
+
+    // Run enough host iterations to pass the guard-miss backoff window and
+    // verify the existing host kernel resumes without recompiling.
+    let host_after = context
+        .eval(Source::from_bytes(
+            "{ let total = 0; for (let k = 0; k < 5; ++k) total += run(make(k + 9)); total }",
+        ))
+        .expect("run after cross-realm");
+    assert_eq!(host_after, JsValue::from(47_680));
+    let after = context.jit_stats().expect("JIT counters").optimizing;
+    assert!(
+        after.loop_iterations >= after_foreign.loop_iterations + 240
+            && after.loop_compiled == after_foreign.loop_compiled,
+        "before={after_foreign:?} after={after:?}"
+    );
+}
+
+#[test]
 fn first_function_entry_can_inline_a_parameter_call_loop() {
     let stats = differential_with(
         r#"

@@ -581,6 +581,14 @@ unsafe impl Trace for EnvironmentStack {
 }
 
 impl EnvironmentStack {
+    /// Byte offset of `depth` for JIT empty-environment checks on ordinary functions.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_DEPTH_OFFSET: usize = std::mem::offset_of!(Self, depth);
+
     /// Marks the tip environment without a mark-stack capacity check.
     ///
     /// # Safety

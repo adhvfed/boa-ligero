@@ -3,7 +3,7 @@
 use std::{mem::offset_of, ptr};
 
 use arrayvec::ArrayVec;
-use boa_gc::Gc;
+use boa_gc::{Gc, WeakGc};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlot, StackSlotData, StackSlotKind, Type,
     Value,
@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Context, JsObject, JsValue,
+    builtins::function::OrdinaryFunction,
     object::{
         IndexedProperties, ObjectStorage, PropertyMap,
         internal_methods::{
@@ -37,10 +38,10 @@ use super::{
         Activation as OptActivation, MAX_CODE_BYTES, MAX_ROOTS, RootSlots, Value as NativeValue,
         clone_root,
     },
-    Activation, ArrayStorage, Binary, CalleeDeoptFrame, CalleePlan, CalleeStep, Entry, Exit,
-    Failure, FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS,
-    MAX_CALL_FRAMES, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK, Site, Source,
-    Step, Target, Tier, TypedArrayKind, View,
+    Activation, ArrayStorage, Binary, CalleeDeoptFrame, CalleeGuard, CalleePlan, CalleeStep, Entry,
+    Exit, Failure, FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS,
+    MAX_CALL_ARGS, MAX_CALL_FRAMES, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK,
+    Site, Source, Step, Target, Tier, TypedArrayKind, View,
     analysis::{CalleeCall, Held, InlinedCall, Layout, OperandState, State, write as write_state},
     append_fast_dense, bit,
     bounds::{Affine, Base, Bounds, CopyLoop, Fill, GuardedIv, IntegerSum, SumMode, WideMac},
@@ -65,6 +66,12 @@ struct HoistedRemaining {
 struct IntRange {
     min: i64,
     max: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckedCallee {
+    Exact(u64),
+    Ordinary { code_index: usize, empty_env: bool },
 }
 
 impl IntRange {
@@ -6203,6 +6210,132 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
+    /// Validate a guarded callee input before any dependent input reads its
+    /// captured environments or code-specific bindings.
+    fn emit_fast_callee_guard(
+        &mut self,
+        index: usize,
+        bits: Value,
+        expected_realm: usize,
+        miss: Block,
+        checked_callees: &mut FxHashMap<Value, CheckedCallee>,
+    ) {
+        match self.layout.callee_guard(index) {
+            CalleeGuard::None => {}
+            CalleeGuard::Exact => {
+                let callee = self.layout.input_value(index);
+                let expected = callee.jit_bits();
+                if checked_callees.insert(bits, CheckedCallee::Exact(expected))
+                    != Some(CheckedCallee::Exact(expected))
+                {
+                    let mismatch =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, bits, expected as i64);
+                    self.guard_fast(mismatch, miss);
+                    if let Mode::Fast { ref mut deps, .. } = self.mode {
+                        deps.callees
+                            .push(callee.as_object().expect("guarded callee"));
+                    }
+                }
+            }
+            CalleeGuard::Ordinary {
+                code_index,
+                require_empty_env,
+            } => {
+                debug_assert!(matches!(self.layout.inputs[index].kind, Kind::Object(_)));
+                let code_index = usize::from(code_index - 1);
+                let (checked_code, checked_empty) = match checked_callees.get(&bits) {
+                    Some(&CheckedCallee::Ordinary {
+                        code_index: existing,
+                        empty_env,
+                    }) if existing == code_index => (true, empty_env),
+                    _ => (false, false),
+                };
+                if checked_code && (!require_empty_env || checked_empty) {
+                    return;
+                }
+                let object = self
+                    .builder
+                    .ins()
+                    .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+                if !checked_code {
+                    let code = &self.layout.callee_codes[code_index];
+                    let vtable_tag =
+                        OrdinaryFunction::jit_vtable_tag(code.has_prototype_property());
+                    let expected_code = Gc::as_raw(code).as_ptr() as usize;
+                    let expected_lazy_code = code
+                        .lazy_source
+                        .get()
+                        .and_then(WeakGc::upgrade)
+                        .map_or(0, |lazy| Gc::as_raw(&lazy).as_ptr() as usize);
+                    // Packed little-endian `(vtable_tag: u32, borrow: u32)`:
+                    // equality checks both the ordinary function vtable and `borrow == 0`.
+                    let tag_borrow = self.builder.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        object,
+                        JsObject::JIT_TAG_BORROW_OFFSET as i32,
+                    );
+                    let wrong_vtable = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        tag_borrow,
+                        i64::from(vtable_tag),
+                    );
+                    self.guard_fast(wrong_vtable, miss);
+                    let realm = self.builder.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        object,
+                        JsObject::JIT_ORDINARY_REALM_OFFSET as i32,
+                    );
+                    let wrong_realm =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, realm, expected_realm as i64);
+                    self.guard_fast(wrong_realm, miss);
+                    let actual_code = self.builder.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        object,
+                        JsObject::JIT_ORDINARY_CODE_OFFSET as i32,
+                    );
+                    let mut wrong_code = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        actual_code,
+                        expected_code as i64,
+                    );
+                    if expected_lazy_code != 0 {
+                        let wrong_lazy = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            actual_code,
+                            expected_lazy_code as i64,
+                        );
+                        wrong_code = self.builder.ins().band(wrong_code, wrong_lazy);
+                    }
+                    self.guard_fast(wrong_code, miss);
+                }
+                if require_empty_env && !checked_empty {
+                    let env_depth = self.builder.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        object,
+                        JsObject::JIT_ORDINARY_ENV_DEPTH_OFFSET as i32,
+                    );
+                    let has_env = self.builder.ins().icmp_imm(IntCC::NotEqual, env_depth, 0);
+                    self.guard_fast(has_env, miss);
+                }
+                checked_callees.insert(
+                    bits,
+                    CheckedCallee::Ordinary {
+                        code_index,
+                        empty_env: checked_empty || require_empty_env,
+                    },
+                );
+            }
+        }
+    }
+
     fn prologue_fast(&mut self, limit_init: Value, miss: Block) {
         #[derive(Clone, Copy)]
         enum RoSlotOrigin {
@@ -6361,6 +6494,9 @@ impl<'a> Emitter<'a, '_> {
         if let Mode::Fast { ref mut deps, .. } = self.mode {
             for code in &self.layout.callee_codes {
                 deps.callee_codes.push(Gc::clone(code));
+                if let Some(lazy) = code.lazy_source.get().and_then(WeakGc::upgrade) {
+                    deps.callee_codes.push(lazy);
+                }
             }
         }
 
@@ -6390,7 +6526,8 @@ impl<'a> Emitter<'a, '_> {
         let mut seen_fixed_slots: FixedSlotCache = FxHashMap::default();
         let mut seen_globals = FxHashMap::default();
         let mut seen_global_values = FxHashMap::default();
-        let mut checked_callees = FxHashSet::default();
+        let expected_realm = function.realm.jit_identity();
+        let mut checked_callees = FxHashMap::default();
         for (index, input) in self.layout.inputs.iter().enumerate() {
             let mut global_key = None;
             let mut slot_origin = RoSlotOrigin::Unknown;
@@ -7247,22 +7384,9 @@ impl<'a> Emitter<'a, '_> {
                 decoded
             };
 
-            // Check identity before any dependent input can use this closure's
-            // code-specific binding locators.
-            if let Some(callee) = self.layout.guarded_callee(index) {
-                let expected = callee.jit_bits();
-                if checked_callees.insert((bits, expected)) {
-                    let mismatch =
-                        self.builder
-                            .ins()
-                            .icmp_imm(IntCC::NotEqual, bits, expected as i64);
-                    self.guard_fast(mismatch, miss);
-                }
-                if let Mode::Fast { ref mut deps, .. } = self.mode {
-                    deps.callees
-                        .push(callee.as_object().expect("guarded callee"));
-                }
-            }
+            // Validate guarded callees before any dependent input can use
+            // this closure's code-specific binding locators.
+            self.emit_fast_callee_guard(index, bits, expected_realm, miss, &mut checked_callees);
             pairs.push((bits, owner_or_slot, needs_root));
             self.inputs.push(value);
             if let Source::Register(register) = input.source {

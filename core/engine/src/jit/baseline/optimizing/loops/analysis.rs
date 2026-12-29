@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    Array, ArrayStorage, Binary, CalleeOperation, CalleePlan, CalleeStep, Input, Kind,
+    Array, ArrayStorage, Binary, CalleeGuard, CalleeOperation, CalleePlan, CalleeStep, Input, Kind,
     LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS, MAX_INLINE_DEPTH, MAX_INPUTS, MAX_LOOP_OPERANDS,
     MAX_MUTABLE_SLOTS, MAX_REGISTERS, MutableProp, OptimizedLoopEnv, Site, Source, Step, Target,
     bit, read_mutable_own_data_optimized,
@@ -779,12 +779,16 @@ impl Layout {
             }
             _ => return None,
         };
-        self.inputs[index].guard_callee = true;
+        self.inputs[index].callee_guard = CalleeGuard::Exact;
         Some(action)
     }
 
-    pub(super) fn guarded_callee(&self, index: usize) -> Option<&JsValue> {
-        self.inputs[index].guard_callee.then(|| &self.values[index])
+    pub(super) fn callee_guard(&self, index: usize) -> CalleeGuard {
+        self.inputs[index].callee_guard
+    }
+
+    pub(super) fn input_value(&self, index: usize) -> &JsValue {
+        &self.values[index]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -910,24 +914,21 @@ impl Layout {
             self.callee_codes.push(Gc::clone(&code));
             self.callee_codes.len() as u16
         };
-        self.inputs[usize::from(callee_input)].guard_callee = true;
-
         let plan = if let Some(prev) = reused_plan {
             prev
         } else {
             CalleePlan::new(&code, code_index, callee_input, &site.callee_wide.borrow())
                 .ok_or(Rejection::Unsupported)?
         };
+        let uses_global = plan.operations.iter().any(|op| {
+            matches!(
+                op.step,
+                CalleeStep::Loop(Step::Hoisted(_, Source::Global { .. }))
+            )
+        });
         // Global object lookups inside callees guard only the realm. A closure
         // may have a nearer environment poisoned by eval or with.
-        if has_environment
-            && plan.operations.iter().any(|op| {
-                matches!(
-                    op.step,
-                    CalleeStep::Loop(Step::Hoisted(_, Source::Global { .. }))
-                )
-            })
-        {
+        if has_environment && uses_global {
             return Err(Rejection::Unsupported);
         }
         *budget_ops = budget_ops.saturating_add(plan.operations.len());
@@ -961,7 +962,24 @@ impl Layout {
             budget_ops,
         );
         active_codes.pop();
-        result
+        let inlined = result?;
+        match &mut self.inputs[usize::from(callee_input)].callee_guard {
+            guard @ CalleeGuard::None => {
+                *guard = CalleeGuard::Ordinary {
+                    code_index,
+                    require_empty_env: uses_global,
+                };
+            }
+            CalleeGuard::Ordinary {
+                code_index: existing,
+                require_empty_env,
+            } => {
+                debug_assert_eq!(*existing, code_index);
+                *require_empty_env |= uses_global;
+            }
+            CalleeGuard::Exact => {}
+        }
+        Ok(inlined)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1765,7 +1783,7 @@ impl Layout {
             .try_push(Input {
                 source,
                 kind,
-                guard_callee: false,
+                callee_guard: CalleeGuard::None,
             })
             .map_err(|_| Rejection::Unsupported)?;
         self.values.push(value);
