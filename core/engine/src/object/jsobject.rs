@@ -1812,7 +1812,6 @@ impl JsObject {
 
     /// Immutably borrows the typed `Object<T>` if the object is of type `T`
     /// and is not currently mutably borrowed.
-    #[cfg(any(feature = "jit", test))]
     #[must_use]
     #[inline]
     pub(crate) fn try_borrow_as<T: NativeObject>(&self) -> Option<Ref<'_, Object<T>>> {

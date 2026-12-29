@@ -1390,3 +1390,27 @@ fn short_global_match_reuse_checks_full_text_and_preserves_last_capture() {
     "#,
     )]);
 }
+
+#[test]
+fn try_replace_literal_respects_exclusive_host_borrow_under_checkpoints() {
+    let mut ctx = crate::Context::default();
+    ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+    let pattern = ctx
+        .eval(crate::Source::from_bytes(
+            "const r = /a/g; r.lastIndex = 2; r",
+        ))
+        .unwrap();
+    let re_obj = pattern.as_object().unwrap().clone();
+    let input = JsValue::from(js_string!("aba"));
+    let replacement = JsValue::from(js_string!("x"));
+    {
+        let _exclusive = re_obj.borrow_mut();
+        assert!(super::RegExp::try_replace_literal(&input, &pattern, &replacement, &ctx).is_none());
+    }
+    let replace = super::RegExp::try_replace_literal(&input, &pattern, &replacement, &ctx).unwrap();
+    assert_eq!(replace.run(&mut ctx).unwrap(), js_string!("xbx"));
+    assert_eq!(
+        ctx.eval(crate::Source::from_bytes("r.lastIndex")).unwrap(),
+        JsValue::from(0)
+    );
+}

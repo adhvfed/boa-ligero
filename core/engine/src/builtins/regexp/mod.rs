@@ -3818,34 +3818,38 @@ impl RegExp {
         context: &Context,
     ) -> Option<LiteralReplace> {
         let object = pattern.as_object_borrowed()?;
-        let regexp = object.downcast_ref::<Self>()?;
-        let flags = regexp.flags;
         let replacement = replacement.as_string()?;
         let input = input.as_string()?;
-        if flags.contains(RegExpFlags::STICKY) || replacement.contains(b'$') {
+        if replacement.contains(b'$') {
             return None;
         }
 
         let intrinsics = context.intrinsics();
         let template = intrinsics.templates().regexp().shape();
-        let global = flags.contains(RegExpFlags::GLOBAL);
-        {
-            let object = object.try_borrow().ok()?;
-            if object.shape().to_addr_usize() != template.to_addr_usize()
-                || (!global && object.properties().storage[0].as_number().is_none())
+        let (flags, global, matcher, legacy_enabled) = {
+            let borrowed = object.try_borrow_as::<Self>()?;
+            let regexp = borrowed.data();
+            let flags = regexp.flags;
+            if flags.contains(RegExpFlags::STICKY) {
+                return None;
+            }
+            let global = flags.contains(RegExpFlags::GLOBAL);
+            if borrowed.shape().to_addr_usize() != template.to_addr_usize()
+                || (!global && borrowed.properties().storage[0].as_number().is_none())
             {
                 return None;
             }
-        }
-
-        let slots = intrinsics.regexp_prototype_slots.get()?;
-        if !slots.replace_methods_are_original() || context.check_runtime_limits().is_err() {
-            return None;
-        }
-
-        let matcher = Rc::clone(&regexp.matcher);
-        let legacy_enabled = regexp.legacy_realm_id == intrinsics.realm_id();
-        drop(regexp);
+            let slots = intrinsics.regexp_prototype_slots.get()?;
+            if !slots.replace_methods_are_original() || context.check_runtime_limits().is_err() {
+                return None;
+            }
+            (
+                flags,
+                global,
+                Rc::clone(&regexp.matcher),
+                regexp.legacy_realm_id == intrinsics.realm_id(),
+            )
+        };
         if global {
             object
                 .try_borrow_mut()
