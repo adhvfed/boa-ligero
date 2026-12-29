@@ -26,17 +26,18 @@ pub(super) fn stringify(value: &JsValue, context: &mut Context) -> JsResult<Opti
     let constructors = context.intrinsics().constructors();
     let object = constructors.object().prototype_ref();
     let array = constructors.array().prototype_ref();
-    let key = PropertyKey::from(js_string!("toJSON"));
+    let to_json = PropertyKey::from(js_string!("toJSON"));
     if object.borrow().prototype().is_some()
         || !array.borrow().shape().has_prototype(object)
-        || object.borrow().shape().lookup(&key).is_some()
-        || array.borrow().shape().lookup(&key).is_some()
+        || object.borrow().shape().lookup(&to_json).is_some()
+        || array.borrow().shape().lookup(&to_json).is_some()
     {
         return Ok(None);
     }
     let mut writer = Writer {
         output: Latin1JsStringBuilder::new(),
         ancestors: arrayvec::ArrayVec::new(),
+        to_json,
         charged: 0,
     };
     if !writer.value(value, context)? || writer.output.len() > StringBuiltin::MAX_STRING_LENGTH {
@@ -50,6 +51,7 @@ pub(super) fn stringify(value: &JsValue, context: &mut Context) -> JsResult<Opti
 struct Writer {
     output: Latin1JsStringBuilder,
     ancestors: arrayvec::ArrayVec<usize, FAST_DEPTH>,
+    to_json: PropertyKey,
     charged: usize,
 }
 
@@ -194,6 +196,7 @@ impl Writer {
             || !borrowed
                 .shape()
                 .has_prototype(context.intrinsics().constructors().object().prototype_ref())
+            || borrowed.shape().lookup(&self.to_json).is_some()
         {
             return Ok(false);
         }
@@ -205,7 +208,6 @@ impl Writer {
                 };
                 if slot.attributes.is_accessor_descriptor()
                     || !slot.attributes.contains(SlotAttributes::ENUMERABLE)
-                    || key == &js_string!("toJSON")
                     || !self.separator(i, context)?
                     || !self.quote(key, context)?
                 {

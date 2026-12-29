@@ -664,3 +664,32 @@ fn speculative_stringify_restarts_before_observable_access() {
     "#,
     )]);
 }
+
+#[test]
+fn speculative_stringify_checks_own_to_json_before_scanning_properties() {
+    let mut context = crate::Context::default();
+    let value = context
+        .eval(crate::Source::from_bytes(
+            "({ big: 'a'.repeat(200_000), toJSON: Number })",
+        ))
+        .unwrap();
+    let interrupt = context.interrupt_handle();
+    interrupt.interrupt();
+    // If speculative serialization scanned `big` before checking own `toJSON`,
+    // charging native work on `big` would trigger the interrupt and fail.
+    let result = super::Json::stringify(&JsValue::undefined(), &[value], &mut context)
+        .expect("own toJSON must bypass speculative property scanning");
+    assert_eq!(result, JsValue::from(js_string!("0")));
+
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const nonCallable = { a: 1, toJSON: 123 };
+            const nonEnum = { a: 1 };
+            Object.defineProperty(nonEnum, 'toJSON', { value() { return 7; } });
+            return JSON.stringify(nonCallable) === '{"a":1,"toJSON":123}'
+                && JSON.stringify(nonEnum) === '7';
+        })()
+    "#,
+    )]);
+}
