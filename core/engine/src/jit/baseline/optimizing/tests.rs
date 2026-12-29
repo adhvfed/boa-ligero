@@ -5,6 +5,7 @@ use crate::{Context, JsValue, NativeFunction, Source, jit::JitThresholds, js_str
 use super::{OptimizingStats, Tier};
 
 mod host_borrows;
+mod mapped_arguments;
 
 fn optimizing_context() -> Context {
     let mut context = Context::builder().jit(true).build().expect("JIT context");

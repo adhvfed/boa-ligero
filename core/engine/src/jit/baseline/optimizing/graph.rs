@@ -20,7 +20,10 @@ use crate::{
     JsObject, JsStr, JsString, JsSymbol, JsValue, JsVariant,
     builtins::{
         Array, BuiltInConstructor, OrdinaryObject,
-        function::{BoundFunction, OrdinaryFunction, ThisMode, try_construct_ordinary_receiver},
+        function::{
+            BoundFunction, OrdinaryFunction, ThisMode, arguments::MappedArguments,
+            try_construct_ordinary_receiver,
+        },
     },
     environments::{DeclarativeEnvironment, Environment},
     native_function::{NativeFunctionObject, NativeFunctionPointer},
@@ -28,7 +31,7 @@ use crate::{
         ErasedObject, IndexedProperties, JitInlineTemplate, ObjectStorage, PROTOTYPE, SharedI32,
         SharedI32Handle,
         internal_methods::{
-            ordinary_get_prototype_of,
+            VTABLE_TAG_MAPPED_ARGUMENTS, ordinary_get_prototype_of,
             prototype::{has_fixed_builtin, ordinary_chain_contains},
         },
         shape::{
@@ -12426,6 +12429,15 @@ extern "C" fn type_of(bits: u64, names: *const JsValue) -> *const JsValue {
     }
 }
 
+#[inline]
+pub(super) fn read_mapped_arguments_index(object: &JsObject, index: u32) -> Option<JsValue> {
+    let object = object.try_borrow_as::<MappedArguments>()?;
+    if let Some(value) = object.data().get(index) {
+        return Some(value);
+    }
+    object.properties().get_indexed_data_property(index)
+}
+
 extern "C" fn read_indexed(
     activation: *mut Activation,
     receiver_bits: u64,
@@ -12441,9 +12453,47 @@ extern "C" fn read_indexed(
     if index < 0 {
         return 0;
     }
-    if !object.uses_ordinary_property_reads() {
+    let index_u32 = index as u32;
+    let value = if object.uses_ordinary_property_reads() {
+        let Ok(object) = object.try_borrow() else {
+            return 0;
+        };
+        let idx = index as usize;
+        match object.properties().indexed_properties().as_ref() {
+            crate::object::IndexedPropertiesRef::DenseI32(values) => {
+                let Some(&value) = values.get(idx) else {
+                    return 0;
+                };
+                // SAFETY: caller provides a valid writable Value slot.
+                unsafe {
+                    out.write(Value::from_bits(JsValue::new(value).jit_bits()));
+                }
+                return 1;
+            }
+            crate::object::IndexedPropertiesRef::DenseF64(values) => {
+                let Some(&value) = values.get(idx) else {
+                    return 0;
+                };
+                // SAFETY: caller provides a valid writable Value slot.
+                unsafe {
+                    out.write(Value::from_bits(JsValue::new(value).jit_bits()));
+                }
+                return 1;
+            }
+            _ => {}
+        }
+        let Some(value) = object.properties().get_indexed_data_property(index_u32) else {
+            return 0;
+        };
+        value
+    } else if object.vtable_tag() == VTABLE_TAG_MAPPED_ARGUMENTS {
+        let Some(value) = read_mapped_arguments_index(&object, index_u32) else {
+            return 0;
+        };
+        value
+    } else {
         // Only values that need no root for the activation.
-        let Some(value) = typed_array_get_index(&object, index as u32)
+        let Some(value) = typed_array_get_index(&object, index_u32)
             .filter(|value| value.is_number() || value.is_undefined())
         else {
             return 0;
@@ -12453,36 +12503,6 @@ extern "C" fn read_indexed(
             out.write(Value::from_bits(value.jit_bits()));
         }
         return 1;
-    }
-    let Ok(object) = object.try_borrow() else {
-        return 0;
-    };
-    let idx = index as usize;
-    match object.properties().indexed_properties().as_ref() {
-        crate::object::IndexedPropertiesRef::DenseI32(values) => {
-            let Some(&value) = values.get(idx) else {
-                return 0;
-            };
-            // SAFETY: caller provides a valid writable Value slot.
-            unsafe {
-                out.write(Value::from_bits(JsValue::new(value).jit_bits()));
-            }
-            return 1;
-        }
-        crate::object::IndexedPropertiesRef::DenseF64(values) => {
-            let Some(&value) = values.get(idx) else {
-                return 0;
-            };
-            // SAFETY: caller provides a valid writable Value slot.
-            unsafe {
-                out.write(Value::from_bits(JsValue::new(value).jit_bits()));
-            }
-            return 1;
-        }
-        _ => {}
-    }
-    let Some(value) = object.properties().get_indexed_data_property(index as u32) else {
-        return 0;
     };
     let bits = value.jit_bits();
     if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
@@ -15538,13 +15558,7 @@ pub(super) extern "C" fn materialize_virtual_arguments(
                 })
                 .cloned()
                 .unwrap_or_else(|| function.realm.environment().clone());
-            crate::builtins::function::arguments::MappedArguments::new(
-                &func_obj,
-                &[],
-                &values,
-                &env,
-                ctx,
-            )
+            MappedArguments::new(&func_obj, &[], &values, &env, ctx)
         } else {
             crate::builtins::function::arguments::UnmappedArguments::new(&values, ctx)
         };
