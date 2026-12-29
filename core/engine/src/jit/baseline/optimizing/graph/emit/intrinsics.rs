@@ -54,6 +54,19 @@ impl Emitter<'_, '_> {
                     bits: self.float_bits(value),
                 }
             }
+            Intrinsic::MathImul => {
+                // JS converts both numbers modulo 2^32. Keep the low word of
+                // the product, even when a double product would lose precision.
+                let [left, right] = [first + 2, first + 3].map(|index| {
+                    self.read_numeric_int32(
+                        RegSlot::Boxed(frame.operands[index]),
+                        frame.types.operand(op_index, index),
+                        miss,
+                    )
+                });
+                let product = self.builder.ins().imul(left, right);
+                self.integer_value(product)
+            }
             Intrinsic::MathPow => {
                 let base = frame.operands[first + 2].get(self.builder);
                 let exponent = frame.operands[first + 3].get(self.builder);

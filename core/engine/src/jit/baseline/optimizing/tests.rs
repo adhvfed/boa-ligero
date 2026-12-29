@@ -3400,6 +3400,33 @@ fn array_push_and_pop_intrinsics_handle_dense_arrays_roots_and_edge_cases() {
 }
 
 #[test]
+fn math_imul_wraps_numbers_and_resumes_before_observable_conversions() {
+    let stats = differential(
+        r#"
+        function mul(a, b) { return Math.imul(a, b); }
+        let sum = 0;
+        for (let i = 0; i < 256; ++i) sum += mul(i, -3);
+        let order = "";
+        const x = {valueOf() { order += "x"; return -3; }};
+        const y = {valueOf() { order += "y"; return 7; }};
+        const result = [
+            sum, mul(0xffffffff, 0xffffffff), mul(0x7fffffff, 2),
+            mul(-2.9, 4294967299.75), Object.is(mul(-0, 1), 0),
+            mul(NaN, -5), mul(0x20000000000002, 11), mul(2 ** 64, 7),
+            mul(Infinity, 7), mul("9", 5), mul(x, y), order
+        ];
+        try { mul(1n, y); } catch (error) { result.push(error.name, order); }
+        Math.imul = (a, b) => a - b;
+        result.push(mul(7, 3));
+        result.join("|");
+        "#,
+        "-97920|1|-2|-6|true|0|22|0|0|45|-21|xy|TypeError|xy|4",
+    );
+    assert!(stats.entries >= 240, "{stats:?}");
+    assert!(stats.materialized_calls < 16, "{stats:?}");
+}
+
+#[test]
 fn math_random_and_pow_intrinsics_match_ecmascript_semantics() {
     const POW_SOURCE: &str = r#"
         function pow2(a, b) {

@@ -4523,7 +4523,7 @@ impl Plan {
                     let first = op.depth - argc - 2;
                     let result_type = if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
                         match kind {
-                            Intrinsic::ArrayPush => KnownType::Int32,
+                            Intrinsic::ArrayPush | Intrinsic::MathImul => KnownType::Int32,
                             Intrinsic::Sqrt | Intrinsic::MathRandom | Intrinsic::MathPow => {
                                 KnownType::Float
                             }
@@ -6237,6 +6237,7 @@ pub(super) enum Intrinsic {
     Max,
     MathRandom,
     MathPow,
+    MathImul,
     ArrayPush,
     ArrayPop,
     ArraySlice(usize),
@@ -6252,7 +6253,7 @@ impl Intrinsic {
         use crate::builtins::{array::Array, math::Math, string::String as JsStringBuiltin};
         let object = callee.as_object_borrowed()?;
         let native = object.downcast_ref::<NativeFunctionObject>()?;
-        let candidates: [(NativeFunctionPointer, Self); 16] = [
+        let candidates: [(NativeFunctionPointer, Self); 17] = [
             (Math::sqrt, Self::Sqrt),
             (Math::floor, Self::Floor),
             (Math::ceil, Self::Ceil),
@@ -6262,6 +6263,7 @@ impl Intrinsic {
             (Math::max, Self::Max),
             (Math::random, Self::MathRandom),
             (Math::pow, Self::MathPow),
+            (Math::imul, Self::MathImul),
             (Array::push, Self::ArrayPush),
             (Array::pop, Self::ArrayPop),
             (Array::slice, Self::ArraySlice(arguments)),
@@ -6283,7 +6285,7 @@ impl Intrinsic {
         match self {
             Self::MathRandom | Self::ArrayPop => 0,
             Self::ArraySlice(argc) | Self::ArraySplice(argc) => argc,
-            Self::Min | Self::Max | Self::MathPow => 2,
+            Self::Min | Self::Max | Self::MathPow | Self::MathImul => 2,
             _ => 1,
         }
     }
