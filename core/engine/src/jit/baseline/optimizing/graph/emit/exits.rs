@@ -383,30 +383,7 @@ impl Emitter<'_, '_> {
                 .get(def.obj_reg as usize)
                 .is_some_and(Option::is_some)
         {
-            let undef = self.word(JsValue::undefined().jit_bits() as usize);
-            let (a, b) = if def.has_v0 {
-                let v0 = match &saved.state[def.obj_reg as usize] {
-                    Some(SnapshotValue::Concrete(pair)) => pair.bits,
-                    Some(SnapshotValue::I32(raw)) => Self::box_i32_value(self.builder, *raw).bits,
-                    Some(SnapshotValue::F64(raw)) => Self::box_f64_value(self.builder, *raw).bits,
-                    Some(SnapshotValue::Bool(raw)) => Self::box_bool_value(self.builder, *raw).bits,
-                    _ => unreachable!("deferred literal register must be concrete"),
-                };
-                if def.slot0 == 0 {
-                    (v0, undef)
-                } else {
-                    (undef, v0)
-                }
-            } else {
-                (undef, undef)
-            };
-            let func_val = self.word(def.function_ptr);
-            let meta_val = self.word(def.meta_ptr);
-            let bits = self.helper(
-                self.signatures.fetch_captured_batch,
-                new_object_literal_2_deopt as *const () as usize,
-                &[self.activation, func_val, meta_val, a, b],
-            );
+            let bits = self.materialize_deferred_exit(def);
             let mut state = saved.state.clone();
             state[def.obj_reg as usize] = Some(SnapshotValue::Concrete(Pair { bits }));
             patched_saved = Snapshot {

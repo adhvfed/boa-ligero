@@ -263,7 +263,7 @@ impl Emitter<'_, '_> {
         }
         let ic = &function.code().ic[index];
         let own_slots_separate = transient_shared && !transient;
-        let own = ic.native_own_snapshots();
+        let mut own = ic.native_own_snapshots();
         if let Some((known_raw, needs_null_check)) = known_shape_info
             && let known_clean = known_raw & !Shape::JIT_INLINE_STORAGE_BIT
         {
@@ -545,6 +545,10 @@ impl Emitter<'_, '_> {
         let joined = self.create_block();
         self.builder.append_block_param(joined, WORD);
         let cache = ic.native_own_slot();
+        // Probe the shared direct map instead of walking a short PIC first.
+        if cache.is_megamorphic() {
+            own.clear();
+        }
         let inherited = ic.native_inherited_slots();
         let mut slots: Option<Block> = None;
         let mut own_slots: Option<Block> = None;
@@ -700,16 +704,17 @@ impl Emitter<'_, '_> {
             block
         });
         let inherited_miss = try_inherited_cache.unwrap_or(fallback);
-        let unique_cache = (own.is_empty() && inherited.is_empty()).then(|| {
-            let cache = Box::new(UniqueOwnCache::default());
-            let cache_ptr = std::ptr::from_ref(&*cache) as usize;
-            let slot_ptr = cache.slot_ptr() as usize;
-            self.dependencies.unique_own_caches.push(cache);
-            let block = self.create_block();
-            self.builder.append_block_param(block, WORD);
-            self.builder.append_block_param(block, WORD);
-            (cache_ptr, slot_ptr, block)
-        });
+        let unique_cache = (!cache.is_megamorphic() && own.is_empty() && inherited.is_empty())
+            .then(|| {
+                let cache = Box::new(UniqueOwnCache::default());
+                let cache_ptr = std::ptr::from_ref(&*cache) as usize;
+                let slot_ptr = cache.slot_ptr() as usize;
+                self.dependencies.unique_own_caches.push(cache);
+                let block = self.create_block();
+                self.builder.append_block_param(block, WORD);
+                self.builder.append_block_param(block, WORD);
+                (cache_ptr, slot_ptr, block)
+            });
         let check_tag = unique_cache.is_some();
         let unique_miss = unique_cache.map(|(_, _, block)| block);
         let inherited_only = own.is_empty() && !inherited.is_empty();
@@ -2301,7 +2306,7 @@ impl Emitter<'_, '_> {
             _ => None,
         };
         let ic = &function.code().ic[index];
-        let own: Vec<_> = ic
+        let mut own: Vec<_> = ic
             .native_own_snapshots()
             .into_iter()
             .filter(|entry| entry.writable)
@@ -2527,6 +2532,10 @@ impl Emitter<'_, '_> {
         self.builder.set_cold_block(fallback);
         let done = self.builder.create_block();
         let cache = ic.native_own_slot();
+        // Probe the shared direct map instead of walking a short PIC first.
+        if cache.is_megamorphic() {
+            own.clear();
+        }
         let transitions: Vec<_> = if ic.megamorphic.get() {
             Vec::new()
         } else {

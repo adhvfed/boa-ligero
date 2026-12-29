@@ -1465,6 +1465,19 @@ impl Emitter<'_, '_> {
                     }
                     Binary::Add => {
                         let force_f64 = frame.types.is_float_demanded(op_index);
+                        if matches!(rhs_ty.kind(), KnownType::String | KnownType::TypeName)
+                            && let Some(result) = self.concat_in_loop(
+                                frame,
+                                op_index,
+                                usize::from(dst),
+                                lhs_slot,
+                                rhs_slot,
+                                miss,
+                            )
+                        {
+                            reg(dst).set_pair(self.builder, result);
+                            return None;
+                        }
                         self.add_typed(
                             reg(dst),
                             lhs_slot,

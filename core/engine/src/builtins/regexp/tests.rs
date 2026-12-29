@@ -804,6 +804,36 @@ fn fused_regexp_loops_match_interpreter() {
             }
             out.push(gGlobalRe.lastIndex, gTrimRe.lastIndex);
 
+            gGlobalRe.lastIndex = 4;
+            for (var i = 0; i < 4; i++) {
+                a2[i].split(gGlobalRe);
+                a2[i].split(/(a)/gi);
+            }
+            out.push(gGlobalRe.lastIndex, RegExp.lastMatch, RegExp.$1);
+            for (var i = 0; i < 4; i++) {
+                a2[i].match(gGlobalRe);
+                a2[i].match(/(b)/gi);
+            }
+            out.push(gGlobalRe.lastIndex, RegExp.lastMatch, RegExp.$1);
+
+            // A previously guarded slot can be replaced without a shape change.
+            const oldSplit = String.prototype.split;
+            const oldMatch = String.prototype.match;
+            let splitCalls = 0, matchCalls = 0;
+            function discarded() {
+                for (var j = 0; j < 4; j++) {
+                    a2[j].match(gGlobalRe);
+                    a2[j].split(gGlobalRe);
+                }
+            }
+            discarded();
+            String.prototype.split = function() { ++splitCalls; };
+            String.prototype.match = function() { ++matchCalls; };
+            discarded();
+            String.prototype.split = oldSplit;
+            String.prototype.match = oldMatch;
+            out.push(splitCalls, matchCalls);
+
             // Empty loop must not touch lastIndex
             gGlobalRe.lastIndex = 9;
             for (var i = 4; i < 4; i++) {
@@ -1099,6 +1129,117 @@ fn fused_regexp_loops_publish_the_last_successful_match() {
 }
 
 #[test]
+fn literal_replace_rejects_oversized_results_before_allocation() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            const input = "a".repeat(100_000);
+            const replacement = "b".repeat(100_000);
+            const re = /(a)/g;
+            re.lastIndex = 10;
+            function discard() { input.replace(re, replacement); }
+        "#,
+        ),
+        TestAction::assert_native_error(
+            "input.replace(/a/g, replacement)",
+            JsNativeErrorKind::Range,
+            "Invalid string length",
+        ),
+        TestAction::assert_native_error(
+            "discard()",
+            JsNativeErrorKind::Range,
+            "Invalid string length",
+        ),
+        TestAction::assert("re.lastIndex === 0 && RegExp.$1 === 'a' && RegExp.rightContext === ''"),
+        TestAction::assert_native_error(
+            r#""Ω".repeat(100_000).replace(/Ω/gu, replacement)"#,
+            JsNativeErrorKind::Range,
+            "Invalid string length",
+        ),
+        TestAction::assert_native_error(
+            r#"input.replace(/(?:)/g, "Ω".repeat(100_000))"#,
+            JsNativeErrorKind::Range,
+            "Invalid string length",
+        ),
+        // The conservative bound also covers sparse matches and misses.
+        TestAction::assert("input.replace(/a+/g, replacement) === replacement"),
+        TestAction::assert("input.replace(/x/g, replacement) === input"),
+    ]);
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_discarded_replace_checks_each_input_before_advancing_the_loop() {
+    use crate::{Context, Source};
+
+    let source = format!(
+        r#"
+        const data = ["a", "b", "a", "a".repeat(100_000)];
+        const re = /a/g;
+        const stateful = /./g;
+        function scan(n) {{
+            for (let i = 0; i < n; ++i) {{
+                stateful.exec("123456");
+                data[i].replace(re, "{}");
+            }}
+        }}
+        for (let i = 0; i < 8; ++i) scan(3);
+        stateful.lastIndex = 0;
+        let error;
+        try {{ scan(4); }} catch (e) {{ error = e.name + ":" + e.message; }}
+        [error, stateful.lastIndex, re.lastIndex].join();
+    "#,
+        "b".repeat(100_000)
+    );
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, false);
+    let result = context.eval(Source::from_bytes(&source)).unwrap();
+    assert_eq!(
+        result.as_string().unwrap().to_std_string_escaped(),
+        "RangeError:Invalid string length,4,0"
+    );
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[test]
+fn fused_discarded_split_uses_the_intrinsic_splitters_legacy_statics() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        function Fake() {}
+        Fake.prototype = RegExp.prototype;
+        const re = Reflect.construct(RegExp, ["(a)"], Fake);
+        function scan() {
+            for (let i = 0; i < 80; ++i) "a".split(re);
+        }
+        scan();
+        /(old)/.exec("old");
+        scan();
+        [RegExp.lastMatch, RegExp.$1].join();
+    "#;
+    for jit in [false, true] {
+        let mut context = Context::builder().jit(jit).build().unwrap();
+        if jit {
+            crate::jit::configure_for_tests(&mut context, false);
+        }
+        let result = context.eval(Source::from_bytes(source)).unwrap();
+        assert_eq!(
+            result.as_string().unwrap().to_std_string_escaped(),
+            "a,a",
+            "jit={jit}"
+        );
+    }
+}
+
+#[test]
 fn discarded_global_replace_resolves_the_final_match_only_after_success() {
     run_test_actions([
         TestAction::run(indoc! {r#"
@@ -1181,5 +1322,40 @@ fn unicode_last_index_selects_the_character_containing_the_code_unit() {
             return lone.exec(input) === null && lone.lastIndex === 0;
         })()
     "#,
+    )]);
+}
+
+#[test]
+fn global_ranges_preserve_captures_case_folding_and_observable_exec() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const re = /(?<letter>a)(b)?/gi;
+            const input = "x".repeat(128) + "AB a";
+            re.lastIndex = 50;
+            if (input.match(re).join() !== "AB,a" || re.lastIndex !== 0 ||
+                RegExp.$1 !== "a" || RegExp.$2 !== "") return false;
+            re.lastIndex = 99;
+            if (!input.replace(re,"!").endsWith("! !") || re.lastIndex !== 0 ||
+                !input.replace(re,"$<letter>-$2-$$").endsWith("A-B-$ a--$")) return false;
+            if ("\u212AſKS".match(/[ks]/giu).join() !== "\u212A,ſ,K,S" ||
+                "\u212AſKS".match(/k|s/gi).join() !== "K,S" ||
+                !/k.z/iu.test("=".repeat(100)+"\u212AAZ") ||
+                !/s.z/iu.test("=".repeat(100)+"ſAZ") ||
+                !/a.z/i.test("é".repeat(100)+"AxZ")) return false;
+            let calls = 0;
+            class Custom extends RegExp {
+                get flags(){ ++calls; return "g"; }
+                exec(s){ ++calls; return super.exec(s); }
+            }
+            const custom = new Custom("a","g");
+            if ("aba".match(custom).join() !== "a,a" || calls !== 4) return false;
+            if ("aba".replace(custom,"!a") !== "!ab!a" || calls !== 8) return false;
+            let r = /a/g;
+            Object.defineProperty(r,"lastIndex",{writable:false});
+            try { "a".match(r); return false } catch(e) { if (!(e instanceof TypeError)) return false }
+            return "a".split(r).join() === ",";
+        })()
+        "#,
     )]);
 }

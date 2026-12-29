@@ -821,6 +821,26 @@ impl JsString {
         concat_pair_slow(x, y)
     }
 
+    /// Append to a uniquely owned growable string without allocating another
+    /// header. Older ranges in the same backing buffer remain immutable.
+    #[inline]
+    pub fn try_append_unique(&mut self, piece: JsStr<'_>) -> bool {
+        if self.kind() != JsStringKind::Growable
+            || self.refcount() != Some(1)
+            || self.len().saturating_add(piece.len()) > StringHeader::MAX_LEN
+        {
+            return false;
+        }
+        // SAFETY: The tag identifies the allocation, the refcount excludes
+        // other handles to this header and &mut excludes borrowed ranges.
+        unsafe {
+            self.ptr
+                .cast::<GrowableString>()
+                .as_mut()
+                .append_unique(piece)
+        }
+    }
+
     /// Concatenates two strings, reusing uninitialized space in their backing allocations.
     #[must_use]
     #[inline]
@@ -836,7 +856,7 @@ impl JsString {
     #[must_use]
     #[inline]
     pub fn concat_within(&self, other: &Self, max_copied: usize) -> Option<(Self, usize)> {
-        const MIN_GROWABLE_LENGTH: usize = 256;
+        const MIN_GROWABLE_LENGTH: usize = 32;
 
         let left = self.as_str();
         let right = other.as_str();

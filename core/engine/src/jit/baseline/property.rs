@@ -1160,6 +1160,30 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .iconst(types::I64, cache.slot_ptr() as i64);
+        let cached = if cache.is_megamorphic() {
+            // Same direct map as NativeOwnCache::observe. A collision can
+            // only miss: both pointer and immutable layout ID are guarded.
+            let low = self
+                .builder
+                .ins()
+                .ushr_imm(actual, i64::from(NativeOwnCache::LOW_SHIFT));
+            let high = self
+                .builder
+                .ins()
+                .ushr_imm(actual, i64::from(NativeOwnCache::HIGH_SHIFT));
+            let hash = self.builder.ins().bxor(low, high);
+            let index = self
+                .builder
+                .ins()
+                .band_imm(hash, (NativeOwnCache::SETS - 1) as i64);
+            let offset = self
+                .builder
+                .ins()
+                .imul_imm(index, size_of::<NativeOwnSlot>() as i64);
+            self.builder.ins().iadd(cached, offset)
+        } else {
+            cached
+        };
         let expected = self.load(types::I64, cached, offset_of!(NativeOwnSlot, shape));
         self.require_shape(actual, expected);
         let live_id = self.load(types::I64, actual, SharedShape::JIT_LAYOUT_ID_OFFSET);

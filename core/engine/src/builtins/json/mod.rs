@@ -400,3 +400,28 @@ impl Json {
         Ok(result.into())
     }
 }
+
+/// Length of the Latin-1 prefix free of quotes, backslashes and control bytes.
+/// Subtraction can propagate a borrow to the next byte, so inspect a candidate
+/// word byte by byte. A word with no high bits set is safe to skip in full.
+#[inline]
+fn plain_prefix(bytes: &[u8]) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = ONES * 0x80;
+    let zero = |x: u64| x.wrapping_sub(ONES) & !x;
+    let mut pos = 0;
+    while let Some(block) = bytes[pos..].first_chunk::<8>() {
+        let word = u64::from_ne_bytes(*block);
+        let controls = word.wrapping_sub(ONES * 0x20) & !word;
+        let quotes = zero(word ^ (ONES * 0x22));
+        let slashes = zero(word ^ (ONES * 0x5c));
+        if (controls | quotes | slashes) & HIGH != 0 {
+            break;
+        }
+        pos += 8;
+    }
+    pos + bytes[pos..]
+        .iter()
+        .take_while(|&&b| b >= 0x20 && b != b'"' && b != b'\\')
+        .count()
+}

@@ -162,7 +162,7 @@ impl GrowableString {
         Some(Self::into_string(backing, start, length))
     }
 
-    pub(crate) fn try_append(&self, piece: JsStr<'_>) -> Option<JsString> {
+    fn extend_backing(&self, piece: JsStr<'_>) -> Option<usize> {
         let length = self.header.header.len();
         let end = self.start + length;
         match &self.backing {
@@ -171,11 +171,24 @@ impl GrowableString {
             }
             Backing::Utf16(buffer) => buffer.try_append(end, utf16_units(piece))?,
         }
-        Some(Self::into_string(
-            self.backing.clone(),
-            self.start,
-            length + piece.len(),
-        ))
+        Some(length + piece.len())
+    }
+
+    pub(crate) fn try_append(&self, piece: JsStr<'_>) -> Option<JsString> {
+        let length = self.extend_backing(piece)?;
+        Some(Self::into_string(self.backing.clone(), self.start, length))
+    }
+
+    pub(crate) fn append_unique(&mut self, piece: JsStr<'_>) -> bool {
+        let Some(length) = self.extend_backing(piece) else {
+            return false;
+        };
+        self.header.header = StringHeader::new(
+            length,
+            JsStringKind::Growable,
+            matches!(self.backing, Backing::Latin1(_)),
+        );
+        true
     }
 
     pub(crate) fn try_prepend(&self, piece: JsStr<'_>) -> Option<JsString> {

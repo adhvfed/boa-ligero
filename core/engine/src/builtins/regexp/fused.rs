@@ -4,18 +4,20 @@ use super::{
     IntrinsicSlot, Intrinsics, JsObject, JsString, JsValue, MatchSummary, Number, RegExp,
     RegExpFlags, RegExpPrototypeSlots, Regex, Shape, with_literal_entry,
 };
-use crate::js_string;
+use crate::{builtins::BuiltInConstructor, js_string};
 use boa_gc::{Finalize, Trace};
 use std::rc::Rc;
 
 #[derive(Debug, Trace, Finalize)]
-pub(super) struct StringReplaceGuard {
+pub(super) struct StringMethodGuard {
     prototype: JsObject,
     shape: Shape,
     replace: IntrinsicSlot,
+    split: IntrinsicSlot,
+    match_method: IntrinsicSlot,
 }
 
-impl StringReplaceGuard {
+impl StringMethodGuard {
     pub(super) fn new(intrinsics: &Intrinsics) -> Self {
         let prototype = intrinsics.constructors().string().prototype();
         let object = prototype.borrow();
@@ -29,16 +31,73 @@ impl StringReplaceGuard {
             prototype: prototype.clone(),
             shape: shape.clone(),
             replace,
+            split: IntrinsicSlot::new(
+                shape,
+                &object.properties().storage,
+                &js_string!("split").into(),
+            ),
+            match_method: IntrinsicSlot::new(
+                shape,
+                &object.properties().storage,
+                &js_string!("match").into(),
+            ),
         }
     }
 
     #[inline]
-    fn is_original(&self) -> bool {
+    fn is_original(&self, method: Method) -> bool {
         let Ok(prototype) = self.prototype.try_borrow() else {
             return false;
         };
+        let slot = match method {
+            Method::Exec => return false,
+            Method::Replace => &self.replace,
+            Method::Match => &self.match_method,
+            Method::Split => &self.split,
+        };
         prototype.shape().to_addr_usize() == self.shape.to_addr_usize()
-            && self.replace.is_original(&prototype.properties().storage)
+            && slot.is_original(&prototype.properties().storage)
+    }
+}
+
+/// Observable operations of a discarded call. Split uses a temporary
+/// matcher and never reads or writes the original expression's lastIndex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    Exec,
+    Replace,
+    Match,
+    Split,
+}
+
+impl Method {
+    pub(crate) fn guarded(self, context: &crate::Context) -> bool {
+        let intrinsics = context.intrinsics();
+        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
+            return false;
+        };
+        if self == Self::Exec {
+            return slots.exec_is_original();
+        }
+        slots.string_methods.is_original(self)
+            && match self {
+                Self::Exec => unreachable!(),
+                Self::Replace => slots.replace_methods_are_original(),
+                Self::Match => slots.getters_are_original(|storage| {
+                    slots.match_method.is_original(storage)
+                        && slots.flags.is_original(storage)
+                        && slots.exec.is_original(storage)
+                }),
+                Self::Split => {
+                    context.runtime_limits().stack_size_limit()
+                        > context
+                            .vm
+                            .stack
+                            .len()
+                            .saturating_add(RegExp::CONSTRUCTOR_ARGUMENTS + 3)
+                        && slots.splitter_is_builtin(true)
+                }
+            }
     }
 }
 
@@ -78,6 +137,12 @@ impl FusedMatcher {
         ))
     }
 
+    // Non-replace calls carry a zero replacement length.
+    pub(crate) fn can_discard(&self, input: &JsString, replacement_len: usize) -> bool {
+        replacement_len == 0
+            || RegExp::literal_replacement_fits(self.flags, input.len(), replacement_len)
+    }
+
     pub(crate) fn sticky(&self) -> bool {
         self.flags.contains(RegExpFlags::STICKY)
     }
@@ -94,11 +159,22 @@ impl FusedMatcher {
     )]
     pub(crate) fn run(
         &self,
-        replace: bool,
+        method: Method,
         input: &JsString,
         last_index: &mut u64,
     ) -> Option<MatchSummary> {
-        let result = if replace {
+        let result = if method == Method::Split {
+            let unicode = self
+                .flags
+                .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+            // Split ignores a terminal empty match unless the input itself
+            // is empty. Publish only the last match the splitter would see.
+            super::MatchInput::new(input, unicode)
+                .find_ranges_from(&self.matcher, 0, None)
+                .take_while(|range| input.is_empty() || range.start < input.len())
+                .last()
+                .map(MatchSummary::Range)
+        } else if method != Method::Exec {
             if self.flags.contains(RegExpFlags::GLOBAL) {
                 *last_index = 0;
             }
@@ -106,7 +182,9 @@ impl FusedMatcher {
         } else {
             RegExp::exec_matcher_unchecked(&self.matcher, self.flags, last_index, input)
         };
-        result.filter(|_| self.legacy_enabled)
+        // @@split constructs a fresh intrinsic splitter even when the
+        // original expression was constructed with a different newTarget.
+        result.filter(|_| method == Method::Split || self.legacy_enabled)
     }
 
     /// A single stateful exec over an unchanged string is deterministic
@@ -124,7 +202,7 @@ impl FusedMatcher {
         let mut remaining = count;
         while remaining > 0 {
             let previous = *last_index;
-            if let Some(summary) = self.run(false, input, last_index) {
+            if let Some(summary) = self.run(Method::Exec, input, last_index) {
                 pending = Some(summary);
             }
             remaining -= 1;
@@ -197,71 +275,32 @@ impl RegExp {
             .is_some_and(RegExpPrototypeSlots::exec_is_original)
     }
 
-    /// Check whether `String.prototype.replace` and `RegExp.prototype` methods/flag
-    /// getters are unmodified for fused loop execution.
-    #[inline]
-    pub(crate) fn fused_replace_prototypes_original(intrinsics: &Intrinsics) -> bool {
-        let Some(slots) = intrinsics.regexp_prototype_slots.get() else {
-            return false;
-        };
-        slots.string_replace.is_original() && slots.replace_methods_are_original()
-    }
-
-    /// Execute a fused `str.replace(re, 'lit')` whose result is discarded and
-    /// whose literal replacement has already been verified to contain no `$`.
-    #[inline]
-    pub(crate) fn try_fused_discarded_replace_obj(
+    /// Guarded by `Method::guarded` before resolving the operands.
+    pub(crate) fn fused_string_call(
+        method: Method,
+        replacement_len: usize,
+        matcher: &FusedMatcher,
+        object: Option<&JsObject>,
         input: &JsString,
-        pattern: &JsObject,
         intrinsics: &Intrinsics,
     ) -> bool {
-        if !Self::fused_replace_prototypes_original(intrinsics) {
-            return false;
-        }
-        let Some(mut object) = Self::borrow_standard(pattern, intrinsics) else {
-            return false;
-        };
-        let flags = object.data().flags;
-        let global = flags.contains(RegExpFlags::GLOBAL);
-        if flags.contains(RegExpFlags::STICKY)
-            || (!global && object.properties().storage[0].as_number().is_none())
+        if (matcher.sticky() && method != Method::Split)
+            || !matcher.can_discard(input, replacement_len)
         {
             return false;
         }
-        let re = object.data();
-        if re.legacy_realm_id == intrinsics.realm_id()
-            && let Some(summary) = Self::discarded_replace_match(&re.matcher, flags, input)
+        if method != Method::Split
+            && matcher.stateful()
+            && let Some(object) = object
         {
-            summary.publish(&re.matcher, flags, input, intrinsics);
+            let Ok(mut object) = object.try_borrow_mut() else {
+                return false;
+            };
+            object.properties_mut().write_slot(0, JsValue::new(0));
         }
-        if global && object.properties().storage[0].as_i32() != Some(0) {
-            object.properties_mut().storage.set(0, JsValue::new(0));
+        if let Some(summary) = matcher.run(method, input, &mut 0) {
+            matcher.publish(summary, input, intrinsics);
         }
         true
-    }
-
-    /// Execute a fused `str.replace(/pattern/flags, 'lit')` whose result is
-    /// discarded without allocating a temporary `RegExp` object when the
-    /// compiled literal is already cached in `LITERAL_REGEXP_CACHE`.
-    #[inline]
-    pub(crate) fn try_fused_discarded_replace_literal(
-        input: &JsString,
-        source: &JsString,
-        flags_source: &JsString,
-        intrinsics: &Intrinsics,
-    ) -> bool {
-        if !Self::fused_replace_prototypes_original(intrinsics) {
-            return false;
-        }
-        with_cached_literal(source, flags_source, |matcher, flags| {
-            if flags.contains(RegExpFlags::STICKY) {
-                return false;
-            }
-            if let Some(summary) = Self::discarded_replace_match(matcher, flags, input) {
-                summary.publish(matcher, flags, input, intrinsics);
-            }
-            true
-        })
-        .unwrap_or(false)
     }
 }

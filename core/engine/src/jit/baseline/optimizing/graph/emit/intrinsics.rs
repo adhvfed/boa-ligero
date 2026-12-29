@@ -66,6 +66,40 @@ impl Emitter<'_, '_> {
                     bits: self.float_bits(value),
                 }
             }
+            Intrinsic::ArraySlice(_) | Intrinsic::ArraySplice(_) => {
+                let splice = matches!(kind, Intrinsic::ArraySplice(_));
+                let discarded = frame
+                    .function
+                    .plan
+                    .operations
+                    .get(op_index + 1)
+                    .is_some_and(|next| next.pc == op.next && matches!(next.step, Step::Pop(None)));
+                let helper = if !splice {
+                    array_range::<false, false> as *const () as usize
+                } else if discarded {
+                    array_range::<true, true> as *const () as usize
+                } else {
+                    array_range::<true, false> as *const () as usize
+                };
+                let spilled = self
+                    .spill_borrowed_values(&frame.operands[first..op.depth], |operand, builder| {
+                        operand.get(builder)
+                    });
+                let count = self.word(argc);
+                let bits = self.helper(
+                    self.signatures.construct_receiver,
+                    helper,
+                    &[self.activation, spilled, count],
+                );
+                self.require_nonzero(bits, miss);
+                self.invalidate_slot_cache_gc();
+                if splice {
+                    self.slot_cache_mutated.record_index_or_length();
+                    self.downgrade_hoisted_dense_arrays();
+                    self.slot_cache.retain(|_, entry| !entry.is_index_or_length);
+                }
+                Pair { bits }
+            }
             Intrinsic::ArrayPush => {
                 let receiver = frame.operands[first].get(self.builder);
                 let argument = frame.operands[first + 2].get(self.builder);

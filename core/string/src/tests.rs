@@ -1024,3 +1024,25 @@ fn intern_static_latin1_and_utf16_preserve_contents_and_identity() {
     assert!(!long.is_static());
     assert_eq!(long.as_str(), long_src.as_str());
 }
+
+#[test]
+fn unique_append_reuses_only_a_private_header() {
+    let part = JsString::from("x");
+    let mut value = JsString::from("x".repeat(32))
+        .concat_with(&part)
+        .concat_with(&part);
+    assert_eq!(value.kind(), JsStringKind::Growable);
+    let shared = value.clone();
+    assert!(!value.try_append_unique(part.as_str()));
+    assert_eq!(shared.len(), 34);
+    drop(shared);
+    let old_ptr = value.ptr;
+    assert!(value.try_append_unique(part.as_str()));
+    assert_eq!(value.ptr, old_ptr);
+    assert_eq!(value.len(), 35);
+    assert!(!value.try_append_unique(JsStr::utf16(&[0xd800])));
+    let mut wide = value.concat_with(&JsString::from(&[0xd800][..]));
+    assert!(wide.try_append_unique(part.as_str()));
+    assert_eq!(wide.as_str().get_expect(35..), JsStr::utf16(&[0xd800, 120]));
+    assert_eq!(value.len(), 35);
+}

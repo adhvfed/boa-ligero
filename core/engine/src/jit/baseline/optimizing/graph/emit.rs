@@ -63,10 +63,11 @@ use super::{
     ObjectLiteralMeta, Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step,
     StoreCache, UniqueOwnCache, UniqueOwnSlot, VClosureAbs, ValueClasses, ValueTypes,
     VirtualClosureSite, VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable,
-    VirtualTypeContext, VirtualTypeTarget, array_pop, array_push, array_push_dense_grow,
-    binding_env_poison_flag, captured_slot, concat_string_range, concat_strings, concat_strings_3,
-    concat_strings_3_into_slot, construct_initialized_direct, construct_initialized_direct_2,
-    construct_ordinary_receiver, def_var_binding, define_own_property, drop_lazy_vm_env, equal,
+    VirtualTypeContext, VirtualTypeTarget, append_owned_string, array_pop, array_push,
+    array_push_dense_grow, array_range, binding_env_poison_flag, captured_slot,
+    concat_string_range, concat_strings, concat_strings_3, concat_strings_3_into_slot,
+    construct_initialized_direct, construct_initialized_direct_2, construct_ordinary_receiver,
+    def_var_binding, define_own_property, drop_lazy_vm_env, equal,
     fetch_captured_slots_batch_cached, find_const_instanceof_miss_chain, float_rem,
     frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function,
     get_private_field, global, global_declarative_slot, in_private, init_frame_binding,
@@ -81,12 +82,11 @@ use super::{
     materialize_virtual_array, materialize_virtual_closure, materialize_virtual_object,
     materialize_virtual_object_state, math_pow, math_random, new_array, new_array_one,
     new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
-    new_object_literal_2, new_object_literal_2_deopt, new_object_literal_i32_array_concat3,
-    push_array, read, read_indexed, read_unique, set_private_field, string_char_at,
-    string_char_code_at, to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
-    verify_const_deps_inner, verify_field_reps, verify_field_reps_inner, write, write_captured,
-    write_dense_element_slot, write_global, write_global_declarative, write_indexed,
-    write_new_object_slot, write_object_slot, write_slot,
+    new_object_literal_i32_array_concat3, push_array, read, read_indexed, read_unique,
+    set_private_field, string_char_at, string_char_code_at, to_string_primitive, truthy,
+    type_name_index, type_of, verify_const_deps, verify_const_deps_inner, verify_field_reps,
+    verify_field_reps_inner, write, write_captured, write_dense_element_slot, write_global,
+    write_global_declarative, write_indexed, write_new_object_slot, write_object_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -721,6 +721,11 @@ pub(in super::super) struct Dependencies {
         reason = "each metadata address is embedded in generated code before the vec finishes growing"
     )]
     object_literals: Vec<Box<ObjectLiteralMeta>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "templates have stable addresses embedded in generated code"
+    )]
+    deferred_literals: Vec<Box<MaterializeTemplate>>,
     #[cfg(not(feature = "trace"))]
     #[allow(
         clippy::vec_box,
@@ -2277,7 +2282,7 @@ struct Emitter<'a, 'b> {
     vclosure_defs: FxHashMap<u32, VClosureDefState>,
     /// Tail-jump targets for active virtual closures with `has_tail_calls == true`.
     vclosure_targets: FxHashMap<u32, VClosureTailTarget>,
-    /// Active deferred 2-field object literal state, materialized on cold caller exits.
+    /// Active deferred object literal state (1..=8 fields), materialized on cold caller exits.
     deferred_literal_exit: Option<DeferredLiteralExit>,
     /// `SharedShape` addresses (`to_addr_usize()`) whose `SlotRep` or `SlotShape`
     /// may be relied upon by this artifact, pre-scanned before emission.

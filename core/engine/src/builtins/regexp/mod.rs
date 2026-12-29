@@ -435,7 +435,7 @@ pub(crate) struct RegExpPrototypeSlots {
         not(feature = "jsvalue-enum"),
         not(feature = "trace")
     ))]
-    string_replace: fused::StringReplaceGuard,
+    string_methods: fused::StringMethodGuard,
 }
 
 impl RegExpPrototypeSlots {
@@ -493,7 +493,7 @@ impl RegExpPrototypeSlots {
                 not(feature = "jsvalue-enum"),
                 not(feature = "trace")
             ))]
-            string_replace: fused::StringReplaceGuard::new(intrinsics),
+            string_methods: fused::StringMethodGuard::new(intrinsics),
         }
     }
 
@@ -2997,6 +2997,15 @@ impl RegExp {
         Ok(Some(a))
     }
 
+    /// Scan unmetered, non-sticky global matches without allocating captures.
+    /// Plain literals can search the whole buffer in one pass.
+    #[inline]
+    fn latin1_ranges(matcher: &Regex, bytes: &[u8], mut found: impl FnMut(Range)) {
+        if !matcher.for_each_plain_literal_latin1(bytes, &mut found) {
+            matcher.find_ranges_from_latin1(bytes, 0).for_each(found);
+        }
+    }
+
     /// Match with the intrinsic `RegExp` matcher when the observable properties are original.
     pub(crate) fn try_match_builtin(
         rx: &JsObject,
@@ -3073,21 +3082,41 @@ impl RegExp {
             }
         } else {
             let regexp = rx.downcast_ref::<Self>()?;
-            let input_units = MatchInput::new(input, full_unicode);
-            let mut ranges = input_units.find_ranges_from(&regexp.matcher, 0, None);
-            if let Some(first) = ranges.next() {
-                let mut last = first.clone();
-                let mut elems = crate::object::DenseElementVec::new();
-                elems.push(input.get_expect(first).into());
-                for range in ranges {
-                    last = range.clone();
-                    elems.push(input.get_expect(range).into());
-                }
-                let matcher = legacy_enabled.then(|| Rc::clone(&regexp.matcher));
-                (Some(elems), Some(last), matcher)
+            let mut elems = crate::object::DenseElementVec::new();
+            let mut last = None;
+            if let JsStrVariant::Latin1(bytes) = input.as_str().variant() {
+                // Repeated tokens can share an immutable string. Keep only
+                // indices into the result, and compare the actual bytes even
+                // for /i (the result preserves the original spelling).
+                let mut recent = [usize::MAX; 32];
+                Self::latin1_ranges(&regexp.matcher, bytes, |range| {
+                    let matched = &bytes[range.clone()];
+                    let value = if let Some(index) = recent.get_mut(matched.len()) {
+                        if let Some(previous) = elems.as_slice().get(*index)
+                            && previous
+                                .as_string_borrowed()
+                                .is_some_and(|s| s.as_str().as_latin1() == Some(matched))
+                        {
+                            previous.clone()
+                        } else {
+                            *index = elems.len();
+                            input.slice(range.start, range.end).into()
+                        }
+                    } else {
+                        input.get_expect(range.clone()).into()
+                    };
+                    elems.push(value);
+                    last = Some(range);
+                });
             } else {
-                (None, None, None)
+                let units = MatchInput::new(input, full_unicode);
+                for range in units.find_ranges_from(&regexp.matcher, 0, None) {
+                    elems.push(input.slice(range.start, range.end).into());
+                    last = Some(range);
+                }
             }
+            let matcher = (legacy_enabled && last.is_some()).then(|| Rc::clone(&regexp.matcher));
+            (last.is_some().then_some(elems), last, matcher)
         };
 
         if let (Some(last_range), Some(matcher)) = (last_range, matcher_for_legacy)
@@ -3304,6 +3333,26 @@ impl RegExp {
         ))
     }
 
+    /// A global matcher can match once per code unit plus a terminal empty
+    /// match. A false result requires counting actual matches before building
+    /// (or discarding) the output. Use checked arithmetic even on 32-bit hosts.
+    #[inline]
+    fn literal_replacement_fits(
+        flags: RegExpFlags,
+        input_len: usize,
+        replacement_len: usize,
+    ) -> bool {
+        let matches = if flags.contains(RegExpFlags::GLOBAL) {
+            input_len.checked_add(1)
+        } else {
+            Some(1)
+        };
+        matches
+            .and_then(|n| n.checked_mul(replacement_len))
+            .and_then(|n| n.checked_add(input_len))
+            .is_some_and(|n| n <= string::String::MAX_STRING_LENGTH)
+    }
+
     fn replace_literal(
         matcher: &Rc<Regex>,
         flags: RegExpFlags,
@@ -3312,25 +3361,61 @@ impl RegExp {
         legacy_enabled: bool,
         context: &mut Context,
     ) -> JsResult<JsString> {
-        let (result, last_range) = limit_match!(context, |check| Self::replace_literal_matches(
+        let publish = |last_range, context: &Context| {
+            if let Some(range) = last_range
+                && legacy_enabled
+            {
+                context
+                    .intrinsics()
+                    .legacy_regexp_statics()
+                    .update_range(input, range, matcher, flags);
+            }
+        };
+        if !Self::literal_replacement_fits(flags, input.len(), replacement.len()) {
+            // Preflight only potentially oversized results, without retaining
+            // all the ranges or allocating the output. Finish matching even on
+            // overflow: @@replace updates the statics before concatenation.
+            let unicode = flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+            let units = MatchInput::new(input, unicode);
+            let limit = if flags.contains(RegExpFlags::GLOBAL) {
+                usize::MAX
+            } else {
+                1
+            };
+            let mut last = None;
+            let length = limit_match!(context, |check| {
+                let mut length = Ok(0);
+                let mut end = 0;
+                for range in units.find_ranges_from(matcher, 0, check).take(limit) {
+                    length = length
+                        .and_then(|n| string::String::checked_concat_length(n, range.start - end))
+                        .and_then(|n| string::String::checked_concat_length(n, replacement.len()));
+                    end = range.end;
+                    last = Some(range);
+                }
+                length.and_then(|n| string::String::checked_concat_length(n, input.len() - end))
+            });
+            if let Err(error) = length {
+                publish(last, context);
+                return Err(error);
+            }
+            if last.is_none() {
+                return Ok(input.clone());
+            }
+        }
+        let (result, last_range) = limit_match!(context, |check| Self::build_literal_replacement(
             matcher,
             flags,
             input,
             replacement,
             check
         ));
-        if let Some(range) = last_range
-            && legacy_enabled
-        {
-            context
-                .intrinsics()
-                .legacy_regexp_statics()
-                .update_range(input, range, matcher, flags);
-        }
+        publish(last_range, context);
         Ok(result)
     }
 
-    fn replace_literal_matches(
+    /// The caller has verified the output length by upper bound or exact count.
+    fn build_literal_replacement(
         matcher: &Regex,
         flags: RegExpFlags,
         input: &JsString,
@@ -3387,14 +3472,17 @@ impl RegExp {
         }
 
         if check.is_none()
-            && matcher.is_plain_literal()
             && let (JsStrVariant::Latin1(in_bytes), JsStrVariant::Latin1(rep_bytes)) =
                 (input_str.variant(), replacement_str.variant())
         {
             let mut result: Option<Latin1JsStringBuilder> = None;
             let mut end = 0;
             let mut last_range = None;
-            matcher.for_each_plain_literal_latin1(in_bytes, |range| {
+            Self::latin1_ranges(matcher, in_bytes, |range| {
+                last_range = Some(range.clone());
+                if range.is_empty() && rep_bytes.is_empty() {
+                    return;
+                }
                 let builder = result
                     .get_or_insert_with(|| Latin1JsStringBuilder::with_capacity(in_bytes.len()));
                 if range.start != end {
@@ -3404,7 +3492,6 @@ impl RegExp {
                     builder.extend_from_slice(rep_bytes);
                 }
                 end = range.end;
-                last_range = Some(range);
             });
             return if let Some(mut builder) = result {
                 if end != in_bytes.len() {
@@ -3413,7 +3500,7 @@ impl RegExp {
                 // SAFETY: The result consists entirely of slices of Latin-1 strings.
                 (unsafe { builder.build_as_latin1() }, last_range)
             } else {
-                (input.clone(), None)
+                (input.clone(), last_range)
             };
         }
 
@@ -3512,8 +3599,8 @@ impl RegExp {
     /// Runs a `replace` of a primitive string whose result the caller discards,
     /// with the same conditions as [`Self::try_replace_literal_unchecked`].
     ///
-    /// A global pattern still scans every match and ends with `lastIndex` at 0.
-    /// A non-global pattern needs only a boolean match.
+    /// A global pattern resets `lastIndex` and resolves the final match lazily.
+    /// Potentially oversized results fall back to the checked replacement.
     ///
     /// Returns `false` when the fast path does not apply.
     pub(crate) fn try_discarded_replace_unchecked(
@@ -3574,7 +3661,7 @@ impl RegExp {
             intrinsics,
             |matcher, flags, input, replacement, legacy_enabled| {
                 let (result, last_range) =
-                    Self::replace_literal_matches(matcher, flags, input, replacement, None);
+                    Self::build_literal_replacement(matcher, flags, input, replacement, None);
                 if let Some(range) = last_range
                     && legacy_enabled
                 {
@@ -3624,7 +3711,9 @@ impl RegExp {
                 return None;
             }
             let flags = borrowed.data().flags;
-            if flags.contains(RegExpFlags::STICKY) {
+            if flags.contains(RegExpFlags::STICKY)
+                || !Self::literal_replacement_fits(flags, input.len(), replacement.len())
+            {
                 return None;
             }
             let needs_reset = if flags.contains(RegExpFlags::GLOBAL) {
@@ -3658,7 +3747,9 @@ impl RegExp {
                 return None;
             }
             let flags = borrowed.data().flags;
-            if flags.contains(RegExpFlags::STICKY) {
+            if flags.contains(RegExpFlags::STICKY)
+                || !Self::literal_replacement_fits(flags, input.len(), replacement.len())
+            {
                 return None;
             }
             if flags.contains(RegExpFlags::GLOBAL) {

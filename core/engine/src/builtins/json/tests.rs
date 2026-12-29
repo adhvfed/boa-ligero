@@ -606,3 +606,61 @@ fn raw_json_observes_the_execution_budget() {
     );
     assert!(result.unwrap_err().as_engine().is_some());
 }
+
+#[test]
+fn latin1_roundtrip_and_schema_mismatches() {
+    for byte in 0..=u8::MAX {
+        for offset in 0..16 {
+            let mut input = [0xE9; 24];
+            input[offset] = byte;
+            assert_eq!(
+                super::plain_prefix(&input),
+                if byte < 32 || matches!(byte, b'"' | b'\\') {
+                    offset
+                } else {
+                    24
+                }
+            );
+        }
+    }
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const text = '[{"x":1,"y":2},{"x":-0,"y":3.7e-2},{"x":4},{"x":5,"x":6,"2":7},{"__proto__":1},{"__proto__":2}]';
+            const a = JSON.parse(text);
+            const seen = [];
+            const b = JSON.parse(text, (k,v,c) => { if (k==="x") seen.push(c.source); return v });
+            const value = [a,b,[-1,2,0],[1.25,NaN,-Infinity],"ééééééééé\n\u0001\\\""];
+            return JSON.stringify(value) === JSON.stringify(value, (_,v)=>v)
+                && seen.join() === '1,-0,4,6' && Object.is(a[1].x,-0)
+                && a[1].y === 0.037 && !('y' in a[2]) && a[3].x === 6
+                && a[3][2] === 7 && a[5].__proto__ === 2 && Object.getPrototypeOf(a[5]) === Object.prototype;
+        })()
+    "#,
+    )]);
+}
+
+#[test]
+fn speculative_stringify_restarts_before_observable_access() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            let calls = 0;
+            const row = { x: 1, get y() { calls++; return 'λ\ud800'; } };
+            const proxy = new Proxy({z: 2}, {get(o,k) {calls++;return o[k]}});
+            const arr = [row, proxy, {toJSON(k){calls++; return k}}];
+            if (JSON.stringify(arr) !== '[{"x":1,"y":"λ\\ud800"},{"z":2},"2"]' || calls !== 4) return false;
+            const cycle = {}; cycle.self = cycle;
+            try { JSON.stringify(cycle); return false; } catch (e) { if (!(e instanceof TypeError)) return false; }
+            Object.defineProperty(Object.prototype, 'toJSON', {get(){ calls++;return () => 3 }, configurable:true});
+            if (JSON.stringify({}) !== '3' || calls !== 5) return false;
+            delete Object.prototype.toJSON;
+            Array.prototype.toJSON = () => 4;
+            if (JSON.stringify([1]) !== '4') return false;
+            delete Array.prototype.toJSON;
+            Object.setPrototypeOf(Array.prototype, {toJSON(){return 5}});
+            return JSON.stringify([1]) === '5';
+        })()
+    "#,
+    )]);
+}

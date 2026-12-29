@@ -1922,12 +1922,12 @@ impl Emitter<'_, '_> {
                 );
                 (end_idx, &ops[end_idx], None, fell)
             } else if let Some(fusion) = deferred_object_literal_fusion {
-                let end_idx = fusion.def1_index;
+                let end_idx = fusion.end_index;
                 skip_until = end_idx + 1;
                 let fell = self.emit_deferred_object_literal_fusion(
                     &frame,
                     op_index,
-                    &fusion,
+                    fusion,
                     callers,
                     check_preemption,
                     loop_site,

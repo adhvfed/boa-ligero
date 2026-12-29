@@ -136,9 +136,13 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
             ))))
         }
 
-        // We assume that most char nodes have been optimized to ByteSeq or AnyBytes2, so skip
-        // these.
-        // TODO: we could support icase through bitmap of de-folded first bytes.
+        Node::Char { c, icase: true } if *c < 128 => {
+            let mut bitmap = Box::<ByteBitmap>::default();
+            for cp in crate::unicode::unfold_char(*c) {
+                bitmap.set(utf8_first_byte(cp));
+            }
+            Some(AbstractStartPredicate::Set(bitmap))
+        }
         Node::Char { .. } => arbitrary,
 
         // Cats return the first non-None value, if any.
@@ -248,6 +252,15 @@ pub(crate) fn start_char_from_ir(node: &Node) -> Option<crate::insn::StartChar> 
             Node::Char { c, icase: false } => {
                 let mut cps = CodePointSet::new();
                 cps.add_one(*c);
+                StartSet::Consuming(cps)
+            }
+            // Unicode simple folding is a safe superset for ASCII in
+            // non-Unicode mode too. Include long s and Kelvin sign for /iu.
+            Node::Char { c, icase: true } if *c < 128 => {
+                let mut cps = CodePointSet::new();
+                for cp in crate::unicode::unfold_char(*c) {
+                    cps.add_one(cp);
+                }
                 StartSet::Consuming(cps)
             }
             Node::Char { icase: true, .. }

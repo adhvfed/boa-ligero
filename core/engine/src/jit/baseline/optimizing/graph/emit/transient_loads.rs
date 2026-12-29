@@ -160,7 +160,12 @@ pub(super) fn compute_frame_return_transient_calls(
                             mutated.insert(&length_name);
                             stack_mask &= !pop_mask;
                             acc = false;
-                        } else if !matches!(kind, Intrinsic::String) {
+                        } else if !matches!(
+                            kind,
+                            Intrinsic::String
+                                | Intrinsic::ArraySlice(_)
+                                | Intrinsic::ArraySplice(_)
+                        ) {
                             stack_mask &= !pop_mask;
                             acc = false;
                         } else {
@@ -570,7 +575,12 @@ pub(super) fn compute_frame_transient_shared_loads(
                                 break;
                             }
                             false
-                        } else if matches!(intr, Intrinsic::String) {
+                        } else if matches!(
+                            intr,
+                            Intrinsic::String
+                                | Intrinsic::ArraySlice(_)
+                                | Intrinsic::ArraySplice(_)
+                        ) {
                             if !can_cross_gc {
                                 transient = false;
                                 break;
@@ -1575,7 +1585,10 @@ fn op_is_gc_free_base(
                 return true;
             }
             if let Some((_, intr)) = selected.intrinsics.get(&op.pc) {
-                return !matches!(intr, Intrinsic::String);
+                return !matches!(
+                    intr,
+                    Intrinsic::String | Intrinsic::ArraySlice(_) | Intrinsic::ArraySplice(_)
+                );
             }
             if let Some(site) = selected.calls.get(&op.pc) {
                 return !site.boundary
@@ -2075,7 +2088,12 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
                     let result_may_alias = if let Some((_, intr)) = selected.intrinsics.get(&op.pc)
                     {
-                        if matches!(intr, Intrinsic::String) {
+                        if matches!(
+                            intr,
+                            Intrinsic::String
+                                | Intrinsic::ArraySlice(_)
+                                | Intrinsic::ArraySplice(_)
+                        ) {
                             ok = false;
                             break;
                         }

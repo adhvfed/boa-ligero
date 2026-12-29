@@ -801,6 +801,21 @@ impl JsValue {
         })
     }
 
+    /// A unique header can change length without changing this value's
+    /// tagged pointer. Borrowing the owning value mutably excludes `JsStr` views.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn try_append_unique(&mut self, piece: &JsString) -> bool {
+        self.0.as_string_borrowed().is_some_and(|mut string| {
+            string.len().saturating_add(piece.len())
+                <= crate::builtins::string::String::MAX_STRING_LENGTH
+                && string.try_append_unique(piece.as_str())
+        })
+    }
+
     /// Consumes the value and return the inner object if it was an object.
     ///
     /// # Examples

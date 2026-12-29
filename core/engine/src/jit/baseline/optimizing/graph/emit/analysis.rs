@@ -9,6 +9,7 @@ use super::*;
 /// leaves right after them.
 pub(super) fn forgets_facts(helper: usize) -> bool {
     if [
+        append_owned_string as *const () as usize,
         truthy as *const () as usize,
         equal as *const () as usize,
         type_of as *const () as usize,
@@ -51,8 +52,6 @@ pub(super) fn forgets_facts(helper: usize) -> bool {
         get_function as *const () as usize,
         new_empty_object as *const () as usize,
         new_object_literal as *const () as usize,
-        new_object_literal_2 as *const () as usize,
-        new_object_literal_2_deopt as *const () as usize,
         new_object_literal_i32_array_concat3 as *const () as usize,
         new_array as *const () as usize,
         new_array_one as *const () as usize,
@@ -155,6 +154,7 @@ pub(super) enum HelperRootKind {
 /// may append to.
 pub(super) fn helper_root_kind(helper: usize) -> HelperRootKind {
     if [
+        append_owned_string as *const () as usize,
         write as *const () as usize,
         write_slot as *const () as usize,
         write_object_slot as *const () as usize,

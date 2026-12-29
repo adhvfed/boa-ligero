@@ -24,9 +24,16 @@ use crate::{Context, JsValue};
     not(feature = "jsvalue-enum"),
     not(feature = "trace")
 ))]
-pub(super) const MAX_FUSED_LOOP_OPS: usize = 64;
+pub(super) const MAX_FUSED_LOOP_OPS: usize = 512;
 
-/// One discarded `.exec()` or `.replace()` call inside a fused counted loop.
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) use crate::builtins::regexp::fused::Method;
+
+/// One discarded `RegExp` call inside a fused counted loop.
 #[cfg(all(
     target_pointer_width = "64",
     not(feature = "jsvalue-enum"),
@@ -34,7 +41,8 @@ pub(super) const MAX_FUSED_LOOP_OPS: usize = 64;
 ))]
 #[derive(Clone, Copy)]
 pub(super) struct FusedRegExpOp {
-    pub(super) is_replace: bool,
+    pub(super) method: Method,
+    pub(super) replacement_len: usize,
     pub(super) re_kind: u8,
     pub(super) re_a: u32,
     pub(super) re_b: u32,
@@ -54,7 +62,7 @@ pub(super) struct FusedRegExpLoop {
     pub(super) i_reg: u32,
     pub(super) limit_reg: u32,
     pub(super) inclusive: bool,
-    pub(super) has_replace: bool,
+
     pub(super) ops: Box<[FusedRegExpOp]>,
 }
 
@@ -257,6 +265,7 @@ impl LinearHelpers {
                 AbiParam::new(types::I64),
                 AbiParam::new(types::I64),
                 AbiParam::new(types::I32),
+                AbiParam::new(pointer_type),
             ]);
             signature.returns.push(AbiParam::new(types::I8));
             builder.import_signature(signature)
@@ -331,38 +340,45 @@ impl LinearHelpers {
         not(feature = "jsvalue-enum"),
         not(feature = "trace")
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_fused_regexp(
         &self,
         builder: &mut FunctionBuilder<'_>,
         context: Value,
         next: Block,
-        is_replace: bool,
-        re_kind: u8,
-        re_a: u32,
-        re_b: u32,
-        str_kind: u8,
-        str_a: u32,
-        str_b: u32,
+        op: FusedRegExpOp,
     ) {
-        let helper: extern "C" fn(*mut Context, u64, u64, u32) -> u8 = if is_replace {
-            fused_discarded_replace
-        } else {
-            fused_discarded_exec
-        };
+        let FusedRegExpOp {
+            method,
+            replacement_len,
+            re_kind,
+            re_a,
+            re_b,
+            str_kind,
+            str_a,
+            str_b,
+        } = op;
+        let helper: extern "C" fn(*mut Context, u64, u64, u32, usize) -> u8 =
+            if method == Method::Exec {
+                fused_discarded_exec
+            } else {
+                fused_discarded_string_call
+            };
         let helper = builder
             .ins()
             .iconst(self.pointer_type, helper as *const () as usize as i64);
         let re_packed = (u64::from(re_a) << 32) | u64::from(re_b);
         let str_packed = (u64::from(str_a) << 32) | u64::from(str_b);
-        let tag = (u32::from(re_kind) << 8) | u32::from(str_kind);
+        let tag = ((method as u32) << 16) | (u32::from(re_kind) << 8) | u32::from(str_kind);
         let re_arg = builder.ins().iconst(types::I64, re_packed as i64);
         let str_arg = builder.ins().iconst(types::I64, str_packed as i64);
         let tag_arg = builder.ins().iconst(types::I32, i64::from(tag));
+        let len_arg = builder
+            .ins()
+            .iconst(self.pointer_type, replacement_len as i64);
         let call = builder.ins().call_indirect(
             self.fused_regexp,
             helper,
-            &[context, re_arg, str_arg, tag_arg],
+            &[context, re_arg, str_arg, tag_arg, len_arg],
         );
         let hit = builder.inst_results(call)[0];
         let slow = builder.create_block();
@@ -1424,6 +1440,7 @@ extern "C" fn fused_discarded_exec(
     re_packed: u64,
     str_packed: u64,
     tag: u32,
+    _replacement_len: usize,
 ) -> u8 {
     use crate::builtins::regexp::RegExp;
     use crate::vm::Constant;
@@ -1498,13 +1515,14 @@ extern "C" fn fused_discarded_exec(
     not(feature = "jsvalue-enum"),
     not(feature = "trace")
 ))]
-extern "C" fn fused_discarded_replace(
+extern "C" fn fused_discarded_string_call(
     context: *mut Context,
     re_packed: u64,
     str_packed: u64,
     tag: u32,
+    replacement_len: usize,
 ) -> u8 {
-    use crate::builtins::regexp::RegExp;
+    use crate::builtins::regexp::{RegExp, fused::FusedMatcher};
     use crate::vm::Constant;
 
     // SAFETY: generated code supplies its exclusively borrowed context.
@@ -1523,6 +1541,29 @@ extern "C" fn fused_discarded_replace(
     let re_kind = (tag >> 8) as u8;
     let str_kind = tag as u8;
 
+    let method = match tag >> 16 {
+        n if n == Method::Replace as u32 => Method::Replace,
+        n if n == Method::Match as u32 => Method::Match,
+        n if n == Method::Split as u32 => Method::Split,
+        _ => return 0,
+    };
+    if !method.guarded(context) {
+        return 0;
+    }
+    let intrinsics = context.intrinsics();
+    let run = |input: &boa_string::JsString, re: &crate::JsObject| {
+        let Some((matcher, _, _)) = FusedMatcher::from_object(re, intrinsics) else {
+            return false;
+        };
+        RegExp::fused_string_call(
+            method,
+            replacement_len,
+            &matcher,
+            Some(re),
+            input,
+            intrinsics,
+        )
+    };
     let handled = with_resolved_string(context, str_kind, str_a, str_b, |input| match re_kind {
         RE_BINDING => {
             let Some(slot) = GetName::try_read_slot(re_a, context) else {
@@ -1533,7 +1574,7 @@ extern "C" fn fused_discarded_replace(
             let Some(re) = (unsafe { (*slot).as_object_borrowed() }) else {
                 return false;
             };
-            RegExp::try_fused_discarded_replace_obj(input, &re, context.intrinsics())
+            run(input, &re)
         }
         RE_LITERAL => {
             let constants = &context.vm.frame().code_block().constants;
@@ -1542,13 +1583,22 @@ extern "C" fn fused_discarded_replace(
             else {
                 return false;
             };
-            RegExp::try_fused_discarded_replace_literal(input, source, flags, context.intrinsics())
+            FusedMatcher::literal(source, flags).is_some_and(|matcher| {
+                RegExp::fused_string_call(
+                    method,
+                    replacement_len,
+                    &matcher,
+                    None,
+                    input,
+                    intrinsics,
+                )
+            })
         }
         RE_LOCAL => {
             let Some(re) = context.vm.get_register(re_a as usize).as_object_borrowed() else {
                 return false;
             };
-            RegExp::try_fused_discarded_replace_obj(input, &re, context.intrinsics())
+            run(input, &re)
         }
         RE_GLOBAL => {
             let Some(val) = GetNameGlobal::try_read(re_a.into(), re_b.into(), context) else {
@@ -1557,7 +1607,7 @@ extern "C" fn fused_discarded_replace(
             let Some(re) = val.as_object_borrowed() else {
                 return false;
             };
-            RegExp::try_fused_discarded_replace_obj(input, &re, context.intrinsics())
+            run(input, &re)
         }
         _ => false,
     });
@@ -1575,11 +1625,11 @@ extern "C" fn fused_discarded_replace(
 )]
 extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpLoop) -> u8 {
     use crate::builtins::regexp::fused::FusedMatcher;
-    use arrayvec::ArrayVec;
+
     use boa_string::JsString;
 
     use crate::JsObject;
-    use crate::builtins::regexp::RegExp;
+
     use crate::vm::Constant;
 
     // SAFETY: generated code supplies its exclusively borrowed context and a
@@ -1619,11 +1669,14 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     }
 
     let intrinsics = context.intrinsics();
-    if !RegExp::fused_exec_prototypes_original(intrinsics) {
-        return 0;
-    }
-    if site.has_replace && !RegExp::fused_replace_prototypes_original(intrinsics) {
-        return 0;
+    let mut checked = [false; 4];
+    for op in ops {
+        if !checked[op.method as usize] {
+            if !op.method.guarded(context) {
+                return 0;
+            }
+            checked[op.method as usize] = true;
+        }
     }
 
     struct StateSlot {
@@ -1638,9 +1691,10 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     }
 
     struct ResolvedOp {
-        is_replace: bool,
+        method: Method,
+        replacement_len: usize,
         matcher: FusedMatcher,
-        state_slot: Option<u8>,
+        state_slot: Option<usize>,
         input: LoopInput,
     }
 
@@ -1649,10 +1703,10 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     let run_iters = max_iters.min(budget) as i32;
     let end_i = i_start + run_iters;
 
-    let mut state_slots = ArrayVec::<StateSlot, MAX_FUSED_LOOP_OPS>::new();
+    let mut state_slots = Vec::<StateSlot>::with_capacity(ops.len());
 
     let cur = {
-        let mut resolved = ArrayVec::<ResolvedOp, MAX_FUSED_LOOP_OPS>::new();
+        let mut resolved = Vec::<ResolvedOp>::with_capacity(ops.len());
         let mut min_indexed_len = usize::MAX;
         let mut has_indexed = false;
 
@@ -1673,17 +1727,17 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                 // Each literal starts at lastIndex zero on every iteration.
                 (matcher, None)
             } else {
-                let mut resolve_obj = |obj: &JsObject| -> Option<(FusedMatcher, Option<u8>)> {
+                let mut resolve_obj = |obj: &JsObject| -> Option<(FusedMatcher, Option<usize>)> {
                     let (matcher, last_index, initial_i32) =
                         FusedMatcher::from_object(obj, intrinsics)?;
-                    let slot = if matcher.stateful() {
+                    let slot = if op.method != Method::Split && matcher.stateful() {
                         if let Some(existing) = state_slots
                             .iter()
                             .position(|slot| JsObject::equals(&slot.obj, obj))
                         {
-                            Some(existing as u8)
+                            Some(existing)
                         } else {
-                            let idx = state_slots.len() as u8;
+                            let idx = state_slots.len();
                             state_slots.push(StateSlot {
                                 obj: obj.clone(),
                                 last_index,
@@ -1738,7 +1792,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                 resolved_re
             };
 
-            if op.is_replace && matcher.sticky() {
+            if matches!(op.method, Method::Match | Method::Replace) && matcher.sticky() {
                 return 0;
             }
 
@@ -1843,8 +1897,14 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                 _ => return 0,
             };
 
+            if let LoopInput::Const(input) = &input
+                && !matcher.can_discard(input, op.replacement_len)
+            {
+                return 0;
+            }
             resolved.push(ResolvedOp {
-                is_replace: op.is_replace,
+                method: op.method,
+                replacement_len: op.replacement_len,
                 matcher,
                 state_slot,
                 input,
@@ -1863,7 +1923,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
         let invariant = !has_indexed
             && resolved
                 .iter()
-                .all(|op| op.is_replace || op.state_slot.is_none());
+                .all(|op| op.method != Method::Exec || op.state_slot.is_none());
         let mut cur = if invariant { fast_end - 1 } else { i_start };
         // No JavaScript runs inside the batch. Preserve the last successful
         // match, including across later misses, and publish it before a
@@ -1871,13 +1931,11 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
         let mut pending = None;
         if let [op] = resolved.as_slice() {
             // Keep the single expression's index in a local across matches.
-            let mut last = op
-                .state_slot
-                .map_or(0, |slot| state_slots[slot as usize].last_index);
+            let mut last = op.state_slot.map_or(0, |slot| state_slots[slot].last_index);
             match &op.input {
                 LoopInput::Const(input) => {
                     let summary = if invariant {
-                        op.matcher.run(op.is_replace, input, &mut last)
+                        op.matcher.run(op.method, input, &mut last)
                     } else {
                         op.matcher.repeat_exec(input, &mut last, run_iters as u32)
                     };
@@ -1887,30 +1945,29 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                     cur = fast_end;
                 }
                 LoopInput::Indexed(ptr) => {
-                    let mut run = |replace| {
-                        let mut latest = None;
-                        while cur < fast_end {
-                            let idx = cur as usize;
-                            // SAFETY: 0 <= idx < fast_end <= min_indexed_len.
-                            let Some(input) = (unsafe { (*ptr.add(idx)).as_string_borrowed() })
-                            else {
-                                break;
-                            };
-                            if op.state_slot.is_none() {
-                                last = 0;
-                            }
-                            if let Some(summary) = op.matcher.run(replace, &input, &mut last) {
-                                latest = Some((idx, summary));
-                            }
-                            cur += 1;
+                    let mut latest = None;
+                    while cur < fast_end {
+                        let idx = cur as usize;
+                        // SAFETY: 0 <= idx < fast_end <= min_indexed_len.
+                        let Some(input) = (unsafe { (*ptr.add(idx)).as_string_borrowed() }) else {
+                            break;
+                        };
+                        if !op.matcher.can_discard(&input, op.replacement_len) {
+                            break;
                         }
-                        latest.map(|(idx, summary)| (op, idx, summary))
-                    };
-                    pending = if op.is_replace { run(true) } else { run(false) };
+                        if op.state_slot.is_none() {
+                            last = 0;
+                        }
+                        if let Some(summary) = op.matcher.run(op.method, &input, &mut last) {
+                            latest = Some((idx, summary));
+                        }
+                        cur += 1;
+                    }
+                    pending = latest.map(|(idx, summary)| (op, idx, summary));
                 }
             }
             if let Some(slot) = op.state_slot {
-                state_slots[slot as usize].last_index = last;
+                state_slots[slot].last_index = last;
             }
         } else {
             'batch: while cur < fast_end {
@@ -1919,7 +1976,10 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                 if has_indexed
                     && resolved.iter().any(|op| match &op.input {
                         // SAFETY: 0 <= idx < fast_end <= min_indexed_len.
-                        LoopInput::Indexed(ptr) => unsafe { !(*ptr.add(idx)).is_string() },
+                        LoopInput::Indexed(ptr) => unsafe { (*ptr.add(idx)).as_string_borrowed() }
+                            .is_none_or(|input| {
+                                !op.matcher.can_discard(&input, op.replacement_len)
+                            }),
                         LoopInput::Const(_) => false,
                     })
                 {
@@ -1929,7 +1989,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                 for op in &resolved {
                     let mut fresh = 0u64;
                     let li = match op.state_slot {
-                        Some(slot_idx) => &mut state_slots[slot_idx as usize].last_index,
+                        Some(slot_idx) => &mut state_slots[slot_idx].last_index,
                         None => &mut fresh,
                     };
                     let matched = match &op.input {
@@ -1939,9 +1999,9 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
                             else {
                                 break 'batch;
                             };
-                            op.matcher.run(op.is_replace, &input, li)
+                            op.matcher.run(op.method, &input, li)
                         }
-                        LoopInput::Const(input) => op.matcher.run(op.is_replace, input, li),
+                        LoopInput::Const(input) => op.matcher.run(op.method, input, li),
                     };
                     if let Some(summary) = matched {
                         pending = Some((op, idx, summary));

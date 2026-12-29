@@ -820,12 +820,21 @@ impl Call {
                 drop(function);
                 return completed.map(|_| CallOutcome::OnStack);
             }
-            prepare_function_call::<BOXED>(
-                &callee,
-                function,
-                argument_count,
-                &mut InternalMethodCallContext::new(context),
-            )?;
+            // Keep the argument layout on a resumed recursive call. Other
+            // interpreted callers must still enter at pc 0 so the optimizing
+            // tier can observe the entry and select a compiled target.
+            let frame = context.vm.frame();
+            let allow_boxed = BOXED
+                || (frame.this_offset != 0
+                    && boa_gc::Gc::ptr_eq(frame.code_block(), &function.code)
+                    && context.collects_jit_feedback()
+                    && !context.requires_execution_checkpoints());
+            let mut context = InternalMethodCallContext::new(context);
+            if allow_boxed {
+                prepare_function_call::<true>(&callee, function, argument_count, &mut context)?;
+            } else {
+                prepare_function_call::<false>(&callee, function, argument_count, &mut context)?;
+            }
             return Ok(CallOutcome::Entered);
         }
         Self::call_other(&object, argument_count, context)

@@ -287,7 +287,10 @@ impl Emitter<'_, '_> {
                     }
                     clobbered
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                    if matches!(
+                        kind,
+                        Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
+                    ) {
                         KnownValidMasks {
                             const_global: Self::mask_for_indexed_write(&self.const_global_by_name)
                                 & self.const_global_shared_mask,
@@ -563,10 +566,12 @@ impl Emitter<'_, '_> {
                         }
                     }
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop)
-                        && frame
-                            .virtual_array_of(frame.classes.operand(op_index, first))
-                            .is_none()
+                    if matches!(
+                        kind,
+                        Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
+                    ) && frame
+                        .virtual_array_of(frame.classes.operand(op_index, first))
+                        .is_none()
                     {
                         mutated.record_index_or_length();
                     }
@@ -674,7 +679,13 @@ impl Emitter<'_, '_> {
                             _ => true,
                         })
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    matches!(kind, Intrinsic::String | Intrinsic::ArrayPush)
+                    matches!(
+                        kind,
+                        Intrinsic::String
+                            | Intrinsic::ArrayPush
+                            | Intrinsic::ArraySlice(_)
+                            | Intrinsic::ArraySplice(_)
+                    )
                 } else {
                     true
                 }

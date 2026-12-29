@@ -2623,6 +2623,9 @@ impl Array {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        if let Some(result) = Self::dense_i32_range::<false, false>(this, args, context) {
+            return Ok(result);
+        }
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
 
@@ -2719,9 +2722,14 @@ impl Array {
         let constructors = context.intrinsics().constructors();
         let array_prototype = constructors.array().prototype_ref();
         let object_prototype = constructors.object().prototype_ref();
-        let array = array_prototype.borrow();
-        let object = object_prototype.borrow();
-        source.borrow().shape().has_prototype(array_prototype)
+        let (Some(source), Some(array), Some(object)) = (
+            source.try_borrow().ok(),
+            array_prototype.try_borrow().ok(),
+            object_prototype.try_borrow().ok(),
+        ) else {
+            return false;
+        };
+        source.shape().has_prototype(array_prototype)
             && array.shape().has_prototype(object_prototype)
             && object.prototype().is_none()
             && array.properties().indexed_properties().is_known_empty()
@@ -2839,6 +2847,9 @@ impl Array {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        if let Some(result) = Self::dense_i32_range::<true, false>(this, args, context) {
+            return Ok(result);
+        }
         let start = args.first();
         let delete_count = args.get(1);
         let items = args.get(2..).unwrap_or_default();

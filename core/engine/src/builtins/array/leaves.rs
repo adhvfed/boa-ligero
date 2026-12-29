@@ -10,7 +10,9 @@ use super::Array;
 use crate::{
     Context, JsValue,
     native_function::{NativeFunctionPointer, leaf::LeafFunction},
-    object::ErasedObject,
+    object::{
+        DenseI32Vec, ErasedObject, IndexedProperties, IndexedPropertiesMut, IndexedPropertiesRef,
+    },
 };
 
 /// How far a prototype chain goes before a leaf gives up on it.
@@ -115,6 +117,117 @@ const LEAVES: &[(NativeFunctionPointer, LeafFunction)] = &[
 ];
 
 impl Array {
+    /// Non-reentrant slice/splice for packed integers. The caller must run
+    /// in the callee's realm, since the result inherits its Array.prototype.
+    /// Check every fallible condition before changing the receiver.
+    pub(crate) fn dense_i32_range<const SPLICE: bool, const DISCARD: bool>(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &Context,
+    ) -> Option<JsValue> {
+        if context.requires_execution_checkpoints()
+            || context.runtime_limits().loop_iteration_limit() != u64::MAX
+        {
+            return None;
+        }
+        let object = this.as_object_borrowed()?;
+        if !object.is_array() {
+            return None;
+        }
+        let array = object.try_borrow().ok()?;
+        let len = plain_dense_length(&array, context)?;
+        let IndexedPropertiesRef::DenseI32(values) =
+            array.properties().indexed_properties().as_ref()
+        else {
+            return None;
+        };
+        let clamp = |n: i32| {
+            if n < 0 {
+                len.saturating_sub(n.unsigned_abs() as usize)
+            } else {
+                len.min(n as usize)
+            }
+        };
+        let start = args.first().map_or(Some(0), JsValue::as_i32).map(clamp)?;
+        let end = if SPLICE {
+            match args.get(1) {
+                Some(count) => start + (count.as_i32()?.max(0) as usize).min(len - start),
+                None if args.is_empty() => 0,
+                None => len,
+            }
+        } else {
+            match args.get(1) {
+                Some(end) if !end.is_undefined() => clamp(end.as_i32()?).max(start),
+                _ => len,
+            }
+        };
+        let items = args.get(2..).unwrap_or_default();
+        let count = end - start;
+        let new_len = i32::try_from((len - count).checked_add(items.len())?).ok()?;
+        if SPLICE
+            && (!array.extensible()
+                || items.iter().any(|v| v.as_i32().is_none())
+                || (items.len() > count
+                    && !Self::has_index_free_array_prototypes(&object, context)))
+        {
+            return None;
+        }
+        if !Self::has_pristine_species(&object, context) {
+            return None;
+        }
+        // If most elements are removed, keep the large allocation for
+        // the result. Only the much smaller surviving array needs new space.
+        let transfer = SPLICE && !DISCARD && count > new_len as usize;
+        let mut removed = (!DISCARD && !transfer)
+            .then(|| DenseI32Vec::from_slice(&values.as_slice()[start..end]));
+        drop(array);
+        if SPLICE {
+            let mut array = object.try_borrow_mut().ok()?;
+            let props = array.properties_mut();
+            // as_mut also detaches a shared integer literal before writing.
+            let IndexedPropertiesMut::DenseI32(values) = props.indexed_properties_mut().as_mut()
+            else {
+                unreachable!("validated packed integer storage")
+            };
+            let to = start + items.len();
+            if transfer {
+                let mut kept = DenseI32Vec::with_capacity(new_len as usize);
+                kept.extend_from_slice(&values[..start]);
+                kept.resize(to, 0);
+                kept.extend_from_slice(&values[end..]);
+                values.copy_within(start..end, 0);
+                values.truncate(count);
+                removed = Some(std::mem::replace(values, kept));
+            } else {
+                if to > end {
+                    values.resize(new_len as usize, 0);
+                }
+                if to != end {
+                    values.copy_within(end..len, to);
+                }
+                values.truncate(new_len as usize);
+            }
+            for (dst, src) in values[start..to].iter_mut().zip(items) {
+                *dst = src.as_i32().expect("checked integer item");
+            }
+            props.sync_clean_indexed_raw_class();
+            props.write_slot(0, JsValue::new(new_len));
+        }
+        // Object allocation can collect. No receiver borrow crosses it.
+        Some(removed.map_or_else(JsValue::undefined, |removed| {
+            context
+                .intrinsics()
+                .templates()
+                .array()
+                .create_with_indexed_properties(
+                    Array,
+                    [JsValue::new(count)],
+                    IndexedProperties::dense_i32(removed),
+                )
+                .into()
+        }))
+    }
+
     /// Register the leaf functions of `Array.prototype`.
     pub(crate) fn register_leaves(register: &mut dyn FnMut(NativeFunctionPointer, LeafFunction)) {
         for &(function, leaf) in LEAVES {
@@ -128,6 +241,48 @@ mod tests {
     use crate::{
         TestAction, js_string, native_function::leaf::run_with_and_without_leaves, run_test_actions,
     };
+
+    #[test]
+    fn packed_i32_ranges_mutate_only_after_guards_and_skip_discarded_results() {
+        use crate::{Context, JsValue, Source, builtins::Array, object::IndexedPropertiesRef};
+
+        let mut ctx = Context::default();
+        let input = ctx
+            .eval(Source::from_bytes("Array.from({length:16}, (_,i)=>i)"))
+            .unwrap();
+        let slice =
+            Array::dense_i32_range::<false, false>(&input, &[3.into(), (-8).into()], &ctx).unwrap();
+        let assert_packed = |value: &JsValue, expected: &[i32]| {
+            let object = value.as_object_borrowed().unwrap();
+            let array = object.borrow();
+            let IndexedPropertiesRef::DenseI32(values) =
+                array.properties().indexed_properties().as_ref()
+            else {
+                panic!("range must stay unboxed")
+            };
+            assert_eq!(values.as_slice(), expected);
+            assert_eq!(
+                array.properties().storage[0].as_i32(),
+                Some(expected.len() as i32)
+            );
+        };
+        assert_packed(&slice, &[3, 4, 5, 6, 7]);
+        let edit = |args: &[JsValue]| Array::dense_i32_range::<true, true>(&slice, args, &ctx);
+        assert!(edit(&[0.into(), 1.into(), 1.5.into()]).is_none());
+        assert_packed(&slice, &[3, 4, 5, 6, 7]);
+        assert!(
+            edit(&[(-4).into(), 0.into(), 8.into(), 9.into()])
+                .unwrap()
+                .is_undefined()
+        );
+        assert_packed(&slice, &[3, 8, 9, 4, 5, 6, 7]);
+        let removed =
+            Array::dense_i32_range::<true, false>(&slice, &[1.into(), 4.into(), 11.into()], &ctx)
+                .unwrap();
+        assert_packed(&removed, &[8, 9, 4, 5]);
+        assert_packed(&slice, &[3, 11, 6, 7]);
+        assert_packed(&input, &(0..16).collect::<Vec<_>>());
+    }
 
     /// Each case reports what it saw, or the name of the error that it threw.
     const CASES: &str = r#"

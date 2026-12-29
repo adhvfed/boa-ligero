@@ -1,3 +1,5 @@
+mod fast;
+
 use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
@@ -71,6 +73,14 @@ impl Json {
         } else {
             JsString::default()
         };
+
+        if replacer_function.is_none()
+            && property_list.is_none()
+            && gap.is_empty()
+            && let Some(output) = fast::stringify(args.get_or_undefined(0), context)?
+        {
+            return Ok(output.into());
+        }
 
         let wrapper = JsObject::with_object_proto(context.intrinsics());
         let key = js_string!();

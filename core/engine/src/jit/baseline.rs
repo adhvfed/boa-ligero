@@ -480,18 +480,7 @@ impl Plan {
                 && let Some(&next) = blocks.get(&fused.after_pop)
             {
                 end_of_fused_regexp = fused.after_pop_idx;
-                linear.emit_fused_regexp(
-                    &mut builder,
-                    ctx,
-                    next,
-                    fused.is_replace,
-                    fused.re_kind,
-                    fused.re_a,
-                    fused.re_b,
-                    fused.str_kind,
-                    fused.str_a,
-                    fused.str_b,
-                );
+                linear.emit_fused_regexp(&mut builder, ctx, next, fused.op);
             }
             #[cfg(not(feature = "trace"))]
             if let Some(signature) = block_signature
@@ -827,13 +816,7 @@ fn opcode_can_call(opcode: Opcode) -> bool {
     not(feature = "trace")
 ))]
 struct FusedRegExpCall {
-    is_replace: bool,
-    re_kind: u8,
-    re_a: u32,
-    re_b: u32,
-    str_kind: u8,
-    str_a: u32,
-    str_b: u32,
+    op: linear::FusedRegExpOp,
     after_pop: u32,
     after_pop_idx: usize,
 }
@@ -850,9 +833,9 @@ impl FusedRegExpCall {
         code: &CodeBlock,
         transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
     ) -> Option<Self> {
-        // First try matching `.exec(arg)` and `.replace(pat, lit)` sequences.
+        // Try RegExp.prototype.exec and the String methods taking a RegExp.
         Self::match_exec(operations, index, code, transfer_at)
-            .or_else(|| Self::match_replace(operations, index, code, transfer_at))
+            .or_else(|| Self::match_string_method(operations, index, code, transfer_at))
             .filter(|fused| {
                 // Ensure every bytecode inside the fused span flows straight through.
                 (index..fused.after_pop_idx.saturating_sub(1))
@@ -1122,19 +1105,22 @@ impl FusedRegExpCall {
         }
 
         Some(Self {
-            is_replace: false,
-            re_kind,
-            re_a,
-            re_b,
-            str_kind,
-            str_a,
-            str_b,
+            op: linear::FusedRegExpOp {
+                method: linear::Method::Exec,
+                replacement_len: 0,
+                re_kind,
+                re_a,
+                re_b,
+                str_kind,
+                str_a,
+                str_b,
+            },
             after_pop: pop_op.next,
             after_pop_idx,
         })
     }
 
-    fn match_replace(
+    fn match_string_method(
         operations: &[Operation],
         index: usize,
         code: &CodeBlock,
@@ -1267,9 +1253,16 @@ impl FusedRegExpCall {
         if u32::from(value) != r_this || r_fn == r_this {
             return None;
         }
-        if code.ic.get(usize::from(ic_index))?.name != js_str!("replace") {
+        let name = &code.ic.get(usize::from(ic_index))?.name;
+        let method = if name == &js_str!("replace") {
+            linear::Method::Replace
+        } else if name == &js_str!("split") {
+            linear::Method::Split
+        } else if name == &js_str!("match") {
+            linear::Method::Match
+        } else {
             return None;
-        }
+        };
 
         let push_this = operations.get(get_prop_idx + 1)?;
         let Instruction::PushFromRegister { src: pushed_this } = push_this.instruction else {
@@ -1368,34 +1361,39 @@ impl FusedRegExpCall {
             _ => return None,
         };
 
-        let Instruction::StoreLiteral {
-            dst: r_rep,
-            index: rep_idx,
-        } = operations.get(arg1_idx)?.instruction
-        else {
-            return None;
-        };
-        let Some(Constant::String(replacement)) = code.constants.get(usize::from(rep_idx)) else {
-            return None;
-        };
-        if replacement.contains(b'$') {
-            return None;
-        }
-        let push_rep = operations.get(arg1_idx + 1)?;
-        let Instruction::PushFromRegister { src: pushed_rep } = push_rep.instruction else {
-            return None;
-        };
-        if u32::from(pushed_rep) != u32::from(r_rep)
-            || transfer_at(push_rep.pc) != Some(RegisterTransfer::Stack)
-        {
-            return None;
-        }
+        let (call_idx, argc, replacement_len) = if method == linear::Method::Replace {
+            let Instruction::StoreLiteral {
+                dst: r_rep,
+                index: rep_idx,
+            } = operations.get(arg1_idx)?.instruction
+            else {
+                return None;
+            };
+            let Some(Constant::String(replacement)) = code.constants.get(usize::from(rep_idx))
+            else {
+                return None;
+            };
+            if replacement.contains(b'$') {
+                return None;
+            }
+            let push_rep = operations.get(arg1_idx + 1)?;
+            let Instruction::PushFromRegister { src: pushed_rep } = push_rep.instruction else {
+                return None;
+            };
+            if u32::from(pushed_rep) != u32::from(r_rep)
+                || transfer_at(push_rep.pc) != Some(RegisterTransfer::Stack)
+            {
+                return None;
+            }
 
-        let call_idx = arg1_idx + 2;
+            (arg1_idx + 2, 2, replacement.len())
+        } else {
+            (arg1_idx, 1, 0)
+        };
         let Instruction::Call { argument_count } = operations.get(call_idx)?.instruction else {
             return None;
         };
-        if u32::from(argument_count) != 2 {
+        if u32::from(argument_count) != argc {
             return None;
         }
         let pop_op = operations.get(call_idx + 1)?;
@@ -1410,13 +1408,16 @@ impl FusedRegExpCall {
         }
 
         Some(Self {
-            is_replace: true,
-            re_kind,
-            re_a,
-            re_b,
-            str_kind,
-            str_a,
-            str_b,
+            op: linear::FusedRegExpOp {
+                method,
+                replacement_len,
+                re_kind,
+                re_a,
+                re_b,
+                str_kind,
+                str_a,
+                str_b,
+            },
             after_pop: pop_op.next,
             after_pop_idx,
         })
@@ -1462,13 +1463,13 @@ impl FusedRegExpLoopMatch {
         let exit_pc = *cond_op.targets.first()?;
 
         // Match either `let i`: `Inc(i, i)` or `var i`: `Move(t1, i); Inc(t2, t1); Move(i, t2)`.
-        let start_address = match operations[index - 1].instruction {
+        let (start_address, update_temps) = match operations[index - 1].instruction {
             Instruction::Inc { dst, src }
                 if u32::from(dst) == i_reg
                     && u32::from(src) == i_reg
                     && operations[index - 1].next == cond_op.pc =>
             {
-                operations[index - 1].pc
+                (operations[index - 1].pc, None)
             }
             Instruction::Move { dst, src: t2 }
                 if index >= 3
@@ -1496,16 +1497,19 @@ impl FusedRegExpLoopMatch {
                 if u32::from(inc_dst) != t2
                     || u32::from(load_dst) != t1
                     || u32::from(load_src) != i_reg
+                    || t1 == t2
                     || t1 == i_reg
                     || t2 == i_reg
                     || t1 == limit_reg
                     || t2 == limit_reg
                     || load_op.next != inc_op.pc
                     || inc_op.next != operations[index - 1].pc
+                    || !register_is_dead_after(operations, code, index, t1)
+                    || !register_is_dead_after(operations, code, index, t2)
                 {
                     return None;
                 }
-                load_op.pc
+                (load_op.pc, Some([t1, t2]))
             }
             _ => return None,
         };
@@ -1518,7 +1522,7 @@ impl FusedRegExpLoopMatch {
         }
 
         let mut ops = Vec::new();
-        let mut has_replace = false;
+
         let mut cur = index + 2;
         if operations.get(cur)?.pc != iter_op.next {
             return None;
@@ -1536,7 +1540,7 @@ impl FusedRegExpLoopMatch {
                         i_reg,
                         limit_reg,
                         inclusive,
-                        has_replace,
+
                         ops: ops.into_boxed_slice(),
                     },
                 });
@@ -1545,16 +1549,21 @@ impl FusedRegExpLoopMatch {
                 return None;
             }
             let fused = FusedRegExpCall::match_at(operations, cur, code, transfer_at)?;
-            has_replace |= fused.is_replace;
-            ops.push(linear::FusedRegExpOp {
-                is_replace: fused.is_replace,
-                re_kind: fused.re_kind,
-                re_a: fused.re_a,
-                re_b: fused.re_b,
-                str_kind: fused.str_kind,
-                str_a: fused.str_a,
-                str_b: fused.str_b,
-            });
+
+            if let Some(temps) = update_temps {
+                let op = &fused.op;
+                if (op.re_kind == linear::RE_LOCAL && temps.contains(&op.re_a))
+                    || (matches!(op.str_kind, linear::STR_LOCAL | linear::STR_INDEXED_LOCAL)
+                        && temps.contains(&op.str_a))
+                    || (matches!(
+                        op.str_kind,
+                        linear::STR_INDEXED_BINDING | linear::STR_INDEXED_LOCAL
+                    ) && temps.contains(&op.str_b))
+                {
+                    return None;
+                }
+            }
+            ops.push(fused.op);
             cur = fused.after_pop_idx;
         }
     }

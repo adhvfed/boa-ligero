@@ -801,7 +801,7 @@ impl Emitter<'_, '_> {
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
         // SAFETY: `template_addr` points to a boxed `MaterializeTemplate` owned by
-        // `self.dependencies.virtual_construct_metas` for the duration of compilation.
+        // the artifact dependencies for the duration of compilation.
         let template_ref = unsafe { &*(template_addr as *const MaterializeTemplate) };
         let template_shape = template_ref.final_shape.with_shared(Clone::clone);
         let has_slack = template_ref

@@ -4505,7 +4505,9 @@ impl Plan {
                             | Intrinsic::Max
                             | Intrinsic::StringCharCodeAt => KnownType::Number,
                             Intrinsic::StringCharAt | Intrinsic::String => KnownType::String,
-                            Intrinsic::ArrayPop => KnownType::Any,
+                            Intrinsic::ArrayPop
+                            | Intrinsic::ArraySlice(_)
+                            | Intrinsic::ArraySplice(_) => KnownType::Any,
                         }
                     } else if let Some(site) = selected.calls.get(&op.pc)
                         && !site.boundary
@@ -6207,6 +6209,8 @@ pub(super) enum Intrinsic {
     MathPow,
     ArrayPush,
     ArrayPop,
+    ArraySlice(usize),
+    ArraySplice(usize),
     StringCharCodeAt,
     StringCharAt,
     String,
@@ -6218,7 +6222,7 @@ impl Intrinsic {
         use crate::builtins::{array::Array, math::Math, string::String as JsStringBuiltin};
         let object = callee.as_object_borrowed()?;
         let native = object.downcast_ref::<NativeFunctionObject>()?;
-        let candidates: [(NativeFunctionPointer, Self); 14] = [
+        let candidates: [(NativeFunctionPointer, Self); 16] = [
             (Math::sqrt, Self::Sqrt),
             (Math::floor, Self::Floor),
             (Math::ceil, Self::Ceil),
@@ -6230,6 +6234,8 @@ impl Intrinsic {
             (Math::pow, Self::MathPow),
             (Array::push, Self::ArrayPush),
             (Array::pop, Self::ArrayPop),
+            (Array::slice, Self::ArraySlice(arguments)),
+            (Array::splice, Self::ArraySplice(arguments)),
             (JsStringBuiltin::char_code_at, Self::StringCharCodeAt),
             (JsStringBuiltin::char_at, Self::StringCharAt),
             (
@@ -6240,12 +6246,13 @@ impl Intrinsic {
         let (_, kind) = candidates
             .into_iter()
             .find(|(function, _)| native.f.is_pointer(*function))?;
-        (arguments == kind.arguments()).then_some(kind)
+        (arguments == kind.arguments() && arguments <= 8).then_some(kind)
     }
 
     const fn arguments(self) -> usize {
         match self {
             Self::MathRandom | Self::ArrayPop => 0,
+            Self::ArraySlice(argc) | Self::ArraySplice(argc) => argc,
             Self::Min | Self::Max | Self::MathPow => 2,
             _ => 1,
         }
@@ -7536,7 +7543,10 @@ pub(super) fn estimate_shape_target(
                     if let Some((_, kind)) = tier.intrinsics.get(&(function.code().debug_id, op.pc))
                         && kind.arguments() == argc
                     {
-                        if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                        if matches!(
+                            kind,
+                            Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
+                        ) {
                             written_props.insert(&StaticJsStrings::LENGTH);
                         }
                         continue;
@@ -8493,11 +8503,18 @@ fn choose(
                     tier.intrinsics.get(&(function.code().debug_id, op.pc))
                     && kind.arguments() == argc
                 {
-                    if matches!(kind, Intrinsic::ArrayPush | Intrinsic::ArrayPop) {
+                    if matches!(
+                        kind,
+                        Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
+                    ) {
                         let length = StaticJsStrings::LENGTH;
                         written_properties.insert(&length);
                         written_properties_as_staged_ctor.insert(&length);
-                    } else if matches!(kind, Intrinsic::String) {
+                    }
+                    if matches!(
+                        kind,
+                        Intrinsic::String | Intrinsic::ArraySlice(_) | Intrinsic::ArraySplice(_)
+                    ) {
                         may_allocate_gc = true;
                     }
                     selected.depth = selected.depth.max(2);
@@ -8601,7 +8618,29 @@ fn choose(
                         .iter()
                         .any(|ancestor| ancestor.code == key.code && ancestor.realm == key.realm);
                     if key == root {
-                        let can_self_inline = ancestors.len() == 1
+                        // A second expansion is useful for tiny arithmetic
+                        // recurrences. Keep the normal inline budget, stack
+                        // accounting and exit snapshots for every frame.
+                        let tiny_self = callee.plan.bytecodes <= MAX_MONO_INLINE_BYTECODES
+                            && callee.plan.operations.iter().all(|op| {
+                                matches!(
+                                    op.step,
+                                    Step::Argument(..)
+                                        | Step::Primitive(_)
+                                        | Step::Global(..)
+                                        | Step::Captured(..)
+                                        | Step::Push(_)
+                                        | Step::Pop(_)
+                                        | Step::Accumulator(_)
+                                        | Step::FromAccumulator(_)
+                                        | Step::Call(_)
+                                        | Step::Jump
+                                        | Step::CheckReturn
+                                        | Step::Return
+                                )
+                            });
+                        let can_self_inline = (ancestors.len() == 1
+                            || (ancestors.len() == 2 && ancestors[1] == root && tiny_self))
                             && !loop_root
                             && targets.len() == 1
                             && fn_call.is_none()
@@ -8632,7 +8671,9 @@ fn choose(
                                     && inline.calls.values().all(|site| {
                                         site.targets
                                             .iter()
-                                            .all(|t| matches!(t, Call::SelfRecursive(_)))
+                                            .all(|t| matches!(t, Call::SelfRecursive(_))
+                                                || (tiny_self && matches!(t, Call::Inline(f, sub)
+                                                    if f.key == root && !sub.materializes && !sub.may_allocate_gc)))
                                     })
                             });
                             ancestors.pop();
@@ -9185,7 +9226,7 @@ extern "C" fn read_unique(
                 if let Some(cache) = unique_cache.as_ref() {
                     cache.observe(&shape, slot_index);
                 }
-                return (&*activation).roots.push(value);
+                return (&*activation).roots.read_result(value);
             }
         }
     }
@@ -9220,7 +9261,7 @@ extern "C" fn read(
                 found
             };
             if let Some(value) = result {
-                return (&*activation).roots.push(value);
+                return (&*activation).roots.read_result(value);
             }
             object
         } else if let Some(string) = value.as_string_borrowed() {
@@ -9258,7 +9299,7 @@ extern "C" fn read(
                     .get(slot.index as usize)
                     .cloned()
             };
-            return result.map_or(ptr::null(), |value| (&*activation).roots.push(value));
+            return result.map_or(ptr::null(), |value| (&*activation).roots.read_result(value));
         } else {
             return ptr::null();
         }
@@ -9271,7 +9312,7 @@ extern "C" fn read(
         let ic = unsafe { &(&*function).code().ic[index] };
         let result = read_data_through_chain(&object_ref, ic);
         result.map_or(ptr::null(), |value| unsafe {
-            (&*activation).roots.push(value)
+            (&*activation).roots.read_result(value)
         })
     }
     #[cfg(feature = "trace")]
@@ -9672,12 +9713,6 @@ unsafe fn slot_shape_mismatch(word: u64, expected: usize) -> bool {
 
 #[cold]
 #[inline(never)]
-unsafe fn slot_shapes_2_mismatch_cold(shapes: &[usize; 2], a: u64, b: u64) -> bool {
-    unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) }
-}
-
-#[cold]
-#[inline(never)]
 unsafe fn slot_shapes_8_pair_mismatch_cold(shapes: &[usize; 8], a: u64, b: u64) -> bool {
     unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) }
 }
@@ -9708,8 +9743,6 @@ pub(super) struct ObjectLiteralMeta {
     keys: Box<[PropertyKey]>,
     cached: OnceCell<(Shape, Option<JitInlineTemplate<OrdinaryObject>>)>,
     slot_bounds: Cell<[(u64, u64); 2]>,
-    slot_shapes: Cell<[usize; 2]>,
-    has_slot_shapes: Cell<bool>,
     array_index: usize,
     array_slot: u8,
 }
@@ -9732,8 +9765,6 @@ impl ObjectLiteralMeta {
             keys,
             cached: OnceCell::new(),
             slot_bounds: Cell::new([(JsValue::JIT_SYMBOL_TAG, 0); 2]),
-            slot_shapes: Cell::new([0; 2]),
-            has_slot_shapes: Cell::new(false),
             array_index: 0,
             array_slot: 0,
         }
@@ -9748,21 +9779,9 @@ impl ObjectLiteralMeta {
             keys,
             cached: OnceCell::new(),
             slot_bounds: Cell::new([(JsValue::JIT_SYMBOL_TAG, 0); 2]),
-            slot_shapes: Cell::new([0; 2]),
-            has_slot_shapes: Cell::new(false),
             array_index,
             array_slot,
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn observe_bits_2_cold(&self, shape: &Shape, a: u64, b: u64) {
-        shape.with_shared(|s| s.observe_slot_bits_slice(&[a, b]));
-        self.slot_bounds.set(shape_slot_bounds::<2>(shape, 2));
-        let shapes = shape_slot_shapes::<2>(shape, 2);
-        self.has_slot_shapes.set((shapes[0] | shapes[1]) != 0);
-        self.slot_shapes.set(shapes);
     }
 
     /// Observes the constant `(Object, String)` field pair of
@@ -10030,204 +10049,6 @@ extern "C" fn new_object_literal(
         }
     }
     new_object_literal_slow(activation, function, meta)
-}
-
-#[cold]
-#[inline(never)]
-extern "C" fn new_object_literal_2_slow(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a: u64,
-    b: u64,
-) -> u64 {
-    let activation_ref = unsafe { &*activation };
-    let meta_ref = unsafe { &*meta };
-    let func = unsafe { &*function };
-    let Some((shape, inline_alloc)) = meta_ref.get_or_init(func) else {
-        return 0;
-    };
-    let inline_capacity = inline_alloc
-        .as_ref()
-        .map_or(2, JitInlineTemplate::inline_capacity);
-    unsafe {
-        alloc_owned_ordinary_bits(
-            activation_ref,
-            shape,
-            inline_capacity,
-            [clone_field(a), clone_field(b)],
-        )
-    }
-}
-
-#[cold]
-#[inline(never)]
-extern "C" fn new_object_literal_2_refill(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a: u64,
-    b: u64,
-) -> u64 {
-    let activation_ref = unsafe { &*activation };
-    let meta_ref = unsafe { &*meta };
-    if let Some((shape, Some(tpl))) = meta_ref.cached.get() {
-        let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
-        if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1)
-            || (meta_ref.has_slot_shapes.get()
-                && unsafe { slot_shapes_2_mismatch_cold(&meta_ref.slot_shapes.get(), a, b) })
-        {
-            meta_ref.observe_bits_2_cold(shape, a, b);
-        }
-        if let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) } {
-            let max_ab = (a as i64).max(b as i64);
-            unsafe {
-                if max_ab >= (JsValue::JIT_STRING_TAG as i64)
-                    && (retain_fast_str(a) | retain_fast_str(b))
-                {
-                    mark_object_storage_non_gc_owned(slot.as_ptr());
-                }
-                let dst = payload.cast::<u64>();
-                dst.write(a);
-                dst.add(1).write(b);
-                let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-                return activation_ref.push_object_bits_unrooted_raw(obj_bits);
-            }
-        }
-    }
-    new_object_literal_2_slow(activation, function, meta, a, b)
-}
-
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn finish_new_object_literal_2(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a: u64,
-    b: u64,
-) -> u64 {
-    let activation_ref = unsafe { &*activation };
-    let objects = unsafe { &*activation_ref.objects };
-    let obj_idx = objects.len.get();
-    let max_ab = (a as i64).max(b as i64);
-    let meta_ref = unsafe { &*meta };
-    if let Some((_, Some(tpl))) = meta_ref.cached.get()
-        && let Some((slot, payload)) =
-            unsafe { tpl.try_allocate_exact_inline::<2>(activation_ref.fast_gc) }
-    {
-        unsafe {
-            if max_ab >= (JsValue::JIT_STRING_TAG as i64) {
-                let Ok(ra) = retain_fast_str_try(a) else {
-                    return retain_rc_overflow_u64();
-                };
-                let Ok(rb) = retain_fast_str_try(b) else {
-                    return retain_rc_overflow_u64();
-                };
-                if ra | rb {
-                    mark_object_storage_non_gc_owned(slot.as_ptr());
-                }
-            }
-            let dst = payload.cast::<u64>();
-            dst.write(a);
-            dst.add(1).write(b);
-            let obj_bits = (slot.as_ptr() as u64) | JsValue::JIT_FIRST_POINTER_TAG;
-            return objects.push_object_bits_unrooted_at(obj_idx, obj_bits);
-        }
-    }
-    new_object_literal_2_refill(activation, function, meta, a, b)
-}
-
-#[inline(never)]
-extern "C" fn new_object_literal_2_shapes(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a: u64,
-    b: u64,
-) -> u64 {
-    let meta_ref = unsafe { &*meta };
-    let shapes = meta_ref.slot_shapes.get();
-    if unsafe { slot_shape_mismatch(a, shapes[0]) || slot_shape_mismatch(b, shapes[1]) } {
-        return new_object_literal_2_refill(activation, function, meta, a, b);
-    }
-    finish_new_object_literal_2(activation, function, meta, a, b)
-}
-
-/// Creates a 2-property object literal initialized directly with `a` and `b`,
-/// returning the tagged `JsObject` bits (`0` if `ObjectRoots` is full or
-/// initialization fails).
-extern "C" fn new_object_literal_2(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a: u64,
-    b: u64,
-) -> u64 {
-    let activation_ref = unsafe { &*activation };
-    let objects = unsafe { &*activation_ref.objects };
-    let obj_idx = objects.len.get();
-    if obj_idx >= MAX_ROOTS {
-        return 0;
-    }
-    let max_ab = (a as i64).max(b as i64);
-    if max_ab >= (JsValue::JIT_SYMBOL_TAG as i64) {
-        return new_object_literal_2_slow(activation, function, meta, a, b);
-    }
-    let meta_ref = unsafe { &*meta };
-    let [(min0, span0), (min1, span1)] = meta_ref.slot_bounds.get();
-    if (a.wrapping_sub(min0) > span0) | (b.wrapping_sub(min1) > span1) {
-        return new_object_literal_2_refill(activation, function, meta, a, b);
-    }
-    if meta_ref.has_slot_shapes.get() {
-        return new_object_literal_2_shapes(activation, function, meta, a, b);
-    }
-    finish_new_object_literal_2(activation, function, meta, a, b)
-}
-
-/// Cold infallible deopt materializer for a deferred 2-property object literal.
-/// Keeps the materialized object rooted in `Activation.exit_virtuals` even when
-/// `ObjectRoots` and `RootSlots` are full.
-#[cold]
-#[inline(never)]
-extern "C" fn new_object_literal_2_deopt(
-    activation: *mut Activation,
-    function: *const Function,
-    meta: *const ObjectLiteralMeta,
-    a: u64,
-    b: u64,
-) -> u64 {
-    let activation_ref = unsafe { &mut *activation };
-    let meta_ref = unsafe { &*meta };
-    let func = unsafe { &*function };
-    let object = if let Some((shape, _)) = meta_ref.get_or_init(func) {
-        unsafe {
-            JsObject::from_shape_and_values(
-                shape.clone(),
-                [clone_field(a), clone_field(b)].into_iter(),
-                OrdinaryObject,
-            )
-        }
-    } else {
-        let obj = JsObject::with_object_proto(func.realm.intrinsics());
-        for (key, word) in meta_ref.keys.iter().zip([a, b]) {
-            let value = unsafe { clone_field(word) };
-            let _ = obj.insert_property(
-                key.clone(),
-                PropertyDescriptor::builder()
-                    .value(value)
-                    .writable(true)
-                    .enumerable(true)
-                    .configurable(true)
-                    .build(),
-            );
-        }
-        obj
-    };
-    let boxed = Box::new(JsValue::from(object));
-    let bits = boxed.jit_bits();
-    activation_ref.exit_virtuals.push(boxed);
-    bits
 }
 
 /// Fast-path allocation of a 1-slot (`length`) `Array` with `DenseI32` indexed storage using
@@ -10812,6 +10633,36 @@ extern "C" fn concat_string_range(
     };
     // SAFETY: The activation is live and push returns null when full.
     unsafe { (*activation).roots.push(result.into()) }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static UNIQUE_APPENDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The inline guards proved that the last root belongs to this frame,
+/// holds the left operand and has no remaining register or stack aliases.
+extern "C" fn append_owned_string(
+    activation: *mut Activation,
+    slot: *mut JsValue,
+    rhs: u64,
+) -> u64 {
+    // SAFETY: the slot is in the initialized prefix of RootSlots. The right
+    // operand is live and distinct, and the helper cannot reenter or collect.
+    unsafe {
+        if (*(*activation).context).requires_execution_checkpoints() {
+            return 0;
+        }
+        let Some(piece) = value_from_bits(&rhs).as_string_borrowed() else {
+            return 0;
+        };
+        let appended = (*slot).try_append_unique(&piece);
+        #[cfg(test)]
+        if appended {
+            UNIQUE_APPENDS.with(|n| n.set(n.get() + 1));
+        }
+        u64::from(appended)
+    }
 }
 
 extern "C" fn concat_strings(
@@ -12880,6 +12731,39 @@ fn plain_dense_array_length(array: &ErasedObject, array_shape: usize) -> Option<
     (array.properties().indexed_properties().dense_len()? == length).then_some(length)
 }
 
+extern "C" fn array_range<const SPLICE: bool, const DISCARD: bool>(
+    activation: *mut Activation,
+    words: *const JsValue,
+    argc: usize,
+) -> u64 {
+    // SAFETY: generated code spills the receiver, guarded callee, and argc
+    // borrowed arguments into a live, aligned stack slot for this call.
+    let (activation, values) =
+        unsafe { (&*activation, std::slice::from_raw_parts(words, argc + 2)) };
+    let context = unsafe { &*activation.context };
+    if (!DISCARD && activation.objects_is_full()) || context.exceeds_runtime_limits() {
+        return 0;
+    }
+    let Some(callee) = values[1].as_object_borrowed() else {
+        return 0;
+    };
+    if !callee
+        .downcast_ref::<NativeFunctionObject>()
+        .is_some_and(|f| f.realm.as_ref() == Some(context.realm()))
+    {
+        return 0;
+    }
+    let Some(result) = Array::dense_i32_range::<SPLICE, DISCARD>(&values[0], &values[2..], context)
+    else {
+        return 0;
+    };
+    if DISCARD {
+        JsValue::undefined().jit_bits()
+    } else {
+        activation.push_object_bits(result.into_object().expect("array result"))
+    }
+}
+
 extern "C" fn array_push(receiver_bits: u64, bits: u64, meta: *const ArrayProtoMeta) -> u64 {
     // SAFETY: live receiver_bits, value bits, and boxed meta stay live for the call.
     let meta = unsafe { &*meta };
@@ -13893,6 +13777,27 @@ pub(super) struct MaterializeTemplate {
 }
 
 impl MaterializeTemplate {
+    fn for_literal(function: &Function, keys: &[PropertyKey]) -> Option<Self> {
+        let base = function
+            .realm
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .shape();
+        let final_shape = build_final_shape(&Shape::from(base.clone()), keys)?;
+        let slot_shapes = shape_slot_shapes::<8>(&final_shape, keys.len());
+        Some(Self {
+            final_shape_addr: final_shape.with_shared(SharedShape::to_addr_usize)?
+                - SharedShape::JIT_VALUE_OFFSET,
+            keys: Rc::from(keys),
+            inline_alloc: JsObject::jit_inline_ordinary_template(&final_shape, keys.len()),
+            slot_bounds: Cell::new(shape_slot_bounds::<8>(&final_shape, keys.len())),
+            slot_shapes: Cell::new(slot_shapes),
+            has_slot_shapes: Cell::new(slot_shapes.iter().any(|&s| s != 0)),
+            final_shape,
+        })
+    }
+
     fn refresh_slot_shapes(&self, count: usize) {
         let shapes = shape_slot_shapes::<8>(&self.final_shape, count);
         self.has_slot_shapes.set(shapes.iter().any(|&s| s != 0));

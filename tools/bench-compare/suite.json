@@ -11,6 +11,7 @@
     }
   },
   "benchmarks": {
+    "array-splice": { "category": "arrays", "headline": true },
     "array-search": {
       "category": "arrays",
       "headline": false,
@@ -21,6 +22,7 @@
     "float-arith": { "category": "arithmetic", "headline": true },
     "fn-call-flat": { "category": "calls", "headline": true },
     "global-counter": { "category": "globals", "headline": true },
+    "intl-relative-time": { "category": "intl", "headline": true },
     "int-arith": { "category": "arithmetic", "headline": true },
     "method-call-mono": { "category": "calls", "headline": true },
     "object-create-literal": {

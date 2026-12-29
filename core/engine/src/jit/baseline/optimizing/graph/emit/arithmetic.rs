@@ -109,6 +109,101 @@ impl Emitter<'_, '_> {
         (left, right)
     }
 
+    /// JIT registers borrow their bits. A refcount of one alone cannot
+    /// exclude an alias in another register, a caller or a virtual object.
+    /// Restrict destructive appends to local arithmetic loops, check all
+    /// live boxed registers and require a root above the frame's entry base.
+    pub(super) fn concat_in_loop(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        dst: usize,
+        left: RegSlot,
+        right: RegSlot,
+        miss: Block,
+    ) -> Option<Pair> {
+        let plan = &frame.function.plan;
+        let op = &plan.operations[op_index];
+        if !frame.in_loop(op.pc)
+            || op.depth != 0
+            || frame.lazy_vm_env.is_some()
+            || !plan.operations.iter().all(|op| {
+                matches!(
+                    op.step,
+                    Step::Primitive(_)
+                        | Step::Literal(..)
+                        | Step::Argument(..)
+                        | Step::This(_)
+                        | Step::Global(..)
+                        | Step::Captured(..)
+                        | Step::Length(..)
+                        | Step::LoopIteration
+                        | Step::Jump
+                        | Step::Accumulator(_)
+                        | Step::FromAccumulator(_)
+                        | Step::CheckReturn
+                        | Step::Return
+                )
+            })
+        {
+            return None;
+        }
+        let (_, base) = frame.root_bases_values(self.builder)?;
+        let lhs = left.get_pair(self.builder);
+        let rhs = right.get_pair(self.builder);
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        let count = self.root_count::<false>();
+        let empty = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, count, base);
+        self.check(empty, fallback);
+        let offset = self
+            .builder
+            .ins()
+            .imul_imm(count, size_of::<JsValue>() as i64);
+        let end = self.builder.ins().iadd(self.activation, offset);
+        let slot = self.builder.ins().iadd_imm(
+            end,
+            (offset_of!(Activation, roots) + offset_of!(RootSlots, slots)) as i64
+                - size_of::<JsValue>() as i64,
+        );
+        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
+        let different = self.builder.ins().icmp(IntCC::NotEqual, lhs.bits, bits);
+        self.check(different, fallback);
+        let live = plan.live_registers(op.next) & !(1 << dst);
+        let mut aliases = self.builder.ins().icmp(IntCC::Equal, lhs.bits, rhs.bits);
+        for (idx, &reg) in frame.registers.iter().enumerate() {
+            if live & (1 << idx) != 0
+                && let RegSlot::Boxed(reg) = reg
+            {
+                let other = reg.get(self.builder);
+                let same = self.builder.ins().icmp(IntCC::Equal, lhs.bits, other.bits);
+                aliases = self.builder.ins().bor(aliases, same);
+            }
+        }
+        let acc = frame.accumulator.get(self.builder);
+        let same = self.builder.ins().icmp(IntCC::Equal, lhs.bits, acc.bits);
+        let aliases = self.builder.ins().bor(aliases, same);
+        self.check(aliases, fallback);
+        let ok = self.helper(
+            self.signatures.construct_receiver,
+            append_owned_string as *const () as usize,
+            &[self.activation, slot, rhs.bits],
+        );
+        self.builder
+            .ins()
+            .brif(ok, joined, &[lhs.bits.into()], fallback, &[]);
+        self.builder.switch_to_block(fallback);
+        let normal = self.concat_string_operands(left, right, miss);
+        self.builder.ins().jump(joined, &[normal.bits.into()]);
+        self.builder.switch_to_block(joined);
+        Some(Pair::block_params(self.builder, joined))
+    }
+
     fn concat_string_operands(
         &mut self,
         lhs_slot: RegSlot,

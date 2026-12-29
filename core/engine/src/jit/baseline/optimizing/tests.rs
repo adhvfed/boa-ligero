@@ -8309,7 +8309,7 @@ fn deferred_two_field_object_literal_handles_recursion_deopts_and_gc() {
     // 1. Self-recursive tree construction (`{ left: build(d-1), right: build(d-1) }`),
     // 2. Cold deopt inside `e1` (after slot 0 is computed) and inside a recursive callee,
     // 3. Preserving `v0` across GC / root compaction during `e1`,
-    // 4. Symbol and BigInt slow paths in `new_object_literal_2`.
+    // 4. Symbol and BigInt slow paths when materializing two fields.
     const SOURCE: &str = r#"
         let calls = 0;
         function build(depth, tag, trigger) {
@@ -13796,4 +13796,209 @@ fn typed_array_graph_clamps_unboxed_i32_stores() {
         "65280,0,255",
     );
     assert!(stats.entries > 500 && stats.exits < 5, "{stats:?}");
+}
+
+#[test]
+fn packed_splice_slice_and_discard_respect_species_and_holes() {
+    differential(
+        r#"
+        function edit(a, start, count) {
+            const copy = a.slice(-4, 99);
+            const removed = copy.splice(start, count, 8, 9);
+            copy.splice(-1, 1);
+            return removed.join() + ":" + copy.join();
+        }
+        let a = [0,1,2,3,4];
+        for (let i=0; i<64; ++i) edit(a, 1, 1);
+        let out = [edit(a, -3, 99), edit(a, 99, -2), edit(a, -100, 0), a.join()];
+        delete a[2];
+        out.push(edit(a, 0, 3));
+        let calls = 0;
+        class Sub extends Array {
+            static get [Symbol.species]() { ++calls; return Sub; }
+        }
+        out.push(edit(new Sub(0,1,2,3,4), 1, 2), calls);
+        let b = [1,2,3];
+        Object.defineProperty(b, "length", {writable:false});
+        try { b.splice(1, 1); } catch (e) { out.push(e.name, b.join()); }
+        out.join("|");
+        "#,
+        "2,3,4:1,8|:1,2,3,4,8|:8,9,1,2,3|0,1,2,3,4|1,,3:8,9|2,3:1,8,9|3|TypeError|1,3,",
+    );
+}
+
+#[test]
+fn megamorphic_own_slots_revalidate_layout_and_prototype_changes() {
+    differential(
+        r#"
+        function update(o) { "use strict"; o.x = o.x + 1; return o.x; }
+        const a = Array.from({length:32}, (_,i)=>({["k"+i]:1,x:i,keep:45}));
+        for (let i=0; i<512; ++i) update(a[i&31]);
+        let o = a[3], out = [update(o)];
+        delete o.x;
+        let written = 0;
+        Object.setPrototypeOf(o, {get x(){return 70}, set x(v){written=v}});
+        out.push(update(o), written, o.keep);
+        Object.defineProperty(o, "x", {value:4, writable:false});
+        try {update(o)} catch(e) {out.push(e.name)}
+        Object.defineProperty(a[7],"x",{get(){return 8},set(v){written=v}});
+        out.push(update(a[7]), written, update(a[11]));
+        out.join(",");
+        "#,
+        "20,70,71,45,TypeError,8,9,28",
+    );
+}
+
+#[test]
+fn loop_concat_preserves_shared_prefixes_and_widens() {
+    super::graph::UNIQUE_APPENDS.set(0);
+    differential(
+        r#"
+        function build(s, suffix, n) {
+            let saved = s;
+            for (let i=0; i<n; ++i) {
+                if (i === 48) saved = s;
+                s = s + suffix;
+            }
+            return saved + ":" + s;
+        }
+        function grow(n) {
+            let s = "";
+            for(let i=0; i<n; ++i) s = s + "a";
+            return s;
+        }
+        for (let i=0; i<48; ++i) {grow(96); build("","x",96)}
+        const prefix = grow(80);
+        const wide = build(prefix,"Ω",55);
+        [prefix.length, wide.length, wide.indexOf(":"), wide.charCodeAt(80),
+          wide.charCodeAt(208), wide.charCodeAt(209), grow(512).length].join(",");
+        "#,
+        "80,264,128,937,97,937,512",
+    );
+    assert!(super::graph::UNIQUE_APPENDS.get() > 0);
+}
+
+#[test]
+fn non_deferred_literal_widens_shared_slots_before_direct_stores() {
+    use crate::object::shape::shared_shape::SlotRep;
+
+    for (rep, initial, read, changed, expected) in [
+        (
+            SlotRep::Object,
+            "new A(7)",
+            "o.a.v",
+            "42",
+            "7,undefined,1,7",
+        ),
+        (SlotRep::Int32, "7", "o.a + 1", "'hi'", "8,hi1,1,8"),
+    ] {
+        let mut context = Context::builder().jit(true).build().unwrap();
+        crate::jit::configure_for_tests(&mut context, true);
+        // Keep both warmups and the changed call in the same script as the
+        // callees so they pass the optimizer's active-runnable guard.
+        context
+            .register_global_builtin_callable(
+                js_string!("checkSlots"),
+                1,
+                NativeFunction::from_copy_closure(move |_, args, _| {
+                    let seed = args[0].as_object().unwrap();
+                    let shape = seed.borrow().shape().to_shared().unwrap();
+                    if let Some(made) = args.get(1) {
+                        assert_eq!(
+                            made.as_object().unwrap().borrow().shape().to_addr_usize(),
+                            shape.to_addr_usize()
+                        );
+                        assert_eq!(shape.slot_rep(0), SlotRep::Any);
+                        assert_eq!(shape.slot_rep(1), SlotRep::Any);
+                    } else {
+                        assert_eq!(shape.slot_rep(0), rep);
+                        if rep == SlotRep::Object {
+                            assert!(shape.stable_slot_shape(0).is_some());
+                        }
+                    }
+                    Ok(JsValue::undefined())
+                }),
+            )
+            .unwrap();
+        let source = format!(
+            "class A {{ constructor(v) {{ this.v = v; }} }}
+             const seed = {{ a: {initial}, b: {{ z: 1 }} }};
+             function read(o) {{ return {read}; }}
+             function make(v) {{ return {{ a: v, b: {{ z: 1 }} }}; }}
+             for (let i = 0; i < 80; ++i) read(seed);
+             checkSlots(seed);
+             // The nested literal prevents deferral. Slots must already be
+             // widened before make receives its first input of a new type.
+             let made;
+             for (let i = 0; i < 80; ++i) made = make(seed.a);
+             checkSlots(seed, made);
+             const other = make({changed});
+             [read(seed), String(read(other)), other.b.z, read(seed)].join();"
+        );
+        let result = context.eval(Source::from_bytes(&source)).unwrap();
+        let stats = context.jit_stats().unwrap().optimizing;
+        assert!(stats.compiled >= 2 && stats.entries > 100, "{stats:?}");
+        assert_eq!(
+            result.as_string().unwrap().to_std_string_escaped(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn deferred_literal_preserves_all_fields_when_a_middle_expression_deopts() {
+    differential(
+        r#"
+        function make(value, ref) {
+            return {a:ref,b:1,c:"saved",d:value+1,e:ref,f:6,g:7,h:value+2};
+        }
+        function one(value) {return {only:value+1}}
+        let ref = {v:23};
+        for(let i=0;i<80;++i) {make(i,ref); one(i)}
+        let calls = 0, odd = {valueOf(){return 10 + ++calls}};
+        let o = make(odd,ref), single = one(odd);
+        [Object.keys(o).join(""),o.a.v,o.b,o.c,o.d,o.e===ref,o.f,o.g,o.h,single.only,calls].join();
+        "#,
+        "abcdefgh,23,1,saved,12,true,6,7,14,14,3",
+    );
+}
+
+#[test]
+fn self_inlining_keeps_the_exact_first_failing_depth() {
+    let source = r#"
+        function fib(n) {
+            if (n < 2) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        let out = [];
+        for(let i=0; i<32; ++i) fib(3);
+        for(let i=4; i<=15; ++i) {
+            try { out.push(fib(i)); } catch(e) { out.push(e.name); }
+        }
+        out.join();
+    "#;
+    // Adjacent limits on either side of several complete interpreter
+    // frames expose even a single extra argument slot on a resumed call.
+    let limits = [(10, 4096), (11, 4096)]
+        .into_iter()
+        .chain((61..=83).map(|stack| (128, stack)));
+    for (depth, stack) in limits {
+        let setup = |ctx: &mut Context| {
+            ctx.runtime_limits_mut().set_recursion_limit(depth);
+            ctx.runtime_limits_mut().set_stack_size_limit(stack);
+        };
+        let mut reference = Context::builder().jit(false).build().unwrap();
+        setup(&mut reference);
+        let expected = reference
+            .eval(Source::from_bytes(source))
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_escaped();
+        assert!(
+            expected.starts_with("3,") && expected.contains("RangeError"),
+            "depth {depth}, stack {stack}, {expected}"
+        );
+        differential_with_setup(source, &expected, setup);
+    }
 }

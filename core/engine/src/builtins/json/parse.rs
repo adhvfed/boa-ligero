@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use crate::{
     Context, JsError, JsString, JsValue,
     builtins::{Array, OrdinaryObject},
-    object::{DenseElementVec, JsObject},
+    object::{DenseElementVec, JsObject, shape::Shape},
     property::PropertyKey,
     string::{JsStr, JsStrVariant},
     vm::NATIVE_WORK_CHUNK,
@@ -57,8 +57,16 @@ pub(super) const fn is_whitespace(unit: u32) -> bool {
 trait Unit: Copy + Eq + Hash {
     fn get(self) -> u32;
 
+    fn plain_prefix(units: &[Self]) -> usize;
+
+    fn number(units: &[Self], buffer: &mut String) -> Result<f64, Failure>;
+
+    fn view(units: &[Self]) -> JsStr<'_>;
+
     /// Makes a string from code units that need no unescaping.
-    fn string(units: &[Self]) -> JsString;
+    fn string(units: &[Self]) -> JsString {
+        JsString::from(Self::view(units))
+    }
 
     /// Appends code units to a UTF-16 buffer.
     fn append(units: &[Self], buffer: &mut Vec<u16>);
@@ -66,12 +74,24 @@ trait Unit: Copy + Eq + Hash {
 
 impl Unit for u8 {
     #[inline]
+    fn plain_prefix(units: &[Self]) -> usize {
+        super::plain_prefix(units)
+    }
+
+    fn number(units: &[Self], _: &mut String) -> Result<f64, Failure> {
+        std::str::from_utf8(units)
+            .map_err(|_| Failure::Syntax)?
+            .parse()
+            .map_err(|_| Failure::Syntax)
+    }
+
+    #[inline]
     fn get(self) -> u32 {
         u32::from(self)
     }
 
-    fn string(units: &[Self]) -> JsString {
-        JsString::from(JsStr::latin1(units))
+    fn view(units: &[Self]) -> JsStr<'_> {
+        JsStr::latin1(units)
     }
 
     fn append(units: &[Self], buffer: &mut Vec<u16>) {
@@ -81,12 +101,26 @@ impl Unit for u8 {
 
 impl Unit for u16 {
     #[inline]
+    fn plain_prefix(units: &[Self]) -> usize {
+        units
+            .iter()
+            .take_while(|&&c| !matches!(c, 0..=0x1f | 0x22 | 0x5c))
+            .count()
+    }
+
+    fn number(units: &[Self], buffer: &mut String) -> Result<f64, Failure> {
+        buffer.clear();
+        buffer.extend(units.iter().map(|&unit| unit as u8 as char));
+        buffer.parse().map_err(|_| Failure::Syntax)
+    }
+
+    #[inline]
     fn get(self) -> u32 {
         u32::from(self)
     }
 
-    fn string(units: &[Self]) -> JsString {
-        JsString::from(JsStr::utf16(units))
+    fn view(units: &[Self]) -> JsStr<'_> {
+        JsStr::utf16(units)
     }
 
     fn append(units: &[Self], buffer: &mut Vec<u16>) {
@@ -116,11 +150,117 @@ enum Open {
         nodes: Vec<JsonNode>,
     },
     Object {
-        object: JsObject,
-        /// The key whose value is being read.
-        key: PropertyKey,
-        entries: FxHashMap<PropertyKey, JsonNode>,
+        object: ObjectBuilder,
+        /// None when the input already matched the next predicted slot.
+        key: Option<PropertyKey>,
+        entries: Option<FxHashMap<PropertyKey, JsonNode>>,
     },
+}
+
+/// Only a preceding array element built by this parser can supply a shape.
+/// No JS runs before parsing finishes. Its shared slots are therefore exactly
+/// the named data properties, in insertion order, with default attributes.
+enum ObjectBuilder {
+    Ordinary(JsObject),
+    Predicted { shape: Shape, values: Vec<JsValue> },
+}
+
+impl ObjectBuilder {
+    fn new(open: &[Open], context: &Context) -> Self {
+        if let Some(Open::Array { values, .. }) = open.last()
+            && let Some(previous) = values
+                .as_slice()
+                .last()
+                .and_then(JsValue::as_object_borrowed)
+            && previous.is::<OrdinaryObject>()
+        {
+            let object = previous.borrow();
+            let properties = object.properties();
+            let len = properties.storage.len();
+            if object.shape().is_shared()
+                && properties.indexed_properties().is_known_empty()
+                && (1..=64).contains(&len)
+            {
+                return Self::Predicted {
+                    shape: object.shape().clone(),
+                    values: Vec::with_capacity(len),
+                };
+            }
+        }
+        Self::Ordinary(
+            context
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .create(OrdinaryObject, []),
+        )
+    }
+
+    fn insert(
+        &mut self,
+        key: Option<&PropertyKey>,
+        value: JsValue,
+        context: &mut Context,
+    ) -> Result<(), Failure> {
+        if let Self::Predicted { shape, values } = self {
+            if key.is_none_or(|key| {
+                shape.with_named_slots(|slots| {
+                    slots
+                        .iter()
+                        .nth(values.len())
+                        .is_some_and(|(expected, _)| expected == key)
+                })
+            }) {
+                values.push(value);
+                return Ok(());
+            }
+            // Mismatch (including duplicates, extra keys and array indices).
+            // Replay only the validated prefix before defining the new key.
+            *self = Self::Ordinary(Self::replay(shape, values, context));
+        }
+        let Self::Ordinary(object) = self else {
+            unreachable!()
+        };
+        let key = key.expect("only predicted objects can omit the key");
+        if !object
+            .borrow_mut()
+            .properties_mut()
+            .try_insert_default_named(key, &value)
+        {
+            object.create_data_property_or_throw(key.clone(), value, context)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn replay(shape: &Shape, values: &mut Vec<JsValue>, context: &Context) -> JsObject {
+        let object = context
+            .intrinsics()
+            .templates()
+            .ordinary_object()
+            .create(OrdinaryObject, []);
+        for (key, value) in shape.keys().iter().zip(values.drain(..)) {
+            let inserted = object
+                .borrow_mut()
+                .properties_mut()
+                .try_insert_default_named(key, &value);
+            debug_assert!(inserted);
+        }
+        object
+    }
+
+    fn finish(self, context: &Context) -> JsObject {
+        match self {
+            Self::Ordinary(object) => object,
+            Self::Predicted { shape, mut values } => {
+                if shape.with_named_slots(|slots| slots.iter().len()) == values.len() {
+                    JsObject::from_shape_and_values(shape, values.into_iter(), OrdinaryObject)
+                } else {
+                    Self::replay(&shape, &mut values, context)
+                }
+            }
+        }
+    }
 }
 
 /// A finished value, and its source text.
@@ -247,13 +387,13 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                     // `{`
                     self.position += 1;
                     self.skip_whitespace();
-                    let object = self
-                        .context
-                        .intrinsics()
-                        .templates()
-                        .ordinary_object()
-                        .create(OrdinaryObject, []);
                     if self.peek() == Some(0x7D) {
+                        let object = self
+                            .context
+                            .intrinsics()
+                            .templates()
+                            .ordinary_object()
+                            .create(OrdinaryObject, []);
                         self.position += 1;
                         self.count_value()?;
                         Item {
@@ -274,11 +414,12 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                             }));
                         }
                         self.saw_object = true;
-                        let key = self.read_key()?;
+                        let object = ObjectBuilder::new(&open, self.context);
+                        let key = self.read_key(&object)?;
                         open.push(Open::Object {
                             object,
                             key,
-                            entries: FxHashMap::default(),
+                            entries: self.want_source.then(FxHashMap::default),
                         });
                         continue;
                     }
@@ -367,24 +508,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                         key,
                         entries,
                     }) => {
-                        // A parsed object is an extensible ordinary object until the
-                        // reviver runs. Use the literal path for new named properties,
-                        // including "__proto__", and ordinary definition for duplicates
-                        // and array indices.
-                        if !object
-                            .borrow_mut()
-                            .properties_mut()
-                            .try_insert_default_named(key, &item.value)
-                        {
-                            object.create_data_property_or_throw(
-                                key.clone(),
-                                item.value,
-                                self.context,
-                            )?;
-                        }
-                        if let Some(node) = item.node {
+                        object.insert(key.as_ref(), item.value, self.context)?;
+                        if let (Some(entries), Some(node)) = (entries, item.node) {
                             // The last occurrence of a duplicate name supplies its source.
-                            entries.insert(key.clone(), node);
+                            entries.insert(key.take().expect("a reviver requires keys"), node);
                         }
                         self.skip_whitespace();
                         match self.peek() {
@@ -392,7 +519,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 // `,`
                                 self.position += 1;
                                 self.skip_whitespace();
-                                *key = self.read_key()?;
+                                *key = self.read_key(object)?;
                                 break;
                             }
                             Some(0x7D) => {
@@ -405,10 +532,10 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                     unreachable!("the last open item is an object");
                                 };
                                 self.count_value()?;
+                                let object = object.finish(self.context);
                                 item = Item {
-                                    node: self
-                                        .want_source
-                                        .then(|| JsonNode::Object(object.clone(), entries)),
+                                    node: entries
+                                        .map(|entries| JsonNode::Object(object.clone(), entries)),
                                     value: object.into(),
                                 };
                             }
@@ -441,7 +568,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
     }
 
     /// Reads `"key":` and the white space after it.
-    fn read_key(&mut self) -> Result<PropertyKey, Failure> {
+    fn read_key(&mut self, object: &ObjectBuilder) -> Result<Option<PropertyKey>, Failure> {
         if self.peek() != Some(0x22) {
             return Err(Failure::Syntax);
         }
@@ -451,7 +578,19 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             return Err(Failure::Syntax);
         }
         self.position += 1;
-        Ok(self.property_key(key))
+        // Validate raw names before hashing or allocating anything. Escaped
+        // keys and reviver source maps still go through full key conversion.
+        if !self.want_source
+            && let ObjectBuilder::Predicted { shape, values } = object
+            && let ParsedString::Unescaped(units) = &key
+            && shape.with_named_slots(|slots| {
+                matches!(slots.iter().nth(values.len()), Some((PropertyKey::String(name), _))
+                    if name.as_str() == T::view(units))
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.property_key(key)))
     }
 
     fn property_key(&mut self, key: ParsedString<'a, T>) -> PropertyKey {
@@ -526,6 +665,11 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                 self.charge_text()?;
                 next_charge += NATIVE_WORK_CHUNK;
             }
+            let end = next_charge.min(text.len());
+            self.position += T::plain_prefix(&text[self.position..end]);
+            if self.position == next_charge {
+                continue;
+            }
             match self.peek() {
                 Some(0x22) => {
                     let units = &text[start..self.position];
@@ -534,7 +678,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                 }
                 Some(0x5C) => break,
                 Some(0x00..=0x1F) | None => return Err(Failure::Syntax),
-                Some(_) => self.position += 1,
+                Some(_) => unreachable!("plain prefix stopped at a special unit"),
             }
         }
 
@@ -654,12 +798,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                 .map_or_else(|_| JsValue::new(magnitude as f64), JsValue::new));
         }
 
-        self.number.clear();
-        for unit in &self.text[start..self.position] {
-            // The characters of a number are ASCII.
-            self.number.push(unit.get() as u8 as char);
-        }
-        let value: f64 = self.number.parse().map_err(|_| Failure::Syntax)?;
+        let value = T::number(&self.text[start..self.position], &mut self.number)?;
         Ok(JsValue::new(value))
     }
 

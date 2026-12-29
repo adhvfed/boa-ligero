@@ -551,6 +551,22 @@ impl RootSlots {
         self.len.get() >= MAX_ROOTS
     }
 
+    /// The generated read consumes this word immediately, before any other
+    /// helper runs. A non-owning primitive can use the next slot as scratch
+    /// without publishing a root or requiring a drop at the loop latch.
+    fn read_result(&self, value: JsValue) -> *const JsValue {
+        if (value.jit_bits() & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
+            return self.push(value);
+        }
+        let Some(slot) = self.slots.get(self.len.get()) else {
+            return ptr::null();
+        };
+        let address = slot.get().cast::<JsValue>();
+        // SAFETY: outside the live prefix, and this value owns no resources.
+        unsafe { address.write(value) };
+        address
+    }
+
     fn push(&self, value: JsValue) -> *const JsValue {
         let index = self.len.get();
         let Some(slot) = self.slots.get(index) else {
@@ -1797,7 +1813,24 @@ impl Snapshot {
                 ctx.vm.stack.push(input);
             }
         }
-        prepare_frame(ctx, &object, argument_count, object_this, is_construct);
+        // A resumed frame has already executed the argument prologue.
+        // Use the boxed entry's parameter layout when available, or each
+        // restored recursive frame would consume extra argument slots.
+        let reuse = !is_construct
+            && object
+                .downcast_ref::<OrdinaryFunction>()
+                .is_some_and(|f| self.pc >= f.codeblock().argument_prologue_end);
+        if reuse {
+            prepare_frame_with_layout::<true>(
+                ctx,
+                &object,
+                argument_count,
+                object_this,
+                is_construct,
+            );
+        } else {
+            prepare_frame(ctx, &object, argument_count, object_this, is_construct);
+        }
         if let Some(environments) = environments {
             *ctx.vm.frame_mut().environments_mut() = environments;
         }
@@ -1829,12 +1862,22 @@ fn prepare_frame(
     object_this: bool,
     is_construct: bool,
 ) {
+    prepare_frame_with_layout::<false>(ctx, object, argc, object_this, is_construct);
+}
+
+fn prepare_frame_with_layout<const BOXED: bool>(
+    ctx: &mut Context,
+    object: &JsObject,
+    argc: usize,
+    object_this: bool,
+    is_construct: bool,
+) {
     let ordinary = object
         .downcast_ref::<OrdinaryFunction>()
         .expect("ordinary callee");
     let normalized = ordinary.codeblock().this_mode != ThisMode::Lexical
         && (ordinary.codeblock().strict() || object_this);
-    prepare_function_call::<false>(
+    prepare_function_call::<BOXED>(
         object,
         ordinary,
         argc,

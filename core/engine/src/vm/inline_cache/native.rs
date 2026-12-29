@@ -1,4 +1,4 @@
-//! The generated named-access fast path reads a single guarded slot.
+//! Guarded named slots shared with generated code.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -295,14 +295,28 @@ pub(crate) struct NativeOwnSlot {
 pub(crate) struct NativeOwnCache {
     #[unsafe_ignore_trace]
     slot: Cell<NativeOwnSlot>,
+    /// Numeric guards only. No shape, prototype or realm is kept alive.
+    #[unsafe_ignore_trace]
+    table: Option<Box<[Cell<NativeOwnSlot>]>>,
     #[cfg(test)]
     #[unsafe_ignore_trace]
     hits: Cell<u64>,
 }
 
 impl NativeOwnCache {
+    pub(crate) const SETS: usize = 128;
+    pub(crate) const LOW_SHIFT: u32 = 4;
+    pub(crate) const HIGH_SHIFT: u32 = 13;
+
     pub(crate) fn slot_ptr(&self) -> *const NativeOwnSlot {
-        self.slot.as_ptr()
+        self.table.as_ref().map_or_else(
+            || self.slot.as_ptr().cast_const(),
+            |table| table.as_ptr().cast(),
+        )
+    }
+
+    pub(crate) fn is_megamorphic(&self) -> bool {
+        self.table.is_some()
     }
 
     #[cfg(test)]
@@ -342,9 +356,14 @@ impl NativeOwnCache {
         // Never root the observed prototype (and its realm) in generated code.
         // Pairing `shape` with its immutable monotone `layout_id` rejects address
         // reuse after collection while keeping live layouts hot across GC.
-        self.slot.set(NativeOwnSlot {
+        let raw = shape.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
+        let target = self.table.as_ref().map_or(&self.slot, |table| {
+            let hash = (raw >> Self::LOW_SHIFT) ^ (raw >> Self::HIGH_SHIFT);
+            &table[hash & (Self::SETS - 1)]
+        });
+        target.set(NativeOwnSlot {
             layout_id: shape.layout_id(),
-            shape: shape.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET,
+            shape: raw,
             index: slot.index,
             writable: u8::from(slot.attributes.contains(SlotAttributes::WRITABLE)),
             min_bits,
@@ -352,10 +371,6 @@ impl NativeOwnCache {
             expected_slot_shape,
         });
         true
-    }
-
-    pub(super) fn clear(&self) {
-        self.slot.set(NativeOwnSlot::default());
     }
 }
 
@@ -717,10 +732,30 @@ impl InlineCache {
 
     pub(crate) fn native_own_slot(&self) -> Gc<NativeOwnCache> {
         let existing = self.native_own.borrow().as_ref().and_then(WeakGc::upgrade);
-        if let Some(cache) = existing {
+        let mega = self.megamorphic.get();
+        if let Some(cache) = existing
+            && cache.is_megamorphic() == mega
+        {
             return cache;
         }
-        let cache = Gc::new(NativeOwnCache::default());
+        // Previously compiled guards keep their own allocation and layout.
+        let cache = Gc::new(NativeOwnCache {
+            table: mega.then(|| {
+                vec![Cell::new(NativeOwnSlot::default()); NativeOwnCache::SETS].into_boxed_slice()
+            }),
+            slot: Cell::default(),
+            #[cfg(test)]
+            hits: Cell::default(),
+        });
+        if mega && let Some(table) = self.megamorphic_entries.borrow().as_ref() {
+            for entry in table.iter().flatten() {
+                if entry.prototype_shape.is_none()
+                    && let Some(shape) = entry.shape.upgrade()
+                {
+                    cache.observe(&shape, entry.slot);
+                }
+            }
+        }
         for entry in self.entries.borrow().iter().rev() {
             if let Some(shape) = entry.shape.upgrade()
                 && cache.observe(&shape, entry.slot)
@@ -732,7 +767,7 @@ impl InlineCache {
         // A code block can outlive the artifact without retaining its cache.
         let weak = WeakGc::new(&cache);
         *self.native_own.borrow_mut() = Some(weak);
-        self.has_native_own.set(!self.megamorphic.get());
+        self.has_native_own.set(true);
         cache
     }
 
@@ -741,14 +776,7 @@ impl InlineCache {
     pub(super) fn update_native_own(&self, shape: &Shape, slot: Slot) {
         let native = self.native_own.borrow().as_ref().and_then(WeakGc::upgrade);
         if let Some(native) = native {
-            if self.megamorphic.get() {
-                // Once the site switches to the megamorphic table, its
-                // own-slot guard stays empty. Stop refreshing it on hits.
-                self.has_native_own.set(false);
-                native.clear();
-            } else {
-                native.observe(shape, slot);
-            }
+            native.observe(shape, slot);
         } else {
             *self.native_own.borrow_mut() = None;
             self.has_native_own.set(false);
@@ -844,6 +872,9 @@ impl InlineCache {
         if self.megamorphic.get() {
             self.with_megamorphic_entry(shape, |entry| {
                 entry.observe_inline(shape);
+                if self.has_native_own.get() && entry.prototype_shape.is_none() {
+                    self.update_native_own(shape, entry.slot);
+                }
                 Some(())
             });
         } else {

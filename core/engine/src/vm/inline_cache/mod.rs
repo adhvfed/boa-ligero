@@ -792,6 +792,8 @@ impl InlineCache {
         ))]
         if inherited && self.has_native_inherited.get() {
             self.update_native_inherited_direct(shape, slot);
+        } else if !inherited && self.has_native_own.get() {
+            self.update_native_own(shape, slot);
         }
     }
 

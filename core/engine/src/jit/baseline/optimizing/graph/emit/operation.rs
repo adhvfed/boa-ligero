@@ -770,41 +770,43 @@ impl Emitter<'_, '_> {
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
                 let value = if let Some(keys) = frame.function.plan.literals.get(&op.pc) {
                     let meta = Box::new(ObjectLiteralMeta::new(keys.clone()));
-                    let lit_shape = meta
-                        .get_or_init(frame.function)
-                        .and_then(|(shape, _)| shape.with_shared(Clone::clone));
-                    let meta_ptr_raw = std::ptr::from_ref(&*meta) as usize;
-                    let meta_ptr = self.word(meta_ptr_raw);
-                    self.dependencies.object_literals.push(meta);
+                    let entry = meta.get_or_init(frame.function);
+                    let lit_shape = entry.and_then(|(shape, _)| {
+                        // DefineOwnProperty stores arbitrary values directly. Widen
+                        // before emitting an allocation that skips the Rust helpers.
+                        for idx in 0..keys.len() {
+                            shape.observe_slot_any(idx as u32);
+                        }
+                        shape.with_shared(Clone::clone)
+                    });
+                    let meta_ptr = self.word(std::ptr::from_ref(&*meta) as usize);
                     #[cfg(not(feature = "trace"))]
                     let inlined = if keys.len() <= 8 {
-                        unsafe { &*(meta_ptr_raw as *const ObjectLiteralMeta) }
-                            .get_or_init(frame.function)
-                            .and_then(|(_, tpl)| tpl.as_ref())
-                            .and_then(|tpl| {
-                                let undef = self.immediate(JsValue::undefined().jit_bits()).bits;
-                                let vals = [undef; 8];
-                                self.emit_inline_nursery_alloc(
-                                    tpl,
-                                    lit_shape.as_ref(),
-                                    &vals[..keys.len()],
-                                    true,
-                                    None,
-                                    true,
-                                    |this| {
-                                        this.helper(
-                                            this.signatures.captured,
-                                            new_object_literal as *const () as usize,
-                                            &[this.activation, function, meta_ptr],
-                                        )
-                                    },
-                                )
-                            })
+                        entry.and_then(|(_, tpl)| tpl.as_ref()).and_then(|tpl| {
+                            let undef = self.immediate(JsValue::undefined().jit_bits()).bits;
+                            let vals = [undef; 8];
+                            self.emit_inline_nursery_alloc(
+                                tpl,
+                                lit_shape.as_ref(),
+                                &vals[..keys.len()],
+                                true,
+                                None,
+                                true,
+                                |this| {
+                                    this.helper(
+                                        this.signatures.captured,
+                                        new_object_literal as *const () as usize,
+                                        &[this.activation, function, meta_ptr],
+                                    )
+                                },
+                            )
+                        })
                     } else {
                         None
                     };
                     #[cfg(feature = "trace")]
                     let inlined: Option<Value> = None;
+                    self.dependencies.object_literals.push(meta);
                     let bits = inlined.unwrap_or_else(|| {
                         self.helper(
                             self.signatures.captured,
