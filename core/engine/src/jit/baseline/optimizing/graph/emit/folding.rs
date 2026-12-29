@@ -1076,31 +1076,31 @@ pub(super) fn prune_dead_and_trivial_block_params(func: &mut cranelift_codegen::
         return;
     };
 
-    loop {
-        let num_blocks = func.dfg.num_blocks();
-        let num_values = func.dfg.num_values();
-        let num_insts = func.dfg.num_insts();
-
-        // Map each target block to its incoming terminator instructions.
-        let mut incoming_terms: Vec<Vec<cranelift_codegen::ir::Inst>> =
-            vec![Vec::new(); num_blocks];
-        let mut all_blocks = Vec::new();
-        for block in func.layout.blocks() {
-            all_blocks.push(block);
-            if let Some(last) = func.layout.last_inst(block) {
-                for call in func.dfg.insts[last]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                {
-                    let target = call.block(&func.dfg.value_lists);
-                    if target != entry {
-                        let list = &mut incoming_terms[target.as_u32() as usize];
-                        if list.last() != Some(&last) {
-                            list.push(last);
-                        }
+    // Removing arguments and inserting constants leaves the CFG and the
+    // terminator instructions intact across liveness iterations.
+    let num_blocks = func.dfg.num_blocks();
+    let mut incoming_terms: Vec<Vec<cranelift_codegen::ir::Inst>> = vec![Vec::new(); num_blocks];
+    let mut all_blocks = Vec::new();
+    for block in func.layout.blocks() {
+        all_blocks.push(block);
+        if let Some(last) = func.layout.last_inst(block) {
+            for call in func.dfg.insts[last]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let target = call.block(&func.dfg.value_lists);
+                if target != entry {
+                    let list = &mut incoming_terms[target.as_u32() as usize];
+                    if list.last() != Some(&last) {
+                        list.push(last);
                     }
                 }
             }
         }
+    }
+
+    loop {
+        let num_values = func.dfg.num_values();
+        let num_insts = func.dfg.num_insts();
 
         // Step 1: Backward liveness (ADCE) over instructions and block parameters.
         let mut live_inst = vec![false; num_insts];

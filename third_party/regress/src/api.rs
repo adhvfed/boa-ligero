@@ -756,6 +756,27 @@ impl Regex {
             .ranges(start)
     }
 
+    /// Like [`Self::find_ranges_from_ucs2_checked`], allowing a forward
+    /// scanner that polls on code units instead of backtracks. Use this
+    /// for cancellation, not for an exact backtracking budget.
+    #[cfg(feature = "utf16")]
+    pub fn find_ranges_from_ucs2_preemptible<'r, 't>(
+        &'r self,
+        text: &'t [u16],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        if let Some(dispatch) = self.cr.fixed_span.as_ref().and_then(|span| span.dispatch()) {
+            return exec::EitherIter::Left(dispatch.ranges_checked(
+                &self.cr,
+                text,
+                start,
+                Counter::new(check),
+            ));
+        }
+        exec::EitherIter::Right(self.find_ranges_from_ucs2_checked(text, start, check))
+    }
+
     /// Iterates over Latin-1 match ranges without materializing capture results.
     #[cfg(feature = "utf16")]
     pub fn find_ranges_from_latin1<'r, 't>(
@@ -788,6 +809,27 @@ impl Regex {
         let input = Latin1Input::new(text, self.cr.flags.unicode_mode());
         BacktrackExecutor::with_unit_input(input, &self.cr, false, Counter::new(check))
             .ranges(start)
+    }
+
+    /// Like [`Self::find_ranges_from_latin1_checked`], allowing a forward
+    /// scanner that polls on code units instead of backtracks. Use this
+    /// for cancellation, not for an exact backtracking budget.
+    #[cfg(feature = "utf16")]
+    pub fn find_ranges_from_latin1_preemptible<'r, 't>(
+        &'r self,
+        text: &'t [u8],
+        start: usize,
+        check: StepCheck<'r>,
+    ) -> impl Iterator<Item = Range> + use<'r, 't> {
+        if let Some(dispatch) = self.cr.fixed_span.as_ref().and_then(|span| span.dispatch()) {
+            return exec::EitherIter::Left(dispatch.ranges_checked(
+                &self.cr,
+                text,
+                start,
+                Counter::new(check),
+            ));
+        }
+        exec::EitherIter::Right(self.find_ranges_from_latin1_checked(text, start, check))
     }
 
     /// Returns the number of capturing groups in this regex.

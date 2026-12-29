@@ -119,3 +119,77 @@ fn a_utf16_match_reports_its_steps() {
     assert!(found.is_none());
     assert!(reported > 1 << 13, "{reported} steps");
 }
+
+const LEXER: &str = r#"\b(function|for|foo|if|in|else|while)\b|"(?:[^"\\]|\\.)*"|\b0x[0-9a-fA-F]+\b|\b\d+\b|//[^\n]*"#;
+
+#[test]
+fn dispatch_polls_inside_failed_searches_and_long_arms() {
+    let regex = Regex::new(LEXER).unwrap();
+    let n = 3 * INTERVAL as usize;
+    for text in [
+        " ".repeat(n),
+        format!("//{}", "x".repeat(n)),
+        format!("0x{}g", "f".repeat(n)),
+        format!("\"{}\"", "\\\"".repeat(n)),
+        format!("\"{}", "a".repeat(n)),
+        "if ".repeat(n),
+    ] {
+        let mut steps_left = INTERVAL;
+        let mut calls = 0;
+        let mut check = |_| {
+            calls += 1;
+            false
+        };
+        let mut ranges = regex.find_ranges_from_latin1_preemptible(
+            text.as_bytes(),
+            0,
+            StepCheck {
+                steps_left: &mut steps_left,
+                check: &mut check,
+            },
+        );
+        let completed = ranges.by_ref().count();
+        if text.starts_with("if ") {
+            assert!((1..n).contains(&completed));
+        } else {
+            assert_eq!(completed, 0);
+        }
+        assert!(ranges.next().is_none());
+        drop(ranges);
+        assert_eq!(calls, 1, "{:.10}", text);
+    }
+}
+
+#[test]
+fn dispatch_resumes_inside_a_run_and_preserves_priority() {
+    let regex = Regex::new(LEXER).unwrap();
+    let text = format!(
+        "if {} for 0xf 42 \"a\\\"b\" function in foo //hi\n",
+        "1".repeat(11000)
+    );
+    let bytes = text.as_bytes();
+    let mut wide: Vec<_> = text.encode_utf16().collect();
+    wide[2] = 0xd800;
+    for start in [0, 2, 3, 75, bytes.len(), bytes.len() + 1] {
+        let mut steps_left = 2;
+        let mut check = |_| true;
+        let narrow = regex.find_ranges_from_latin1_preemptible(
+            bytes,
+            start,
+            StepCheck {
+                steps_left: &mut steps_left,
+                check: &mut check,
+            },
+        );
+        assert!(narrow.eq(regex.find_from_latin1(bytes, start).map(|m| m.range)));
+        let ranges = regex.find_ranges_from_ucs2_preemptible(
+            &wide,
+            start,
+            StepCheck {
+                steps_left: &mut steps_left,
+                check: &mut check,
+            },
+        );
+        assert!(ranges.eq(regex.find_from_ucs2(&wide, start).map(|m| m.range)));
+    }
+}

@@ -2416,3 +2416,40 @@ impl Emitter<'_, '_> {
             .store(MemFlags::trusted(), src.bits, slot, 0);
     }
 }
+
+impl Emitter<'_, '_> {
+    /// Borrow the last element of a genuine, dense Array. Neither the length
+    /// nor the index can reach a prototype or an accessor. The caller must
+    /// consume the result before allocating or leaving the guarded path.
+    pub(super) fn last_dense_element(&mut self, bits: Value, fail: Block) -> Value {
+        let object = self.check_indexed_receiver::<false>(bits, false, None, fail);
+        let storage = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            object,
+            JsObject::JIT_STORAGE_DATA_OFFSET as i32,
+        );
+        let bits_len = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), storage, 0);
+        let len = self.integer(Pair { bits: bits_len }, fail);
+        let index = self.builder.ins().iadd_imm(len, -1);
+        let (_, tag, hdr, idx) =
+            self.dense_index::<true>(bits, true, Some(KnownArray::Static), None, index, fail);
+        let other = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            tag,
+            IndexedProperties::JIT_DENSE_ELEMENT_TAG,
+        );
+        self.check(other, fail);
+        let off = self.builder.ins().ishl_imm(idx, 3);
+        let addr = self.builder.ins().iadd(hdr, off);
+        self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            addr,
+            IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+        )
+    }
+}

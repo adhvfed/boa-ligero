@@ -1569,9 +1569,12 @@ impl Layout {
 
     /// The borrowed array in a register, and its element kind.
     pub(super) fn element_of(&self, state: &State, register: u8) -> (usize, Kind) {
-        self.element(state, register, false)
-            .ok()
+        self.try_element_of(state, register)
             .expect("analyzed array")
+    }
+
+    pub(super) fn try_element_of(&self, state: &State, register: u8) -> Option<(usize, Kind)> {
+        self.element(state, register, false).ok()
     }
 
     fn element(

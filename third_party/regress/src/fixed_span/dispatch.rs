@@ -3,9 +3,60 @@
 //! branch can match the empty string or consume a variable-width code point.
 
 use super::*;
+use crate::steps::{Counter, NoCount, StepCounter};
+
+/// Keep the unchecked scanner monomorphic and unbounded. Metered scans
+/// also charge failed alternatives, including a long unsuccessful tail.
+trait Progress: StepCounter {
+    fn chunk(&self) -> usize;
+    fn charge(&mut self, steps: usize) -> bool;
+}
+
+impl Progress for NoCount {
+    fn chunk(&self) -> usize {
+        usize::MAX
+    }
+    #[inline]
+    fn charge(&mut self, _: usize) -> bool {
+        true
+    }
+}
+
+impl Progress for Counter<'_> {
+    fn chunk(&self) -> usize {
+        self.remaining()
+    }
+    #[inline]
+    fn charge(&mut self, steps: usize) -> bool {
+        self.advance(steps)
+    }
+}
+
+impl Atom {
+    #[inline]
+    fn scan_run<Unit: FixedWidthUnit, C: Progress>(
+        &self,
+        re: &CompiledRegex,
+        text: &[Unit],
+        counter: &mut C,
+    ) -> Option<usize> {
+        let mut scanned = 0;
+        loop {
+            let chunk = (text.len() - scanned).min(counter.chunk());
+            let n = self.scan(re, &text[scanned..scanned + chunk]);
+            if !counter.charge(n) {
+                return None;
+            }
+            scanned += n;
+            if n != chunk || scanned == text.len() {
+                return Some(scanned);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
-pub(super) struct Dispatch {
+pub(crate) struct Dispatch {
     // Bit i denotes the ith alternative in regexp priority order. Several
     // alternatives can start with the same character, including prefixes.
     starts: [u32; 128],
@@ -195,15 +246,49 @@ impl Dispatch {
         start: usize,
         anchored: bool,
     ) -> Option<Range> {
+        self.search(re, text, start, anchored, &mut NoCount)
+    }
+
+    pub(crate) fn ranges_checked<'r, 't, Unit: FixedWidthUnit>(
+        &'r self,
+        re: &'r CompiledRegex,
+        text: &'t [Unit],
+        mut position: usize,
+        mut counter: Counter<'r>,
+    ) -> impl Iterator<Item = Range> + use<'r, 't, Unit> {
+        core::iter::from_fn(move || {
+            let range = self.search(re, text, position, false, &mut counter)?;
+            // All arms consume at least one unit.
+            position = range.end;
+            Some(range)
+        })
+        .fuse()
+    }
+
+    #[inline]
+    fn search<Unit: FixedWidthUnit>(
+        &self,
+        re: &CompiledRegex,
+        text: &[Unit],
+        start: usize,
+        anchored: bool,
+        counter: &mut impl Progress,
+    ) -> Option<Range> {
         let tail = text.get(start..)?;
         for (offset, &unit) in tail.iter().enumerate() {
+            if !counter.charge(1) {
+                return None;
+            }
             let first = unit.into() as usize;
             let mut mask = self.starts.get(first).copied().unwrap_or(0);
             while mask != 0 {
                 let arm = &self.arms[mask.trailing_zeros() as usize];
                 let pos = start + offset;
-                if let Some(end) = arm.match_at(re, text, pos) {
+                if let Some(end) = arm.match_at(re, text, pos, counter) {
                     return Some(pos..end);
+                }
+                if counter.stopped() {
+                    return None;
                 }
                 mask &= mask - 1;
             }
@@ -222,12 +307,13 @@ impl Arm {
         re: &CompiledRegex,
         text: &[Unit],
         start: usize,
+        counter: &mut impl Progress,
     ) -> Option<usize> {
         let boundary = |pos: usize| {
             (pos != 0 && is_word(text[pos - 1].into()))
                 != (pos < text.len() && is_word(text[pos].into()))
         };
-        if self.boundary && !boundary(start) {
+        if !counter.charge(self.prefix.len()) || (self.boundary && !boundary(start)) {
             return None;
         }
         let mut pos = start + self.prefix.len();
@@ -243,10 +329,13 @@ impl Arm {
             Tail::Empty => {}
             Tail::Run { atom, min, max } => {
                 let limit = (*max).min(text.len() - pos);
-                let mut count = atom.scan(re, &text[pos..pos + limit]);
+                let mut count = atom.scan_run(re, &text[pos..pos + limit], counter)?;
                 // A greedy run may have to give characters back to satisfy
                 // its final boundary. No other continuation is admitted.
                 while self.end_boundary && count > *min && !boundary(pos + count) {
+                    if !counter.charge(1) {
+                        return None;
+                    }
                     count -= 1;
                 }
                 if count < *min {
@@ -260,13 +349,16 @@ impl Arm {
                 escaped,
                 end,
             } => loop {
-                pos += body.scan(re, &text[pos..]);
+                pos += body.scan_run(re, &text[pos..], counter)?;
                 let ch = (*text.get(pos)?).into();
                 pos += 1;
                 if ch == *end {
                     break;
                 }
-                if ch != *escape || !escaped.contains(re, (*text.get(pos)?).into()) {
+                if !counter.charge(2)
+                    || ch != *escape
+                    || !escaped.contains(re, (*text.get(pos)?).into())
+                {
                     return None;
                 }
                 pos += 1;

@@ -3060,7 +3060,11 @@ impl Site {
 
     /// Recognize `while (i < n [+ c] && a[x+i] === a[y+i]) ++i`.
     /// Validate the edges and liveness as well as the operand dependencies.
-    pub(super) fn prefix_scan(&self, code: &CodeBlock) -> Option<PrefixScan> {
+    pub(super) fn prefix_scan(
+        &self,
+        code: &CodeBlock,
+        live_at: impl FnOnce(u32) -> u64,
+    ) -> Option<PrefixScan> {
         use Step as S;
         let (body, extra) = match &*self.operations {
             [c, add, rest @ ..] if rest.len() == 13 => {
@@ -3097,7 +3101,7 @@ impl Site {
             return None;
         };
         let (computed, limit, extra) = extra.unwrap_or((bound, bound, 0));
-        let &[(exit, live)] = self.exits.as_slice() else {
+        let &[(exit, _)] = self.exits.as_slice() else {
             return None;
         };
         let offset = self.operations.len() - body.len();
@@ -3122,7 +3126,7 @@ impl Site {
             || right != rhs
             || [arr2, key2, right].contains(&left)
             || writes & (bit(x) | bit(y) | bit(limit)) != 0
-            || writes & live & !bit(cursor) != 0
+            || writes & live_at(exit) & !bit(cursor) != 0
             || self.operations[..offset + 11]
                 .iter()
                 .any(|op| op.step.effects().1 & bit(cursor) != 0)

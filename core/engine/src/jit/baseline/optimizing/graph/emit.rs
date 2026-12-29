@@ -116,6 +116,9 @@ use globals::BindingEnvGuard;
 mod instance_of;
 mod intrinsics;
 mod loop_site;
+mod repeated_prefix;
+#[cfg(test)]
+pub(in super::super) use repeated_prefix::REPEATED_PREFIXES;
 mod materialize;
 mod native_calls;
 mod operands;

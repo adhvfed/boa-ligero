@@ -4105,3 +4105,33 @@ fn typed_array_read_and_ordinary_array_inner_while_loops_preserve_jit_parity() {
         interrupt.clear();
     }
 }
+
+#[test]
+fn indexed_add_replays_the_sum_on_overflow_or_missing_elements() {
+    let stats = differential(
+        r#"
+        function gather(a, xs, ys) {
+            let s = 0;
+            for (let i = 0; i < xs.length; i++) s += a[xs[i] + ys[i]];
+            return s;
+        }
+        const xs = new Int32Array(64).fill(2);
+        const ys = new Int32Array(64).fill(-1);
+        const a = [1, 2, 3];
+        a[-4294967296] = 17;
+        a[-1] = 11;
+        for (let i = 0; i < 30; ++i) gather(a, xs, ys);
+        const out = [gather(a, xs, ys)];
+        xs[63] = 0;
+        out.push(gather(a, xs, ys));
+        xs[63] = ys[63] = -2147483648;
+        out.push(gather(a, xs, ys));
+        xs[63] = 2147483647;
+        ys[63] = 1;
+        out.push(gather(new Float64Array(a), xs, ys));
+        out.join(",");
+        "#,
+        "128,137,143,NaN",
+    );
+    assert!(stats.loop_entries > 0, "{stats:?}");
+}

@@ -2,6 +2,20 @@
 
 use super::*;
 
+impl Frame<'_> {
+    /// Loop-only analysis treats unknown bytecodes after the exit as reading
+    /// every register. The enclosing graph decoded those instructions and
+    /// knows exactly which temporaries can be read when we resume there.
+    pub(super) fn prefix_scan(
+        &self,
+        site: &runtime::loops::Site,
+    ) -> Option<runtime::loops::PrefixScan> {
+        site.prefix_scan(self.function.code(), |pc| {
+            self.function.plan.live_registers(pc)
+        })
+    }
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn emit_loop_site(
         &mut self,
@@ -9,7 +23,7 @@ impl Emitter<'_, '_> {
         site: &runtime::loops::Site,
         callers: &[&Snapshot],
     ) {
-        if let Some(scan) = site.prefix_scan(frame.function.code())
+        if let Some(scan) = frame.prefix_scan(site)
             && let Some(kind) = Self::binding_view(frame, scan.binding)
             && self.emit_prefix_scan(frame, &scan, kind)
         {

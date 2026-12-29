@@ -1711,6 +1711,12 @@ impl Emitter<'_, '_> {
                 (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
                     || backward_targets.contains(&operation.pc);
             let loop_site = loop_sites.get(&operation.pc).copied();
+            if matches!(operation.step, Step::Global(_, _, None))
+                && callers.is_empty()
+                && loop_site.is_none()
+            {
+                self.emit_repeated_prefix(&frame, op_index, &loop_sites);
+            }
             // Pass checked view data only across consecutive, single-entry
             // steps that cannot allocate, call JS or mutate the view. Skipped
             // operations (including fusions) break the PC chain.

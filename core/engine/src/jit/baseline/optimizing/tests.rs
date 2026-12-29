@@ -15054,3 +15054,88 @@ fn lean_cycle_callee_field_rep_widening_revalidates_on_caller_reentry() {
     );
     assert!(stats.entries > 0, "{stats:?}");
 }
+
+#[test]
+fn repeated_prefix_stops_before_changed_records_and_rechecks_the_target() {
+    super::graph::REPEATED_PREFIXES.set(0);
+    let stats = differential(
+        r#"
+        let data = new Int32Array([0, 5, 1, 7, 1, 7, 1, 7, 0, 0]).subarray(1);
+        function group(runs) {
+            let p = 1;
+            let prev = 0;
+            for (let i = 0; i < data[0]; i++) {
+                const start = p;
+                const n = data[p++];
+                const end = p + n;
+                let j = 0;
+                if (prev) {
+                    while (j < n + 1 && data[prev + j] === data[start + j]) j++;
+                }
+                if (j === n + 1) {
+                    runs[runs.length - 1].size++;
+                } else {
+                    runs.push({ size: 1 });
+                    prev = start;
+                }
+                p = end;
+            }
+            return runs.length + "/" + runs[0].size + "/" + runs[runs.length-1].size + "/" + p;
+        }
+        for (let k = 0; k < 40; k++) group([]);
+        const out = [group([])];
+        data[4] = 8;
+        out.push(group([]));
+        data[4] = 7;
+        data[0] = 6;
+        out.push(group([]));
+        data[0] = 3;
+        const nearLimit = [];
+        nearLimit.push = function (item) { item.size = 2147483646; this[0] = item; };
+        out.push(group(nearLimit));
+        let x = 2147483647;
+        const runs = [];
+        runs.push = function (item) { this[0] = {get size(){return x}, set size(v){x=v}}; };
+        out.push(group(runs));
+        data.buffer.transfer();
+        out.push(group([{size:5}]));
+        data = new Float64Array([2, 1, NaN, 1, NaN]);
+        out.push(group([]));
+        out.join(",");
+        "#,
+        "2/3/2/9,4/1/2/9,3/3/1/NaN,1/2147483648/2147483648/7,1/2147483649/2147483649/7,1/5/5/1,2/1/1/5",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(super::graph::REPEATED_PREFIXES.get() > 0, "{stats:?}");
+}
+
+#[test]
+fn live_materialization_checks_fields_in_insertion_order_after_widening() {
+    let stats = differential(
+        r#"
+        function build(x, flip) {
+            const p = {};
+            if (flip) {
+                p.y = 7;
+                p.x = x;
+            } else {
+                p.x = x;
+                p.y = 7;
+            }
+            p.z = x;
+            return p;
+        }
+        const kept = [];
+        for (let i = 0; i < 64; ++i) kept.push(build(i, i % 2));
+        const ref = {value: 123};
+        const a = build(ref, true);
+        const b = build("owned" + kept.length, false);
+        const c = build(-0, true);
+        for (let i = 0; i < 500; ++i) build(i, i % 2);
+        [Object.keys(a), a.x === ref, a.z.value, Object.keys(b), b.x, b.z,
+         Object.is(c.x, -0), kept[3].x, kept[42].z].join("/");
+        "#,
+        "y,x,z/true/123/x,y,z/owned64/owned64/true/3/42",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}

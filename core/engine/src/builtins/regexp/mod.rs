@@ -783,6 +783,15 @@ impl<'a> MatchInput<'a> {
         start: usize,
         check: Option<StepCheck<'c>>,
     ) -> impl Iterator<Item = Range> + 'b {
+        self.range_iter::<false>(matcher, start, check)
+    }
+
+    fn range_iter<'b, 'c: 'b, const PREEMPTIBLE: bool>(
+        &'b self,
+        matcher: &'b Regex,
+        start: usize,
+        check: Option<StepCheck<'c>>,
+    ) -> impl Iterator<Item = Range> + 'b {
         let Some(check) = shorten(check) else {
             return Either::Left(match self {
                 Self::Latin1(bytes) => Either::Left(matcher.find_ranges_from_latin1(bytes, start)),
@@ -795,12 +804,16 @@ impl<'a> MatchInput<'a> {
             });
         };
         Either::Right(match self {
-            Self::Latin1(bytes) => {
-                Either::Left(matcher.find_ranges_from_latin1_checked(bytes, start, check))
-            }
-            Self::Ucs2(units) => Either::Right(Either::Left(
-                matcher.find_ranges_from_ucs2_checked(units, start, check),
-            )),
+            Self::Latin1(bytes) => Either::Left(if PREEMPTIBLE {
+                Either::Left(matcher.find_ranges_from_latin1_preemptible(bytes, start, check))
+            } else {
+                Either::Right(matcher.find_ranges_from_latin1_checked(bytes, start, check))
+            }),
+            Self::Ucs2(units) => Either::Right(Either::Left(if PREEMPTIBLE {
+                Either::Left(matcher.find_ranges_from_ucs2_preemptible(units, start, check))
+            } else {
+                Either::Right(matcher.find_ranges_from_ucs2_checked(units, start, check))
+            })),
             Self::Utf16(units) => Either::Right(Either::Right(
                 matcher.find_ranges_from_utf16_checked(units, start, check),
             )),

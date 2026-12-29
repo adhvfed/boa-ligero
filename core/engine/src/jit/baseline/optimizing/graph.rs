@@ -55,6 +55,8 @@ use super::{
 };
 
 mod emit;
+#[cfg(test)]
+pub(super) use emit::REPEATED_PREFIXES;
 pub(super) use emit::{Dependencies, compile};
 
 pub(super) const MAX_BINDINGS: usize = 4;
@@ -14577,10 +14579,10 @@ extern "C" fn materialize_live_virtual_object_refill(
         && let Some((slot, payload)) = unsafe { tpl.try_allocate(activation_ref.fast_gc) }
     {
         if count <= 8 {
-            let bounds = tpl_ref.slot_bounds.get();
+            let bounds: &Cell<[(u64, u64)]> = &tpl_ref.slot_bounds;
             let mut widen = false;
             for (i, &w) in words.iter().enumerate() {
-                let (min, span) = bounds[i];
+                let (min, span) = bounds.as_slice_of_cells()[i].get();
                 widen |= w.wrapping_sub(min) > span;
             }
             if !widen && tpl_ref.has_slot_shapes.get() {
@@ -14642,12 +14644,12 @@ pub(super) extern "C" fn materialize_live_virtual_object(
         return materialize_live_virtual_object_refill(activation, template, values, count);
     }
     let words = unsafe { std::slice::from_raw_parts(values.cast::<u64>(), count) };
-    let bounds = tpl_ref.slot_bounds.get();
+    let bounds: &Cell<[(u64, u64)]> = &tpl_ref.slot_bounds;
     let mut max_word = i64::MIN;
     let mut widen = false;
     for (i, &w) in words.iter().enumerate() {
         max_word = max_word.max(w as i64);
-        let (min, span) = bounds[i];
+        let (min, span) = bounds.as_slice_of_cells()[i].get();
         widen |= w.wrapping_sub(min) > span;
     }
     if max_word >= (JsValue::JIT_SYMBOL_TAG as i64) {
@@ -15501,7 +15503,9 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
     if count > 8 {
         return materialize_live_virtual_object_state_refill(activation, table, state_id, values);
     }
-    let bounds = entry.slot_bounds.get();
+    // Read only the live fields. Copying all eight pairs here forces
+    // the unused bounds into registers and spill slots even for small objects.
+    let bounds: &Cell<[(u64, u64)]> = &entry.slot_bounds;
     let mut ordered = [0u64; 8];
     let mut max_word = i64::MIN;
     let mut widen = false;
@@ -15511,7 +15515,7 @@ pub(super) extern "C" fn materialize_live_virtual_object_state(
         let w = unsafe { words_base.add(src_idx).read() };
         ordered[dst_idx] = w;
         max_word = max_word.max(w as i64);
-        let (min, span) = bounds[dst_idx];
+        let (min, span) = bounds.as_slice_of_cells()[dst_idx].get();
         widen |= w.wrapping_sub(min) > span;
     }
     if max_word >= (JsValue::JIT_SYMBOL_TAG as i64) {

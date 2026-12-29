@@ -223,7 +223,9 @@ impl FusedMatcher {
         let result = loop {
             let mut left = context.preemption_countdown;
             let mut scan = |check: Option<regress::StepCheck<'_>>| {
-                for range in text.find_ranges_from(&self.matcher, position, check) {
+                // The baseline rejects exact budgets and finite loop limits
+                // before entering this reduction.
+                for range in text.range_iter::<true>(&self.matcher, position, check) {
                     if range.is_empty() {
                         return false;
                     }

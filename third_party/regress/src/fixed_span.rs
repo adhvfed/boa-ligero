@@ -219,6 +219,13 @@ impl FixedSpan {
         Some(Self(Program::Linear(ops.into_boxed_slice())))
     }
 
+    pub(crate) fn dispatch(&self) -> Option<&dispatch::Dispatch> {
+        match &self.0 {
+            Program::Dispatch(table) => Some(table),
+            Program::Linear(_) => None,
+        }
+    }
+
     fn linear(&self) -> &[Op] {
         match &self.0 {
             Program::Linear(ops) => ops,
@@ -302,7 +309,7 @@ impl FixedSpan {
         text: &[Unit],
         mut start: usize,
     ) -> Option<Range> {
-        if let Program::Dispatch(dispatch) = &self.0 {
+        if let Some(dispatch) = self.dispatch() {
             return dispatch.find(re, text, start, false);
         }
         let tail = text.get(start..)?;
@@ -449,7 +456,7 @@ impl FixedSpan {
         text: &[Unit],
         start: usize,
     ) -> Option<Range> {
-        if let Program::Dispatch(dispatch) = &self.0 {
+        if let Some(dispatch) = self.dispatch() {
             return dispatch.find(re, text, start, true);
         }
         if start > text.len() {

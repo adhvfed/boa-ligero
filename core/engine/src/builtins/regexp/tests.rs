@@ -1566,6 +1566,41 @@ fn exec_length_reduction_polls_and_publishes_only_completed_matches() {
     not(feature = "trace")
 ))]
 #[test]
+fn exec_length_reduction_interrupts_inside_a_dispatch_arm() {
+    use super::fused::FusedMatcher;
+    use crate::{Context, Source, error::EngineError};
+
+    let mut ctx = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut ctx, false);
+    let handle = ctx.interrupt_handle();
+    let re = ctx.eval(Source::from_bytes(
+        r#"const re = /\b(function|for|foo|if|in|else|while)\b|"(?:[^"\\]|\\.)*"|\b0x[0-9a-fA-F]+\b|\b\d+\b|\/\/[^\n]*/g; re"#,
+    )).unwrap().into_object().unwrap();
+    let (matcher, start, _) = FusedMatcher::from_object(&re, ctx.intrinsics()).unwrap();
+    let input = crate::JsString::from(format!("if //{}", "x".repeat(20_000)));
+    ctx.preemption_countdown = 100;
+    handle.interrupt();
+    let result = matcher
+        .sum_lengths(&re, &input, start, 0, &mut ctx)
+        .unwrap();
+    assert!(matches!(result, Err(EngineError::Interrupted)));
+    handle.clear();
+    assert_eq!(
+        ctx.eval(Source::from_bytes(
+            "[re.lastIndex,RegExp.$1,RegExp.lastMatch,RegExp.rightContext.length].join('/')"
+        ))
+        .unwrap(),
+        js_string!("2/if/if/20003").into()
+    );
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
 fn counted_exec_batch_starts_at_condition_after_increment() {
     use crate::{Context, Source};
     let mut context = Context::builder().jit(true).build().unwrap();

@@ -3435,6 +3435,32 @@ impl<'a> Emitter<'a, '_> {
         self.builder.ins().fcmp(condition, lhs, rhs)
     }
 
+    /// A straight-line integer sum consumed by a single immediate view load
+    /// can validate both the JS sum and its index with one unsigned compare.
+    fn following_load(&self, index: usize, state: &State, dst: u8) -> Option<usize> {
+        if !self.callee_stack.is_empty() {
+            return None;
+        }
+        let op = &self.site.operations[index];
+        let next = index + 1;
+        if op.next != Target::Inside(next)
+            || op.branch.is_some()
+            || self.blocks[next].is_some()
+            || self.proven(next)
+            || self.outer_proven_ops.get(next) == Some(&true)
+        {
+            return None;
+        }
+        let Step::Load(_, object, key, _) = self.site.operations[next].step else {
+            return None;
+        };
+        if key != dst || object == dst {
+            return None;
+        }
+        let (array, _) = self.layout.try_element_of(state, object)?;
+        (!self.layout.arrays[array].is_boxed()).then_some(array)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "binary op emission needs context, operands, result kind, and optional destination"
@@ -3475,6 +3501,30 @@ impl<'a> Emitter<'a, '_> {
                 let max = i128::from(a.max) + i128::from(b.max);
                 let value = if min >= i128::from(i32::MIN) && max <= i128::from(i32::MAX) {
                     self.builder.ins().iadd(lhs.1, rhs.1)
+                } else if let Some(array) = dst.and_then(|r| self.following_load(index, state, r)) {
+                    // Widen *before* adding. Two negative operands can otherwise
+                    // wrap to a plausible index. Borrowed lengths fit i32, so
+                    // passing the check proves the sum is a nonnegative i32.
+                    let (data, len) = self.view(array);
+                    let left = self.builder.ins().sextend(types::I64, lhs.1);
+                    let right = self.builder.ins().sextend(types::I64, rhs.1);
+                    let offset = self.builder.ins().iadd(left, right);
+                    let outside =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, offset, len);
+                    self.check(outside, index, state, operands, Failure::Other);
+                    let key = self.builder.ins().ireduce(types::I32, offset);
+                    let address = self.element_address(array, data, offset);
+                    self.checked_addr.insert((array, key), address);
+                    self.block_ranges.insert(
+                        key,
+                        IntRange {
+                            min: 0,
+                            max: i64::from(i32::MAX) - 1,
+                        },
+                    );
+                    key
                 } else {
                     let (value, overflow) = self.builder.ins().sadd_overflow(lhs.1, rhs.1);
                     self.check(overflow, index, state, operands, Failure::Overflow);

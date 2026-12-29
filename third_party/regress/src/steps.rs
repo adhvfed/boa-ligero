@@ -93,6 +93,20 @@ impl<'c> Counter<'c> {
         }
     }
 
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        (*self.step_check.steps_left).clamp(1, STEP_CHECK_INTERVAL as isize) as usize
+    }
+
+    /// Forward-only scanners have no backtrack at which to poll.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub(crate) fn advance(&mut self, steps: usize) -> bool {
+        self.add(steps);
+        *self.step_check.steps_left > 0 || self.report()
+    }
+
     #[cold]
     #[inline(never)]
     fn report(&mut self) -> bool {
