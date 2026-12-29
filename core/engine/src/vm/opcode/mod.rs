@@ -748,7 +748,7 @@ impl std::fmt::Display for Address {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// A register operand is a register index used in bytecode instructions.
 pub(crate) struct RegisterOperand(u32);
 

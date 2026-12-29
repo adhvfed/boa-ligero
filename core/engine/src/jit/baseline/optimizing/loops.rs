@@ -1998,6 +1998,21 @@ enum Target {
     Outside(usize),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PREFIX_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A read-only common-prefix scan. Only the cursor escapes the loop.
+pub(super) struct PrefixScan {
+    pub(super) cursor: u8,
+    pub(super) limit: u8,
+    pub(super) extra: i32,
+    pub(super) bases: [u8; 2],
+    pub(super) binding: usize,
+    pub(super) exit: u32,
+}
+
 /// A loop header that generated code can enter a kernel at.
 pub(in crate::jit::baseline) struct Site {
     /// Header arrivals until the next attempt to enter a kernel.
@@ -3041,6 +3056,96 @@ impl Site {
         builder.ins().jump(exit, &[status.into()]);
 
         builder.switch_to_block(interpret);
+    }
+
+    /// Recognize `while (i < n [+ c] && a[x+i] === a[y+i]) ++i`.
+    /// Validate the edges and liveness as well as the operand dependencies.
+    pub(super) fn prefix_scan(&self, code: &CodeBlock) -> Option<PrefixScan> {
+        use Step as S;
+        let (body, extra) = match &*self.operations {
+            [c, add, rest @ ..] if rest.len() == 13 => {
+                let S::Constant(tmp, Kind::Int, bits) = c.step else {
+                    return None;
+                };
+                let S::Binary(dst, len, rhs, Binary::Add) = add.step else {
+                    return None;
+                };
+                if tmp != rhs || c.next != Target::Inside(1) || add.next != Target::Inside(2) {
+                    return None;
+                }
+                (rest, Some((dst, len, bits as i32)))
+            }
+            ops => (ops, None),
+        };
+        let body: &[LoopOperation; 13] = body.try_into().ok()?;
+        let [
+            S::Binary(test, cursor, bound, Binary::Compare(IntCC::SignedLessThan)),
+            S::Test(short, false),
+            S::Hoisted(arr1, source @ Source::Binding(binding)),
+            S::Binary(key1, x, offset1, Binary::Add),
+            S::Load(left, obj1, k1, false),
+            S::Hoisted(arr2, other),
+            S::Binary(key2, y, offset2, Binary::Add),
+            S::Load(right, obj2, k2, false),
+            S::Binary(equal, lhs, rhs, Binary::Compare(IntCC::Equal)),
+            S::Test(done, false),
+            S::Iteration,
+            S::Update(dst, src, 1),
+            S::Jump,
+        ] = body.each_ref().map(|op| op.step)
+        else {
+            return None;
+        };
+        let (computed, limit, extra) = extra.unwrap_or((bound, bound, 0));
+        let &[(exit, live)] = self.exits.as_slice() else {
+            return None;
+        };
+        let offset = self.operations.len() - body.len();
+        let writes = self.written_registers();
+        if source != other
+            || !source.is_global_lexical(code)
+            || computed != bound
+            || test != short
+            || test != done
+            || equal != done
+            || cursor != offset1
+            || cursor != offset2
+            || cursor != dst
+            || cursor != src
+            || arr1 != obj1
+            || arr2 != obj2
+            || key1 != k1
+            || key2 != k2
+            || arr1 == key1
+            || arr2 == key2
+            || left != lhs
+            || right != rhs
+            || [arr2, key2, right].contains(&left)
+            || writes & (bit(x) | bit(y) | bit(limit)) != 0
+            || writes & live & !bit(cursor) != 0
+            || self.operations[..offset + 11]
+                .iter()
+                .any(|op| op.step.effects().1 & bit(cursor) != 0)
+            || body[1].branch != Some(Target::Inside(offset + 9))
+            || body[9].branch != Some(Target::Outside(0))
+            || body[12].next != Target::Inside(0)
+            || body[..12]
+                .iter()
+                .enumerate()
+                .any(|(i, op)| op.next != Target::Inside(offset + i + 1))
+        {
+            return None;
+        }
+        #[cfg(test)]
+        PREFIX_SCANS.set(PREFIX_SCANS.get() + 1);
+        Some(PrefixScan {
+            cursor,
+            limit,
+            extra,
+            bases: [x, y],
+            binding: binding as usize,
+            exit,
+        })
     }
 
     pub(super) fn countdown_ptr(&self) -> *const u32 {

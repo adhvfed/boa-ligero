@@ -1414,3 +1414,176 @@ fn try_replace_literal_respects_exclusive_host_borrow_under_checkpoints() {
         JsValue::from(0)
     );
 }
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn exec_length_reduction_preserves_observable_state_and_guards() {
+    use crate::{Context, Source};
+
+    let source = r#"
+        const tokens = /\b(function|const|let|var|return|if|else|for|while)\b|"(?:[^"\\]|\\.)*"|\b0x[0-9a-fA-F]+\b|\b\d+\b|\/\/[^\n]*/g;
+        const code = 'function x 0x3a "ab\\"c" 77 // comment\nreturn ';
+        function scan() {
+            let total = 0, m;
+            while ((m = tokens.exec(code)) !== null) total += m[0].length;
+            return total;
+        }
+        function lengths(re, text, initial) {
+            let m;
+            while ((m = re.exec(text)) !== null) initial += m[0].length;
+            return [initial, m === null, re.lastIndex].join('/');
+        }
+        for (let i = 0; i < 8; i++) scan();
+        const out = [scan(), tokens.lastIndex, RegExp.$1, RegExp.lastMatch, RegExp.rightContext];
+        tokens.lastIndex = 10;
+        out.push(scan(), tokens.lastIndex, RegExp.$1);
+        const astral = /(🦀)/gu;
+        astral.lastIndex = 1;
+        out.push(lengths(astral, "🦀!🦀", 3), RegExp.$1, RegExp.leftContext);
+        out.push(lengths(/a+/gy, "aaa b", 0), lengths(/a/g, "aaa", 2147483646));
+        out.push(lengths(/a/g, "aaa", "start"), lengths(/bad/g, "", 1));
+        const original = RegExp.prototype.exec;
+        let calls = 0;
+        RegExp.prototype.exec = function(s) { calls++; return original.call(this, s); };
+        out.push(scan(), calls);
+        RegExp.prototype.exec = original;
+        const fake = { n: 0, exec() { return this.n++ === 0 ? {get 0(){ calls++; return "own"; }} : null; } };
+        out.push(lengths(fake, "a", 1), calls);
+        Object.defineProperty(tokens, "lastIndex", { writable: false });
+        try { scan(); } catch (e) { out.push(e.name); }
+        out.join('|');
+    "#;
+    let mut reference = Context::builder().jit(false).build().unwrap();
+    let expected = reference.eval(Source::from_bytes(source)).unwrap();
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, false);
+    super::fused::LENGTH_REDUCTIONS.set(0);
+    let result = context.eval(Source::from_bytes(source)).unwrap();
+    assert_eq!(result, expected);
+    assert!(super::fused::LENGTH_REDUCTIONS.get() >= 8);
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn exec_length_reduction_leaves_empty_matches_and_limits_to_bytecode() {
+    use crate::{Context, Source};
+
+    for pattern in ["a*", "a", "(?:)"] {
+        let program = format!(
+            r#"
+            const text = "a".repeat(100);
+            const re = /{pattern}/g;
+            function scan() {{
+                let m, total = 0;
+                while ((m = re.exec(text)) !== null) total += m[0].length;
+                return total;
+            }}
+            scan()
+        "#
+        );
+        let run = |jit| {
+            let mut context = Context::builder().jit(jit).build().unwrap();
+            if jit {
+                crate::jit::configure_for_tests(&mut context, false);
+            }
+            context.runtime_limits_mut().set_loop_iteration_limit(12);
+            context
+                .eval(Source::from_bytes(&program))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(run(false), run(true));
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn exec_length_reduction_polls_and_publishes_only_completed_matches() {
+    use super::fused::FusedMatcher;
+    use crate::{Context, Source, error::EngineError};
+    let mut ctx = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut ctx, false);
+    let handle = ctx.interrupt_handle();
+    let re = ctx
+        .eval(Source::from_bytes("const re = /(a)/g; re"))
+        .unwrap()
+        .into_object()
+        .unwrap();
+    let (matcher, start, _) = FusedMatcher::from_object(&re, ctx.intrinsics()).unwrap();
+    let input = js_string!("aaabaaaa");
+    ctx.preemption_countdown = 3;
+    handle.interrupt();
+    let result = matcher
+        .sum_lengths(&re, &input, start, 0, &mut ctx)
+        .unwrap();
+    assert!(matches!(result, Err(EngineError::Interrupted)));
+    handle.clear();
+    assert_eq!(
+        ctx.eval(Source::from_bytes(
+            "[re.lastIndex,RegExp.$1,RegExp.leftContext,RegExp.rightContext].join('/')"
+        ))
+        .unwrap(),
+        js_string!("3/a/aa/baaaa").into()
+    );
+    super::fused::LENGTH_REDUCTIONS.set(0);
+    let result = ctx
+        .eval(Source::from_bytes(
+            r#"
+        const text = 'ab'.repeat(10000);
+        function scan() {
+            let m, sum = 0;
+            while ((m = re.exec(text)) !== null) sum += m[0].length;
+            return sum;
+        }
+        re.lastIndex = 0;
+        scan() + scan() + scan()
+    "#,
+        ))
+        .unwrap();
+    assert_eq!(result, JsValue::new(30000));
+    assert!(super::fused::LENGTH_REDUCTIONS.get() > 0);
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
+fn counted_exec_batch_starts_at_condition_after_increment() {
+    use crate::{Context, Source};
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, false);
+    super::fused::COUNTED_BATCHES.set(0);
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+        const re = /a/g;
+        const text = "aaaa";
+        function scan(n) {
+            for (let i = 0; i < n; i++) re.exec(text);
+            return re.lastIndex;
+        }
+        scan(13); scan(13); scan(13)
+    "#,
+        ))
+        .unwrap();
+    assert_eq!(result, JsValue::new(4));
+    assert!(super::fused::COUNTED_BATCHES.get() > 0);
+}

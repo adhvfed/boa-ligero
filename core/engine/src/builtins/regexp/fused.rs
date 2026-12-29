@@ -1,4 +1,4 @@
-//! Implementations of discarded `RegExp` calls fused by the boxed baseline.
+//! Implementations of `RegExp` calls fused by the boxed baseline.
 
 use super::{
     IntrinsicSlot, Intrinsics, JsObject, JsString, JsValue, MatchSummary, Number, RegExp,
@@ -7,6 +7,12 @@ use super::{
 use crate::{builtins::BuiltInConstructor, js_string};
 use boa_gc::{Finalize, Trace};
 use std::rc::Rc;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COUNTED_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LENGTH_REDUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Trace, Finalize)]
 pub(super) struct StringMethodGuard {
@@ -185,6 +191,89 @@ impl FusedMatcher {
         // @@split constructs a fresh intrinsic splitter even when the
         // original expression was constructed with a different newTarget.
         result.filter(|_| method == Method::Split || self.legacy_enabled)
+    }
+
+    /// Reduce a global exec loop with no observable uses of individual arrays.
+    /// A failed guard leaves the original call untouched. Each batch ends at
+    /// the next JIT poll, even if the matcher itself never backtracks.
+    pub(crate) fn sum_lengths(
+        &self,
+        receiver: &JsObject,
+        input: &JsString,
+        start: u64,
+        mut sum: i32,
+        context: &mut crate::Context,
+    ) -> Option<Result<i32, crate::error::EngineError>> {
+        if !self.stateful()
+            || self.sticky()
+            || start > input.len() as u64
+            || !self.matcher.requires_nonempty_match()
+        {
+            return None;
+        }
+        let unicode = self
+            .flags
+            .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+        let text = super::MatchInput::new(input, unicode);
+        let mut position = text.input_index(start as usize);
+        // Nonempty, non-overlapping matches bound the accumulator. Decline
+        // before scanning rather than retry the same suffix after overflow.
+        sum.checked_add(i32::try_from(input.len() - position).ok()?)?;
+        let mut last = None;
+        let result = loop {
+            let mut left = context.preemption_countdown;
+            let mut scan = |check: Option<regress::StepCheck<'_>>| {
+                for range in text.find_ranges_from(&self.matcher, position, check) {
+                    if range.is_empty() {
+                        return false;
+                    }
+                    sum += range.len() as i32;
+                    position = range.end;
+                    last = Some(range);
+                    left -= 1;
+                    if left == 0 {
+                        break;
+                    }
+                }
+                true
+            };
+            let complete = if context.requires_execution_checkpoints() {
+                match super::limit_match_with_checkpoints(context, scan) {
+                    Ok(ok) => ok,
+                    Err(error) => break Err(error),
+                }
+            } else {
+                scan(None)
+            };
+            if !complete {
+                return None;
+            }
+            context.preemption_countdown = left;
+            if left != 0 {
+                break Ok(sum);
+            }
+            if let Err(error) = context.check_jit_preemption() {
+                break Err(error);
+            }
+        };
+        // A failed final exec resets lastIndex. An interrupt instead leaves
+        // the last *completed* exec visible, including the original index
+        // when interrupted during the first search. No JS ran during a batch.
+        if result.is_ok() || last.is_some() {
+            let index = if result.is_ok() { 0 } else { position };
+            receiver
+                .borrow_mut()
+                .properties_mut()
+                .write_slot(0, JsValue::new(index));
+        }
+        if self.legacy_enabled
+            && let Some(range) = last
+        {
+            self.publish(MatchSummary::Range(range), input, context.intrinsics());
+        }
+        #[cfg(test)]
+        LENGTH_REDUCTIONS.set(LENGTH_REDUCTIONS.get() + 1);
+        Some(result)
     }
 
     /// A single stateful exec over an unchanged string is deterministic

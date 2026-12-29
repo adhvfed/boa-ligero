@@ -1205,6 +1205,7 @@ impl Emitter<'_, '_> {
         let prev_caller_has_unrooted_objects = self.caller_has_unrooted_objects;
         self.caller_has_unrooted_objects = may_hold_unrooted_objects;
         let mut frame = Frame {
+            typed_read: Cell::new(None),
             function,
             selected,
             inputs,
@@ -1710,6 +1711,34 @@ impl Emitter<'_, '_> {
                 (callers.is_empty() && construct_miss.is_none() && operation.pc == 0)
                     || backward_targets.contains(&operation.pc);
             let loop_site = loop_sites.get(&operation.pc).copied();
+            // Pass checked view data only across consecutive, single-entry
+            // steps that cannot allocate, call JS or mutate the view. Skipped
+            // operations (including fusions) break the PC chain.
+            if let Some(mut read) = frame.typed_read.take()
+                && op_index != 0
+                && read.pc == ops[op_index - 1].pc
+                && ops[op_index - 1].next == operation.pc
+                && pred_count[op_index] == 1
+                && !check_preemption
+                && loop_site.is_none()
+                && !opaque.contains(&operation.pc)
+                && !frame
+                    .virtual_edges
+                    .contains_key(&(op_index - 1, operation.pc))
+                && !frame.merge_resets.contains_key(&operation.pc)
+            {
+                match operation.step {
+                    Step::LoadIndexed(..) => frame.typed_read.set(Some(read)),
+                    Step::Global(_, _, None)
+                    | Step::Primitive(
+                        Primitive::Move(..) | Primitive::Update(..) | Primitive::Constant(..),
+                    ) => {
+                        read.pc = operation.pc;
+                        frame.typed_read.set(Some(read));
+                    }
+                    _ => {}
+                }
+            }
             let is_init_step = |op: &Operation| {
                 !selected.vclosure_binding_stores.contains_key(&op.pc)
                     && matches!(

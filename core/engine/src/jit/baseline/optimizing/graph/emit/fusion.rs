@@ -210,8 +210,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let first = self.eval_leaf_operand(frame, fusion.concat_a);
@@ -412,8 +410,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(entry_miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let len = fusion.template.keys.len();
@@ -548,8 +544,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let target_pair = frame.registers[usize::from(target)].get_pair(self.builder);
@@ -818,8 +812,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(load_miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let receiver = frame.registers[usize::from(src)].get_pair(self.builder);
@@ -905,7 +897,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let items_slot = self.stack(init_count * size_of::<FrameBindingInit>());
@@ -1542,8 +1533,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let pick_a = match fusion.cond {
@@ -1709,8 +1698,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let target_dest = frame.blocks[&target_pc];
@@ -1976,8 +1963,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(add_miss);
         }
         if let Some(site) = loop_site {
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
 

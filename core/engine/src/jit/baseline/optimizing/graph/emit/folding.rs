@@ -489,6 +489,12 @@ pub(super) fn fold_known_branches(
     }
     block_worklist.push(entry);
 
+    // A branch can forward dozens of values to the same successor. Each
+    // changed operand used to trigger a complete rescan of both argument
+    // lists. Coalesce changes while draining the SSA worklist, then visit
+    // each affected terminator once with the latest facts.
+    let mut pending = vec![false; num_blocks];
+    let mut terms = Vec::new();
     while !block_worklist.is_empty() || !ssa_worklist.is_empty() {
         while let Some(block) = block_worklist.pop() {
             for inst in func.layout.block_insts(block) {
@@ -512,18 +518,24 @@ pub(super) fn fold_known_branches(
                     continue;
                 }
                 if func.layout.last_inst(use_block) == Some(use_inst) {
-                    visit_term(
-                        func,
-                        use_block,
-                        &mut reachable_blocks,
-                        &mut block_worklist,
-                        &mut vals,
-                        &mut ssa_worklist,
-                    );
+                    if !std::mem::replace(&mut pending[use_block.as_u32() as usize], true) {
+                        terms.push(use_block);
+                    }
                 } else {
                     eval_inst(func, use_inst, &mut vals, &mut ssa_worklist);
                 }
             }
+        }
+        for block in terms.drain(..) {
+            pending[block.as_u32() as usize] = false;
+            visit_term(
+                func,
+                block,
+                &mut reachable_blocks,
+                &mut block_worklist,
+                &mut vals,
+                &mut ssa_worklist,
+            );
         }
     }
 

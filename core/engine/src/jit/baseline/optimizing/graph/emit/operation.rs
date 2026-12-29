@@ -75,9 +75,6 @@ impl Emitter<'_, '_> {
             self.emit_preemption_check(miss);
         }
         if let Some(site) = loop_site {
-            // The kernel runs arbitrary code before it resumes here.
-            self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
-            self.clobber();
             self.emit_loop_site(frame, site, callers);
         }
         let reg =

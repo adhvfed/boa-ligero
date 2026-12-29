@@ -1163,47 +1163,35 @@ impl Emitter<'_, '_> {
             .band_imm(raw, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
     }
 
-    /// For both reads and writes, compare `actual` (with only
-    /// `Shape::JIT_INLINE_STORAGE_BIT` masked off) against the cached
-    /// `SharedShape` `GcBox` pointer first, then—in a fresh block where
-    /// `actual` is proven to be a live `SharedShape` pointer—require its
-    /// immutable monotone `layout_id` to match the cached ID.
-    ///
-    /// `self.load` uses `MemFlags::trusted()` (aligned and notrap, without
-    /// `can_move` or `readonly`), so Cranelift cannot speculate the live-shape
-    /// load across the pointer check or reuse it across collection.
+    /// Only dereference a live shared shape. A monomorphic pointer match
+    /// proves its tag. A megamorphic probe checks the tag explicitly before
+    /// using the immutable, thread-unique layout ID as both index and key.
     fn guard_cached_shape(&mut self, cache: &NativeOwnCache, actual: Value) -> Value {
         let cached = self
             .builder
             .ins()
             .iconst(types::I64, cache.slot_ptr() as i64);
-        let cached = if cache.is_megamorphic() {
-            // Same direct map as NativeOwnCache::observe. A collision can
-            // only miss: both pointer and immutable layout ID are guarded.
-            let low = self
-                .builder
-                .ins()
-                .ushr_imm(actual, i64::from(NativeOwnCache::LOW_SHIFT));
-            let high = self
-                .builder
-                .ins()
-                .ushr_imm(actual, i64::from(NativeOwnCache::HIGH_SHIFT));
-            let hash = self.builder.ins().bxor(low, high);
+        let (cached, live_id) = if cache.is_megamorphic() {
+            let tag = self.builder.ins().band_imm(actual, Shape::JIT_TAG_MASK);
+            self.require(tag, Shape::JIT_SHARED_TAG);
+            let id = self.load(types::I64, actual, SharedShape::JIT_LAYOUT_ID_OFFSET);
             let index = self
                 .builder
                 .ins()
-                .band_imm(hash, (NativeOwnCache::SETS - 1) as i64);
+                .band_imm(id, NativeOwnCache::SET_MASK as i64);
             let offset = self
                 .builder
                 .ins()
                 .imul_imm(index, size_of::<NativeOwnSlot>() as i64);
-            self.builder.ins().iadd(cached, offset)
+            (self.builder.ins().iadd(cached, offset), id)
         } else {
-            cached
+            let expected = self.load(types::I64, cached, offset_of!(NativeOwnSlot, shape));
+            self.require_shape(actual, expected);
+            (
+                cached,
+                self.load(types::I64, actual, SharedShape::JIT_LAYOUT_ID_OFFSET),
+            )
         };
-        let expected = self.load(types::I64, cached, offset_of!(NativeOwnSlot, shape));
-        self.require_shape(actual, expected);
-        let live_id = self.load(types::I64, actual, SharedShape::JIT_LAYOUT_ID_OFFSET);
         let expected_id = self.load(types::I64, cached, offset_of!(NativeOwnSlot, layout_id));
         let id_ok = self.builder.ins().icmp(IntCC::Equal, live_id, expected_id);
         self.guard(id_ok);

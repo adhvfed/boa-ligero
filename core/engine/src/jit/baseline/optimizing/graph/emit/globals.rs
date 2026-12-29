@@ -275,6 +275,29 @@ impl Emitter<'_, '_> {
         }
     }
 
+    pub(super) fn checked_lexical_slot(
+        &mut self,
+        frame: &Frame<'_>,
+        binding: usize,
+        miss: Block,
+    ) -> Value {
+        let function = frame.function;
+        if let Some(poison_flag) = frame.poison_flag {
+            self.guard_binding_env(poison_flag, miss);
+        }
+        let index = function.code().bindings[binding].binding_index();
+        if let Some(&cached) = frame.global_lexical_slots.get(&index) {
+            self.require_nonzero(cached, miss);
+            cached
+        } else if let Some(fast) = self.global_lexical_slot_fast(function, index, miss) {
+            fast
+        } else {
+            let slow = self.global_lexical_slot(function, index);
+            self.require_nonzero(slow, miss);
+            slow
+        }
+    }
+
     pub(super) fn load_global(
         &mut self,
         frame: &Frame<'_>,
@@ -290,20 +313,7 @@ impl Emitter<'_, '_> {
             || frame.transient_shared_loads.contains(&pc);
         let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&pc);
         let Some(cache) = cache else {
-            if let Some(poison_flag) = poison_flag {
-                self.guard_binding_env(poison_flag, miss);
-            }
-            let index = function.code().bindings[binding].binding_index();
-            let slot = if let Some(&cached) = frame.global_lexical_slots.get(&index) {
-                self.require_nonzero(cached, miss);
-                cached
-            } else if let Some(fast) = self.global_lexical_slot_fast(function, index, miss) {
-                fast
-            } else {
-                let slow = self.global_lexical_slot(function, index);
-                self.require_nonzero(slow, miss);
-                slow
-            };
+            let slot = self.checked_lexical_slot(frame, binding, miss);
             self.event(8);
             return (
                 self.load_binding_slot(slot, transient, no_gc_object, miss),

@@ -458,14 +458,19 @@ impl Plan {
             ))]
             if let Some(linear) = &linear
                 && !backend.observes_interpreted_sites()
-                && let Some(fused_loop) =
-                    FusedRegExpLoopMatch::match_at(&self.operations, index, code, &transfer_at)
+                && let Some(fused_loop) = FusedRegExpLoopMatch::match_at(
+                    &self.operations,
+                    index,
+                    code,
+                    &transfer_at,
+                    backward_targets.contains(&operation.pc),
+                )
                 && let Some(&exit_block) = blocks.get(&fused_loop.exit_pc)
             {
                 let site = BoxedCallSite::for_fused_loop(fused_loop.loop_data);
                 let site_ptr = site.fused_loop_ptr();
                 fused_loop_sites.push(site);
-                linear.emit_fused_regexp_loop(&mut builder, ctx, exit_block, site_ptr);
+                linear.emit_fused_regexp_loop(&mut builder, ctx, exit_block, exit, site_ptr);
             }
             #[cfg(all(
                 target_pointer_width = "64",
@@ -834,7 +839,7 @@ impl FusedRegExpCall {
         transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
     ) -> Option<Self> {
         // Try RegExp.prototype.exec and the String methods taking a RegExp.
-        Self::match_exec(operations, index, code, transfer_at)
+        Self::match_exec(operations, index, code, transfer_at, false)
             .or_else(|| Self::match_string_method(operations, index, code, transfer_at))
             .filter(|fused| {
                 // Ensure every bytecode inside the fused span flows straight through.
@@ -851,6 +856,7 @@ impl FusedRegExpCall {
         index: usize,
         code: &CodeBlock,
         transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
+        use_result: bool,
     ) -> Option<Self> {
         use crate::js_str;
         use crate::vm::Constant;
@@ -1094,7 +1100,10 @@ impl FusedRegExpCall {
             return None;
         }
         let pop_op = operations.get(call_idx + 1)?;
-        if !matches!(pop_op.instruction, Instruction::Pop) {
+        if !matches!(
+            (&pop_op.instruction, use_result),
+            (Instruction::Pop, false) | (Instruction::PopIntoRegister { .. }, true)
+        ) {
             return None;
         }
         let after_pop_idx = call_idx + 2;
@@ -1440,21 +1449,165 @@ struct FusedRegExpLoopMatch {
     not(feature = "trace")
 ))]
 impl FusedRegExpLoopMatch {
-    fn match_at(
+    /// Reduce a global exec loop to ranges when the match is only tested
+    /// against null and its full-match length is added to a local number.
+    /// The failed call still assigns null to the match variable.
+    fn match_lengths(
         operations: &[Operation],
         index: usize,
         code: &CodeBlock,
         transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
     ) -> Option<Self> {
-        if index == 0 {
+        use Instruction as I;
+
+        let call = FusedRegExpCall::match_exec(operations, index, code, transfer_at, true)?;
+        let op = call.op;
+        if !matches!(
+            op.re_kind,
+            linear::RE_LOCAL | linear::RE_BINDING | linear::RE_GLOBAL
+        ) || !matches!(
+            op.str_kind,
+            linear::STR_LOCAL | linear::STR_BINDING | linear::STR_GLOBAL | linear::STR_LITERAL
+        ) {
             return None;
         }
+        let pop = call.after_pop_idx - 1;
+        let end = pop + 13;
+        let span = operations.get(index..end)?;
+        if !span.windows(2).all(|pair| pair[0].next == pair[1].pc) {
+            return None;
+        }
+        let tail: &[Operation; 13] = operations.get(pop..end)?.try_into().ok()?;
+        let [
+            I::PopIntoRegister { dst: result },
+            I::Move { dst: matched, src },
+            I::StoreNull { dst: null },
+            I::StrictNotEq {
+                dst: cond,
+                lhs,
+                rhs,
+            },
+            I::JumpIfFalse { value, address },
+            I::IncrementLoopIteration,
+            I::Move { dst: old, src: sum },
+            I::StoreZero { dst: zero },
+            I::GetPropertyByValue {
+                dst: text,
+                object,
+                receiver,
+                key,
+                ..
+            },
+            I::GetLengthProperty {
+                dst: len,
+                value: string,
+                ..
+            },
+            I::Add {
+                dst: added,
+                lhs: a,
+                rhs: b,
+            },
+            I::Move {
+                dst: out,
+                src: total,
+            },
+            I::Jump { address: back },
+        ] = tail.each_ref().map(|op| &op.instruction)
+        else {
+            return None;
+        };
+        if result != src
+            || result != lhs
+            || null != rhs
+            || cond != value
+            || address.as_u32() != operations.get(end)?.pc
+            || matched != object
+            || matched != receiver
+            || key != zero
+            || text != string
+            || a != old
+            || b != len
+            || total != added
+            || out != sum
+            || back.as_u32() != operations[index].pc
+            || matched == null
+            || matched == cond
+            || result == null
+            || matched == old
+            || matched == zero
+            || old == zero
+            || old == text
+            || old == len
+        {
+            return None;
+        }
+        // Inputs must survive every iteration. The accumulator and match
+        // binding are the only observable writes at the loop exit.
+        let sum = u32::from(*sum);
+        let matched = u32::from(*matched);
+        let invariant = |reg| {
+            (op.re_kind == linear::RE_LOCAL && op.re_a == reg)
+                || (op.str_kind == linear::STR_LOCAL && op.str_a == reg)
+        };
+        if sum == matched || invariant(sum) || invariant(matched) {
+            return None;
+        }
+        for ins in &span[..span.len() - 2] {
+            let dst = match ins.instruction {
+                I::GetName { dst, .. }
+                | I::GetNameGlobal { dst, .. }
+                | I::GetPropertyByName { dst, .. }
+                | I::GetPropertyByValue { dst, .. }
+                | I::GetLengthProperty { dst, .. }
+                | I::StoreLiteral { dst, .. }
+                | I::Move { dst, .. }
+                | I::StoreNull { dst }
+                | I::StoreZero { dst }
+                | I::PopIntoRegister { dst }
+                | I::Add { dst, .. }
+                | I::StrictNotEq { dst, .. } => u32::from(dst),
+                _ => continue,
+            };
+            if invariant(dst)
+                || dst == sum
+                || (dst != matched && !register_is_dead_after(operations, code, end, dst))
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            exit_pc: address.as_u32(),
+            loop_data: linear::FusedRegExpLoop::MatchLengths {
+                op,
+                sum,
+                matched,
+                call_pc: operations[pop - 1].pc,
+            },
+        })
+    }
+
+    fn match_at(
+        operations: &[Operation],
+        index: usize,
+        code: &CodeBlock,
+        transfer_at: &impl Fn(u32) -> Option<RegisterTransfer>,
+        is_backward_target: bool,
+    ) -> Option<Self> {
+        // A counted loop jumps back to its increment, immediately before
+        // the condition. Only an exec-controlled loop jumps to the call.
         let cond_op = &operations[index];
         let (lhs, rhs, inclusive) = match cond_op.instruction {
             Instruction::JumpIfNotLessThan { lhs, rhs, .. } => (lhs, rhs, false),
             Instruction::JumpIfNotLessThanOrEqual { lhs, rhs, .. } => (lhs, rhs, true),
+            _ if is_backward_target => {
+                return Self::match_lengths(operations, index, code, transfer_at);
+            }
             _ => return None,
         };
+        if index == 0 {
+            return None;
+        }
         let i_reg = u32::from(lhs);
         let limit_reg = u32::from(rhs);
         if limit_reg == i_reg {
@@ -1536,13 +1689,13 @@ impl FusedRegExpLoopMatch {
                 }
                 return Some(Self {
                     exit_pc,
-                    loop_data: linear::FusedRegExpLoop {
+                    loop_data: linear::FusedRegExpLoop::Counted(linear::CountedRegExpLoop {
                         i_reg,
                         limit_reg,
                         inclusive,
 
                         ops: ops.into_boxed_slice(),
-                    },
+                    }),
                 });
             }
             if ops.len() >= linear::MAX_FUSED_LOOP_OPS {

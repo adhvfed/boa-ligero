@@ -3,6 +3,18 @@
 use super::*;
 use crate::builtins::typed_array::{TypedArray, TypedArrayKind};
 
+/// Valid only along one fallthrough chain of lexical and numeric reads.
+/// The binding owns the view. No call, write, or allocation may intervene.
+#[derive(Clone, Copy)]
+pub(super) struct TypedRead {
+    pub(super) pc: u32,
+    binding: usize,
+    kind: TypedArrayKind,
+    receiver: Value,
+    base: Value,
+    length: Value,
+}
+
 impl Emitter<'_, '_> {
     /// Only an indexed data read may accept an ordinary non-array.
     /// Length, mutation, and array intrinsics require an actual array.
@@ -1188,13 +1200,17 @@ impl Emitter<'_, '_> {
     /// A lexical binding supplies a prediction only. The generated access
     /// checks the *current* receiver, kind, attachment and bounds, even for
     /// const bindings (a buffer can detach between two reads).
-    fn predicted_view(frame: &Frame<'_>, class: u32) -> Option<TypedArrayKind> {
+    fn predicted_view(frame: &Frame<'_>, class: u32) -> Option<(usize, TypedArrayKind)> {
         let ClassOrigin::Result(origin) = frame.classes.origin(class)? else {
             return None;
         };
         let Step::Global(_, binding, None) = frame.function.plan.operations[origin].step else {
             return None;
         };
+        Some((binding, Self::binding_view(frame, binding)?))
+    }
+
+    pub(super) fn binding_view(frame: &Frame<'_>, binding: usize) -> Option<TypedArrayKind> {
         let index = frame.function.code().bindings[binding].binding_index();
         let env = frame.function.realm.environment();
         env.jit_slot(index)?;
@@ -1222,6 +1238,7 @@ impl Emitter<'_, '_> {
         miss: Block,
     ) -> Pair {
         use crate::vm::IndexedKind;
+        let previous_read = frame.typed_read.take();
         let function = frame.function;
 
         let speculate_ic = self.allow_speculate_ic
@@ -1311,7 +1328,7 @@ impl Emitter<'_, '_> {
         ) && observed_kind.is_none();
         if try_typed_array
             && speculate_ic
-            && let Some(view) = Self::predicted_view(frame, class)
+            && let Some((binding, view)) = Self::predicted_view(frame, class)
         {
             if let Some(var) = record_var {
                 let zero = self.builder.ins().iconst(types::I8, 0);
@@ -1319,14 +1336,37 @@ impl Emitter<'_, '_> {
             }
             let fallback = self.builder.create_block();
             self.builder.set_cold_block(fallback);
-            let (base, idx64, tag) =
-                self.typed_array_access(object.bits, known_object, index, fallback, None);
-            let wrong_kind = self.builder.ins().icmp_imm(
-                IntCC::NotEqual,
-                tag,
-                i64::from(TypedArray::jit_kind_for(view)),
-            );
-            self.check(wrong_kind, fallback);
+            let (base, idx64, length) = if let Some(previous) = previous_read
+                && previous.binding == binding
+                && previous.kind == view
+            {
+                // A different receiver must not inherit the previous bounds.
+                let changed =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::NotEqual, previous.receiver, object.bits);
+                self.check(changed, fallback);
+                let idx64 = self.check_view_index(index, previous.length, fallback);
+                (previous.base, idx64, previous.length)
+            } else {
+                let (base, idx64, tag, length) =
+                    self.typed_array_access(object.bits, known_object, index, fallback, None);
+                let wrong_kind = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    i64::from(TypedArray::jit_kind_for(view)),
+                );
+                self.check(wrong_kind, fallback);
+                (base, idx64, length)
+            };
+            frame.typed_read.set(Some(TypedRead {
+                pc,
+                binding,
+                kind: view,
+                receiver: object.bits,
+                base,
+                length,
+            }));
             self.load_view_element(view, base, idx64, joined);
             self.builder.switch_to_block(fallback);
             self.emit_ic_deopt(function, pc, true, miss);
@@ -1566,16 +1606,16 @@ impl Emitter<'_, '_> {
     }
 
     /// A non-null slot certifies a supported fixed-length, engine-owned,
-    /// unshared, mutable view. Reload its contents on every access: a previous
+    /// unshared, mutable view. Reload its contents after any effect: a previous
     /// call can detach the buffer while leaving the view itself unchanged.
-    fn typed_array_access(
+    pub(super) fn typed_array_access(
         &mut self,
         object_bits: Value,
         known_object: bool,
         index: Value,
         slow: Block,
         skip_store: Option<Block>,
-    ) -> (Value, Value, Value) {
+    ) -> (Value, Value, Value, Value) {
         use crate::object::internal_methods::VTABLE_TAG_TYPED_ARRAY;
 
         if !known_object {
@@ -1637,12 +1677,7 @@ impl Emitter<'_, '_> {
             obj_ptr,
             JsObject::JIT_TYPED_ARRAY_LENGTH_OFFSET as i32,
         );
-        let idx64 = self.builder.ins().sextend(WORD, index);
-        let oob = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
-        self.check(oob, skip_store.unwrap_or(slow));
+        let idx64 = self.check_view_index(index, len, skip_store.unwrap_or(slow));
 
         let byte_off = self.builder.ins().load(
             WORD,
@@ -1658,7 +1693,18 @@ impl Emitter<'_, '_> {
             JsObject::JIT_TYPED_ARRAY_KIND_OFFSET as i32,
         );
 
-        (base, idx64, kind)
+        (base, idx64, kind, len)
+    }
+
+    fn check_view_index(&mut self, index: Value, len: Value, slow: Block) -> Value {
+        let idx64 = self.builder.ins().sextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, slow);
+
+        idx64
     }
 
     #[allow(clippy::similar_names)]
@@ -1671,7 +1717,7 @@ impl Emitter<'_, '_> {
         slow: Block,
     ) {
         use TypedArrayKind as K;
-        let (base, idx64, tag) =
+        let (base, idx64, tag, _) =
             self.typed_array_access(object_bits, known_object, index, slow, None);
         for kind in [
             K::Int32,
@@ -1989,7 +2035,7 @@ impl Emitter<'_, '_> {
                     self.number(pair, slow_write)
                 }
             };
-            let (base, offset, kind) =
+            let (base, offset, kind, _) =
                 self.typed_array_access(object.bits, known_object, index, slow_write, Some(done));
             self.emit_typed_array_store(base, offset, kind, value, done, slow_write);
             self.builder.switch_to_block(slow_write);

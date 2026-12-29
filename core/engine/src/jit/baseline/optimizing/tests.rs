@@ -14823,6 +14823,71 @@ fn loop_global_lexical_and_named_inputs_root_outputs_across_gc() {
 }
 
 #[test]
+fn prefix_scan_rechecks_bounds_kind_binding_and_detachment() {
+    super::loops::PREFIX_SCANS.set(0);
+    let stats = differential(
+        r#"
+        let words = new Int32Array([0, -3, 42, 7, -3, 42, 7]).subarray(1);
+        function run(a, b, n, start) {
+            let total = 0;
+            for (let k = 0; k < 32; k++) {
+                let j = start;
+                while (j < n + 1 && words[a + j] === words[b + j]) j++;
+                total += j;
+            }
+            return total;
+        }
+        for (let i = 0; i < 20; ++i) run(0,3,2,0);
+        const out = [run(0,3,2,0),run(0,3,-1,0),run(0,3,3,0),run(-1,0,2,0)];
+        words[4] = -1;
+        out.push(run(0,3,2,0),run(0,3,2,2));
+        words.buffer.transfer();
+        out.push(run(0,3,2,0));
+        words = new Float64Array([NaN, 0, NaN, -0]);
+        out.push(run(0,2,1,0),run(0,2,1,1));
+        const buf = new ArrayBuffer(8, {maxByteLength: 16});
+        words = new Int32Array(buf);
+        out.push(run(0,1,0,0));
+        buf.resize(4);
+        out.push(run(0,1,0,0));
+        let reads = 0;
+        words = {get 0(){ reads++; return 1; }, 1: 2};
+        out.push(run(0,1,0,0),reads);
+        out.join(",");
+        "#,
+        "96,0,96,0,32,96,96,0,64,32,0,0,32",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(super::loops::PREFIX_SCANS.get() > 0, "{stats:?}");
+}
+
+#[test]
+fn megamorphic_layout_collisions_preserve_neighboring_slots() {
+    differential(
+        r#"
+        function visit(o) { "use strict"; o.x += 1; return o.x; }
+        const list = Array.from({length: 260}, (_, i) => i & 1
+            ? { ["p"+i]: i, x:i, guard:-i } : { x:i, guard:-i, ["q"+i]:i });
+        let errors = 0;
+        for (let j = 1; j <= 5; j++) {
+            for (let i = 0; i < list.length; i++) {
+                const o = list[i];
+                if (visit(o) !== i+j || o.guard !== -i) errors++;
+            }
+        }
+        const dict = list[0];
+        for (let i=0; i<300; i++) dict["key"+i] = i;
+        delete dict.key2;
+        const before = visit(dict);
+        Object.defineProperty(dict, "x", {value: 7, writable: false});
+        try { visit(dict); } catch (e) { errors += e.name !== "TypeError"; }
+        [errors,before,dict.x,dict.key299,visit(list[259])].join(",");
+        "#,
+        "0,6,7,299,265",
+    );
+}
+
+#[test]
 fn reusable_literals_with_live_virtuals_compact_loop_roots() {
     let stats = differential(
         r#"
@@ -14881,4 +14946,111 @@ fn reusable_literals_with_live_virtuals_compact_loop_roots() {
             && stats.loop_compiled == 0,
         "{stats:?}"
     );
+}
+
+#[test]
+fn read_only_recursive_cycles_revalidate_callee_and_dependency_after_gc() {
+    let stats = differential(
+        r#"
+        var scale = 2;
+        function leaf(p) { return p.value * scale; }
+        function ping(p,n) { if (n === 0) return leaf(p); return pong(p,n-1) + 1; }
+        function pong(p,n) { if (n === 0) return leaf(p); return ping(p,n-1) + 2; }
+        const p = {value:3, str:'a'.repeat(32)};
+        for (let i=0; i<80; ++i) ping(p,8);
+        const out = [ping(p,8)];
+        scale = 5;
+        out.push(ping(p,7));
+        Object.defineProperty(p, 'value', {get(){return 4}});
+        out.push(ping(p,8));
+        pong = (arg, n) => arg.str.length+n;
+        out.push(ping(p,8));
+        out.join(',');
+        "#,
+        "18,25,32,40",
+    );
+    assert!(stats.direct > 0, "{stats:?}");
+}
+
+#[test]
+fn consecutive_lexical_view_reads_stop_at_writes_calls_and_joins() {
+    let stats = differential(
+        r#"
+        let words = new Int32Array([0, 3, 5, 7]).subarray(1);
+        function read(i) {
+            const x = words[i++];
+            const y = words[i++];
+            const z = words[i++];
+            return x + y + z;
+        }
+        function mutate(i, detach) {
+            const x = words[i++];
+            if (detach) words.buffer.transfer();
+            else words[i] = x + 10;
+            return x + words[i];
+        }
+        function replace(){words = new Int16Array([21,22,23]);}
+        function change(i) {
+            const x = words[i++];
+            replace();
+            return x + words[i];
+        }
+        for(let k=0; k<100; ++k) read(0);
+        const out = [read(0), read(1), mutate(0,false), read(0), mutate(0,true),
+                     read(0)];
+        words = new Int32Array([9,10,11]);
+        out.push(change(0), read(0));
+        out.join(',');
+        "#,
+        "15,NaN,16,23,NaN,NaN,31,66",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn lean_cycle_callee_field_rep_widening_revalidates_on_caller_reentry() {
+    let stats = differential(
+        r#"
+        function Inner(v) { this.v = v; }
+        function Outer(inner) { this.inner = inner; }
+        function Box(child) { this.child = child; }
+
+        function ping(o, n) {
+            if (n <= 0) {
+                return typeof o.inner === "object" && o.inner !== null ? o.inner.v : o.inner;
+            }
+            return pong(o, n - 1) + 1;
+        }
+        function pong(o, n) {
+            if (n <= 0) {
+                return typeof o.inner === "object" && o.inner !== null ? o.inner.v : o.inner;
+            }
+            return ping(o, n - 1) + 2;
+        }
+        function driver(box, o, count) {
+            let acc = 0;
+            for (let i = 0; i < count; i++) {
+                acc += box.child.v + ping(o, 4);
+            }
+            return acc;
+        }
+
+        const box = new Box(new Inner(3));
+        const o1 = new Outer(new Inner(10));
+        const o2 = new Outer(new Inner(20));
+        let warm = 0;
+        for (let i = 0; i < 80; i++) {
+            warm += driver(box, i & 1 ? o1 : o2, 4);
+        }
+        // Widen Outer.inner from SlotRep::Object(Inner) to a primitive outside `driver`,
+        // leaving Box.child intact so `driver`'s own field_reps remain valid while
+        // its `lean_cycle` callee's field_reps become stale.
+        const widened = new Outer(new Inner(5));
+        widened.inner = 42;
+        const afterWiden = driver(box, widened, 4);
+        warm + "," + afterWiden;
+        "#,
+        "7680,204",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
 }

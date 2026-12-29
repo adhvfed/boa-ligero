@@ -183,3 +183,61 @@ fn test_anchored_optimization() {
     assert_eq!(m.group(2).map(|r| &text[r]), Some("123"));
     assert!(re.find(" key=123").is_none()); // Should not match when not at start
 }
+
+#[cfg(feature = "utf16")]
+#[test]
+fn ordered_alternatives_agree_with_capture_executor_at_every_offset() {
+    for pattern in [
+        r#"\b(function|const|let|var|return|if|else|for|while)\b|"(?:[^"\\]|\\.)*"|\b0x[0-9a-fA-F]+\b|\b\d+\b|//[^\n]*"#,
+        r"foo|foobar|fo|bar|ba|[0-9]{1,4}\b|\b[a-z.]+\b",
+        r"foobar|foo|for|fun|[0-9]+|\b0x[0-9a-f]+\b",
+        r"fo(o)\1|a(?:b|c)*b|d+?|^$|[0-9]+",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        for bytes in [
+            b"xfunction _var for while 0xFF 0xfg 0123t 4321 // input\nreturn".as_slice(),
+            b"\"a\\\" b\"\"bad\\\n\" foo foobar fooo bar .123. \"unclosed\\",
+            b"\xfffoo a.c. \x80if \"\xe9\" //foo\nfunction",
+        ] {
+            let mut wide: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
+            wide.extend(" \u{212a}return \"🦀\"".encode_utf16());
+            for i in 0..=bytes.len() {
+                assert_eq!(
+                    regex.find_first_range_latin1(bytes, i),
+                    regex.find_first_latin1(bytes, i).map(|m| m.range),
+                    "{pattern} at {i}"
+                );
+                assert_eq!(
+                    regex.find_range_at_latin1(bytes, i),
+                    regex.find_at_latin1(bytes, i).map(|m| m.range),
+                    "{pattern} at {i}"
+                );
+            }
+            for i in 0..=wide.len() {
+                assert_eq!(
+                    regex.find_first_range_ucs2(&wide, i),
+                    regex.find_first_ucs2(&wide, i).map(|m| m.range),
+                    "{pattern} at {i}"
+                );
+                assert_eq!(
+                    regex.find_range_at_ucs2(&wide, i),
+                    regex.find_at_ucs2(&wide, i).map(|m| m.range),
+                    "{pattern} at {i}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "utf16")]
+#[test]
+fn required_input_proof_does_not_admit_empty_matches() {
+    for pattern in [r"^", r"a*", r"(?:foo|)", r"(?=ab)", r"a?$", r"\b", r"foo|$"] {
+        let regex = Regex::new(pattern).unwrap();
+        assert!(!regex.requires_nonempty_match(), "{pattern}");
+    }
+    for pattern in [r"a", r"(a)", r"abc", r"\d+", r"\bfoo\b"] {
+        let regex = Regex::new(pattern).unwrap();
+        assert!(regex.requires_nonempty_match(), "{pattern}");
+    }
+}

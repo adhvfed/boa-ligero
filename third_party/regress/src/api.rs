@@ -501,6 +501,15 @@ impl Regex {
         self.cr.unconditional_match
     }
 
+    /// Whether the search program proves that every match consumes input.
+    /// A missing proof does not imply that an empty match is possible.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn requires_nonempty_match(&self) -> bool {
+        self.is_plain_literal()
+            || matches!(&self.cr.start_char, Some(start) if !matches!(start, crate::insn::StartChar::Anchors(_)))
+    }
+
     /// Returns whether this regex is a plain literal with a direct fast-path matcher.
     #[cfg(feature = "utf16")]
     #[inline]

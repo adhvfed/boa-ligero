@@ -51,6 +51,21 @@ pub(super) struct FusedRegExpOp {
     pub(super) str_b: u32,
 }
 
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+pub(super) enum FusedRegExpLoop {
+    Counted(CountedRegExpLoop),
+    MatchLengths {
+        op: FusedRegExpOp,
+        sum: u32,
+        matched: u32,
+        call_pc: u32,
+    },
+}
+
 /// Counted `for (i = ...; i < limit; i++)` loop whose body consists solely of
 /// fused discarded `RegExp` calls.
 #[cfg(all(
@@ -58,7 +73,7 @@ pub(super) struct FusedRegExpOp {
     not(feature = "jsvalue-enum"),
     not(feature = "trace")
 ))]
-pub(super) struct FusedRegExpLoop {
+pub(super) struct CountedRegExpLoop {
     pub(super) i_reg: u32,
     pub(super) limit_reg: u32,
     pub(super) inclusive: bool,
@@ -396,6 +411,7 @@ impl LinearHelpers {
         builder: &mut FunctionBuilder<'_>,
         context: Value,
         exit: Block,
+        unwind: Block,
         site: *const FusedRegExpLoop,
     ) {
         let helper = builder.ins().iconst(
@@ -409,6 +425,16 @@ impl LinearHelpers {
             .ins()
             .call_indirect(self.fused_regexp_loop, helper, &[context, site]);
         let done = builder.inst_results(call)[0];
+        // The helper has already unwound the VM on a deadline or interrupt.
+        let interrupted = builder.ins().icmp_imm(IntCC::Equal, done, 2);
+        let status = builder
+            .ins()
+            .iconst(types::I64, crate::jit::JIT_BREAK_BIT as i64);
+        let resume = builder.create_block();
+        builder
+            .ins()
+            .brif(interrupted, unwind, &[status.into()], resume, &[]);
+        builder.switch_to_block(resume);
         let slow = builder.create_block();
         builder.ins().brif(done, exit, &[], slow, &[]);
         builder.switch_to_block(slow);
@@ -1640,7 +1666,7 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     let site = unsafe { &*site };
 
     if context.active_jit_observes_interpreted_sites
-        || context.requires_execution_checkpoints()
+        || context.requires_exact_instruction_budget()
         || context.exceeds_runtime_limits()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
         || context.preemption_countdown <= 0
@@ -1648,6 +1674,25 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
         return 0;
     }
 
+    let site = match site {
+        FusedRegExpLoop::Counted(_) if context.requires_execution_checkpoints() => return 0,
+        FusedRegExpLoop::Counted(site) => site,
+        FusedRegExpLoop::MatchLengths {
+            op,
+            sum,
+            matched,
+            call_pc,
+        } => {
+            return match sum_match_lengths(context, *op, *sum, *matched) {
+                None => 0,
+                Some(Ok(())) => 1,
+                Some(Err(error)) => {
+                    context.jit_handle_preemption(error, *call_pc);
+                    2
+                }
+            };
+        }
+    };
     let (Some(i_start), Some(limit_val)) = (
         context.vm.get_register(site.i_reg as usize).as_i32(),
         context.vm.get_register(site.limit_reg as usize).as_i32(),
@@ -2046,5 +2091,68 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
         }
     }
 
+    #[cfg(test)]
+    if cur == end {
+        crate::builtins::regexp::fused::COUNTED_BATCHES.with(|n| n.set(n.get() + 1));
+    }
     u8::from(cur == end)
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+fn sum_match_lengths(
+    context: &mut Context,
+    op: FusedRegExpOp,
+    sum: u32,
+    result_reg: u32,
+) -> Option<Result<(), crate::error::EngineError>> {
+    use crate::builtins::regexp::fused::FusedMatcher;
+    use crate::vm::Constant;
+    if !op.method.guarded(context)
+        || context.runtime_limits().stack_size_limit() <= context.vm.stack.len().saturating_add(3)
+    {
+        return None;
+    }
+    let receiver = match op.re_kind {
+        RE_BINDING => GetName::try_read(op.re_a.into(), context)?,
+        RE_GLOBAL => GetNameGlobal::try_read(op.re_a.into(), op.re_b.into(), context)?,
+        RE_LOCAL => context.vm.get_register(op.re_a as usize).clone(),
+        _ => return None,
+    }
+    .into_object()?;
+    let input = match op.str_kind {
+        STR_BINDING => GetName::try_read(op.str_a.into(), context)?.as_string()?,
+        STR_GLOBAL => {
+            GetNameGlobal::try_read(op.str_a.into(), op.str_b.into(), context)?.as_string()?
+        }
+        STR_LOCAL => context.vm.get_register(op.str_a as usize).as_string()?,
+        STR_LITERAL => {
+            let Constant::String(s) = context
+                .vm
+                .frame()
+                .code_block()
+                .constants
+                .get(op.str_a as usize)?
+            else {
+                return None;
+            };
+            s.clone()
+        }
+        _ => return None,
+    };
+    let initial = context.vm.get_register(sum as usize).as_i32()?;
+    let (matcher, start, _) = FusedMatcher::from_object(&receiver, context.intrinsics())?;
+    Some(
+        matcher
+            .sum_lengths(&receiver, &input, start, initial, context)?
+            .map(|total| {
+                context.vm.set_register(sum as usize, JsValue::new(total));
+                context
+                    .vm
+                    .set_register(result_reg as usize, JsValue::null());
+            }),
+    )
 }

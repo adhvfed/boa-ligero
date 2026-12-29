@@ -9,6 +9,15 @@ impl Emitter<'_, '_> {
         site: &runtime::loops::Site,
         callers: &[&Snapshot],
     ) {
+        if let Some(scan) = site.prefix_scan(frame.function.code())
+            && let Some(kind) = Self::binding_view(frame, scan.binding)
+            && self.emit_prefix_scan(frame, &scan, kind)
+        {
+            return;
+        }
+        // A general kernel runs arbitrary code before it resumes here.
+        self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+        self.clobber();
         let interpret = self.builder.create_block();
         let fast_call = self.builder.create_block();
         let check_countdown = self.builder.create_block();
@@ -313,5 +322,137 @@ impl Emitter<'_, '_> {
         miss_dispatch.emit(self.builder, resume, frame.misses[&site.header]);
 
         self.builder.switch_to_block(interpret);
+    }
+}
+
+impl Emitter<'_, '_> {
+    /// Run a short read-only comparison in the caller. All guards precede
+    /// the first iteration, so failure resumes the normal graph at the header.
+    fn emit_prefix_scan(
+        &mut self,
+        frame: &Frame<'_>,
+        scan: &runtime::loops::PrefixScan,
+        kind: crate::builtins::typed_array::TypedArrayKind,
+    ) -> bool {
+        use crate::builtins::typed_array::{TypedArray, TypedArrayKind as K};
+        let reg = |index: u8| frame.registers[usize::from(index)];
+        if !matches!(
+            kind,
+            K::Int8 | K::Uint8 | K::Uint8Clamped | K::Int16 | K::Uint16 | K::Int32 | K::Uint32
+        ) || !matches!(reg(scan.cursor), RegSlot::I32(_) | RegSlot::Boxed(_))
+        {
+            return false;
+        }
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        let start = self.read_i32(reg(scan.cursor), KnownType::Any, slow);
+        let limit = self.read_i32(reg(scan.limit), KnownType::Any, slow);
+        let limit = if scan.extra == 0 {
+            limit
+        } else {
+            let extra = self.builder.ins().iconst(types::I32, i64::from(scan.extra));
+            let (sum, overflow) = self.builder.ins().sadd_overflow(limit, extra);
+            self.check(overflow, slow);
+            sum
+        };
+        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, start, 0);
+        self.check(negative, slow);
+        let empty = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, start, limit);
+        self.check(empty, slow);
+        let countdown_offset = offset_of!(Context, preemption_countdown) as i32;
+        let budget = self.preemption_checks.then(|| {
+            let trips = self.builder.ins().isub(limit, start);
+            let left = self.builder.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.context,
+                countdown_offset,
+            );
+            let expires = self
+                .builder
+                .ins()
+                .icmp(IntCC::SignedGreaterThanOrEqual, trips, left);
+            self.check(expires, slow);
+            left
+        });
+        // Every offset is nonnegative. Checking the greatest index covers
+        // both ranges and also proves that JS addition stays exact in i32.
+        let [first, second] = scan.bases.map(|base| {
+            let raw = self.read_i32(reg(base), KnownType::Any, slow);
+            let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, raw, 0);
+            self.check(negative, slow);
+            raw
+        });
+        let max = self.builder.ins().smax(first, second);
+        let last = self.builder.ins().iadd_imm(limit, -1);
+        let (highest, overflow) = self.builder.ins().sadd_overflow(max, last);
+        self.check(overflow, slow);
+        let binding_ptr = self.checked_lexical_slot(frame, scan.binding, slow);
+        // The lexical binding owns the view. Nothing below can call JS,
+        // allocate or detach, and no borrowed pointer crosses the exit.
+        let view = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), binding_ptr, 0);
+        let (base, _, tag, _) = self.typed_array_access(view, false, highest, slow, None);
+        let changed = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            tag,
+            i64::from(TypedArray::jit_kind_for(kind)),
+        );
+        self.check(changed, slow);
+        let shift = i64::from(kind.element_size().trailing_zeros());
+        let addresses = [first, second].map(|index| {
+            let idx = self.builder.ins().uextend(WORD, index);
+            let offset = self.builder.ins().ishl_imm(idx, shift);
+            self.builder.ins().iadd(base, offset)
+        });
+        let header = self.builder.create_block();
+        let step = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(header, types::I32);
+        self.builder.append_block_param(done, types::I32);
+        self.builder.ins().jump(header, &[start.into()]);
+        self.builder.switch_to_block(header);
+        let i = self.builder.block_params(header)[0];
+        let idx = self.builder.ins().uextend(WORD, i);
+        let offset = self.builder.ins().ishl_imm(idx, shift);
+        let [lhs, rhs] = addresses.map(|ptr| {
+            let addr = self.builder.ins().iadd(ptr, offset);
+            runtime::typed_array::load(self.builder, kind, addr)
+        });
+        let equal = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        self.builder.ins().brif(equal, step, &[], done, &[i.into()]);
+        self.builder.switch_to_block(step);
+        let next = self.builder.ins().iadd_imm(i, 1);
+        let more = self.builder.ins().icmp(IntCC::SignedLessThan, next, limit);
+        self.builder
+            .ins()
+            .brif(more, header, &[next.into()], done, &[next.into()]);
+        self.builder.switch_to_block(done);
+        let current = self.builder.block_params(done)[0];
+        let advanced = self.builder.ins().isub(current, start);
+        if let Some(left) = budget {
+            let remaining = self.builder.ins().isub(left, advanced);
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                remaining,
+                self.context,
+                countdown_offset,
+            );
+        }
+        if let Some(count) = frame.loop_iterations {
+            let old = self.builder.use_var(count);
+            let advanced = self.builder.ins().uextend(WORD, advanced);
+            let new = self.builder.ins().iadd(old, advanced);
+            self.builder.def_var(count, new);
+        }
+        reg(scan.cursor).set_i32(self.builder, current);
+        self.builder.ins().jump(frame.blocks[&scan.exit], &[]);
+        self.builder.switch_to_block(slow);
+        true
     }
 }

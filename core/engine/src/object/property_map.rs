@@ -2903,9 +2903,37 @@ impl PropertyMap {
         }
     }
 
+    /// Search packed numbers two vectors at a time. Select the vector width
+    /// outside the scan and share the same tail and index accounting.
+    fn find_dense_number<const N: usize, T>(
+        values: &[T],
+        reverse: bool,
+        matches: impl Fn(&T) -> bool,
+    ) -> Option<usize> {
+        #[cfg(target_arch = "x86_64")]
+        if values.len() >= N && std::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn avx2<const N: usize, T>(
+                values: &[T],
+                reverse: bool,
+                matches: impl Fn(&T) -> bool,
+            ) -> Option<usize> {
+                PropertyMap::find_dense::<N, _>(values, reverse, matches)
+            }
+            // SAFETY: the host feature was checked above.
+            return unsafe { avx2::<N, _>(values, reverse, matches) };
+        }
+        Self::find_dense::<N, _>(values, reverse, matches)
+    }
+
     /// Compare a chunk of dense data per branch. The predicate must be
     /// side-effect free, since a chunk can extend past the first match.
     /// Inspect the matching chunk in search order to recover the exact index.
+    #[allow(
+        clippy::inline_always,
+        reason = "vectorize for the selected CPU features"
+    )]
+    #[inline(always)]
     fn find_dense<const N: usize, T>(
         values: &[T],
         reverse: bool,
@@ -2978,7 +3006,7 @@ impl PropertyMap {
                     if !Number::equal(f64::from(needle), number) {
                         return None;
                     }
-                    Self::find_dense::<8, _>(
+                    Self::find_dense_number::<16, _>(
                         &values[start as usize..limit as usize],
                         reverse,
                         |&n| n == needle,
@@ -2991,9 +3019,11 @@ impl PropertyMap {
                 let offset = search.as_number().and_then(|number| {
                     let values = &values[start as usize..limit as usize];
                     if kind == ArraySearch::Includes && number.is_nan() {
-                        Self::find_dense::<4, _>(values, false, |n| n.is_nan())
+                        Self::find_dense_number::<8, _>(values, false, |n| n.is_nan())
                     } else {
-                        Self::find_dense::<4, _>(values, reverse, |&n| Number::equal(n, number))
+                        Self::find_dense_number::<8, _>(values, reverse, |&n| {
+                            Number::equal(n, number)
+                        })
                     }
                 });
                 (limit, offset)
@@ -3054,6 +3084,17 @@ impl PropertyMap {
             return None;
         };
         let values = values.get(start as usize..end as usize)?;
+        // The native indexed helper receives a slice, without the CPU
+        // specialization already selected by the optimizing loop compiler.
+        #[cfg(target_arch = "x86_64")]
+        if values.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn avx2(values: &[i32], initial: i32) -> i32 {
+                wrapping_sum_i32(values, initial)
+            }
+            // SAFETY: the host feature was checked above.
+            return Some(unsafe { avx2(values, initial) });
+        }
         Some(wrapping_sum_i32(values, initial))
     }
 
@@ -3680,6 +3721,30 @@ mod tests {
                 IndexedProperties::dense_f64(floats.into_iter().collect()),
                 &JsValue::new(f64::NAN),
             );
+        }
+    }
+
+    #[test]
+    fn dense_wrapping_sum_handles_vector_boundaries_and_unaligned_slices() {
+        let values = std::array::from_fn::<_, 99, _>(|i| [i32::MIN, -7, i32::MAX, 11][i % 4]);
+        let properties = PropertyMap {
+            indexed_properties: IndexedProperties::dense_i32(super::DenseI32Vec::from_slice(
+                &values,
+            )),
+            ..PropertyMap::default()
+        };
+        for start in 0..16 {
+            for end in start..=values.len() {
+                let expected = values[start..end]
+                    .iter()
+                    .copied()
+                    .fold(i32::MAX, i32::wrapping_add);
+                assert_eq!(
+                    properties.wrapping_sum_contiguous_i32(start as u32, end as u32, i32::MAX),
+                    Some(expected),
+                    "{start}..{end}"
+                );
+            }
         }
     }
 

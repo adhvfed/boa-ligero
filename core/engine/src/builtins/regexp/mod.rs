@@ -873,7 +873,7 @@ macro_rules! limit_match {
 fn limit_match_with_checkpoints<R>(
     context: &mut Context,
     find: impl FnOnce(Option<StepCheck<'_>>) -> R,
-) -> JsResult<R> {
+) -> Result<R, crate::error::EngineError> {
     let mut steps_left = context.regex_steps_left;
     let mut stop = None;
     let result = find(Some(StepCheck {
@@ -888,7 +888,7 @@ fn limit_match_with_checkpoints<R>(
     }));
     if let Some(error) = stop {
         context.regex_steps_left = STEP_CHECK_INTERVAL as isize;
-        return Err(error.into());
+        return Err(error);
     }
     context.regex_steps_left = steps_left;
     Ok(result)
@@ -3107,7 +3107,7 @@ impl RegExp {
                 (Some(elems), Some(last))
             }) {
                 Ok((found, last)) => (found, last, Some(matcher)),
-                Err(err) => return Some(Err(err)),
+                Err(err) => return Some(Err(err.into())),
             }
         } else {
             let regexp = rx.downcast_ref::<Self>()?;

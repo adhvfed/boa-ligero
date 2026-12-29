@@ -326,6 +326,7 @@ pub(super) struct VirtualArguments {
 }
 
 pub(super) struct Frame<'a> {
+    pub(super) typed_read: Cell<Option<arrays::TypedRead>>,
     pub(super) function: &'a Gc<Function>,
     pub(super) selected: &'a Selected,
     pub(super) inputs: &'a [Pair],

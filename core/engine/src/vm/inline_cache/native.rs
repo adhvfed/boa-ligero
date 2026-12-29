@@ -273,8 +273,8 @@ impl NativeNamedSlot {
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub(crate) struct NativeOwnSlot {
-    /// Immutable nonzero [`SharedShape`] layout ID paired with `shape` to
-    /// reject address reuse after collection without rooting the shape.
+    /// Immutable nonzero [`SharedShape`] layout ID. The monomorphic probe
+    /// checks `shape` first, the megamorphic probe indexes directly by ID.
     pub(crate) layout_id: u64,
     pub(crate) shape: usize,
     pub(crate) index: u32,
@@ -305,8 +305,10 @@ pub(crate) struct NativeOwnCache {
 
 impl NativeOwnCache {
     pub(crate) const SETS: usize = 128;
-    pub(crate) const LOW_SHIFT: u32 = 4;
-    pub(crate) const HIGH_SHIFT: u32 = 13;
+    // The nonzero layout ID is unique for the lifetime of this thread,
+    // even if GC reuses a shape address. Consecutive transitions populate
+    // consecutive sets. Generated probes use the same mask.
+    pub(crate) const SET_MASK: usize = Self::SETS - 1;
 
     pub(crate) fn slot_ptr(&self) -> *const NativeOwnSlot {
         self.table.as_ref().map_or_else(
@@ -353,13 +355,11 @@ impl NativeOwnCache {
             };
             (min_bits, span_bits, expected_slot_shape)
         };
-        // Never root the observed prototype (and its realm) in generated code.
-        // Pairing `shape` with its immutable monotone `layout_id` rejects address
-        // reuse after collection while keeping live layouts hot across GC.
+        // Neither probe roots a prototype or realm. Checking the full layout
+        // ID rejects both hash collisions and address reuse after collection.
         let raw = shape.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET;
         let target = self.table.as_ref().map_or(&self.slot, |table| {
-            let hash = (raw >> Self::LOW_SHIFT) ^ (raw >> Self::HIGH_SHIFT);
-            &table[hash & (Self::SETS - 1)]
+            &table[shape.layout_id() as usize & Self::SET_MASK]
         });
         target.set(NativeOwnSlot {
             layout_id: shape.layout_id(),

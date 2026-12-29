@@ -812,12 +812,17 @@ impl Dependencies {
                 .iter()
                 .any(|target| !target.is_no_gc_active())
             || self.shape_targets.iter().any(|target| !target.is_active())
+            || self.has_invalid_field_reps()
+            || self
+                .field_reps
+                .lean_callees
+                .iter()
+                .any(|target| !target.is_lean_active())
             || self
                 .const_deps
                 .lean_callees
                 .iter()
                 .any(|target| !target.is_lean_active())
-            || self.has_invalid_field_reps()
             || self.has_invalid_const_deps()
     }
 
@@ -830,21 +835,12 @@ impl Dependencies {
     /// Returns `true` if any [`SharedShape`] slot-representation assumption
     /// embedded in this artifact has been widened since compilation.
     pub(in super::super) fn has_invalid_field_reps(&self) -> bool {
-        if self.field_reps.deps.is_empty() {
+        if self.field_reps.deps.is_empty() && self.field_reps.lean_callees.is_empty() {
             return false;
         }
         let cur = crate::object::shape::shared_shape::FIELD_REP_GEN
             .load(std::sync::atomic::Ordering::Relaxed);
-        if self.field_reps.verified_gen.get() == cur {
-            return false;
-        }
-        for dep in &self.field_reps.deps {
-            if !dep.is_valid() {
-                return true;
-            }
-        }
-        self.field_reps.verified_gen.set(cur);
-        false
+        !verify_field_reps_inner(&self.field_reps, cur)
     }
 
     pub(in super::super) fn calls_target(&self, target: &Rc<NativeTarget>) -> bool {
@@ -1002,7 +998,15 @@ pub(in super::super) fn compile(
     // Self calls share the current artifact and its full clobber set.
     // Allocation and writes do not require a VM frame. Only publish this
     // entry to other artifacts under a shape-preserving contract below.
-    let lean_self_entry = selected.has_self_recursion
+    // A mutually recursive edge can also use the register ABI. Restrict
+    // these extra entries to read-only targets with a stable shape contract.
+    let lean_cycle = selected.recursive
+        && selected.stable_shape_preservation
+        && selected.preserves_shapes
+        && selected.written_globals.is_empty()
+        && selected.written_properties.is_empty()
+        && selected.written_captured.is_empty();
+    let lean_self_entry = (selected.has_self_recursion || lean_cycle)
         && !selected.materializes
         && function.key.arguments <= 2
         && !function.plan.has_virtual_arguments

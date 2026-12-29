@@ -9,6 +9,8 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
 
+mod dispatch;
+
 const MAX_ALTERNATIVES: usize = 4;
 
 #[derive(Clone, Debug)]
@@ -91,7 +93,13 @@ enum Op {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FixedSpan(Box<[Op]>);
+pub(crate) struct FixedSpan(Program);
+
+#[derive(Clone, Debug)]
+enum Program {
+    Linear(Box<[Op]>),
+    Dispatch(Box<dispatch::Dispatch>),
+}
 
 impl FixedSpan {
     pub(crate) fn compile(re: &CompiledRegex) -> Option<Self> {
@@ -107,6 +115,12 @@ impl FixedSpan {
             return None;
         }
         let insns = re.insns_no_captures.as_deref().unwrap_or(&re.insns);
+        if !re.flags.icase
+            && matches!(re.start_char, Some(StartChar::AsciiBracket(_)))
+            && let Some(table) = dispatch::Dispatch::compile(re, insns)
+        {
+            return Some(Self(Program::Dispatch(table)));
+        }
         if !(2..=64).contains(&insns.len()) {
             return None;
         }
@@ -202,7 +216,14 @@ impl FixedSpan {
             }
             ops.push(op);
         }
-        Some(Self(ops.into_boxed_slice()))
+        Some(Self(Program::Linear(ops.into_boxed_slice())))
+    }
+
+    fn linear(&self) -> &[Op] {
+        match &self.0 {
+            Program::Linear(ops) => ops,
+            Program::Dispatch(_) => &[],
+        }
     }
 
     /// An entire program consisting of one non-empty character run has
@@ -221,11 +242,11 @@ impl FixedSpan {
             min,
             max,
             skip,
-        }) = self.0.first()
+        }) = self.linear().first()
         else {
             return false;
         };
-        if *min == 0 || !matches!(&self.0[*skip..], [Op::Accept]) {
+        if *min == 0 || !matches!(&self.linear()[*skip..], [Op::Accept]) {
             return false;
         }
         // Dispatch once per search. A single contiguous ASCII class
@@ -281,8 +302,11 @@ impl FixedSpan {
         text: &[Unit],
         mut start: usize,
     ) -> Option<Range> {
+        if let Program::Dispatch(dispatch) = &self.0 {
+            return dispatch.find(re, text, start, false);
+        }
         let tail = text.get(start..)?;
-        if let [Op::Consume(atom), Op::Accept] = self.0.as_ref() {
+        if let [Op::Consume(atom), Op::Accept] = self.linear() {
             let offset = match atom {
                 Atom::Ascii(bitmap) => Unit::find_ascii_bitmap(tail, bitmap)?,
                 Atom::Bracket(index) => Unit::find_bracket(tail, &re.brackets[*index])?,
@@ -403,7 +427,7 @@ impl FixedSpan {
             let StartAnchor::EndLoop { ip, .. } = *anchor else {
                 continue;
             };
-            let Op::EndRun { atom, min, max } = &self.0[ip] else {
+            let Op::EndRun { atom, min, max } = &self.linear()[ip] else {
                 unreachable!("end anchor must point to its run");
             };
             let length = text
@@ -425,6 +449,9 @@ impl FixedSpan {
         text: &[Unit],
         start: usize,
     ) -> Option<Range> {
+        if let Program::Dispatch(dispatch) = &self.0 {
+            return dispatch.find(re, text, start, true);
+        }
         if start > text.len() {
             return None;
         }
@@ -441,8 +468,9 @@ impl FixedSpan {
     ) -> Option<Range> {
         let mut stack = [(0, 0); MAX_ALTERNATIVES];
         let mut depth = 0;
+        let ops = self.linear();
         loop {
-            match &self.0[ip] {
+            match &ops[ip] {
                 Op::Accept => return Some(start..pos),
                 Op::Consume(atom)
                     if text
