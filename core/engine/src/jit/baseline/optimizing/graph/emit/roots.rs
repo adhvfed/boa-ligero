@@ -314,7 +314,8 @@ impl Emitter<'_, '_> {
             .binary_search_by_key(&target, |op| op.pc)
             .expect("loop compaction target");
         let target_classes = frame.classes.state(target_idx);
-        let mut slots = Vec::with_capacity(frame.registers.len() + depth + 1);
+        let mut slots =
+            Vec::with_capacity(frame.reusable_literals.len() + frame.registers.len() + depth + 1);
         // A reusable instance can be dead in all JS registers on this
         // backedge, but generated code still holds a reference to it.
         slots.extend(frame.reusable_literals.values().copied());

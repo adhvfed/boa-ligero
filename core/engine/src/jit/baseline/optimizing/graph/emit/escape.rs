@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Maximum number of reusable literal root slots a frame can reserve.
+pub(super) fn max_reusable_literal_slots(plan: &super::super::Plan) -> usize {
+    // Bound analysis and the extra live roots in a frame.
+    const MAX_REUSABLE_LITERALS: usize = 8;
+    if cfg!(feature = "trace")
+        || plan.needs_vm_frame
+        || plan.lazy_vm_env
+        || plan.literals.len() > MAX_REUSABLE_LITERALS
+    {
+        0
+    } else {
+        plan.literals.len()
+    }
+}
+
 impl Emitter<'_, '_> {
     /// Find literal sites where a new instance can overwrite the last one.
     /// Walk *backwards* from the next allocation. A register is unsafe if its
@@ -12,11 +27,9 @@ impl Emitter<'_, '_> {
         plan: &super::super::Plan,
         undefined: Pair,
     ) -> FxHashMap<u32, Slot> {
-        // Bound analysis and the extra live roots in a frame.
-        const MAX_REUSABLE_LITERALS: usize = 8;
         let mut slots = FxHashMap::default();
         let ops = &plan.operations;
-        if plan.literals.is_empty() || plan.literals.len() > MAX_REUSABLE_LITERALS {
+        if max_reusable_literal_slots(plan) == 0 {
             return slots;
         }
         let mut preds = vec![Vec::new(); ops.len()];

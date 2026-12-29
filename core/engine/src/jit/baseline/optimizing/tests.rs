@@ -14770,3 +14770,76 @@ fn store_indexed_dirty_write_invalidates_const_deps_for_lean_callee() {
     );
     assert!(stats.entries > 0, "{stats:?}");
 }
+
+#[test]
+fn loop_global_lexical_and_named_inputs_root_outputs_across_gc() {
+    let stats = differential(
+        r#"
+        let lexA = { tag: "lex-a" };
+        let lexB = "s".repeat(96) + "!";
+        var holder = { obj: { tag: "named-a" }, str: "n".repeat(96) + "?" };
+
+        function scan(n) {
+            let a = null;
+            let b = "";
+            let c = null;
+            let d = "";
+            for (let i = 0; i < n; i++) {
+                a = lexA;
+                b = lexB;
+                c = holder.obj;
+                d = holder.str;
+            }
+            lexA = { tag: "replaced-a" };
+            lexB = "replaced-b";
+            holder.obj = { tag: "replaced-c" };
+            holder.str = "replaced-d";
+            let churn = [];
+            for (let j = 0; j < 200; j++) churn.push({ j });
+            return a.tag + "|" + b.length + "|" + c.tag + "|" + d.length + "|" + churn.length;
+        }
+
+        let out = "";
+        for (let t = 0; t < 24; t++) {
+            lexA = { tag: "lex-a" };
+            lexB = "s".repeat(96) + "!";
+            holder.obj = { tag: "named-a" };
+            holder.str = "n".repeat(96) + "?";
+            out = scan(32);
+        }
+        out;
+        "#,
+        "lex-a|97|named-a|97|200",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn reusable_literals_with_live_virtuals_compact_loop_roots() {
+    let stats = differential(
+        r#"
+        function run(n) {
+            let acc = { a: 0, b: 1, c: 2, d: 3 };
+            let last0 = null;
+            let last1 = null;
+            for (let i = 0; i < n; i++) {
+                let t0 = { x: i, y: i + 1 };
+                let t1 = { p: i + 2, q: i + 3 };
+                last0 = t0;
+                last1 = t1;
+                acc.a += 1;
+                acc.b += 2;
+            }
+            return acc.a + "," + acc.b + "," + last0.x + "," + last1.q;
+        }
+
+        let res = "";
+        for (let k = 0; k < 4; k++) {
+            res = run(2600);
+        }
+        res;
+        "#,
+        "2600,5201,2599,2602",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}

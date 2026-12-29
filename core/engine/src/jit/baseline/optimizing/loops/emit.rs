@@ -6375,18 +6375,24 @@ impl<'a> Emitter<'a, '_> {
             ) && matches!(input.kind, Kind::Object(_) | Kind::String(_))
         });
         if has_unrooted_object {
-            let roots_len = self.builder.ins().load(
-                types::I64,
-                MemFlags::trusted(),
-                opt_activation,
-                (offset_of!(OptActivation, roots) + offset_of!(RootSlots, len)) as i32,
-            );
-            let full = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThan,
-                roots_len,
-                (MAX_ROOTS - MAX_REGISTERS) as i64,
-            );
-            self.guard_fast(full, miss);
+            let headroom = MAX_REGISTERS.saturating_add(self.layout.inputs.len());
+            if let Some(limit) = MAX_ROOTS.checked_sub(headroom) {
+                let roots_len = self.builder.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    opt_activation,
+                    (offset_of!(OptActivation, roots) + offset_of!(RootSlots, len)) as i32,
+                );
+                let full = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedGreaterThan,
+                    roots_len,
+                    limit as i64,
+                );
+                self.guard_fast(full, miss);
+            } else {
+                let one = self.builder.ins().iconst(types::I8, 1);
+                self.guard_fast(one, miss);
+            }
         }
 
         // Guard outer / callee binding environment poison flags once per entry.

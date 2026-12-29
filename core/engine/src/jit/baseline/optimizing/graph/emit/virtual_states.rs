@@ -971,6 +971,7 @@ pub(super) fn find_escaped_classes(
                 if function.plan.lazy_vm_env {
                     total_slots += function.plan.own_scope_bindings as usize;
                 }
+                total_slots += escape::max_reusable_literal_slots(&function.plan);
                 if total_slots > MAX_LIVE_OWNERS {
                     for cls in seen_virtuals {
                         escaped.insert(cls);
