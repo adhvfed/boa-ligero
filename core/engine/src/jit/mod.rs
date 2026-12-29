@@ -3997,6 +3997,27 @@ impl JitBackend {
         Some(self.invoke_entry(cached, code.debug_id, context, pc, osr))
     }
 
+    /// Temporarily expose `self` as the ambient native runtime for `context`
+    /// while `operation` runs with exclusive access to `context`.
+    pub(in crate::jit) fn with_native_runtime<R>(
+        &mut self,
+        context: &mut Context,
+        operation: impl FnOnce(&mut Context) -> R,
+    ) -> R {
+        // SAFETY: `context` and `self` are exclusively borrowed for the duration
+        // of `operation`. `with_native_backend` clears the ambient slot before
+        // reborrowing `self`, preventing aliasing.
+        NATIVE_RUNTIME.with(|slot| {
+            let runtime = (context.active_jit_backend_id == self.id).then(|| NativeRuntime {
+                context: std::ptr::from_ref(context),
+                backend_id: self.id,
+                backend: NonNull::from(&mut *self),
+            });
+            let _scope = NativeRuntimeScope::replace(slot, runtime);
+            operation(context)
+        })
+    }
+
     fn invoke_entry(
         &mut self,
         cached: CachedEntry,
@@ -4026,19 +4047,11 @@ impl JitBackend {
         };
         // SAFETY: `context` is exclusively borrowed for the duration of the
         // native call, and the backend owns the generated code pointer.
-        let status = NATIVE_RUNTIME.with(|slot| {
-            let runtime = (context.active_jit_backend_id == self.id).then(|| NativeRuntime {
-                context: std::ptr::from_ref(context),
-                backend_id: self.id,
-                backend: NonNull::from(&mut *self),
-            });
-            let _scope = NativeRuntimeScope::replace(slot, runtime);
-            match cached.entry {
-                CompiledEntry::Specialized(entry) => entry(std::ptr::from_mut(context)),
-                CompiledEntry::Boxed(entry) => {
-                    let registers = context.vm.jit_registers();
-                    entry(std::ptr::from_mut(context), pc, registers)
-                }
+        let status = self.with_native_runtime(context, |context| match cached.entry {
+            CompiledEntry::Specialized(entry) => entry(std::ptr::from_mut(context)),
+            CompiledEntry::Boxed(entry) => {
+                let registers = context.vm.jit_registers();
+                entry(std::ptr::from_mut(context), pc, registers)
             }
         });
         self.record_scheduler_call_exit(status);

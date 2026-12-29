@@ -3454,6 +3454,9 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
             boundary.resumed_nested = true;
             return;
         }
+        if boundary.prepared {
+            ctx.vm.frame_mut().mark_jit_entry_attempted();
+        }
         let mut live = frame.live_registers;
         while live != 0 {
             let index = live.trailing_zeros() as usize;
@@ -5686,6 +5689,20 @@ impl Tier {
         }
     }
 
+    fn prepared_entry(&self, key: Key, artifact: Gc<Artifact>) -> PreparedEntry {
+        PreparedEntry {
+            key,
+            artifact,
+            max_frame_stack: Rc::clone(&self.max_frame_stack),
+            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
+            const_gen: self.const_gen_ptr(),
+            last_obj_epoch: self.last_obj_epoch_ptr(),
+            const_watch: self.const_watch_ptr(),
+            #[cfg(test)]
+            collect: self.collect,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke(
         &mut self,
@@ -5698,17 +5715,7 @@ impl Tier {
         viable: &mut bool,
     ) -> Option<Dispatch> {
         let (key, artifact) = self.entry(ctx, key, argc, pc, at_native_depth_cap, viable)?;
-        let entry = PreparedEntry {
-            key,
-            artifact,
-            max_frame_stack: Rc::clone(&self.max_frame_stack),
-            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
-            const_gen: self.const_gen_ptr(),
-            last_obj_epoch: self.last_obj_epoch_ptr(),
-            const_watch: self.const_watch_ptr(),
-            #[cfg(test)]
-            collect: self.collect,
-        };
+        let entry = self.prepared_entry(key, artifact);
         if entry.artifact.may_materialize() {
             return Some(Dispatch::Materialize(entry));
         }
@@ -5801,7 +5808,7 @@ impl Tier {
         !self.hot_loops.is_empty() && self.hot_loops.contains(&code_id)
     }
 
-    fn invoke_prepared(&mut self, ctx: &mut Context) -> Option<Execution> {
+    fn invoke_prepared(&mut self, ctx: &mut Context) -> Option<Dispatch> {
         self.ensure_preemption_mode(ctx);
         let frame = ctx.vm.frame();
         if frame.pc != 0 || frame.construct() || !self.has_hot_loop(frame.code_block().debug_id) {
@@ -5843,25 +5850,18 @@ impl Tier {
             }
         }
         let artifact = self.loop_artifact(key)?;
-        if artifact.may_materialize() {
+        if artifact.needs_vm_frame {
             return None;
         }
-        let entry = PreparedEntry {
-            key,
-            artifact,
-            max_frame_stack: Rc::clone(&self.max_frame_stack),
-            profile: self.profile.as_deref().map_or(ptr::null(), ptr::from_ref),
-            const_gen: self.const_gen_ptr(),
-            last_obj_epoch: self.last_obj_epoch_ptr(),
-            const_watch: self.const_watch_ptr(),
-            #[cfg(test)]
-            collect: self.collect,
-        };
+        let entry = self.prepared_entry(key, artifact);
+        if entry.artifact.may_materialize() {
+            return Some(Dispatch::Materialize(entry));
+        }
         let tier_ptr = ptr::from_mut(self);
         let run = entry.run::<false, true>(ctx, argc, 0, tier_ptr)?;
         self.stats.prepared_entries += 1;
         self.record(&entry, &run, true);
-        Some(run.execution)
+        Some(Dispatch::Complete(run.execution.into_outcome()))
     }
 
     fn record(&mut self, entry: &PreparedEntry, run: &RunResult, from_loop: bool) {
@@ -6478,6 +6478,12 @@ impl PreparedEntry {
         let mut resumed_nested = false;
         if let Some(mut boundary) = boundary {
             if let Some(outcome) = boundary.outcome.take() {
+                debug_assert!(
+                    !PREPARED
+                        || !matches!(outcome, Outcome::Exit)
+                        || ctx.vm.frame().jit_entry_attempted(),
+                    "prepared boundary resume must mark the entry frame attempted"
+                );
                 return Some(finish(Execution::Boundary(outcome), activation, None));
             }
             resumed_nested = boundary.resumed_nested;
@@ -6768,30 +6774,51 @@ pub(in crate::jit) fn try_prepared_call(
     backend: &mut JitBackend,
     ctx: &mut Context,
 ) -> Option<u64> {
-    if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr {
-        return None;
-    }
-    let tier = backend.optimizing.as_mut()?;
-    if ctx.requires_exact_instruction_budget()
+    if ctx.vm.frame().realm.addr() != ctx.active_jit_realm_addr
+        || ctx.active_jit_backend_id != backend.id()
+        || ctx.requires_exact_instruction_budget()
         || ctx.runtime_limits().loop_iteration_limit() != u64::MAX
         || boa_gc::jit::has_active_borrows()
     {
         return None;
     }
-    match tier.invoke_prepared(ctx)? {
-        Execution::Return(value) => {
+    let dispatch = backend.optimizing.as_mut()?.invoke_prepared(ctx)?;
+    let outcome = match dispatch {
+        Dispatch::Complete(outcome) => outcome,
+        Dispatch::Materialize(entry) => {
+            let run = backend.with_native_runtime(ctx, |ctx| {
+                entry.run::<true, true>(ctx, entry.key.arguments, 0, ptr::null_mut())
+            })?;
+            if let Some(tier) = backend.optimizing.as_mut() {
+                tier.stats.prepared_entries += 1;
+                tier.record(&entry, &run, true);
+            }
+            run.execution.into_outcome()
+        }
+    };
+    match outcome {
+        Outcome::Return(value) => {
             ctx.vm.set_return_value(value);
             Some(ctx.jit_handle_return())
         }
-        Execution::GuardExit(_) => Some(u64::from(ctx.vm.frame().pc)),
-        Execution::Preempted => {
+        Outcome::Exit => {
+            let pc = ctx.vm.frame().pc;
+            if ctx.preemption_countdown <= 0
+                && let Err(error) = ctx.check_jit_preemption()
+            {
+                Some(ctx.jit_handle_preemption(error, pc))
+            } else {
+                Some(u64::from(pc))
+            }
+        }
+        Outcome::Preempted => {
             let pc = ctx.vm.frame().pc;
             match ctx.check_jit_preemption() {
                 Ok(()) => Some(u64::from(pc)),
                 Err(error) => Some(ctx.jit_handle_preemption(error, pc)),
             }
         }
-        Execution::Boundary(_) => unreachable!("prepared entry has no runtime boundary"),
+        Outcome::Status(status) => Some(status),
     }
 }
 

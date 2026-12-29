@@ -7,6 +7,7 @@ use super::{OptimizingStats, Tier};
 mod host_borrows;
 mod lexical_this;
 mod mapped_arguments;
+mod prepared_materializing;
 
 fn optimizing_context() -> Context {
     let mut context = Context::builder().jit(true).build().expect("JIT context");
