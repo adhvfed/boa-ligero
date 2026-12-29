@@ -6375,8 +6375,7 @@ impl<'a> Emitter<'a, '_> {
             ) && matches!(input.kind, Kind::Object(_) | Kind::String(_))
         });
         if has_unrooted_object {
-            let headroom = MAX_REGISTERS.saturating_add(self.layout.inputs.len());
-            if let Some(limit) = MAX_ROOTS.checked_sub(headroom) {
+            if let Some(limit) = fast_entry_roots_limit(self.layout.inputs.len()) {
                 let roots_len = self.builder.ins().load(
                     types::I64,
                     MemFlags::trusted(),
@@ -16805,5 +16804,90 @@ fn prune_dead_wide_mac_dirty_blocks(
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(block);
+    }
+}
+
+/// Maximum existing `roots.len` allowed on fast loop entry when unrooted
+/// inputs may push up to `input_count` prologue roots and exit writebacks may
+/// root up to `MAX_REGISTERS` outputs.
+const fn fast_entry_roots_limit(input_count: usize) -> Option<usize> {
+    MAX_ROOTS.checked_sub(MAX_REGISTERS.saturating_add(input_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::{Cell, UnsafeCell},
+        mem::MaybeUninit,
+    };
+
+    use super::*;
+
+    fn fast_entry_allows(roots_len: usize, input_count: usize) -> bool {
+        fast_entry_roots_limit(input_count).is_some_and(|limit| roots_len <= limit)
+    }
+
+    #[test]
+    fn fast_entry_roots_limit_reserves_input_and_output_headroom() {
+        let zero_inputs = fast_entry_roots_limit(0).expect("zero inputs fit");
+        assert_eq!(zero_inputs, MAX_ROOTS - MAX_REGISTERS);
+
+        let inputs = 4;
+        let nonzero_inputs = fast_entry_roots_limit(inputs).expect("nonzero inputs fit");
+        assert_eq!(nonzero_inputs, zero_inputs - inputs);
+        assert!(nonzero_inputs < zero_inputs);
+
+        // Both edges around the computed limit.
+        assert!(fast_entry_allows(nonzero_inputs, inputs));
+        assert!(!fast_entry_allows(nonzero_inputs + 1, inputs));
+
+        // Exact max-input boundary vs. impossible budgets (including overflow).
+        let max_inputs = MAX_ROOTS - MAX_REGISTERS;
+        assert_eq!(fast_entry_roots_limit(max_inputs), Some(0));
+        assert!(fast_entry_allows(0, max_inputs));
+        assert!(!fast_entry_allows(1, max_inputs));
+        assert_eq!(fast_entry_roots_limit(max_inputs + 1), None);
+        assert!(!fast_entry_allows(0, max_inputs + 1));
+        assert_eq!(fast_entry_roots_limit(MAX_ROOTS), None);
+        assert_eq!(fast_entry_roots_limit(usize::MAX), None);
+
+        // Entering at the limit preserves full `MAX_REGISTERS` output headroom
+        // after all prologue inputs push roots; one past the limit exhausts
+        // `RootSlots` before every output is rooted.
+        {
+            let roots = RootSlots {
+                len: Cell::new(0),
+                slots: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())),
+            };
+            for _ in 0..nonzero_inputs {
+                assert!(!roots.push(JsValue::undefined()).is_null());
+            }
+            for _ in 0..inputs {
+                assert!(!roots.push(JsValue::undefined()).is_null());
+            }
+            assert_eq!(MAX_ROOTS - roots.len.get(), MAX_REGISTERS);
+            for _ in 0..MAX_REGISTERS {
+                assert!(!roots.push(JsValue::undefined()).is_null());
+            }
+            assert!(roots.is_full());
+            assert!(roots.push(JsValue::undefined()).is_null());
+        }
+        {
+            let roots = RootSlots {
+                len: Cell::new(0),
+                slots: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())),
+            };
+            for _ in 0..=nonzero_inputs {
+                assert!(!roots.push(JsValue::undefined()).is_null());
+            }
+            for _ in 0..inputs {
+                assert!(!roots.push(JsValue::undefined()).is_null());
+            }
+            assert_eq!(MAX_ROOTS - roots.len.get(), MAX_REGISTERS - 1);
+            for _ in 0..(MAX_REGISTERS - 1) {
+                assert!(!roots.push(JsValue::undefined()).is_null());
+            }
+            assert!(roots.push(JsValue::undefined()).is_null());
+        }
     }
 }

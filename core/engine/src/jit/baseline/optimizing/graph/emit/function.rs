@@ -1431,15 +1431,12 @@ impl Emitter<'_, '_> {
         let frame_loop_stable = frame_bindings_stable && loop_sites.is_empty() && opaque.is_empty();
         // Only ordinary CFG edges may revisit a reuse site. Tail entries
         // replace the frame, and separate kernels have their own liveness.
-        if !cfg!(feature = "trace")
-            && !backward_targets.is_empty()
+        if !backward_targets.is_empty()
             && loop_sites.is_empty()
             && opaque.is_empty()
             && frame.self_tail_call.is_none()
             && !has_vclosure_tail
             && construct_miss.is_none()
-            && !function.plan.needs_vm_frame
-            && !function.plan.lazy_vm_env
         {
             frame.reusable_literals = self.reusable_literals(&function.plan, undefined);
         }

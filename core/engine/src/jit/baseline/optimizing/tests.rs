@@ -14811,35 +14811,74 @@ fn loop_global_lexical_and_named_inputs_root_outputs_across_gc() {
         "#,
         "lex-a|97|named-a|97|200",
     );
-    assert!(stats.entries > 0, "{stats:?}");
+    assert!(
+        stats.entries >= 10
+            && stats.loop_compiled >= 1
+            && stats.loop_entries >= 10
+            && stats.loop_iterations >= 320
+            && stats.exits == 0
+            && stats.loop_exits == 0,
+        "{stats:?}"
+    );
 }
 
 #[test]
 fn reusable_literals_with_live_virtuals_compact_loop_roots() {
     let stats = differential(
         r#"
-        function run(n) {
-            let acc = { a: 0, b: 1, c: 2, d: 3 };
+        function Acc(a, b, c, d) {
+            this.a = a;
+            this.b = b;
+            this.c = c;
+            this.d = d;
+        }
+        function gcPoll(v) {
+            let box = { v };
+            return box.v;
+        }
+        function run(n, pollAt) {
+            let acc = new Acc(0, 1, 2, 3);
+            let anchor = { k: 0 };
             let last0 = null;
             let last1 = null;
+            let sink = 0;
             for (let i = 0; i < n; i++) {
+                if (i === pollAt) {
+                    sink += gcPoll(1);
+                }
                 let t0 = { x: i, y: i + 1 };
                 let t1 = { p: i + 2, q: i + 3 };
+                let fresh = { ref: anchor, v: i };
+                sink += fresh.v;
                 last0 = t0;
                 last1 = t1;
+                if (i + 1 < n) {
+                    last0 = null;
+                    last1 = null;
+                }
                 acc.a += 1;
                 acc.b += 2;
+                acc.c += 3;
+                acc.d += 4;
             }
-            return acc.a + "," + acc.b + "," + last0.x + "," + last1.q;
+            return acc.a + "," + acc.b + "," + acc.c + "," + acc.d
+                + "," + last0.x + "," + last1.q + "," + sink;
         }
 
-        let res = "";
-        for (let k = 0; k < 4; k++) {
-            res = run(2600);
+        for (let k = 0; k < 10; k++) {
+            run(2, 1);
         }
-        res;
+        run(2300, 1025);
         "#,
-        "2600,5201,2599,2602",
+        "2300,4601,6902,9203,2299,2302,2643851",
     );
-    assert!(stats.entries > 0, "{stats:?}");
+    assert!(
+        stats.compiled >= 1
+            && stats.entries >= 4
+            && stats.inlined >= 8
+            && stats.constructor_calls == 0
+            && stats.exits == 0
+            && stats.loop_compiled == 0,
+        "{stats:?}"
+    );
 }
