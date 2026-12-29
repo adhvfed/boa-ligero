@@ -118,7 +118,9 @@ struct BindingCollectorVisitor<'interner> {
     scope: Scope,
     this_scope: Scope,
     in_arrow: bool,
-    /// Is the visited code inside a scope that contains a direct `eval`.
+    /// Is the visited code directly inside the current function or script scope
+    /// that contains a direct `eval` (not inherited across nested function
+    /// boundaries, whose own local bindings cannot be observed by an outer `eval`).
     direct_eval: bool,
     /// Is the visited code inside a `with` statement.
     with: bool,
@@ -965,6 +967,7 @@ impl BindingCollectorVisitor<'_> {
         let entry = self.created_scopes.push(&scope, IndexRule::Always);
         let old_this_scope = std::mem::replace(&mut self.this_scope, scope.clone());
         let old_in_arrow = std::mem::replace(&mut self.in_arrow, false);
+        let direct_eval_old = std::mem::replace(&mut self.direct_eval, contains_direct_eval);
         std::mem::swap(&mut self.scope, &mut scope);
         let visited = match initializer {
             Some(initializer) => self.visit_expression_mut(initializer),
@@ -973,6 +976,7 @@ impl BindingCollectorVisitor<'_> {
         std::mem::swap(&mut self.scope, &mut scope);
         self.this_scope = old_this_scope;
         self.in_arrow = old_in_arrow;
+        self.direct_eval = direct_eval_old;
         if let ControlFlow::Break(error) = visited {
             return ControlFlow::Break(error);
         }
@@ -1038,7 +1042,7 @@ impl BindingCollectorVisitor<'_> {
         let old_in_arrow = self.in_arrow;
         let direct_eval_old = self.direct_eval;
         self.in_arrow = arrow;
-        self.direct_eval = contains_direct_eval || self.direct_eval;
+        self.direct_eval = contains_direct_eval;
 
         let function_scope = if let Some(name) = name {
             let scope = self.new_scope(false, IndexRule::IfEscaping);
@@ -2085,4 +2089,136 @@ pub(crate) fn eval_declaration_instantiation_scope(
 
     // 19. Return unused.
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        LinearPosition, LinearSpan, Position, Span, Statement, StatementList,
+        declaration::Variable,
+        expression::{Call, literal::Literal},
+        statement::Return,
+    };
+
+    #[test]
+    fn eval_nested_function_keeps_local_bindings_unless_it_contains_direct_eval() {
+        let mut interner = Interner::default();
+        let x_sym = interner.get_or_intern("x");
+        let y_sym = interner.get_or_intern("y");
+        let span = Span::new(Position::new(1, 1), Position::new(1, 1));
+        let linear_pos = LinearPosition::new(0);
+        let linear = LinearSpan::new(linear_pos, linear_pos);
+
+        // Plain arrow inside eval: `() => { let x = 1; return x; }`
+        let plain_arrow = ArrowFunction::new(
+            None,
+            FormalParameterList::default(),
+            FunctionBody::new(
+                StatementList::new(
+                    [
+                        StatementListItem::Declaration(Box::new(Declaration::Lexical(
+                            LexicalDeclaration::Let(
+                                VariableList::try_from(vec![Variable::from_identifier(
+                                    Identifier::new(x_sym, span),
+                                    Some(Expression::Literal(Literal::new(1i32, span))),
+                                )])
+                                .unwrap(),
+                            ),
+                        ))),
+                        StatementListItem::Statement(
+                            Statement::Return(Return::new(Some(Expression::Identifier(
+                                Identifier::new(x_sym, span),
+                            ))))
+                            .into(),
+                        ),
+                    ],
+                    linear_pos,
+                    false,
+                ),
+                span,
+            ),
+            linear,
+            span,
+        );
+
+        // Nested arrow with direct eval inside eval: `() => { let y = 1; return eval("y"); }`
+        let eval_arrow = ArrowFunction::new(
+            None,
+            FormalParameterList::default(),
+            FunctionBody::new(
+                StatementList::new(
+                    [
+                        StatementListItem::Declaration(Box::new(Declaration::Lexical(
+                            LexicalDeclaration::Let(
+                                VariableList::try_from(vec![Variable::from_identifier(
+                                    Identifier::new(y_sym, span),
+                                    Some(Expression::Literal(Literal::new(1i32, span))),
+                                )])
+                                .unwrap(),
+                            ),
+                        ))),
+                        StatementListItem::Statement(
+                            Statement::Return(Return::new(Some(Expression::Call(Call::new(
+                                Expression::Identifier(Identifier::new(Sym::EVAL, span)),
+                                Box::new([]),
+                                span,
+                            )))))
+                            .into(),
+                        ),
+                    ],
+                    linear_pos,
+                    false,
+                ),
+                span,
+            ),
+            linear,
+            span,
+        );
+
+        let mut script = Script::new(StatementList::new(
+            [
+                StatementListItem::Statement(
+                    Statement::Expression(Expression::ArrowFunction(Box::new(plain_arrow))).into(),
+                ),
+                StatementListItem::Statement(
+                    Statement::Expression(Expression::ArrowFunction(Box::new(eval_arrow))).into(),
+                ),
+            ],
+            linear_pos,
+            false,
+        ));
+
+        let global = Scope::new_global();
+        let eval_lex = Scope::new(global.clone(), false);
+        script
+            .analyze_scope_eval(false, &global, &eval_lex, &global, &[], &interner)
+            .expect("eval scope analysis must succeed");
+
+        let items = script.statements().statements();
+        let StatementListItem::Statement(stmt0) = &items[0] else {
+            panic!("expected statement");
+        };
+        let Statement::Expression(Expression::ArrowFunction(plain)) = stmt0.as_ref() else {
+            panic!("expected plain arrow");
+        };
+        assert!(
+            plain.scopes().body_scope().all_bindings_local(),
+            "nested arrow inside eval without its own direct eval must keep local bindings in registers"
+        );
+        assert!(plain.scopes().function_scope().all_bindings_local());
+        assert!(!plain.scopes().requires_function_scope());
+
+        let StatementListItem::Statement(stmt1) = &items[1] else {
+            panic!("expected statement");
+        };
+        let Statement::Expression(Expression::ArrowFunction(with_eval)) = stmt1.as_ref() else {
+            panic!("expected eval arrow");
+        };
+        assert!(
+            !with_eval.scopes().body_scope().all_bindings_local(),
+            "nested arrow containing its own direct eval must still escape its local bindings"
+        );
+        assert!(with_eval.scopes().requires_function_scope());
+    }
 }

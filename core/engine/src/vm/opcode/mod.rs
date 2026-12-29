@@ -875,6 +875,48 @@ impl Opcode {
         self as u8
     }
 
+    /// Whether executing this opcode from the interpreter scheduler should
+    /// expose the checked-out JIT backend as the ambient native runtime (for
+    /// calls such as `eval`, built-in higher-order array callbacks, or `new`).
+    ///
+    /// Non-call opcodes — in particular property reads/writes that may invoke
+    /// JS getters or setters — keep `NATIVE_RUNTIME` clear so property
+    /// accessors stay on the interpreter path without re-entering JIT.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) const fn exposes_native_runtime(self) -> bool {
+        #[cfg(not(feature = "trace"))]
+        if planned_calls::calls(self) || matches!(self, apply_forward::ENTRY) {
+            return true;
+        }
+        #[cfg(not(feature = "trace"))]
+        {
+            let mut i = 0;
+            while i < call_operands::OPCODES.len() {
+                if self as u8 == call_operands::OPCODES[i] as u8 {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        matches!(
+            self,
+            Self::Call
+                | Self::CallSpread
+                | Self::CallEval
+                | Self::CallEvalSpread
+                | Self::CallTail
+                | Self::CallTailSpread
+                | Self::CallTailEval
+                | Self::CallTailEvalSpread
+                | Self::New
+                | Self::NewSpread
+                | Self::SuperCall
+                | Self::SuperCallSpread
+                | Self::SuperCallDerived
+        )
+    }
+
     /// Dispatch an interpreter opcode. Only a stopped opcode writes a completion record.
     ///
     /// # Safety
@@ -1164,7 +1206,7 @@ macro_rules! generate_opcodes {
                         [<handle_ $Variant:snake>],
                     );
                     if let Ok(next_pc) = u32::try_from(status) {
-                        if boa_gc::jit::has_active_borrows() {
+                        if context.active_jit_backend_id == 0 || boa_gc::jit::has_active_borrows() {
                             return crate::jit::JitExit::encode_with_reason(
                                 crate::jit::JitExitKind::Deopt,
                                 crate::jit::JitExitReason::EntryGuard,

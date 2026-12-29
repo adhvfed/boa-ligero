@@ -9,7 +9,7 @@
 //! reuse from both interpreter and JIT paths.
 
 use crate::{
-    Context, JsObject, JsValue,
+    Context, JsObject, JsResult, JsValue,
     object::shape::slot::SlotAttributes,
     vm::{CodeBlock, Instruction, InstructionIterator, Opcode},
 };
@@ -1596,41 +1596,49 @@ impl PureNumericLoopPlan {
         })
     }
 
-    pub(crate) fn apply(self, caller_code: &CodeBlock, context: &mut Context) -> Option<()> {
+    pub(crate) fn apply(
+        self,
+        caller_code: &CodeBlock,
+        context: &mut Context,
+    ) -> JsResult<Option<()>> {
         if context.vm.frame().pure_loop_guard_misses & PURE_NUMERIC_GUARD_MISS != 0 {
-            return None;
+            return Ok(None);
         }
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
-            return None;
+        if context.instruction_budget_remaining().is_some() {
+            return Ok(None);
         }
         #[cfg(feature = "jit")]
         if context.active_jit_observes_interpreted_sites {
-            return None;
+            return Ok(None);
         }
         #[cfg(feature = "trace")]
         if context.vm.trace || caller_code.traceable() {
-            return None;
+            return Ok(None);
         }
 
         let Some(index) = context.vm.get_register(self.index).as_i32() else {
-            return self.suppress_for_frame(context);
+            return Ok(self.suppress_for_frame(context));
         };
         let Some(limit) = context.vm.get_register(self.limit).as_i32() else {
-            return self.suppress_for_frame(context);
+            return Ok(self.suppress_for_frame(context));
         };
-        let remaining = i64::from(limit).checked_sub(i64::from(index))?;
+        let Some(remaining) = i64::from(limit).checked_sub(i64::from(index)) else {
+            return Ok(None);
+        };
         if index <= 0 || remaining <= 0 {
-            return None;
+            return Ok(None);
         }
-        let count = u64::try_from(remaining).ok()?;
+        let Ok(count) = u64::try_from(remaining) else {
+            return Ok(None);
+        };
+        if context.check_loop_iterations(count).is_err() {
+            return Ok(self.suppress_for_frame(context));
+        }
 
         let (reduced, input_bits, result_bits, cache_hit) = match self.kind {
             PureNumericLoopKind::WrappingAffine { multiplier, offset } => {
                 let Some(accumulator) = context.vm.get_register(self.accumulator).as_i32() else {
-                    return self.suppress_for_frame(context);
+                    return Ok(self.suppress_for_frame(context));
                 };
                 let input_bits = u64::from(accumulator as u32);
                 if let Some(result_bits) = caller_code.pure_numeric_loop_cached_result(
@@ -1668,7 +1676,7 @@ impl PureNumericLoopPlan {
             } => {
                 let Some(mut accumulator) = context.vm.get_register(self.accumulator).as_number()
                 else {
-                    return self.suppress_for_frame(context);
+                    return Ok(self.suppress_for_frame(context));
                 };
                 let input_bits = accumulator.to_bits();
                 if let Some(result_bits) = caller_code.pure_numeric_loop_cached_result(
@@ -1684,17 +1692,31 @@ impl PureNumericLoopPlan {
                         true,
                     )
                 } else {
-                    for _ in 0..count {
-                        accumulator *= multiplier;
-                        accumulator += addend;
-                        accumulator /= divisor;
+                    const FLOAT_CHECKPOINT_CHUNK: u64 = 1 << 16;
+                    let check_deadlines = context.requires_execution_checkpoints();
+                    let mut left = count;
+                    while left > 0 {
+                        let step = if check_deadlines {
+                            left.min(FLOAT_CHECKPOINT_CHUNK)
+                        } else {
+                            left
+                        };
+                        for _ in 0..step {
+                            accumulator *= multiplier;
+                            accumulator += addend;
+                            accumulator /= divisor;
+                        }
+                        left -= step;
+                        if check_deadlines && left > 0 {
+                            context.check_deadline_and_interrupt()?;
+                        }
                     }
                     let result_bits = accumulator.to_bits();
                     (JsValue::from(accumulator), input_bits, result_bits, false)
                 }
             }
         };
-        context.consume_loop_iterations(count).ok()?;
+        context.consume_loop_iterations(count)?;
         if !cache_hit {
             caller_code.cache_pure_numeric_loop_result(
                 self.loop_iteration_pc,
@@ -1721,7 +1743,7 @@ impl PureNumericLoopPlan {
                     context.vm.pure_numeric_loop_cache_hits.saturating_add(1);
             }
         }
-        Some(())
+        Ok(Some(()))
     }
 
     fn suppress_for_frame(self, context: &mut Context) -> Option<()> {
@@ -1974,10 +1996,7 @@ impl PureReaderLoopPlan {
     }
 
     pub(crate) fn apply(self, caller_code: &CodeBlock, context: &mut Context) -> Option<()> {
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if context.instruction_budget_remaining().is_some() {
             return None;
         }
         #[cfg(feature = "jit")]
@@ -2361,10 +2380,7 @@ impl PureIndexedReaderLoopPlan {
         if context.vm.frame().pure_loop_guard_misses & PURE_INDEXED_READER_GUARD_MISS != 0 {
             return None;
         }
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if context.instruction_budget_remaining().is_some() {
             return None;
         }
         #[cfg(feature = "jit")]
@@ -2465,6 +2481,9 @@ impl PureIndexedReaderLoopPlan {
         }
 
         let count = u64::try_from(remaining).ok()?;
+        if context.check_loop_iterations(count).is_err() {
+            return self.suppress_for_frame(context);
+        }
         let next_index = i64::from(index);
         let start = usize::try_from(next_index & i64::from(self.mask)).ok()?;
         let Some(reduced) = checked_periodic_sum_i32(sum, &values[..period], start, count) else {
@@ -2743,10 +2762,7 @@ impl PureClosureAffineLoopPlan {
         if context.vm.frame().pure_loop_guard_misses & PURE_CLOSURE_AFFINE_GUARD_MISS != 0 {
             return None;
         }
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if context.instruction_budget_remaining().is_some() {
             return None;
         }
         #[cfg(feature = "jit")]
@@ -3124,10 +3140,7 @@ impl PureAffineLoopPlan {
     }
 
     pub(crate) fn apply(self, caller_code: &CodeBlock, context: &mut Context) -> Option<()> {
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if context.instruction_budget_remaining().is_some() {
             return None;
         }
         #[cfg(feature = "jit")]
@@ -3430,10 +3443,7 @@ impl PureMethodLoopPlan {
         if context.vm.frame().pure_loop_guard_misses & PURE_METHOD_GUARD_MISS != 0 {
             return None;
         }
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if context.instruction_budget_remaining().is_some() {
             return None;
         }
         #[cfg(feature = "jit")]
@@ -3842,8 +3852,6 @@ impl PureGlobalAffineLoopPlan {
             return None;
         }
         if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
             // Call(0) would check the limits with this and the function pushed.
             || context.exceeds_runtime_limits_after_push(2)
         {
@@ -3908,6 +3916,9 @@ impl PureGlobalAffineLoopPlan {
         };
 
         let total_iterations = u64::try_from(remaining).ok()?;
+        if context.check_loop_iterations(total_iterations).is_err() {
+            return self.suppress_for_frame(context);
+        }
         if step
             .apply(step_code, ordinary.realm(), total_iterations, context)
             .is_none()
@@ -4180,10 +4191,7 @@ impl PurePropertyWriteLoopPlan {
         if context.vm.frame().pure_loop_guard_misses & PURE_PROPERTY_WRITE_GUARD_MISS != 0 {
             return None;
         }
-        if context.instruction_budget_remaining().is_some()
-            || context.has_execution_deadline()
-            || context.runtime_limits().loop_iteration_limit() != u64::MAX
-        {
+        if context.instruction_budget_remaining().is_some() {
             return None;
         }
         #[cfg(feature = "jit")]
@@ -6370,5 +6378,121 @@ mod tests {
             Ok(JsValue::new(480))
         );
         assert_eq!(context.vm.pure_reader_loop_reductions, 2);
+    }
+
+    #[test]
+    fn pure_loop_plans_reduce_under_finite_loop_limit_and_deadline() {
+        use std::time::{Duration, Instant};
+
+        let script = "const N = 1000;\n\
+            function read(o) { return o.x + o.y; }\n\
+            const obj = { x: 2, y: 3 };\n\
+            function step(a) { return a + 1; }\n\
+            function runReader() {\n\
+                let s = 0;\n\
+                for (let i = 0; i < N; i++) s += read(obj);\n\
+                return s;\n\
+            }\n\
+            function runAffine() {\n\
+                let s = 0;\n\
+                for (let i = 0; i < N; i++) s = step(s);\n\
+                return s;\n\
+            }\n\
+            function runWrapping() {\n\
+                let acc = 0;\n\
+                for (let index = 0; index < N; index++) {\n\
+                    acc = (acc + index) | 0;\n\
+                    acc = (acc * 3) | 0;\n\
+                    acc = (acc - 7) | 0;\n\
+                }\n\
+                return acc;\n\
+            }\n\
+            function runFloat() {\n\
+                let acc = 1;\n\
+                for (let index = 0; index < N; index++) {\n\
+                    acc = acc * 1.0000001 + 1.5;\n\
+                    acc = acc / 1.0000002;\n\
+                }\n\
+                return acc;\n\
+            }\n\
+            [runReader(), runAffine(), runWrapping(), Math.round(runFloat())].join(',');";
+
+        let expected = Context::default()
+            .eval(Source::from_bytes(script))
+            .expect("unlimited baseline must succeed");
+
+        let mut context = Context::default();
+        context
+            .runtime_limits_mut()
+            .set_loop_iteration_limit(100_000_000);
+        context.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(context.eval(Source::from_bytes(script)), Ok(expected));
+        assert!(context.vm.pure_reader_loop_reductions > 0);
+        assert!(context.vm.pure_affine_loop_reductions > 0);
+        assert!(context.vm.pure_numeric_loop_reductions >= 2);
+    }
+
+    #[test]
+    fn pure_numeric_float_loop_propagates_interrupt_and_suppresses_limit_miss() {
+        use crate::{
+            NativeFunction,
+            error::{EngineError, RuntimeLimitError},
+            property::Attribute,
+        };
+
+        let mut context = Context::builder().jit(false).build().unwrap();
+        let handle = context.interrupt_handle();
+        let arm = NativeFunction::from_fn_ptr(|_, _, ctx| {
+            ctx.interrupt_handle().interrupt();
+            Ok(JsValue::undefined())
+        })
+        .to_js_function(context.realm());
+        context
+            .register_global_property(crate::js_string!("armInterrupt"), arm, Attribute::all())
+            .unwrap();
+
+        let err = context
+            .eval(Source::from_bytes(
+                r#"
+                function runFloat() {
+                    let acc = 1;
+                    armInterrupt();
+                    for (let index = 0; index < 500000; index++) {
+                        acc = acc * 1.0000001 + 1.5;
+                        acc = acc / 1.0000002;
+                    }
+                    return acc;
+                }
+                runFloat();
+                "#,
+            ))
+            .expect_err("interrupted float loop must propagate EngineError::Interrupted");
+        assert_eq!(err.as_engine(), Some(&EngineError::Interrupted));
+        assert_eq!(context.vm.pure_numeric_loop_reductions, 0);
+        handle.clear();
+
+        // When loop_iteration_limit is smaller than the planned trip count,
+        // the plan suppresses itself for the frame and the interpreter enforces
+        // the exact loop iteration limit.
+        context.runtime_limits_mut().set_loop_iteration_limit(10);
+        let limit_err = context
+            .eval(Source::from_bytes(
+                r#"
+                function runSmallLimit() {
+                    let acc = 1;
+                    for (let index = 0; index < 1000; index++) {
+                        acc = acc * 1.0000001 + 1.5;
+                        acc = acc / 1.0000002;
+                    }
+                    return acc;
+                }
+                runSmallLimit();
+                "#,
+            ))
+            .expect_err("tiny loop limit must trip LoopIteration");
+        assert_eq!(
+            limit_err.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
     }
 }

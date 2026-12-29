@@ -196,6 +196,9 @@ impl FusedMatcher {
     /// Reduce a global exec loop with no observable uses of individual arrays.
     /// A failed guard leaves the original call untouched. Each batch ends at
     /// the next JIT poll, even if the matcher itself never backtracks.
+    ///
+    /// Returns `(total_length, match_count)` on completion so the caller can
+    /// debit the exact loop iteration count.
     pub(crate) fn sum_lengths(
         &self,
         receiver: &JsObject,
@@ -203,7 +206,7 @@ impl FusedMatcher {
         start: u64,
         mut sum: i32,
         context: &mut crate::Context,
-    ) -> Option<Result<i32, crate::error::EngineError>> {
+    ) -> Option<Result<(i32, u64), crate::error::EngineError>> {
         if !self.stateful()
             || self.sticky()
             || start > input.len() as u64
@@ -219,19 +222,44 @@ impl FusedMatcher {
         // Nonempty, non-overlapping matches bound the accumulator. Decline
         // before scanning rather than retry the same suffix after overflow.
         sum.checked_add(i32::try_from(input.len() - position).ok()?)?;
+        let loop_limit = context.runtime_limits().loop_iteration_limit();
+        let remaining_iterations = if loop_limit == u64::MAX {
+            u64::MAX
+        } else {
+            let current = context
+                .vm
+                .frames
+                .last()
+                .map_or(0, |frame| frame.loop_iteration_count);
+            loop_limit.saturating_sub(current)
+        };
         let mut last = None;
+        let mut matches = 0u64;
         let result = loop {
+            if context.preemption_countdown <= 0
+                && let Err(error) = context.check_jit_preemption()
+            {
+                break Err(error);
+            }
             let mut left = context.preemption_countdown;
+            let mut limit_exceeded = false;
             let mut scan = |check: Option<regress::StepCheck<'_>>| {
-                // The baseline rejects exact budgets and finite loop limits
-                // before entering this reduction.
+                // Exact instruction budgets are rejected before entering this
+                // reduction; finite loop limits are checked per match here and
+                // debited by the exact match count returned to the caller.
                 for range in text.range_iter::<true>(&self.matcher, position, check) {
                     if range.is_empty() {
                         return false;
                     }
-                    sum += range.len() as i32;
+                    let range_len = range.len() as i32;
                     position = range.end;
                     last = Some(range);
+                    if matches >= remaining_iterations {
+                        limit_exceeded = true;
+                        break;
+                    }
+                    sum += range_len;
+                    matches += 1;
                     left -= 1;
                     if left == 0 {
                         break;
@@ -251,8 +279,11 @@ impl FusedMatcher {
                 return None;
             }
             context.preemption_countdown = left;
+            if limit_exceeded {
+                break Err(crate::error::RuntimeLimitError::LoopIteration.into());
+            }
             if left != 0 {
-                break Ok(sum);
+                break Ok((sum, matches));
             }
             if let Err(error) = context.check_jit_preemption() {
                 break Err(error);

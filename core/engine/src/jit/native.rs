@@ -7565,11 +7565,13 @@ extern "C" fn jit_set_property_by_name(
         (value.into(), object.into(), ic_index.into()),
         context,
     ) {
-        Ok(()) if boa_gc::jit::has_active_borrows() => JitExit::encode_with_reason(
-            JitExitKind::Deopt,
-            JitExitReason::EntryGuard,
-            context.vm.frame().pc,
-        ),
+        Ok(()) if context.active_jit_backend_id == 0 || boa_gc::jit::has_active_borrows() => {
+            JitExit::encode_with_reason(
+                JitExitKind::Deopt,
+                JitExitReason::EntryGuard,
+                context.vm.frame().pc,
+            )
+        }
         Ok(()) => 0,
         Err(error) => context.jit_handle_error(error),
     }
@@ -7588,6 +7590,7 @@ pub(super) fn call_prepared_leaf(
 ) -> Option<u64> {
     let frame = context.vm.frame();
     if frame.pc != 0
+        || context.active_jit_backend_id == 0
         || frame.realm.addr() != context.active_jit_realm_addr
         || context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
@@ -7602,7 +7605,7 @@ pub(super) fn call_prepared_leaf(
         .code_block
         .jit_leaf_entry(context.active_jit_backend_id)?;
     context.give_back_prepaid_instructions();
-    let status = entry(std::ptr::from_mut(context));
+    let status = super::suspend_native_runtime(|| entry(std::ptr::from_mut(context)));
     if status & JIT_BREAK_BIT != 0 {
         return Some(status);
     }
@@ -7676,17 +7679,21 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
         &mut InternalMethodCallContext::new(context),
     );
     match call.and_then(|call| call.resolve(context)) {
-        Ok(true) if boa_gc::jit::has_active_borrows() => JitExit::encode_with_reason(
-            JitExitKind::Deopt,
-            JitExitReason::EntryGuard,
-            continuation_pc,
-        ),
+        Ok(true) if context.active_jit_backend_id == 0 || boa_gc::jit::has_active_borrows() => {
+            JitExit::encode_with_reason(
+                JitExitKind::Deopt,
+                JitExitReason::EntryGuard,
+                continuation_pc,
+            )
+        }
         Ok(true) => 0,
         Ok(false) => {
             if let Some(status) =
                 call_prepared_leaf(context, caller_depth, caller_code_id, continuation_pc)
             {
-                if status == 0 && boa_gc::jit::has_active_borrows() {
+                if status == 0
+                    && (context.active_jit_backend_id == 0 || boa_gc::jit::has_active_borrows())
+                {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
                         JitExitReason::EntryGuard,
@@ -7697,7 +7704,7 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
             }
             let status = context.jit_finish_call(caller_depth, continuation_pc);
             if status == u64::from(continuation_pc) {
-                if boa_gc::jit::has_active_borrows() {
+                if context.active_jit_backend_id == 0 || boa_gc::jit::has_active_borrows() {
                     JitExit::encode_with_reason(
                         JitExitKind::Deopt,
                         JitExitReason::EntryGuard,
@@ -7725,7 +7732,9 @@ extern "C" fn jit_call_optimized(context: *mut Context, argument_count: u32, pc:
             super::baseline::try_optimized_call(context, argument_count as usize, pc, next)
         {
             if status == u64::from(next) {
-                if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows()
+                if context.active_jit_backend_id == 0
+                    || context.requires_exact_instruction_budget()
+                    || boa_gc::jit::has_active_borrows()
                 {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
@@ -7759,8 +7768,12 @@ extern "C" fn jit_call_generic(context: *mut Context, pc: u32) -> u64 {
         OPCODE_HANDLERS[Opcode::Call as usize],
     );
     if status == u64::from(next) {
-        if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows() {
-            // A host callback can activate an instruction budget or leak a borrow.
+        if context.active_jit_backend_id == 0
+            || context.requires_exact_instruction_budget()
+            || boa_gc::jit::has_active_borrows()
+        {
+            // A host callback can disable/retire the backend, activate an
+            // instruction budget, or leak a borrow.
             return JitExit::encode_with_reason(
                 JitExitKind::Deopt,
                 JitExitReason::EntryGuard,

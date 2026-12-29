@@ -408,3 +408,80 @@ fn a_declaration_initializes_a_binding_in_a_register() {
         js_str!("function,1,2,3,k"),
     )]);
 }
+
+#[test]
+fn eval_nested_function_keeps_register_locals_and_dynamic_scope_semantics() {
+    run_test_actions([
+        // Outer sloppy indirect eval `var` binding is visible inside nested arrow function.
+        TestAction::assert_eq("(0, eval)('var x = 42; (() => x)()')", 42),
+        // Outer sloppy direct eval `var` binding is visible inside nested arrow function.
+        TestAction::assert_eq(
+            indoc! {r#"
+                (function outer() {
+                    eval("var fromDirectEval = 42;");
+                    return (() => {
+                        let local = 0;
+                        return local + fromDirectEval;
+                    })();
+                })()
+            "#},
+            42,
+        ),
+        // Direct eval inside a nested function inside eval still escapes that nested function's locals.
+        TestAction::assert_eq(
+            r#"(0, eval)("(() => { let a = 10; return eval('a + 32'); })()")"#,
+            42,
+        ),
+        // Nested `with` inside a function defined in eval still resolves dynamically.
+        TestAction::assert_eq(
+            r#"(0, eval)("(() => { let a = 1; const o = { y: 41 }; with (o) { return a + y; } })()")"#,
+            42,
+        ),
+        // Function defined inside `with` inside eval still resolves outer `with` bindings dynamically.
+        TestAction::assert_eq(
+            r#"(0, eval)("const o = { y: 40 }; with (o) { (() => { let a = 2; return a + y; })() }")"#,
+            42,
+        ),
+        // Class field initializers inside eval work both without and with direct eval.
+        TestAction::assert_eq(
+            r#"(0, eval)("class C { x = (() => { let v = 42; return v; })(); } new C().x")"#,
+            42,
+        ),
+        TestAction::assert_eq(
+            r#"(0, eval)("const base = 40; class D { x = eval('base + 2'); } new D().x")"#,
+            42,
+        ),
+    ]);
+
+    // Verify at the JIT/register level that an IIFE defined inside `(0, eval)`
+    // keeps its local variables in registers and executes JIT loop kernels cleanly.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    {
+        let mut ctx = crate::Context::builder().jit(true).build().unwrap();
+        crate::jit::configure_for_tests(&mut ctx, true);
+        let value = ctx
+            .eval(crate::Source::from_bytes(
+                r#"
+                (0, eval)(`(() => {
+                    function hotSum(n) {
+                        let s = 0;
+                        for (let i = 0; i < n; i++) s += i;
+                        return s;
+                    }
+                    return hotSum(100) + hotSum(100);
+                })()`)
+                "#,
+            ))
+            .expect("eval-defined IIFE with hot loop must succeed");
+        assert_eq!(value, crate::JsValue::new(9900));
+        let stats = ctx.jit_stats().expect("JIT stats");
+        assert!(
+            stats.native_entries > 0,
+            "hot loop inside eval-defined IIFE must compile and enter JIT: {stats:?}"
+        );
+    }
+}

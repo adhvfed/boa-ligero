@@ -1088,7 +1088,16 @@ impl Call {
 
         context.vm.frame_mut().mark_jit_entry_counted();
         context.vm.frame_mut().mark_jit_entry_attempted();
-        context.run_interpreter_until_frame_change(frame_depth)
+        if matches!(
+            admission,
+            crate::vm::JitAdmissionState::DeniedLeaf | crate::vm::JitAdmissionState::DeniedSmall
+        ) {
+            crate::jit::suspend_native_runtime(|| {
+                context.run_interpreter_until_frame_change(frame_depth)
+            })
+        } else {
+            context.run_interpreter_until_frame_change(frame_depth)
+        }
     }
 
     #[cfg(not(feature = "jit"))]

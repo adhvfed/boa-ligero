@@ -272,7 +272,7 @@ impl PureNumericLoopIteration {
             .pure_numeric_loop_plan(context.vm.frame().pc);
         if let Some(plan) = plan {
             let code = context.vm.frame().code_block.clone();
-            if plan.apply(&code, context).is_some() {
+            if plan.apply(&code, context)?.is_some() {
                 return Ok(());
             }
         }

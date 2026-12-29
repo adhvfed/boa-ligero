@@ -890,7 +890,9 @@ extern "C" fn call_optimizing(
         }
         if let Some(status) = status {
             if status == u64::from(*next) {
-                if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows()
+                if context.active_jit_backend_id == 0
+                    || context.requires_exact_instruction_budget()
+                    || boa_gc::jit::has_active_borrows()
                 {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
@@ -946,7 +948,10 @@ extern "C" fn call_tail(
     if status != u64::from(next) {
         return status;
     }
-    if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows() {
+    if context.active_jit_backend_id == 0
+        || context.requires_exact_instruction_budget()
+        || boa_gc::jit::has_active_borrows()
+    {
         return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
     }
     if context.preemption_countdown <= 0
@@ -990,7 +995,7 @@ extern "C" fn call<const CONSTRUCT: bool>(
             }
         },
         |context, depth, pc, code_id| {
-            let Some(entry) = enter_direct_call(context) else {
+            let Some((entry, _direct_guard)) = enter_direct_call(context) else {
                 return context.jit_finish_call(depth, pc);
             };
             let status = match entry {
@@ -1007,7 +1012,10 @@ extern "C" fn call<const CONSTRUCT: bool>(
     if status != u64::from(next) {
         return status;
     }
-    if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows() {
+    if context.active_jit_backend_id == 0
+        || context.requires_exact_instruction_budget()
+        || boa_gc::jit::has_active_borrows()
+    {
         return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
     }
     if context.preemption_countdown <= 0
@@ -1037,6 +1045,16 @@ extern "C" fn call_discarded(
         if !context.active_jit_observes_interpreted_sites
             && Call::try_discarded_native(argument_count as usize, context)
         {
+            if context.active_jit_backend_id == 0
+                || context.requires_exact_instruction_budget()
+                || boa_gc::jit::has_active_borrows()
+            {
+                return JitExit::encode_with_reason(
+                    JitExitKind::Deopt,
+                    JitExitReason::EntryGuard,
+                    after_pop,
+                );
+            }
             return u64::from(after_pop);
         }
     }
@@ -1668,7 +1686,6 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     if context.active_jit_observes_interpreted_sites
         || context.requires_exact_instruction_budget()
         || context.exceeds_runtime_limits()
-        || context.runtime_limits().loop_iteration_limit() != u64::MAX
         || context.preemption_countdown <= 0
     {
         return 0;
@@ -1746,6 +1763,13 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
     }
 
     let max_iters = i64::from(end) - i64::from(i_start);
+    let loop_limit = context.runtime_limits().loop_iteration_limit();
+    if loop_limit != u64::MAX {
+        let remaining = loop_limit.saturating_sub(context.vm.frame().loop_iteration_count);
+        if (max_iters as u64) > remaining {
+            return 0;
+        }
+    }
     let budget = i64::from(context.preemption_countdown);
     let run_iters = max_iters.min(budget) as i32;
     let end_i = i_start + run_iters;
@@ -2077,6 +2101,8 @@ extern "C" fn fused_regexp_loop(context: *mut Context, site: *const FusedRegExpL
 
     let executed = cur - i_start;
     if executed > 0 {
+        let consumed = context.consume_loop_iterations(executed as u64);
+        debug_assert!(consumed.is_ok());
         context
             .vm
             .set_register(site.i_reg as usize, JsValue::new(cur));
@@ -2148,11 +2174,181 @@ fn sum_match_lengths(
     Some(
         matcher
             .sum_lengths(&receiver, &input, start, initial, context)?
-            .map(|total| {
+            .map(|(total, matches)| {
+                if matches != 0 {
+                    let consumed = context.consume_loop_iterations(matches);
+                    debug_assert!(consumed.is_ok());
+                }
+                #[cfg(test)]
+                MATCH_LENGTHS_REDUCTIONS.with(|n| n.set(n.get() + 1));
                 context.vm.set_register(sum as usize, JsValue::new(total));
                 context
                     .vm
                     .set_register(result_reg as usize, JsValue::null());
             }),
     )
+}
+
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+thread_local! {
+    static MATCH_LENGTHS_REDUCTIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+mod match_lengths_limit_tests {
+    use super::MATCH_LENGTHS_REDUCTIONS;
+    use crate::{
+        Context, JsValue, Source,
+        error::{EngineError, RuntimeLimitError},
+    };
+
+    #[test]
+    fn match_lengths_reduces_inside_eval_under_finite_loop_limit() {
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        crate::jit::configure_for_tests(&mut ctx, false);
+        ctx.runtime_limits_mut()
+            .set_loop_iteration_limit(100_000_000);
+        MATCH_LENGTHS_REDUCTIONS.set(0);
+        let value = ctx
+            .eval(Source::from_bytes(
+                r#"
+                const re = /[a-z]+/g;
+                const s = 'alpha 123 beta 456 gamma '.repeat(20);
+                function countMatches() {
+                    let m, total = 0;
+                    while ((m = re.exec(s)) !== null) total += m[0].length;
+                    return total;
+                }
+                (0, eval)("countMatches() + countMatches() + countMatches()");
+                "#,
+            ))
+            .expect("MatchLengths invoked through eval must succeed");
+        assert_eq!(value, JsValue::new(840));
+        assert!(
+            MATCH_LENGTHS_REDUCTIONS.get() > 0,
+            "sum_match_lengths must run through (0, eval) under finite loop_iteration_limit"
+        );
+
+        ctx.runtime_limits_mut().set_loop_iteration_limit(5);
+        let err = ctx
+            .eval(Source::from_bytes("countMatches()"))
+            .expect_err("tiny loop limit must abort MatchLengths");
+        assert_eq!(
+            err.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+    }
+
+    #[test]
+    fn match_lengths_debits_exact_match_count_for_long_matches() {
+        use crate::{NativeFunction, js_string, property::Attribute};
+        use std::time::{Duration, Instant};
+
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        crate::jit::configure_for_tests(&mut ctx, false);
+        let lower_countdown = NativeFunction::from_fn_ptr(|_, _, context| {
+            context.preemption_countdown = 2;
+            Ok(JsValue::undefined())
+        })
+        .to_js_function(ctx.realm());
+        ctx.register_global_property(
+            js_string!("setLowCountdown"),
+            lower_countdown,
+            Attribute::all(),
+        )
+        .unwrap();
+
+        // Build input string (5 matches of length 100 each => total length 500,
+        // string length 505) and warm up the functions before tightening the limit.
+        ctx.eval(Source::from_bytes(
+            r#"
+            const re = /[a-z]+/g;
+            const s = ('a'.repeat(100) + ' ').repeat(5);
+            function countAndLoop(extraIters) {
+                setLowCountdown();
+                let m, total = 0;
+                while ((m = re.exec(s)) !== null) total += m[0].length;
+                for (let i = 0; i < extraIters; i++) total += 1;
+                return total;
+            }
+            countAndLoop(1);
+            countAndLoop(1);
+            "#,
+        ))
+        .expect("warmup must succeed");
+
+        // Under loop_iteration_limit = 20 with active deadline and preemption_countdown = 2
+        // (forcing preemption refill mid-scan): 5 matches + 15 loop iterations = 20 <= 20
+        // MUST succeed via sum_match_lengths, proving exact debit of 5 (not 500).
+        ctx.runtime_limits_mut().set_loop_iteration_limit(20);
+        ctx.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        MATCH_LENGTHS_REDUCTIONS.set(0);
+        let value = ctx.eval(Source::from_bytes("countAndLoop(15)")).expect(
+            "5 long matches + 15 loop iterations must fit within loop_iteration_limit = 20",
+        );
+        assert_eq!(value, JsValue::new(515));
+        assert!(
+            MATCH_LENGTHS_REDUCTIONS.get() > 0,
+            "sum_match_lengths must reduce long matches under loop_iteration_limit = 20"
+        );
+
+        // 5 matches + 16 loop iterations = 21 > 20 MUST trip LoopIteration.
+        let err = ctx.eval(Source::from_bytes("countAndLoop(16)")).expect_err(
+            "5 long matches + 16 loop iterations must exceed loop_iteration_limit = 20",
+        );
+        assert_eq!(
+            err.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+
+        // Limit = 3 on 5 long matches MUST trip LoopIteration inside sum_lengths.
+        ctx.runtime_limits_mut().set_loop_iteration_limit(3);
+        let err_inside = ctx
+            .eval(Source::from_bytes("countAndLoop(0)"))
+            .expect_err("5 matches must exceed loop_iteration_limit = 3");
+        assert_eq!(
+            err_inside.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+    }
+
+    #[test]
+    fn match_lengths_reduces_inside_eval_defined_iife() {
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        crate::jit::configure_for_tests(&mut ctx, false);
+        ctx.runtime_limits_mut()
+            .set_loop_iteration_limit(100_000_000);
+        MATCH_LENGTHS_REDUCTIONS.set(0);
+        let value = ctx
+            .eval(Source::from_bytes(
+                r#"
+                (0, eval)(`(() => {
+                    const re = /[a-z]+/g;
+                    const s = 'alpha 123 beta 456 gamma '.repeat(20);
+                    function countMatches() {
+                        let m, total = 0;
+                        while ((m = re.exec(s)) !== null) total += m[0].length;
+                        return total;
+                    }
+                    return countMatches() + countMatches() + countMatches();
+                })()`)
+                "#,
+            ))
+            .expect("eval-defined IIFE with MatchLengths must succeed");
+        assert_eq!(value, JsValue::new(840));
+        assert!(
+            MATCH_LENGTHS_REDUCTIONS.get() > 0,
+            "MatchLengths must reduce inside a function defined in (0, eval)(\"(() => {{ ... }})()\")"
+        );
+    }
 }

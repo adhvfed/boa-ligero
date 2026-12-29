@@ -30,8 +30,7 @@ impl Context {
         callback: &JsObject,
         consume: impl FnOnce(&dyn Fn(i32, i32) -> Option<i32>, bool) -> Option<R>,
     ) -> Option<R> {
-        if self.requires_execution_checkpoints()
-            || self.runtime_limits().loop_iteration_limit() != u64::MAX
+        if self.requires_exact_instruction_budget()
             || !self.allows_direct_entry()
             || self.vm.stack.len().saturating_add(5) >= self.runtime_limits().stack_size_limit()
             || self.realm().addr() != self.active_jit_realm_addr
@@ -47,7 +46,14 @@ impl Context {
         {
             return None;
         }
-        with_native_backend(self, |_, backend| {
+        let loop_limit = self.runtime_limits().loop_iteration_limit();
+        let initial_loop_budget = if loop_limit == u64::MAX {
+            u64::MAX
+        } else {
+            loop_limit.saturating_sub(self.vm.frame().loop_iteration_count)
+        };
+        let has_checkpoints = self.requires_execution_checkpoints();
+        with_native_backend(self, |ctx, backend| {
             if backend.should_drop() {
                 return None;
             }
@@ -69,13 +75,69 @@ impl Context {
                 tier.callbacks.insert(code.debug_id, entry);
                 entry?
             };
-            consume(
-                &|x, i| {
-                    let bits = (kernel.entry)(x, i);
-                    (bits != DEOPT_SENTINEL).then_some(bits as i32)
-                },
-                kernel.boolean,
-            )
+            if !has_checkpoints && loop_limit == u64::MAX {
+                return consume(
+                    &|x, i| {
+                        let bits = (kernel.entry)(x, i);
+                        (bits != DEOPT_SENTINEL).then_some(bits as i32)
+                    },
+                    kernel.boolean,
+                );
+            }
+            let loop_remaining = std::cell::Cell::new(initial_loop_budget);
+            let result = if has_checkpoints {
+                let countdown = std::cell::Cell::new(ctx.preemption_countdown.max(0));
+                let out = {
+                    let ctx_cell = std::cell::RefCell::new(&mut *ctx);
+                    consume(
+                        &|x, i| {
+                            if loop_limit != u64::MAX {
+                                let rem = loop_remaining.get();
+                                if rem == 0 {
+                                    return None;
+                                }
+                                loop_remaining.set(rem - 1);
+                            }
+                            let left = countdown.get();
+                            if left <= 0 {
+                                let mut ctx = ctx_cell.borrow_mut();
+                                ctx.preemption_countdown = 0;
+                                if ctx.check_jit_preemption().is_err() {
+                                    return None;
+                                }
+                                countdown.set(ctx.preemption_countdown - 1);
+                            } else {
+                                countdown.set(left - 1);
+                            }
+                            let bits = (kernel.entry)(x, i);
+                            (bits != DEOPT_SENTINEL).then_some(bits as i32)
+                        },
+                        kernel.boolean,
+                    )
+                };
+                ctx.preemption_countdown = countdown.get();
+                out
+            } else {
+                consume(
+                    &|x, i| {
+                        let rem = loop_remaining.get();
+                        if rem == 0 {
+                            return None;
+                        }
+                        loop_remaining.set(rem - 1);
+                        let bits = (kernel.entry)(x, i);
+                        (bits != DEOPT_SENTINEL).then_some(bits as i32)
+                    },
+                    kernel.boolean,
+                )
+            };
+            if result.is_some() && loop_limit != u64::MAX {
+                let consumed = initial_loop_budget - loop_remaining.get();
+                if consumed != 0 {
+                    ctx.consume_loop_iterations(consumed).ok()?;
+                }
+            }
+            result
         })?
     }
 }

@@ -3,14 +3,20 @@
 //! The parser keeps the arrays and objects that it has opened on a stack in
 //! the heap, so a text that nests many levels deep needs no native stack.
 
-use std::hash::{Hash, Hasher};
+use std::{
+    cell::RefCell,
+    hash::{Hash, Hasher},
+};
 
 use crate::{
     Context, JsError, JsString, JsValue,
     builtins::{Array, OrdinaryObject},
-    object::{DenseElementVec, JsObject, shape::Shape},
+    object::{
+        DenseElementVec, JsObject,
+        shape::{Shape, slot::SlotAttributes},
+    },
     property::PropertyKey,
-    string::{JsStr, JsStrVariant},
+    string::{JsStr, JsStrVariant, StaticJsStrings},
     vm::NATIVE_WORK_CHUNK,
 };
 
@@ -49,6 +55,73 @@ const MAX_CACHED_KEY_LEN: usize = 64;
 const MIN_KEY_CACHE_TEXT_LEN: usize = 512;
 const KEY_CACHE_RETRY_INTERVAL: usize = 4096;
 
+const VALUE_CACHE_SIZE: usize = 64;
+const MAX_CACHED_VALUE_LEN: usize = 24;
+const MIN_VALUE_CACHE_TEXT_LEN: usize = 512;
+const VALUE_CACHE_RETRY_INTERVAL: usize = 4096;
+const SLOT_UNIQUE_MISS_THRESHOLD: u8 = 8;
+
+const MAX_PREDICTED_SHAPES: usize = 32;
+const NESTED_SHAPE_TABLE_SIZE: usize = 32;
+const MAX_RETAINED_VALUES_STACK_CAP: usize = 4096;
+
+/// Exact IEEE-754 powers of ten for short decimal fast-path scaling (`<= 15` total digits).
+const POW10: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+thread_local! {
+    /// Lazily populated single-byte ASCII static `JsString` table. Static strings
+    /// avoid heap refcounting on clone and drop while keeping at most 128 entries.
+    static ASCII_CHAR_STRINGS: RefCell<[Option<JsString>; 128]> =
+        const { RefCell::new([const { None }; 128]) };
+    /// Reusable empty value stack across `JSON.parse` calls. Always cleared on drop
+    /// so no GC roots are retained between calls.
+    static VALUES_STACK_SCRATCH: RefCell<Vec<JsValue>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ValuesStack<'a> {
+    owned: Vec<JsValue>,
+    tls: Option<std::cell::RefMut<'a, Vec<JsValue>>>,
+}
+
+impl ValuesStack<'_> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut Vec<JsValue> {
+        self.tls.as_deref_mut().unwrap_or(&mut self.owned)
+    }
+}
+
+impl Drop for ValuesStack<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.tls.as_deref_mut() {
+            buf.clear();
+            if buf.capacity() > MAX_RETAINED_VALUES_STACK_CAP {
+                *buf = Vec::new();
+            }
+        }
+    }
+}
+
+#[inline]
+fn ascii_char_string_in(table: &mut [Option<JsString>; 128], byte: u8) -> JsString {
+    let slot = &mut table[usize::from(byte)];
+    if let Some(existing) = slot {
+        return existing.clone();
+    }
+    let interned = StaticJsStrings::intern_or_clone(&JsString::from(JsStr::latin1(&[byte])));
+    *slot = Some(interned.clone());
+    interned
+}
+
+#[inline]
+fn key_cache_index<T: Hash>(units: &[T], size: usize) -> usize {
+    let mut hash = FxHasher::default();
+    units.hash(&mut hash);
+    let h = hash.finish();
+    ((h ^ (h >> 32)) as usize) & (size - 1)
+}
+
 pub(super) const fn is_whitespace(unit: u32) -> bool {
     matches!(unit, 0x09 | 0x0A | 0x0D | 0x20)
 }
@@ -59,7 +132,17 @@ trait Unit: Copy + Eq + Hash {
 
     fn plain_prefix(units: &[Self]) -> usize;
 
-    fn number(units: &[Self], buffer: &mut String) -> Result<f64, Failure>;
+    /// Fast inline hash for short unescaped string value caching (`len >= 2`).
+    fn fast_short_hash(units: &[Self]) -> usize;
+
+    /// Matches a preformatted plain ASCII `"key":` token directly against `slice`.
+    fn starts_with_ascii_token(slice: &[Self], token: &[u8]) -> bool;
+
+    /// Matches `expected` (known free of quotes, backslashes, and control code units)
+    /// directly against raw input `units`.
+    fn matches_plain(units: &[Self], expected: JsStr<'_>) -> bool;
+
+    fn number(units: &[Self], buffer: &mut Vec<u8>) -> Result<f64, Failure>;
 
     fn view(units: &[Self]) -> JsStr<'_>;
 
@@ -78,11 +161,30 @@ impl Unit for u8 {
         super::plain_prefix(units)
     }
 
-    fn number(units: &[Self], _: &mut String) -> Result<f64, Failure> {
-        std::str::from_utf8(units)
-            .map_err(|_| Failure::Syntax)?
-            .parse()
-            .map_err(|_| Failure::Syntax)
+    #[inline]
+    fn fast_short_hash(units: &[Self]) -> usize {
+        let len = units.len();
+        debug_assert!(len >= 2);
+        let first = u64::from(units[0]);
+        let second = u64::from(units[1]);
+        let mid = u64::from(units[len >> 1]);
+        let last = u64::from(units[len - 1]);
+        let key = first | (second << 8) | (mid << 16) | (last << 24) | ((len as u64) << 32);
+        (key.wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) as usize
+    }
+
+    #[inline]
+    fn starts_with_ascii_token(slice: &[Self], token: &[u8]) -> bool {
+        slice.starts_with(token)
+    }
+
+    #[inline]
+    fn matches_plain(units: &[Self], expected: JsStr<'_>) -> bool {
+        expected.as_latin1().is_some_and(|bytes| units == bytes)
+    }
+
+    fn number(units: &[Self], _: &mut Vec<u8>) -> Result<f64, Failure> {
+        fast_float2::parse(units).map_err(|_| Failure::Syntax)
     }
 
     #[inline]
@@ -90,6 +192,7 @@ impl Unit for u8 {
         u32::from(self)
     }
 
+    #[inline]
     fn view(units: &[Self]) -> JsStr<'_> {
         JsStr::latin1(units)
     }
@@ -108,10 +211,35 @@ impl Unit for u16 {
             .count()
     }
 
-    fn number(units: &[Self], buffer: &mut String) -> Result<f64, Failure> {
+    #[inline]
+    fn fast_short_hash(units: &[Self]) -> usize {
+        let len = units.len();
+        debug_assert!(len >= 2);
+        let first = u64::from(units[0]);
+        let mid = u64::from(units[len >> 1]);
+        let last = u64::from(units[len - 1]);
+        let key = first ^ (mid.rotate_left(16)) ^ (last.rotate_left(32)) ^ ((len as u64) << 48);
+        (key.wrapping_mul(0x517c_c1b7_2722_0a95) >> 58) as usize
+    }
+
+    #[inline]
+    fn starts_with_ascii_token(slice: &[Self], token: &[u8]) -> bool {
+        slice.len() >= token.len()
+            && slice[..token.len()]
+                .iter()
+                .zip(token)
+                .all(|(&unit, &expected)| unit == u16::from(expected))
+    }
+
+    #[inline]
+    fn matches_plain(units: &[Self], expected: JsStr<'_>) -> bool {
+        expected == JsStr::utf16(units)
+    }
+
+    fn number(units: &[Self], buffer: &mut Vec<u8>) -> Result<f64, Failure> {
         buffer.clear();
-        buffer.extend(units.iter().map(|&unit| unit as u8 as char));
-        buffer.parse().map_err(|_| Failure::Syntax)
+        buffer.extend(units.iter().map(|&unit| unit as u8));
+        fast_float2::parse(buffer.as_slice()).map_err(|_| Failure::Syntax)
     }
 
     #[inline]
@@ -119,6 +247,7 @@ impl Unit for u16 {
         u32::from(self)
     }
 
+    #[inline]
     fn view(units: &[Self]) -> JsStr<'_> {
         JsStr::utf16(units)
     }
@@ -137,57 +266,284 @@ pub(super) fn parse(
     want_source: bool,
     context: &mut Context,
 ) -> Result<Parsed, Failure> {
-    match text.variant() {
-        JsStrVariant::Latin1(units) => Parser::new(units, want_source, context).parse(),
-        JsStrVariant::Utf16(units) => Parser::new(units, want_source, context).parse(),
+    VALUES_STACK_SCRATCH.with(|cell| {
+        let mut stack = match cell.try_borrow_mut() {
+            Ok(mut tls) => {
+                tls.clear();
+                ValuesStack {
+                    owned: Vec::new(),
+                    tls: Some(tls),
+                }
+            }
+            Err(_) => ValuesStack {
+                owned: Vec::new(),
+                tls: None,
+            },
+        };
+        let values_stack = stack.as_mut();
+        ASCII_CHAR_STRINGS.with(|ascii_cell| {
+            let mut ascii_fallback;
+            let mut ascii_guard = ascii_cell.try_borrow_mut().ok();
+            let ascii_chars = if let Some(table) = ascii_guard.as_deref_mut() {
+                table
+            } else {
+                ascii_fallback = [const { None }; 128];
+                &mut ascii_fallback
+            };
+            match text.variant() {
+                JsStrVariant::Latin1(units) => {
+                    Parser::new(units, want_source, values_stack, ascii_chars, context).parse()
+                }
+                JsStrVariant::Utf16(units) => {
+                    Parser::new(units, want_source, values_stack, ascii_chars, context).parse()
+                }
+            }
+        })
+    })
+}
+
+/// Cached layout for a shared ordinary extensible shape built by this parser.
+/// No JS runs before parsing finishes, so every cached layout has sequential
+/// default enumerable/writable/configurable named string data slots `0..keys.len()`
+/// and empty indexed properties.
+struct PredictedLayout {
+    shape: Shape,
+    shape_addr: usize,
+    keys: Box<[JsString]>,
+    /// Packed `"key":` ASCII tokens for every slot when `all_ascii_plain_keys` is true.
+    raw_tokens: Box<[u8]>,
+    /// `(offset, len)` inside `raw_tokens` for each slot.
+    token_spans: Box<[(u16, u16)]>,
+    /// True when every key is short (`<= MAX_CACHED_KEY_LEN`) and free of quotes,
+    /// backslashes, and control code units, permitting raw in-place matching.
+    all_plain_keys: bool,
+    /// True when every key is also Latin1/ASCII so `raw_tokens` holds exact `"key":` bytes.
+    all_ascii_plain_keys: bool,
+    /// Bitmask of slots whose string values have repeatedly missed `value_cache`
+    /// (unique fields like `name`, `email`, IDs), bypassing cache lookup & pollution.
+    skip_value_cache: u64,
+    /// Consecutive `value_cache` misses per slot (`len == keys.len()`).
+    slot_misses: Box<[u8]>,
+}
+
+#[derive(Clone, Copy)]
+struct NestedShapeEntry {
+    parent_layout: u16,
+    slot_idx: u16,
+    child_layout: u16,
+}
+
+struct ShapeCache {
+    layouts: Vec<PredictedLayout>,
+    nested: [Option<NestedShapeEntry>; NESTED_SHAPE_TABLE_SIZE],
+}
+
+impl ShapeCache {
+    fn new() -> Self {
+        Self {
+            layouts: Vec::new(),
+            nested: [None; NESTED_SHAPE_TABLE_SIZE],
+        }
+    }
+
+    #[inline]
+    fn layout(&self, id: u16) -> &PredictedLayout {
+        &self.layouts[usize::from(id)]
+    }
+
+    #[inline]
+    fn layout_mut(&mut self, id: u16) -> &mut PredictedLayout {
+        &mut self.layouts[usize::from(id)]
+    }
+
+    #[inline]
+    fn nested_slot(parent_layout: u16, slot_idx: usize) -> usize {
+        ((usize::from(parent_layout).wrapping_mul(31)) ^ slot_idx) & (NESTED_SHAPE_TABLE_SIZE - 1)
+    }
+
+    #[inline]
+    fn lookup_nested(&self, parent_layout: u16, slot_idx: usize) -> Option<u16> {
+        let slot = u16::try_from(slot_idx).ok()?;
+        let entry = self.nested[Self::nested_slot(parent_layout, slot_idx)]?;
+        (entry.parent_layout == parent_layout && entry.slot_idx == slot)
+            .then_some(entry.child_layout)
+    }
+
+    #[inline]
+    fn record_nested(&mut self, parent_layout: u16, slot_idx: usize, child_layout: u16) {
+        if let Ok(slot) = u16::try_from(slot_idx) {
+            self.nested[Self::nested_slot(parent_layout, slot_idx)] = Some(NestedShapeEntry {
+                parent_layout,
+                slot_idx: slot,
+                child_layout,
+            });
+        }
+    }
+
+    fn register(&mut self, object: &JsObject) -> Option<u16> {
+        if !object.is::<OrdinaryObject>() {
+            return None;
+        }
+        let borrowed = object.borrow();
+        if !borrowed.extensible() {
+            return None;
+        }
+        let shape = borrowed.shape();
+        if !shape.is_shared() {
+            return None;
+        }
+        let properties = borrowed.properties();
+        let len = properties.storage.len();
+        if !properties.indexed_properties().is_known_empty() || !(1..=64).contains(&len) {
+            return None;
+        }
+        let shape_addr = shape.to_addr_usize();
+        if let Some(pos) = self
+            .layouts
+            .iter()
+            .position(|layout| layout.shape_addr == shape_addr)
+        {
+            return Some(pos as u16);
+        }
+        if self.layouts.len() >= MAX_PREDICTED_SHAPES {
+            return None;
+        }
+        let default_attrs =
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+        let (keys, all_plain_keys, all_ascii_plain_keys) = shape.with_named_slots(|slots| {
+            let iter = slots.iter();
+            if iter.len() != len {
+                return None;
+            }
+            let mut keys = Vec::with_capacity(len);
+            let mut all_plain = true;
+            let mut all_ascii_plain = true;
+            for (idx, (key, slot)) in iter.enumerate() {
+                let PropertyKey::String(name) = key else {
+                    return None;
+                };
+                if slot.index as usize != idx
+                    || slot.attributes.is_accessor_descriptor()
+                    || !slot.attributes.contains(default_attrs)
+                {
+                    return None;
+                }
+                if all_plain {
+                    let s = name.as_str();
+                    if s.len() > MAX_CACHED_KEY_LEN {
+                        all_plain = false;
+                        all_ascii_plain = false;
+                    } else {
+                        match s.variant() {
+                            JsStrVariant::Latin1(bytes) => {
+                                if super::plain_prefix(bytes) != bytes.len() {
+                                    all_plain = false;
+                                    all_ascii_plain = false;
+                                } else if all_ascii_plain && !bytes.is_ascii() {
+                                    all_ascii_plain = false;
+                                }
+                            }
+                            JsStrVariant::Utf16(units) => {
+                                all_ascii_plain = false;
+                                if units.iter().any(|&c| matches!(c, 0..=0x1F | 0x22 | 0x5C)) {
+                                    all_plain = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                keys.push(name.clone());
+            }
+            Some((keys.into_boxed_slice(), all_plain, all_ascii_plain))
+        })?;
+        let (raw_tokens, token_spans) = if all_ascii_plain_keys {
+            let total_bytes: usize = keys.iter().map(|k| k.len() + 3).sum();
+            let mut buf = Vec::with_capacity(total_bytes);
+            let mut spans = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let start = buf.len() as u16;
+                buf.push(b'"');
+                buf.extend_from_slice(key.as_str().as_latin1().expect("ASCII key"));
+                buf.push(b'"');
+                buf.push(b':');
+                spans.push((start, (buf.len() - usize::from(start)) as u16));
+            }
+            (buf.into_boxed_slice(), spans.into_boxed_slice())
+        } else {
+            (Box::default(), Box::default())
+        };
+        let slot_misses = vec![0u8; keys.len()].into_boxed_slice();
+        let id = self.layouts.len() as u16;
+        self.layouts.push(PredictedLayout {
+            shape: shape.clone(),
+            shape_addr,
+            keys,
+            raw_tokens,
+            token_spans,
+            all_plain_keys,
+            all_ascii_plain_keys,
+            skip_value_cache: 0,
+            slot_misses,
+        });
+        Some(id)
     }
 }
 
-/// An array or object that is open, with the values that it has so far.
+/// An array or object that is open, with its values stored on `Parser::values_stack`
+/// starting at `base` (for arrays and predicted objects).
 enum Open {
     Array {
-        values: DenseElementVec,
-        nodes: Vec<JsonNode>,
+        base: usize,
+        last_layout: Option<u16>,
+        #[allow(
+            clippy::box_collection,
+            reason = "keep Open enum small when reviver is absent"
+        )]
+        nodes: Option<Box<Vec<JsonNode>>>,
     },
     Object {
         object: ObjectBuilder,
         /// None when the input already matched the next predicted slot.
         key: Option<PropertyKey>,
-        entries: Option<FxHashMap<PropertyKey, JsonNode>>,
+        last_child_layout: Option<u16>,
+        entries: Option<Box<FxHashMap<PropertyKey, JsonNode>>>,
     },
 }
 
-/// Only a preceding array element built by this parser can supply a shape.
-/// No JS runs before parsing finishes. Its shared slots are therefore exactly
-/// the named data properties, in insertion order, with default attributes.
+/// Only objects built by this parser can supply a shape. No JS runs before
+/// parsing finishes, so cached shared slots are guaranteed to be default named
+/// data properties in insertion order.
 enum ObjectBuilder {
     Ordinary(JsObject),
-    Predicted { shape: Shape, values: Vec<JsValue> },
+    Predicted { layout: u16, base: usize },
 }
 
 impl ObjectBuilder {
-    fn new(open: &[Open], context: &Context, scratch: &mut Vec<JsValue>) -> Self {
-        if let Some(Open::Array { values, .. }) = open.last()
-            && let Some(previous) = values
-                .as_slice()
-                .last()
-                .and_then(JsValue::as_object_borrowed)
-            && previous.is::<OrdinaryObject>()
-        {
-            let object = previous.borrow();
-            let properties = object.properties();
-            let len = properties.storage.len();
-            if object.shape().is_shared()
-                && properties.indexed_properties().is_known_empty()
-                && (1..=64).contains(&len)
-            {
-                let mut values = std::mem::take(scratch);
-                values.reserve(len);
-                return Self::Predicted {
-                    shape: object.shape().clone(),
-                    values,
-                };
-            }
+    #[inline]
+    fn new(
+        open: &[Open],
+        values_stack: &[JsValue],
+        shape_cache: &ShapeCache,
+        context: &Context,
+    ) -> Self {
+        let predicted = match open.last() {
+            Some(Open::Array { last_layout, .. }) => *last_layout,
+            Some(Open::Object {
+                object: Self::Predicted { layout, base },
+                ..
+            }) => shape_cache.lookup_nested(*layout, values_stack.len() - *base),
+            Some(Open::Object {
+                object: Self::Ordinary(_),
+                last_child_layout,
+                ..
+            }) => *last_child_layout,
+            None => None,
+        };
+        if let Some(layout) = predicted {
+            return Self::Predicted {
+                layout,
+                base: values_stack.len(),
+            };
         }
         Self::Ordinary(
             context
@@ -198,27 +554,33 @@ impl ObjectBuilder {
         )
     }
 
+    #[inline]
     fn insert(
         &mut self,
         key: Option<&PropertyKey>,
         value: JsValue,
+        values_stack: &mut Vec<JsValue>,
+        shape_cache: &ShapeCache,
         context: &mut Context,
     ) -> Result<(), Failure> {
-        if let Self::Predicted { shape, values } = self {
-            if key.is_none_or(|key| {
-                shape.with_named_slots(|slots| {
-                    slots
-                        .iter()
-                        .nth(values.len())
-                        .is_some_and(|(expected, _)| expected == key)
-                })
-            }) {
-                values.push(value);
+        if let Self::Predicted { layout, base } = *self {
+            let layout = shape_cache.layout(layout);
+            let slot_idx = values_stack.len() - base;
+            let matches = match key {
+                None => true,
+                Some(PropertyKey::String(name)) => layout
+                    .keys
+                    .get(slot_idx)
+                    .is_some_and(|expected| expected == name),
+                Some(_) => false,
+            };
+            if matches {
+                values_stack.push(value);
                 return Ok(());
             }
             // Mismatch (including duplicates, extra keys and array indices).
             // Replay only the validated prefix before defining the new key.
-            *self = Self::Ordinary(Self::replay(shape, values, context));
+            *self = Self::Ordinary(Self::replay(layout, values_stack, base, context));
         }
         let Self::Ordinary(object) = self else {
             unreachable!()
@@ -235,33 +597,56 @@ impl ObjectBuilder {
     }
 
     #[cold]
-    fn replay(shape: &Shape, values: &mut Vec<JsValue>, context: &Context) -> JsObject {
+    fn replay(
+        layout: &PredictedLayout,
+        values_stack: &mut Vec<JsValue>,
+        base: usize,
+        context: &Context,
+    ) -> JsObject {
         let object = context
             .intrinsics()
             .templates()
             .ordinary_object()
             .create(OrdinaryObject, []);
-        for (key, value) in shape.keys().iter().zip(values.drain(..)) {
+        for (name, value) in layout.keys.iter().zip(values_stack.drain(base..)) {
+            let key = PropertyKey::from(name.clone());
             let inserted = object
                 .borrow_mut()
                 .properties_mut()
-                .try_insert_default_named(key, &value);
+                .try_insert_default_named(&key, &value);
             debug_assert!(inserted);
         }
         object
     }
 
-    fn finish(self, context: &Context, scratch: &mut Vec<JsValue>) -> JsObject {
+    #[inline]
+    fn finish(
+        self,
+        values_stack: &mut Vec<JsValue>,
+        shape_cache: &mut ShapeCache,
+        context: &Context,
+    ) -> (JsObject, Option<u16>) {
         match self {
-            Self::Ordinary(object) => object,
-            Self::Predicted { shape, mut values } => {
-                let object = if shape.with_named_slots(|slots| slots.iter().len()) == values.len() {
-                    JsObject::from_shape_and_values(shape, values.drain(..), OrdinaryObject)
+            Self::Ordinary(object) => {
+                let layout = shape_cache.register(&object);
+                (object, layout)
+            }
+            Self::Predicted { layout: id, base } => {
+                let count = values_stack.len() - base;
+                let expected_len = shape_cache.layout(id).keys.len();
+                if count == expected_len {
+                    let shape = shape_cache.layout(id).shape.clone();
+                    let object = JsObject::from_shape_and_values(
+                        shape,
+                        values_stack.drain(base..),
+                        OrdinaryObject,
+                    );
+                    (object, Some(id))
                 } else {
-                    Self::replay(&shape, &mut values, context)
-                };
-                *scratch = values;
-                object
+                    let object = Self::replay(shape_cache.layout(id), values_stack, base, context);
+                    let registered = shape_cache.register(&object);
+                    (object, registered)
+                }
             }
         }
     }
@@ -271,6 +656,8 @@ impl ObjectBuilder {
 struct Item {
     value: JsValue,
     node: Option<JsonNode>,
+    /// Layout ID if this finished value is an object with a cacheable shared shape.
+    object_layout: Option<u16>,
 }
 
 enum ParsedString<'a, T> {
@@ -298,34 +685,66 @@ struct KeyCache<'a, T> {
     retry_at: usize,
 }
 
-struct Parser<'a, 'ctx, T> {
+struct CachedString<'a, T> {
+    units: &'a [T],
+    value: JsString,
+    hits: u8,
+}
+
+struct StringValueCache<'a, T> {
+    entries: [Option<CachedString<'a, T>>; VALUE_CACHE_SIZE],
+    consecutive_misses: usize,
+    retry_at: usize,
+}
+
+struct Parser<'a, 's, 'ctx, T> {
     text: &'a [T],
     position: usize,
     want_source: bool,
+    requires_checkpoints: bool,
     context: &'ctx mut Context,
+    /// Shared value stack for open arrays and predicted objects (strictly LIFO).
+    values_stack: &'s mut Vec<JsValue>,
+    /// Thread-local single-byte ASCII static string cache borrowed once per parse.
+    ascii_chars: &'s mut [Option<JsString>; 128],
+    /// Per-parse cache of reusable object shapes and nested `(parent, slot) -> child` edges.
+    shape_cache: ShapeCache,
     /// Reused to unescape strings.
     buffer: Vec<u16>,
-    /// Reused to read numbers.
-    number: String,
+    /// Reused to read UTF-16 numbers into ASCII bytes for `fast_float2`.
+    number: Vec<u8>,
     key_cache: Option<Box<KeyCache<'a, T>>>,
-    saw_object: bool,
+    value_cache: Option<Box<StringValueCache<'a, T>>>,
+    unpredicted_keys_seen: usize,
     /// The values read since the last charge to the instruction budget.
     uncharged: usize,
     /// The position up to which the text is charged as native work.
     charged_position: usize,
 }
 
-impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
-    fn new(text: &'a [T], want_source: bool, context: &'ctx mut Context) -> Self {
+impl<'a, 's, 'ctx, T: Unit> Parser<'a, 's, 'ctx, T> {
+    fn new(
+        text: &'a [T],
+        want_source: bool,
+        values_stack: &'s mut Vec<JsValue>,
+        ascii_chars: &'s mut [Option<JsString>; 128],
+        context: &'ctx mut Context,
+    ) -> Self {
+        let requires_checkpoints = context.requires_execution_checkpoints();
         Self {
             text,
             position: 0,
             want_source,
+            requires_checkpoints,
             context,
+            values_stack,
+            ascii_chars,
+            shape_cache: ShapeCache::new(),
             buffer: Vec::new(),
-            number: String::new(),
+            number: Vec::new(),
             key_cache: None,
-            saw_object: false,
+            value_cache: None,
+            unpredicted_keys_seen: 0,
             uncharged: 0,
             charged_position: 0,
         }
@@ -338,15 +757,26 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
 
     #[inline]
     fn skip_whitespace(&mut self) {
-        while self.peek().is_some_and(is_whitespace) {
-            self.position += 1;
+        let text = self.text;
+        let mut pos = self.position;
+        if let Some(unit) = text.get(pos)
+            && unit.get() <= 0x20
+            && is_whitespace(unit.get())
+        {
+            pos += 1;
+            while let Some(unit) = text.get(pos)
+                && is_whitespace(unit.get())
+            {
+                pos += 1;
+            }
+            self.position = pos;
         }
     }
 
     /// Charges the values read so far to the instruction budget and checks the
     /// deadline of the context.
     fn charge(&mut self, count: usize) -> Result<(), Failure> {
-        if self.context.requires_execution_checkpoints() {
+        if self.requires_checkpoints {
             self.context
                 .consume_instruction_budget_batch(count)
                 .map_err(|error| Failure::Engine(error.into()))?;
@@ -369,6 +799,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
     /// Counts one more value, and charges the instruction budget now and then.
     #[inline]
     fn count_value(&mut self) -> Result<(), Failure> {
+        if !self.requires_checkpoints {
+            return Ok(());
+        }
         self.uncharged += 1;
         if self.uncharged >= CHARGE_INTERVAL {
             let count = std::mem::take(&mut self.uncharged);
@@ -382,10 +815,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         // value.
         self.charge(1)?;
 
-        // Only closed records release their buffer. A nested object can never
-        // overwrite the pending fields of its parent.
-        let mut scratch = Vec::new();
-        let mut open: Vec<Open> = Vec::new();
+        let mut open: Vec<Open> = Vec::with_capacity(8);
         let root = 'text: loop {
             // Read the start of a value.
             self.skip_whitespace();
@@ -408,25 +838,21 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 .want_source
                                 .then(|| JsonNode::Object(object.clone(), FxHashMap::default())),
                             value: object.into(),
+                            object_layout: None,
                         }
                     } else {
-                        if self.saw_object
-                            && self.key_cache.is_none()
-                            && self.text.len() >= MIN_KEY_CACHE_TEXT_LEN
-                        {
-                            self.key_cache = Some(Box::new(KeyCache {
-                                entries: std::array::from_fn(|_| None),
-                                consecutive_misses: 0,
-                                retry_at: 0,
-                            }));
-                        }
-                        self.saw_object = true;
-                        let object = ObjectBuilder::new(&open, self.context, &mut scratch);
+                        let object = ObjectBuilder::new(
+                            &open,
+                            self.values_stack,
+                            &self.shape_cache,
+                            self.context,
+                        );
                         let key = self.read_key(&object)?;
                         open.push(Open::Object {
                             object,
                             key,
-                            entries: self.want_source.then(FxHashMap::default),
+                            last_child_layout: None,
+                            entries: self.want_source.then(|| Box::new(FxHashMap::default())),
                         });
                         continue;
                     }
@@ -447,18 +873,21 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                 .want_source
                                 .then(|| JsonNode::Array(array.clone(), Vec::new())),
                             value: array.into(),
+                            object_layout: None,
                         }
                     } else {
                         open.push(Open::Array {
-                            values: DenseElementVec::new(),
-                            nodes: Vec::new(),
+                            base: self.values_stack.len(),
+                            last_layout: None,
+                            nodes: self.want_source.then(|| Box::new(Vec::new())),
                         });
                         continue;
                     }
                 }
                 Some(0x22) => {
                     let start = self.position;
-                    let string = self.read_string()?.into_string();
+                    let parsed = self.read_string()?;
+                    let string = self.string_value(parsed, open.last());
                     self.count_value()?;
                     self.primitive(start, string.into())
                 }
@@ -479,9 +908,14 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
             loop {
                 match open.last_mut() {
                     None => break 'text item,
-                    Some(Open::Array { values, nodes }) => {
-                        values.push(item.value);
-                        if let Some(node) = item.node {
+                    Some(Open::Array {
+                        last_layout, nodes, ..
+                    }) => {
+                        if item.object_layout.is_some() {
+                            *last_layout = item.object_layout;
+                        }
+                        self.values_stack.push(item.value);
+                        if let (Some(nodes), Some(node)) = (nodes, item.node) {
                             nodes.push(node);
                         }
                         self.skip_whitespace();
@@ -494,17 +928,21 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                             Some(0x5D) => {
                                 // `]`
                                 self.position += 1;
-                                let Some(Open::Array { values, nodes }) = open.pop() else {
+                                let Some(Open::Array { base, nodes, .. }) = open.pop() else {
                                     unreachable!("the last open item is an array");
                                 };
+                                let count = self.values_stack.len() - base;
+                                let mut values = DenseElementVec::with_capacity(count);
+                                for value in self.values_stack.drain(base..) {
+                                    values.push(value);
+                                }
                                 let array =
                                     Array::create_array_from_dense_elements(values, self.context);
                                 self.count_value()?;
                                 item = Item {
-                                    node: self
-                                        .want_source
-                                        .then(|| JsonNode::Array(array.clone(), nodes)),
+                                    node: nodes.map(|nodes| JsonNode::Array(array.clone(), *nodes)),
                                     value: array.into(),
+                                    object_layout: None,
                                 };
                             }
                             _ => return Err(Failure::Syntax),
@@ -513,9 +951,35 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                     Some(Open::Object {
                         object,
                         key,
+                        last_child_layout,
                         entries,
                     }) => {
-                        object.insert(key.as_ref(), item.value, self.context)?;
+                        if let Some(child_layout) = item.object_layout {
+                            match object {
+                                ObjectBuilder::Predicted { layout, base } => {
+                                    self.shape_cache.record_nested(
+                                        *layout,
+                                        self.values_stack.len() - *base,
+                                        child_layout,
+                                    );
+                                }
+                                ObjectBuilder::Ordinary(_) => {
+                                    *last_child_layout = Some(child_layout);
+                                }
+                            }
+                        }
+                        if key.is_none() {
+                            debug_assert!(matches!(object, ObjectBuilder::Predicted { .. }));
+                            self.values_stack.push(item.value);
+                        } else {
+                            object.insert(
+                                key.as_ref(),
+                                item.value,
+                                self.values_stack,
+                                &self.shape_cache,
+                                self.context,
+                            )?;
+                        }
                         if let (Some(entries), Some(node)) = (entries, item.node) {
                             // The last occurrence of a duplicate name supplies its source.
                             entries.insert(key.take().expect("a reviver requires keys"), node);
@@ -539,11 +1003,16 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                     unreachable!("the last open item is an object");
                                 };
                                 self.count_value()?;
-                                let object = object.finish(self.context, &mut scratch);
+                                let (object, object_layout) = object.finish(
+                                    self.values_stack,
+                                    &mut self.shape_cache,
+                                    self.context,
+                                );
                                 item = Item {
                                     node: entries
-                                        .map(|entries| JsonNode::Object(object.clone(), entries)),
+                                        .map(|entries| JsonNode::Object(object.clone(), *entries)),
                                     value: object.into(),
+                                    object_layout,
                                 };
                             }
                             _ => return Err(Failure::Syntax),
@@ -567,17 +1036,159 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
     }
 
     /// Preserve the exact code units, including escapes and lone surrogates.
+    #[inline]
     fn primitive(&self, start: usize, value: JsValue) -> Item {
         let node = self.want_source.then(|| {
             JsonNode::Primitive(value.clone(), T::string(&self.text[start..self.position]))
         });
-        Item { value, node }
+        Item {
+            value,
+            node,
+            object_layout: None,
+        }
+    }
+
+    #[inline]
+    fn string_value(&mut self, parsed: ParsedString<'a, T>, parent: Option<&Open>) -> JsString {
+        if let ParsedString::Unescaped(units) = &parsed {
+            let units = *units;
+            if units.is_empty() {
+                return StaticJsStrings::EMPTY_STRING;
+            }
+            if units.len() == 1 {
+                let code = units[0].get();
+                if code < 128 {
+                    return ascii_char_string_in(self.ascii_chars, code as u8);
+                }
+            }
+            if units.len() >= 2
+                && units.len() <= MAX_CACHED_VALUE_LEN
+                && self.text.len() >= MIN_VALUE_CACHE_TEXT_LEN
+            {
+                let predicted_slot = match parent {
+                    Some(Open::Object {
+                        object: ObjectBuilder::Predicted { layout, base },
+                        key: None,
+                        ..
+                    }) => {
+                        let slot_idx = self.values_stack.len() - *base;
+                        let layout_ref = self.shape_cache.layout(*layout);
+                        if slot_idx < layout_ref.keys.len() {
+                            if (layout_ref.skip_value_cache & (1u64 << slot_idx)) != 0 {
+                                return T::string(units);
+                            }
+                            Some((*layout, slot_idx))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let cache = self.value_cache.get_or_insert_with(|| {
+                    Box::new(StringValueCache {
+                        entries: std::array::from_fn(|_| None),
+                        consecutive_misses: 0,
+                        retry_at: 0,
+                    })
+                });
+                if self.position >= cache.retry_at {
+                    let index = T::fast_short_hash(units) & (VALUE_CACHE_SIZE - 1);
+                    let entry = &mut cache.entries[index];
+                    if let Some(cached) = entry
+                        && cached.units == units
+                    {
+                        cached.hits = cached.hits.saturating_add(1).min(3);
+                        cache.consecutive_misses = 0;
+                        if let Some((layout_id, slot_idx)) = predicted_slot {
+                            self.shape_cache.layout_mut(layout_id).slot_misses[slot_idx] = 0;
+                        }
+                        return cached.value.clone();
+                    }
+                    let value = T::string(units);
+                    // Second-chance protection prevents unique strings from evicting hot
+                    // repeated strings (e.g. role/tag enums) on hash collisions.
+                    if let Some(cached) = entry
+                        && cached.hits > 0
+                    {
+                        cached.hits -= 1;
+                    } else {
+                        *entry = Some(CachedString {
+                            units,
+                            value: value.clone(),
+                            hits: 0,
+                        });
+                    }
+                    if let Some((layout_id, slot_idx)) = predicted_slot {
+                        let layout_mut = self.shape_cache.layout_mut(layout_id);
+                        let misses = layout_mut.slot_misses[slot_idx].saturating_add(1);
+                        layout_mut.slot_misses[slot_idx] = misses;
+                        if misses >= SLOT_UNIQUE_MISS_THRESHOLD {
+                            layout_mut.skip_value_cache |= 1u64 << slot_idx;
+                        }
+                    }
+                    cache.consecutive_misses += 1;
+                    if cache.consecutive_misses == VALUE_CACHE_SIZE {
+                        cache.retry_at = self.position.saturating_add(VALUE_CACHE_RETRY_INTERVAL);
+                        cache.consecutive_misses = 0;
+                    }
+                    return value;
+                }
+            }
+        }
+        parsed.into_string()
     }
 
     /// Reads `"key":` and the white space after it.
     fn read_key(&mut self, object: &ObjectBuilder) -> Result<Option<PropertyKey>, Failure> {
+        // Fast single-comparison match against preformatted `"key":` ASCII token.
+        if !self.want_source
+            && let ObjectBuilder::Predicted { layout, base } = *object
+        {
+            let layout = self.shape_cache.layout(layout);
+            let slot_idx = self.values_stack.len() - base;
+            if layout.all_ascii_plain_keys
+                && let Some(&(offset, len)) = layout.token_spans.get(slot_idx)
+            {
+                let token = &layout.raw_tokens[usize::from(offset)..usize::from(offset + len)];
+                if T::starts_with_ascii_token(&self.text[self.position..], token) {
+                    self.position += usize::from(len);
+                    return Ok(None);
+                }
+            }
+        }
         if self.peek() != Some(0x22) {
             return Err(Failure::Syntax);
+        }
+        // Fallback in-place match for non-ASCII plain keys or whitespace before `:`.
+        if !self.want_source
+            && let ObjectBuilder::Predicted { layout, base } = *object
+        {
+            let layout = self.shape_cache.layout(layout);
+            let slot_idx = self.values_stack.len() - base;
+            if layout.all_plain_keys
+                && let Some(expected) = layout.keys.get(slot_idx)
+            {
+                let expected = expected.as_str();
+                let key_start = self.position + 1;
+                let key_end = key_start + expected.len();
+                if let Some(slice) = self.text.get(key_start..key_end)
+                    && self.text.get(key_end).is_some_and(|u| u.get() == 0x22)
+                    && T::matches_plain(slice, expected)
+                {
+                    let after_quote = key_end + 1;
+                    if self.text.get(after_quote).is_some_and(|u| u.get() == 0x3A) {
+                        self.position = after_quote + 1;
+                        return Ok(None);
+                    }
+                    self.position = after_quote;
+                    self.skip_whitespace();
+                    if self.peek() != Some(0x3A) {
+                        return Err(Failure::Syntax);
+                    }
+                    self.position += 1;
+                    return Ok(None);
+                }
+            }
         }
         let key = self.read_string()?;
         self.skip_whitespace();
@@ -588,12 +1199,14 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         // Validate raw names before hashing or allocating anything. Escaped
         // keys and reviver source maps still go through full key conversion.
         if !self.want_source
-            && let ObjectBuilder::Predicted { shape, values } = object
+            && let ObjectBuilder::Predicted { layout, base } = *object
             && let ParsedString::Unescaped(units) = &key
-            && shape.with_named_slots(|slots| {
-                matches!(slots.iter().nth(values.len()), Some((PropertyKey::String(name), _))
-                    if name.as_str() == T::view(units))
-            })
+            && let Some(expected) = self
+                .shape_cache
+                .layout(layout)
+                .keys
+                .get(self.values_stack.len() - base)
+            && expected.as_str() == T::view(units)
         {
             return Ok(None);
         }
@@ -603,41 +1216,51 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
     fn property_key(&mut self, key: ParsedString<'a, T>) -> PropertyKey {
         if let ParsedString::Unescaped(units) = &key
             && units.len() <= MAX_CACHED_KEY_LEN
-            && let Some(cache) = self.key_cache.as_deref_mut()
-            && self.position >= cache.retry_at
+            && self.text.len() >= MIN_KEY_CACHE_TEXT_LEN
         {
-            let units = *units;
-            let mut hash = FxHasher::default();
-            units.hash(&mut hash);
-            let index = usize::from(hash.finish().to_le_bytes()[0]) % KEY_CACHE_SIZE;
-            let entry = &mut cache.entries[index];
-            // A collision replaces one entry. Code unit equality is required
-            // before reusing the property key.
-            if let Some(entry) = entry
-                && entry.units == units
+            self.unpredicted_keys_seen += 1;
+            if self.unpredicted_keys_seen >= 16 && self.key_cache.is_none() {
+                self.key_cache = Some(Box::new(KeyCache {
+                    entries: std::array::from_fn(|_| None),
+                    consecutive_misses: 0,
+                    retry_at: 0,
+                }));
+            }
+            if let Some(cache) = self.key_cache.as_deref_mut()
+                && self.position >= cache.retry_at
             {
-                cache.consecutive_misses = 0;
-                return entry.property.clone();
-            }
+                let units = *units;
+                let index = key_cache_index(units, KEY_CACHE_SIZE);
+                let entry = &mut cache.entries[index];
+                // A collision replaces one entry. Code unit equality is required
+                // before reusing the property key.
+                if let Some(entry) = entry
+                    && entry.units == units
+                {
+                    cache.consecutive_misses = 0;
+                    return entry.property.clone();
+                }
 
-            let property = PropertyKey::from(T::string(units));
-            *entry = Some(CachedKey {
-                units,
-                property: property.clone(),
-            });
-            cache.consecutive_misses += 1;
-            if cache.consecutive_misses == KEY_CACHE_SIZE {
-                // A table's worth of misses indicates a stretch of unique keys.
-                // Try again after more text in case a repeated schema follows.
-                cache.retry_at = self.position.saturating_add(KEY_CACHE_RETRY_INTERVAL);
-                cache.consecutive_misses = 0;
+                let property = PropertyKey::from(T::string(units));
+                *entry = Some(CachedKey {
+                    units,
+                    property: property.clone(),
+                });
+                cache.consecutive_misses += 1;
+                if cache.consecutive_misses == KEY_CACHE_SIZE {
+                    // A table's worth of misses indicates a stretch of unique keys.
+                    // Try again after more text in case a repeated schema follows.
+                    cache.retry_at = self.position.saturating_add(KEY_CACHE_RETRY_INTERVAL);
+                    cache.consecutive_misses = 0;
+                }
+                return property;
             }
-            return property;
         }
 
         PropertyKey::from(key.into_string())
     }
 
+    #[inline]
     fn read_literal(&mut self, word: &[u8], value: JsValue) -> Result<Item, Failure> {
         let end = self.position + word.len();
         let Some(units) = self.text.get(self.position..end) else {
@@ -662,28 +1285,42 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         self.position += 1;
         let start = self.position;
         let text = self.text;
-        // A long string is charged every `NATIVE_WORK_CHUNK` code units, so
-        // the deadline can stop it.
         let mut next_charge = self.position + NATIVE_WORK_CHUNK;
 
         // Strings without escapes make up most of the text. They need no copy.
-        loop {
-            if self.position == next_charge {
-                self.charge_text()?;
-                next_charge += NATIVE_WORK_CHUNK;
+        if self.requires_checkpoints {
+            // A long string is charged every `NATIVE_WORK_CHUNK` code units, so
+            // the deadline can stop it.
+            loop {
+                if self.position == next_charge {
+                    self.charge_text()?;
+                    next_charge += NATIVE_WORK_CHUNK;
+                }
+                let end = next_charge.min(text.len());
+                self.position += T::plain_prefix(&text[self.position..end]);
+                if self.position == next_charge {
+                    continue;
+                }
+                match self.peek() {
+                    Some(0x22) => {
+                        let units = &text[start..self.position];
+                        self.position += 1;
+                        return Ok(ParsedString::Unescaped(units));
+                    }
+                    Some(0x5C) => break,
+                    Some(0x00..=0x1F) | None => return Err(Failure::Syntax),
+                    Some(_) => unreachable!("plain prefix stopped at a special unit"),
+                }
             }
-            let end = next_charge.min(text.len());
-            self.position += T::plain_prefix(&text[self.position..end]);
-            if self.position == next_charge {
-                continue;
-            }
+        } else {
+            self.position += T::plain_prefix(&text[self.position..]);
             match self.peek() {
                 Some(0x22) => {
                     let units = &text[start..self.position];
                     self.position += 1;
                     return Ok(ParsedString::Unescaped(units));
                 }
-                Some(0x5C) => break,
+                Some(0x5C) => {}
                 Some(0x00..=0x1F) | None => return Err(Failure::Syntax),
                 Some(_) => unreachable!("plain prefix stopped at a special unit"),
             }
@@ -692,7 +1329,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         self.buffer.clear();
         T::append(&self.text[start..self.position], &mut self.buffer);
         loop {
-            if self.position >= next_charge {
+            if self.requires_checkpoints && self.position >= next_charge {
                 self.charge_text()?;
                 next_charge = self.position + NATIVE_WORK_CHUNK;
             }
@@ -750,57 +1387,57 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
     }
 
     /// Reads a number. The position is at its first character.
+    #[inline]
     fn read_number(&mut self) -> Result<JsValue, Failure> {
+        let text = self.text;
         let start = self.position;
-        let negative = self.peek() == Some(0x2D);
+        let mut pos = start;
+        let negative = text.get(pos).is_some_and(|u| u.get() == 0x2D);
         if negative {
-            self.position += 1;
+            pos += 1;
         }
 
         // The integer part: `0`, or a digit from 1 to 9 and more digits.
-        let digits_start = self.position;
-        // Only the <= 15 digit case uses this accumulator. Longer decimal
-        // tokens go through the full parser with their original text.
+        let digits_start = pos;
+        // Only the <= 15 total digit cases use this accumulator. Longer decimal
+        // tokens and exponents go through `fast_float2` with their original text.
         let mut magnitude = 0_u64;
-        match self.peek() {
-            Some(0x30) => self.position += 1,
-            Some(0x31..=0x39) => {
-                while let Some(digit @ 0x30..=0x39) = self.peek() {
+        match text.get(pos).map(|u| u.get()) {
+            Some(0x30) => pos += 1,
+            Some(first @ 0x31..=0x39) => {
+                magnitude = u64::from(first - 0x30);
+                pos += 1;
+                while let Some(unit) = text.get(pos) {
+                    let digit = unit.get();
+                    if !matches!(digit, 0x30..=0x39) {
+                        break;
+                    }
                     magnitude = magnitude
                         .wrapping_mul(10)
                         .wrapping_add(u64::from(digit - 0x30));
-                    self.position += 1;
-                    if self.position - self.charged_position >= NATIVE_WORK_CHUNK {
+                    pos += 1;
+                    if self.requires_checkpoints && pos - self.charged_position >= NATIVE_WORK_CHUNK
+                    {
+                        self.position = pos;
                         self.charge_text()?;
                     }
                 }
             }
-            _ => return Err(Failure::Syntax),
-        }
-        let integer_digits = self.position - digits_start;
-
-        let mut is_integer = true;
-        if self.peek() == Some(0x2E) {
-            is_integer = false;
-            self.position += 1;
-            self.read_digits()?;
-        }
-        if let Some(0x45 | 0x65) = self.peek() {
-            is_integer = false;
-            self.position += 1;
-            if let Some(0x2B | 0x2D) = self.peek() {
-                self.position += 1;
+            _ => {
+                self.position = pos;
+                return Err(Failure::Syntax);
             }
-            self.read_digits()?;
         }
+        let integer_digits = pos - digits_start;
 
-        // Up to 15 digits are exact in a `f64`, and in a `u64`.
-        if is_integer && integer_digits <= 15 {
+        let next = text.get(pos).map(|u| u.get());
+        // Fast exit for plain ASCII integers (no `.`, `e`, `E`).
+        if !matches!(next, Some(0x2E | 0x45 | 0x65)) && integer_digits <= 15 {
+            self.position = pos;
             if negative {
                 if magnitude == 0 {
                     return Ok(JsValue::new(-0.0));
                 }
-                // The magnitude has at most 15 digits.
                 let value = -(magnitude as i64);
                 return Ok(
                     i32::try_from(value).map_or_else(|_| JsValue::new(value as f64), JsValue::new)
@@ -810,7 +1447,58 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                 .map_or_else(|_| JsValue::new(magnitude as f64), JsValue::new));
         }
 
-        let value = T::number(&self.text[start..self.position], &mut self.number)?;
+        let mut has_fraction = false;
+        let mut frac_digits = 0_usize;
+        if next == Some(0x2E) {
+            has_fraction = true;
+            pos += 1;
+            let frac_start = pos;
+            while let Some(unit) = text.get(pos) {
+                let digit = unit.get();
+                if !matches!(digit, 0x30..=0x39) {
+                    break;
+                }
+                magnitude = magnitude
+                    .wrapping_mul(10)
+                    .wrapping_add(u64::from(digit - 0x30));
+                pos += 1;
+                if self.requires_checkpoints && pos - self.charged_position >= NATIVE_WORK_CHUNK {
+                    self.position = pos;
+                    self.charge_text()?;
+                }
+            }
+            frac_digits = pos - frac_start;
+            if frac_digits == 0 {
+                self.position = pos;
+                return Err(Failure::Syntax);
+            }
+        }
+
+        let mut has_exponent = false;
+        if matches!(text.get(pos).map(|u| u.get()), Some(0x45 | 0x65)) {
+            has_exponent = true;
+            pos += 1;
+            if matches!(text.get(pos).map(|u| u.get()), Some(0x2B | 0x2D)) {
+                pos += 1;
+            }
+            self.position = pos;
+            self.read_digits()?;
+            pos = self.position;
+        } else {
+            self.position = pos;
+        }
+
+        // Up to 15 decimal digits fit exactly in `u64` and `f64`, and `POW10[0..=15]`
+        // are exact in `f64`, so a single IEEE-754 division is correctly rounded.
+        if !has_exponent && has_fraction && integer_digits + frac_digits <= 15 {
+            if magnitude == 0 {
+                return Ok(JsValue::new(if negative { -0.0 } else { 0.0 }));
+            }
+            let value = (magnitude as f64) / POW10[frac_digits];
+            return Ok(JsValue::new(if negative { -value } else { value }));
+        }
+
+        let value = T::number(&text[start..pos], &mut self.number)?;
         Ok(JsValue::new(value))
     }
 
@@ -819,7 +1507,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         let start = self.position;
         while let Some(0x30..=0x39) = self.peek() {
             self.position += 1;
-            if self.position - self.charged_position >= NATIVE_WORK_CHUNK {
+            if self.requires_checkpoints
+                && self.position - self.charged_position >= NATIVE_WORK_CHUNK
+            {
                 self.charge_text()?;
             }
         }

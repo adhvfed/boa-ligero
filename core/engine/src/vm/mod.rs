@@ -1728,6 +1728,233 @@ enum JitRunOutcome {
     RetireAndInterpret,
 }
 
+#[cfg(feature = "jit")]
+struct SavedActiveJitState {
+    backend_id: u64,
+    realm_addr: *const (),
+    collects_feedback: bool,
+    observes_interpreted_sites: bool,
+    config_id: Option<u64>,
+}
+
+#[cfg(feature = "jit")]
+impl SavedActiveJitState {
+    fn capture(context: &Context) -> Self {
+        Self {
+            backend_id: context.active_jit_backend_id,
+            realm_addr: context.active_jit_realm_addr,
+            collects_feedback: context.collects_jit_feedback,
+            observes_interpreted_sites: context.active_jit_observes_interpreted_sites,
+            config_id: context.jit_config_id(),
+        }
+    }
+
+    fn restore(self, context: &mut Context) {
+        if self.backend_id != 0
+            && context.jit_config_id() == self.config_id
+            && crate::jit::native_runtime_allows_restore(context, self.backend_id)
+        {
+            context.active_jit_backend_id = self.backend_id;
+            context.active_jit_realm_addr = self.realm_addr;
+            context.collects_jit_feedback = self.collects_feedback;
+            context.active_jit_observes_interpreted_sites = self.observes_interpreted_sites;
+        } else {
+            context.active_jit_backend_id = 0;
+            context.active_jit_realm_addr = std::ptr::null();
+            context.collects_jit_feedback = if self.backend_id == 0 {
+                if context.jit_config_id() == self.config_id {
+                    self.collects_feedback
+                } else {
+                    context.jit_config.is_some()
+                }
+            } else {
+                false
+            };
+            #[cfg(test)]
+            let default_observes = clock_probe::canonical_dispatch();
+            #[cfg(not(test))]
+            let default_observes = false;
+            context.active_jit_observes_interpreted_sites = if self.backend_id == 0 {
+                self.observes_interpreted_sites
+            } else {
+                default_observes
+            };
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+struct ActiveJitStateGuard<'a> {
+    context: &'a mut Context,
+    outer: Option<SavedActiveJitState>,
+}
+
+#[cfg(feature = "jit")]
+impl<'a> ActiveJitStateGuard<'a> {
+    fn enter_interpreter(context: &'a mut Context) -> Self {
+        let outer = SavedActiveJitState::capture(context);
+        context.clear_active_jit_state();
+        Self {
+            context,
+            outer: Some(outer),
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+impl Drop for ActiveJitStateGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            outer.restore(self.context);
+        }
+    }
+}
+
+#[cfg(all(feature = "jit", test))]
+struct TestObservationGuard<'a> {
+    context: &'a mut Context,
+    outer_observation: bool,
+}
+
+#[cfg(all(feature = "jit", test))]
+impl<'a> TestObservationGuard<'a> {
+    fn enter(context: &'a mut Context, observes: bool) -> Self {
+        let outer_observation =
+            std::mem::replace(&mut context.active_jit_observes_interpreted_sites, observes);
+        Self {
+            context,
+            outer_observation,
+        }
+    }
+}
+
+#[cfg(all(feature = "jit", test))]
+impl Drop for TestObservationGuard<'_> {
+    fn drop(&mut self) {
+        self.context.active_jit_observes_interpreted_sites = self.outer_observation;
+    }
+}
+
+#[cfg(feature = "jit")]
+struct CheckedOutBackendGuard<'a> {
+    context: &'a mut Context,
+    realm: &'a Realm,
+    backend: Option<Box<crate::jit::JitBackend>>,
+    stats_before: crate::jit::JitStats,
+    checked_out_config_id: Option<u64>,
+    outer: Option<SavedActiveJitState>,
+}
+
+#[cfg(feature = "jit")]
+impl<'a> CheckedOutBackendGuard<'a> {
+    fn enter(
+        context: &'a mut Context,
+        realm: &'a Realm,
+        realm_addr: *const (),
+        backend: Box<crate::jit::JitBackend>,
+    ) -> Self {
+        let stats_before = backend.stats();
+        let checked_out_config_id = context.jit_config_id();
+        let outer = SavedActiveJitState::capture(context);
+        context.active_jit_backend_id = backend.id();
+        context.active_jit_realm_addr = realm_addr;
+        context.collects_jit_feedback = true;
+        context.active_jit_observes_interpreted_sites = backend.observes_interpreted_sites();
+        Self {
+            context,
+            realm,
+            backend: Some(backend),
+            stats_before,
+            checked_out_config_id,
+            outer: Some(outer),
+        }
+    }
+
+    fn run_with_backend(&mut self, caller_depth: usize) -> JitRunOutcome {
+        let Self {
+            context, backend, ..
+        } = self;
+        context.run_with_jit_backend(
+            backend.as_deref_mut().expect("checked-out JIT backend"),
+            caller_depth,
+        )
+    }
+
+    fn finish_completed(mut self) {
+        if let Some(outer) = self.outer.take() {
+            outer.restore(self.context);
+        }
+        if let Some(backend) = self.backend.take() {
+            if backend.should_retire_for_context(self.context) {
+                let retired_stats = backend.stats();
+                let retires_realm = backend.retires_realm();
+                drop(backend);
+                self.context.checkin_realm_jit_backend(
+                    self.realm,
+                    None,
+                    &self.stats_before,
+                    Some(&retired_stats),
+                    self.checked_out_config_id,
+                    retires_realm,
+                );
+            } else {
+                self.context.checkin_realm_jit_backend(
+                    self.realm,
+                    Some(backend),
+                    &self.stats_before,
+                    None,
+                    self.checked_out_config_id,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn finish_retire(mut self) {
+        if let Some(outer) = self.outer.take() {
+            outer.restore(self.context);
+        }
+        if let Some(backend) = self.backend.take() {
+            debug_assert!(backend.should_retire_for_context(self.context));
+            let retired_stats = backend.stats();
+            let retires_realm = backend.retires_realm();
+            drop(backend);
+            self.context.checkin_realm_jit_backend(
+                self.realm,
+                None,
+                &self.stats_before,
+                Some(&retired_stats),
+                self.checked_out_config_id,
+                retires_realm,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+impl Drop for CheckedOutBackendGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            outer.restore(self.context);
+        }
+        if let Some(backend) = self.backend.take() {
+            // Unwinding on panic: drop the checked-out backend cleanly and
+            // transition `RealmJitState::CheckedOut` out so the realm is never
+            // left wedged or pointing at a dropped `JitModule`.
+            let retires_realm = backend.retires_realm();
+            drop(backend);
+            self.context.checkin_realm_jit_backend(
+                self.realm,
+                None,
+                &self.stats_before,
+                None,
+                self.checked_out_config_id,
+                retires_realm,
+            );
+        }
+    }
+}
+
 impl Context {
     #[inline(always)]
     #[allow(clippy::inline_always)]
@@ -1847,21 +2074,44 @@ impl Context {
     }
 
     #[cfg(feature = "jit")]
+    pub(crate) fn clear_active_jit_state(&mut self) {
+        self.active_jit_backend_id = 0;
+        self.active_jit_realm_addr = std::ptr::null();
+        self.collects_jit_feedback = false;
+        #[cfg(test)]
+        {
+            self.active_jit_observes_interpreted_sites = clock_probe::canonical_dispatch();
+        }
+        #[cfg(not(test))]
+        {
+            self.active_jit_observes_interpreted_sites = false;
+        }
+    }
+
+    #[cfg(feature = "jit")]
     pub(crate) fn jit_finish_call(&mut self, depth: usize, call_pc: u32) -> u64 {
         let caller = &self.vm.frames[depth - 1];
         let (code_id, next) = (caller.code_block.debug_id, caller.pc);
-        let result = if self.vm.frame().realm.addr() == self.active_jit_realm_addr {
+        let result = if self.active_jit_backend_id == 0 {
+            self.run_interpreter_until_frame_depth(depth)
+        } else if self.vm.frame().realm.addr() == self.active_jit_realm_addr {
             crate::jit::with_native_backend(self, |context, backend| {
-                if !backend.enter_native_call() {
-                    return None;
-                }
-                let outcome = context.run_native_callee(backend, depth);
-                backend.leave_native_call();
-                match outcome {
-                    JitRunOutcome::Completed(record) => Some(ControlFlow::Break(record)),
-                    JitRunOutcome::ReachedCaller => Some(ControlFlow::Continue(())),
-                    JitRunOutcome::RetireAndInterpret => None,
-                }
+                backend
+                    .with_native_call(|backend| {
+                        let outcome = context.run_native_callee(backend, depth);
+                        if backend.should_retire_for_context(context) {
+                            context.clear_active_jit_state();
+                        }
+                        match outcome {
+                            JitRunOutcome::Completed(record) => Some(ControlFlow::Break(record)),
+                            JitRunOutcome::ReachedCaller => Some(ControlFlow::Continue(())),
+                            JitRunOutcome::RetireAndInterpret => {
+                                context.clear_active_jit_state();
+                                None
+                            }
+                        }
+                    })
+                    .flatten()
             })
             .flatten()
             .unwrap_or_else(|| self.run_interpreter_until_frame_depth(depth))
@@ -1885,11 +2135,14 @@ impl Context {
         let returned =
             JitExit::encode_with_reason(JitExitKind::Return, JitExitReason::Return, next);
         if status == returned && self.jit_call_reached_caller(depth, code_id, next) {
-            crate::jit::leave_direct_call(self);
-            return u64::from(next);
+            return if self.active_jit_backend_id == 0 {
+                JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next)
+            } else {
+                u64::from(next)
+            };
         }
 
-        let result = crate::jit::with_native_backend(self, |context, backend| {
+        let result = match crate::jit::with_native_backend(self, |context, backend| {
             backend.record_scheduler_call_exit(status);
             let outcome = match context.resume_from_jit_status(backend, status) {
                 ControlFlow::Break(record) => JitRunOutcome::Completed(record),
@@ -1898,15 +2151,28 @@ impl Context {
                 }
                 ControlFlow::Continue(()) => context.run_with_jit_backend(backend, depth),
             };
-            backend.leave_native_call();
+            if backend.should_retire_for_context(context) {
+                context.clear_active_jit_state();
+            }
             match outcome {
                 JitRunOutcome::Completed(record) => Some(ControlFlow::Break(record)),
                 JitRunOutcome::ReachedCaller => Some(ControlFlow::Continue(())),
-                JitRunOutcome::RetireAndInterpret => None,
+                JitRunOutcome::RetireAndInterpret => {
+                    context.clear_active_jit_state();
+                    None
+                }
             }
-        })
-        .expect("a direct callee runs inside its caller's live backend")
-        .unwrap_or_else(|| self.run_interpreter_until_frame_depth(depth));
+        }) {
+            Some(Some(result)) => result,
+            Some(None) => self.run_interpreter_until_frame_depth(depth),
+            None => match self.resume_from_jit_status_without_backend(status) {
+                ControlFlow::Break(record) => ControlFlow::Break(record),
+                ControlFlow::Continue(()) if self.vm.frames.len() <= depth => {
+                    ControlFlow::Continue(())
+                }
+                ControlFlow::Continue(()) => self.run_interpreter_until_frame_depth(depth),
+            },
+        };
         self.jit_call_result(depth, code_id, call_pc, next, result)
     }
 
@@ -1923,7 +2189,11 @@ impl Context {
 
         match result {
             ControlFlow::Continue(()) if self.jit_call_reached_caller(depth, code_id, next) => {
-                u64::from(next)
+                if self.active_jit_backend_id == 0 {
+                    JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next)
+                } else {
+                    u64::from(next)
+                }
             }
             ControlFlow::Continue(()) => {
                 JitExit::encode_with_reason(JitExitKind::Call, JitExitReason::Exception, call_pc)
@@ -2657,7 +2927,7 @@ impl Context {
     #[inline]
     fn run_interpreter_while(
         &mut self,
-        should_continue: impl Fn(&Vm) -> bool,
+        should_continue: impl Fn(&Self) -> bool,
     ) -> ControlFlow<CompletionRecord> {
         #[cfg(not(feature = "trace"))]
         if self.uses_prepaid_instructions() {
@@ -2684,12 +2954,12 @@ impl Context {
     #[inline]
     fn run_interpreter_loop<const PREPAID: bool>(
         &mut self,
-        should_continue: impl Fn(&Vm) -> bool,
+        should_continue: impl Fn(&Self) -> bool,
     ) -> ControlFlow<CompletionRecord> {
         #[cfg(not(feature = "trace"))]
         let mut completion = None;
 
-        while should_continue(&self.vm) {
+        while should_continue(self) {
             let frame = self.vm.frame();
             let pc = frame.pc;
             #[cfg(feature = "trace")]
@@ -2793,15 +3063,31 @@ impl Context {
     ) -> bool {
         #[cfg(not(feature = "trace"))]
         if !OBSERVE_SITES {
-            return self.dispatch_interpreter_image(opcode, pc, operands, completion);
+            return if opcode.exposes_native_runtime() {
+                backend.with_native_runtime(self, |context| {
+                    context.dispatch_interpreter_image(opcode, pc, operands, completion)
+                })
+            } else {
+                self.dispatch_interpreter_image(opcode, pc, operands, completion)
+            };
         }
         if OBSERVE_SITES {
             self.observe_jit_interpreted_site(backend, opcode, pc);
         }
-        if let ControlFlow::Break(record) = self.execute_one(
-            |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc as usize),
-            opcode,
-        ) {
+        let flow = if opcode.exposes_native_runtime() {
+            backend.with_native_runtime(self, |context| {
+                context.execute_one(
+                    |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc as usize),
+                    opcode,
+                )
+            })
+        } else {
+            self.execute_one(
+                |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc as usize),
+                opcode,
+            )
+        };
+        if let ControlFlow::Break(record) = flow {
             *completion = Some(record);
             return true;
         }
@@ -2814,7 +3100,7 @@ impl Context {
         &mut self,
         frame_depth: usize,
     ) -> ControlFlow<CompletionRecord> {
-        self.run_interpreter_while(|vm| vm.frames.len() == frame_depth)
+        self.run_interpreter_while(|ctx| ctx.vm.frames.len() == frame_depth)
     }
 
     /// Follow interpreter calls until control reaches the native caller.
@@ -2823,7 +3109,7 @@ impl Context {
         &mut self,
         caller_depth: usize,
     ) -> ControlFlow<CompletionRecord> {
-        self.run_interpreter_while(|vm| vm.frames.len() > caller_depth)
+        self.run_interpreter_while(|ctx| ctx.vm.frames.len() > caller_depth)
     }
 
     #[cfg(feature = "jit")]
@@ -2837,7 +3123,11 @@ impl Context {
                 .run_interpreter_until_frame_change_with_backend::<true>(frame_depth, backend);
         }
         if self.vm.frame().jit_osr_closed() {
-            return self.run_interpreter_until_frame_change(frame_depth);
+            return backend.with_native_runtime(self, |context| {
+                context.run_interpreter_while(|ctx| {
+                    ctx.vm.frames.len() == frame_depth && ctx.active_jit_backend_id != 0
+                })
+            });
         }
         self.run_interpreter_until_frame_change_with_backend::<false>(frame_depth, backend)
     }
@@ -2882,6 +3172,9 @@ impl Context {
                 &mut completion,
             ) {
                 return ControlFlow::Break(completion.expect("scheduler completion"));
+            }
+            if self.active_jit_backend_id == 0 || backend.should_retire_for_context(self) {
+                return ControlFlow::Continue(());
             }
 
             let observed_backedge =
@@ -3124,13 +3417,8 @@ impl Context {
         if self.jit_config.is_none() {
             #[cfg(test)]
             {
-                let outer_observation = std::mem::replace(
-                    &mut self.active_jit_observes_interpreted_sites,
-                    clock_probe::canonical_dispatch(),
-                );
-                let record = self.run_interpreter();
-                self.active_jit_observes_interpreted_sites = outer_observation;
-                return record;
+                let guard = TestObservationGuard::enter(self, clock_probe::canonical_dispatch());
+                return guard.context.run_interpreter();
             }
             #[cfg(not(test))]
             return self.run_interpreter();
@@ -3141,20 +3429,26 @@ impl Context {
             return self.run_interpreter_without_active_jit();
         }
         let realm_addr = self.vm.frame().realm.addr();
-        if realm_addr == self.active_jit_realm_addr {
+        if self.active_jit_backend_id != 0 && realm_addr == self.active_jit_realm_addr {
             if let Some(record) = crate::jit::with_native_backend(self, |context, backend| {
-                if !backend.enter_native_call() {
-                    return None;
-                }
-                let outcome = context.run_native_callee(backend, 0);
-                backend.leave_native_call();
-                match outcome {
-                    JitRunOutcome::Completed(record) => Some(record),
-                    JitRunOutcome::ReachedCaller => {
-                        unreachable!("host call has no scheduler boundary")
-                    }
-                    JitRunOutcome::RetireAndInterpret => None,
-                }
+                backend
+                    .with_native_call(|backend| {
+                        let outcome = context.run_native_callee(backend, 0);
+                        if backend.should_retire_for_context(context) {
+                            context.clear_active_jit_state();
+                        }
+                        match outcome {
+                            JitRunOutcome::Completed(record) => Some(record),
+                            JitRunOutcome::ReachedCaller => {
+                                unreachable!("host call has no scheduler boundary")
+                            }
+                            JitRunOutcome::RetireAndInterpret => {
+                                context.clear_active_jit_state();
+                                None
+                            }
+                        }
+                    })
+                    .flatten()
             })
             .flatten()
             {
@@ -3172,21 +3466,8 @@ impl Context {
     #[cfg(feature = "jit")]
     #[inline(never)]
     fn run_interpreter_without_active_jit(&mut self) -> CompletionRecord {
-        let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, 0);
-        let outer_realm_addr = std::mem::replace(&mut self.active_jit_realm_addr, std::ptr::null());
-        let outer_collects_feedback = std::mem::replace(&mut self.collects_jit_feedback, false);
-        #[cfg(test)]
-        let observes = clock_probe::canonical_dispatch();
-        #[cfg(not(test))]
-        let observes = false;
-        let outer_observation =
-            std::mem::replace(&mut self.active_jit_observes_interpreted_sites, observes);
-        let record = self.run_interpreter();
-        self.active_jit_backend_id = outer_backend_id;
-        self.active_jit_realm_addr = outer_realm_addr;
-        self.collects_jit_feedback = outer_collects_feedback;
-        self.active_jit_observes_interpreted_sites = outer_observation;
-        record
+        let guard = ActiveJitStateGuard::enter_interpreter(self);
+        guard.context.run_interpreter()
     }
 
     #[cfg(feature = "jit")]
@@ -3195,42 +3476,17 @@ impl Context {
         &mut self,
         realm: &Realm,
         realm_addr: *const (),
-        mut backend: Box<crate::jit::JitBackend>,
+        backend: Box<crate::jit::JitBackend>,
     ) -> CompletionRecord {
-        let stats_before = backend.stats();
-        let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, backend.id());
-        let outer_realm_addr = std::mem::replace(&mut self.active_jit_realm_addr, realm_addr);
-        let outer_collects_feedback = std::mem::replace(&mut self.collects_jit_feedback, true);
-        let outer_observation = std::mem::replace(
-            &mut self.active_jit_observes_interpreted_sites,
-            backend.observes_interpreted_sites(),
-        );
-        let outcome = self.run_with_jit_backend(&mut backend, 0);
-        self.active_jit_backend_id = outer_backend_id;
-        self.active_jit_realm_addr = outer_realm_addr;
-        self.collects_jit_feedback = outer_collects_feedback;
-        self.active_jit_observes_interpreted_sites = outer_observation;
+        let mut guard = CheckedOutBackendGuard::enter(self, realm, realm_addr, backend);
+        let outcome = guard.run_with_backend(0);
         match outcome {
             JitRunOutcome::Completed(record) => {
-                if backend.should_drop() {
-                    let retired_stats = backend.stats();
-                    drop(backend);
-                    self.checkin_realm_jit_backend(
-                        realm,
-                        None,
-                        &stats_before,
-                        Some(&retired_stats),
-                    );
-                } else {
-                    self.checkin_realm_jit_backend(realm, Some(backend), &stats_before, None);
-                }
+                guard.finish_completed();
                 record
             }
             JitRunOutcome::RetireAndInterpret => {
-                debug_assert!(backend.must_retire_before_interpreter());
-                let retired_stats = backend.stats();
-                drop(backend);
-                self.checkin_realm_jit_backend(realm, None, &stats_before, Some(&retired_stats));
+                guard.finish_retire();
                 self.run_interpreter_without_active_jit()
             }
             JitRunOutcome::ReachedCaller => unreachable!("root JIT run has no caller boundary"),
@@ -3246,95 +3502,30 @@ impl Context {
     ) -> ControlFlow<CompletionRecord> {
         let realm = self.vm.frame().realm.clone();
         let realm_addr = realm.addr();
-        let Some(mut backend) = self.checkout_realm_jit_backend(&realm) else {
-            let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, 0);
-            let outer_realm_addr =
-                std::mem::replace(&mut self.active_jit_realm_addr, std::ptr::null());
-            let outer_collects_feedback = std::mem::replace(&mut self.collects_jit_feedback, false);
-            #[cfg(test)]
-            let observes = clock_probe::canonical_dispatch();
-            #[cfg(not(test))]
-            let observes = false;
-            let outer_observation =
-                std::mem::replace(&mut self.active_jit_observes_interpreted_sites, observes);
-            let result = self.run_interpreter_until_frame_depth(caller_depth);
-            self.active_jit_backend_id = outer_backend_id;
-            self.active_jit_realm_addr = outer_realm_addr;
-            self.collects_jit_feedback = outer_collects_feedback;
-            self.active_jit_observes_interpreted_sites = outer_observation;
-            return result;
+        let Some(backend) = self.checkout_realm_jit_backend(&realm) else {
+            let guard = ActiveJitStateGuard::enter_interpreter(self);
+            return guard
+                .context
+                .run_interpreter_until_frame_depth(caller_depth);
         };
 
-        let stats_before = backend.stats();
-        let outer_backend_id = std::mem::replace(&mut self.active_jit_backend_id, backend.id());
-        let outer_realm_addr = std::mem::replace(&mut self.active_jit_realm_addr, realm_addr);
-        let outer_collects_feedback = std::mem::replace(&mut self.collects_jit_feedback, true);
-        let outer_observation = std::mem::replace(
-            &mut self.active_jit_observes_interpreted_sites,
-            backend.observes_interpreted_sites(),
-        );
-        let outcome = self.run_with_jit_backend(&mut backend, caller_depth);
+        let mut guard = CheckedOutBackendGuard::enter(self, &realm, realm_addr, backend);
+        let outcome = guard.run_with_backend(caller_depth);
         match outcome {
             JitRunOutcome::Completed(record) => {
-                self.active_jit_backend_id = outer_backend_id;
-                self.active_jit_realm_addr = outer_realm_addr;
-                self.collects_jit_feedback = outer_collects_feedback;
-                self.active_jit_observes_interpreted_sites = outer_observation;
-                if backend.should_drop() {
-                    let retired_stats = backend.stats();
-                    drop(backend);
-                    self.checkin_realm_jit_backend(
-                        &realm,
-                        None,
-                        &stats_before,
-                        Some(&retired_stats),
-                    );
-                } else {
-                    self.checkin_realm_jit_backend(&realm, Some(backend), &stats_before, None);
-                }
+                guard.finish_completed();
                 ControlFlow::Break(record)
             }
             JitRunOutcome::ReachedCaller => {
-                self.active_jit_backend_id = outer_backend_id;
-                self.active_jit_realm_addr = outer_realm_addr;
-                self.collects_jit_feedback = outer_collects_feedback;
-                self.active_jit_observes_interpreted_sites = outer_observation;
-                if backend.should_drop() {
-                    let retired_stats = backend.stats();
-                    drop(backend);
-                    self.checkin_realm_jit_backend(
-                        &realm,
-                        None,
-                        &stats_before,
-                        Some(&retired_stats),
-                    );
-                } else {
-                    self.checkin_realm_jit_backend(&realm, Some(backend), &stats_before, None);
-                }
+                guard.finish_completed();
                 ControlFlow::Continue(())
             }
             JitRunOutcome::RetireAndInterpret => {
-                debug_assert!(backend.must_retire_before_interpreter());
-                let retired_stats = backend.stats();
-                drop(backend);
-                self.checkin_realm_jit_backend(&realm, None, &stats_before, Some(&retired_stats));
-                self.active_jit_backend_id = 0;
-                self.active_jit_realm_addr = std::ptr::null();
-                self.collects_jit_feedback = false;
-                #[cfg(test)]
-                {
-                    self.active_jit_observes_interpreted_sites = clock_probe::canonical_dispatch();
-                }
-                #[cfg(not(test))]
-                {
-                    self.active_jit_observes_interpreted_sites = false;
-                }
-                let result = self.run_interpreter_until_frame_depth(caller_depth);
-                self.active_jit_backend_id = outer_backend_id;
-                self.active_jit_realm_addr = outer_realm_addr;
-                self.collects_jit_feedback = outer_collects_feedback;
-                self.active_jit_observes_interpreted_sites = outer_observation;
-                result
+                guard.finish_retire();
+                let interp_guard = ActiveJitStateGuard::enter_interpreter(self);
+                interp_guard
+                    .context
+                    .run_interpreter_until_frame_depth(caller_depth)
             }
         }
     }
@@ -3360,6 +3551,54 @@ impl Context {
             }
         }
         self.run_with_jit_backend(backend, caller_depth)
+    }
+
+    #[cfg(feature = "jit")]
+    fn resume_from_jit_status_without_backend(
+        &mut self,
+        status: u64,
+    ) -> ControlFlow<CompletionRecord> {
+        use crate::jit::{JIT_BREAK_BIT, JitExit, JitExitKind, JitExitReason};
+
+        if status & JIT_BREAK_BIT != 0 {
+            return ControlFlow::Break(
+                self.vm
+                    .jit_pending
+                    .take()
+                    .expect("native completion record"),
+            );
+        }
+        if JitExit::has_status(status, JitExitKind::Return, JitExitReason::Return) {
+            return ControlFlow::Continue(());
+        }
+        match JitExit::decode(status) {
+            Some(JitExit {
+                kind: JitExitKind::Completion | JitExitKind::Budget,
+                ..
+            }) => {
+                return ControlFlow::Break(
+                    self.vm
+                        .jit_pending
+                        .take()
+                        .expect("native completion record"),
+                );
+            }
+            Some(JitExit {
+                kind: JitExitKind::Deopt,
+                pc,
+                ..
+            }) => {
+                self.vm.frame_mut().pc = pc;
+            }
+            Some(JitExit {
+                kind: JitExitKind::EntryRejected | JitExitKind::Continuation,
+                ..
+            }) => {
+                return ControlFlow::Break(CompletionRecord::Throw(JsNativeError::error().into()));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
     }
 
     #[cfg(feature = "jit")]
@@ -3437,7 +3676,7 @@ impl Context {
             if self.vm.frames.len() <= caller_depth {
                 return JitRunOutcome::ReachedCaller;
             }
-            if backend.must_retire_before_interpreter() {
+            if self.active_jit_backend_id == 0 || backend.should_retire_for_context(self) {
                 return JitRunOutcome::RetireAndInterpret;
             }
             let frame = self.vm.frame();
@@ -3540,6 +3779,9 @@ impl Context {
                     &mut completion,
                 ) {
                     return JitRunOutcome::Completed(completion.expect("scheduler completion"));
+                }
+                if self.active_jit_backend_id == 0 || backend.should_retire_for_context(self) {
+                    continue 'scheduler;
                 }
 
                 if self.vm.frames.len() != old_frame_depth {

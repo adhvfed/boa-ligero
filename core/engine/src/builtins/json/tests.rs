@@ -806,3 +806,290 @@ fn json_repeated_records_keep_nested_values_and_number_boundaries() {
     "#,
     )]);
 }
+
+#[test]
+fn json_parse_nested_predicted_objects_mismatches_duplicates_and_reviver() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            // Build >512-byte payload so nested shape prediction, raw key token matching,
+            // and short string value caching all engage across repeated nested records.
+            const rows = [];
+            for (let i = 0; i < 32; i++) {
+                rows.push(
+                    `{"id":${i},"name":"User ${i}","email":"user${i}@example.com",` +
+                    `"roles":["reader","${i % 3 === 0 ? 'editor' : 'viewer'}"],` +
+                    `"meta":{"score":${i * 1.5},"active":${(i & 1) === 0},"tags":["a","b","c"]}}`
+                );
+            }
+            // Mismatched nested shapes: extra key, fewer keys, reordered keys, duplicate key,
+            // escaped key matching predicted slot, numeric key, and whitespace before `:`.
+            rows.push(
+                '{"id":32,"name":"Extra","email":"e@x.com","roles":["reader"],' +
+                '"meta":{"score":1.5,"active":true,"tags":["a"],"extra":99}}'
+            );
+            rows.push(
+                '{"id":33,"name":"Short","email":"s@x.com","roles":[],' +
+                '"meta":{"score":2.5}}'
+            );
+            rows.push(
+                '{"id":34,"name":"Reordered","email":"r@x.com","roles":["viewer"],' +
+                '"meta":{"active":false,"score":3.5,"tags":["c","b"]}}'
+            );
+            rows.push(
+                '{"id":35,"name":"Dup","email":"d@x.com","roles":["editor"],' +
+                '"meta":{"score":4.5,"score":5.5,"active":true,"tags":["a"]}}'
+            );
+            rows.push(
+                '{"id" : 36,"\\u006eame":"Escaped","email":"esc@x.com","roles":["reader"],' +
+                '"meta":{"\\u0073core" : 6.5,"active":false,"1":7,"tags":["b"]}}'
+            );
+            const payload = `{"users":[${rows.join(',')}]}`;
+            for (const text of [payload, `{"mark":"漢","wrap":${payload}}`]) {
+                const raw = JSON.parse(text);
+                const root = raw.wrap ?? raw;
+                if (root.users.length !== 37) return false;
+                for (let i = 0; i < 32; i++) {
+                    const u = root.users[i];
+                    if (u.id !== i || u.name !== `User ${i}` || u.email !== `user${i}@example.com`) return false;
+                    if (u.roles[0] !== 'reader' || u.roles[1] !== (i % 3 === 0 ? 'editor' : 'viewer')) return false;
+                    if (u.meta.score !== i * 1.5 || u.meta.active !== ((i & 1) === 0)) return false;
+                    if (u.meta.tags.join(',') !== 'a,b,c') return false;
+                }
+                if (root.users[32].meta.extra !== 99) return false;
+                if (Object.keys(root.users[33].meta).join(',') !== 'score') return false;
+                if (Object.keys(root.users[34].meta).join(',') !== 'active,score,tags') return false;
+                if (root.users[35].meta.score !== 5.5) return false;
+                if (root.users[36].name !== 'Escaped' || root.users[36].meta.score !== 6.5 || root.users[36].meta[1] !== 7) return false;
+                if (JSON.stringify(root) !== JSON.stringify(root, (_, v) => v)) return false;
+            }
+
+            // Reviver must receive exact raw sources on nested predicted objects (including duplicates).
+            const scoreSources = [];
+            JSON.parse(payload, (key, value, ctx) => {
+                if (key === 'score') scoreSources.push(ctx.source);
+                return value;
+            });
+            if (scoreSources.length !== 37) return false;
+            if (scoreSources[0] !== '0' || scoreSources[1] !== '1.5' || scoreSources[35] !== '5.5' || scoreSources[36] !== '6.5') {
+                return false;
+            }
+
+            // JSON map (object of repeated homogeneous objects) also preserves values and mismatches.
+            const mapEntries = [];
+            for (let i = 0; i < 20; i++) {
+                mapEntries.push(`"k${i}":{"x":${i},"y":${i + 0.5}}`);
+            }
+            mapEntries.push('"k20":{"y":99,"z":1}');
+            const mapObj = JSON.parse(`{${mapEntries.join(',')}}`);
+            return mapObj.k0.x === 0 && mapObj.k19.y === 19.5 && mapObj.k20.y === 99 && mapObj.k20.z === 1 && !('x' in mapObj.k20);
+        })()
+    "#,
+    )]);
+}
+
+#[test]
+fn json_parse_number_edge_cases_and_negative_zero() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const numbers = [
+                '0', '-0', '0.0', '-0.0', '-0.0000', '1', '-1',
+                '1.5', '-1.5', '0.1', '0.2', '0.3', '748.5',
+                '0.00000000000001', '0.000000000000001',
+                '99999999999999.9', '-99999999999999.9',
+                '2147483647', '-2147483648', '2147483648', '-2147483649',
+                '9007199254740991', '9007199254740992', '9007199254740993',
+                '1e500', '-1e500', '1e-500', '-1e-500',
+                '5e-324', '1.7976931348623157e308', '-1.7976931348623157e308',
+                '3.7e-2', '1e+0', '-0e0', '12345678901234567890.123456789',
+            ];
+            for (const text of numbers) {
+                if (!Object.is(JSON.parse(text), Number(text))) return false;
+                // UTF-16 code unit path
+                const wide = JSON.parse(`["漢",${text}]`);
+                if (!Object.is(wide[1], Number(text))) return false;
+            }
+            // Reject invalid number syntax
+            for (const bad of ['00', '-01', '1.', '.5', '+1', '-', '1e', '1e+', 'NaN', 'Infinity']) {
+                let threw = false;
+                try { JSON.parse(bad); } catch (e) { threw = e instanceof SyntaxError; }
+                if (!threw) return false;
+            }
+            return true;
+        })()
+    "#,
+    )]);
+}
+
+#[test]
+fn json_stringify_fast_path_respects_finite_loop_iteration_limit() {
+    // 1. Primitives and empty containers succeed even under limit 0; non-empty containers reject.
+    run_test_actions([
+        TestAction::inspect_context(|context| {
+            context.runtime_limits_mut().set_loop_iteration_limit(0);
+        }),
+        TestAction::assert_eq("JSON.stringify(42)", js_string!("42")),
+        TestAction::assert_eq("JSON.stringify('hello')", js_string!("\"hello\"")),
+        TestAction::assert_eq("JSON.stringify([])", js_string!("[]")),
+        TestAction::assert_eq("JSON.stringify({})", js_string!("{}")),
+        TestAction::assert_runtime_limit_error(
+            "JSON.stringify([1])",
+            RuntimeLimitError::LoopIteration,
+        ),
+        TestAction::assert_runtime_limit_error(
+            "JSON.stringify({ a: 1 })",
+            RuntimeLimitError::LoopIteration,
+        ),
+    ]);
+
+    // 2. Exact iteration count enforcement across nested containers and multiple calls in one frame.
+    let mut ctx = crate::Context::default();
+    ctx.runtime_limits_mut().set_loop_iteration_limit(6);
+    // 2 array elements + 2 props + 2 props = 6 iterations -> succeeds at limit 6.
+    let ok = ctx
+        .eval(crate::Source::from_bytes(
+            "JSON.stringify([{ a: 1, b: 2 }, { a: 3, b: 4 }])",
+        ))
+        .expect("6 iterations fits in limit 6");
+    assert_eq!(
+        ok,
+        JsValue::from(js_string!(r#"[{"a":1,"b":2},{"a":3,"b":4}]"#))
+    );
+
+    // 6 iterations fails at limit 5.
+    ctx.runtime_limits_mut().set_loop_iteration_limit(5);
+    let err = ctx
+        .eval(crate::Source::from_bytes(
+            "JSON.stringify([{ a: 1, b: 2 }, { a: 3, b: 4 }])",
+        ))
+        .expect_err("6 iterations must exceed limit 5");
+    assert_eq!(
+        err.as_engine(),
+        Some(&crate::error::EngineError::RuntimeLimit(
+            RuntimeLimitError::LoopIteration
+        ))
+    );
+
+    // 3. Multiple calls in one frame accumulate loop_iteration_count accurately.
+    ctx.runtime_limits_mut().set_loop_iteration_limit(4);
+    let ok_two = ctx
+        .eval(crate::Source::from_bytes(
+            "(() => JSON.stringify([1, 2]) + JSON.stringify([3, 4]))()",
+        ))
+        .expect("2 + 2 = 4 iterations fits in limit 4");
+    assert_eq!(ok_two, JsValue::from(js_string!("[1,2][3,4]")));
+    let err_three = ctx
+        .eval(crate::Source::from_bytes(
+            "(() => JSON.stringify([1, 2]) + JSON.stringify([3, 4]) + JSON.stringify([5]))()",
+        ))
+        .expect_err("2 + 2 + 1 = 5 iterations must exceed limit 4");
+    assert_eq!(
+        err_three.as_engine(),
+        Some(&crate::error::EngineError::RuntimeLimit(
+            RuntimeLimitError::LoopIteration
+        ))
+    );
+
+    // 4. Restarting from fast path into slow path (e.g. due to UTF-16 or getter) does not double-debit.
+    ctx.runtime_limits_mut().set_loop_iteration_limit(4);
+    let ok_restart = ctx
+        .eval(crate::Source::from_bytes(
+            "JSON.stringify([{ a: 1 }, { a: '漢' }])",
+        ))
+        .expect("2 array elems + 2 props = 4 must not double-debit on UTF-16 restart");
+    assert_eq!(
+        ok_restart,
+        JsValue::from(js_string!(r#"[{"a":1},{"a":"漢"}]"#))
+    );
+}
+
+#[test]
+fn json_heavy_roundtrip_checksum_parity() {
+    let source = r#"
+        const data = {
+          users: Array.from({ length: 500 }, (_, i) => ({
+            id: i,
+            name: 'User ' + i,
+            email: 'user' + i + '@example.com',
+            roles: ['reader', i % 3 === 0 ? 'editor' : 'viewer'],
+            meta: { score: i * 1.5, active: (i & 1) === 0, tags: ['a', 'b', 'c'] },
+          })),
+        };
+        const payload = JSON.stringify(data);
+        function run() {
+          let acc = 0;
+          for (let i = 0; i < 30; i++) {
+            const parsed = JSON.parse(payload);
+            acc += parsed.users.length + parsed.users[i % 500].meta.score;
+            const out = JSON.stringify(parsed);
+            acc += out.length;
+          }
+          return Math.round(acc);
+        }
+        run();
+    "#;
+
+    for (loop_limit, with_interrupt) in
+        [(u64::MAX, false), (100_000_000, false), (100_000_000, true)]
+    {
+        let mut ctx = crate::Context::builder().build().unwrap();
+        ctx.runtime_limits_mut()
+            .set_loop_iteration_limit(loop_limit);
+        let _interrupt = with_interrupt.then(|| ctx.interrupt_handle());
+        let result = ctx
+            .eval(crate::Source::from_bytes(source))
+            .expect("js-json-heavy must succeed");
+        assert_eq!(
+            result,
+            JsValue::new(2_171_363),
+            "checksum mismatch for loop_limit={loop_limit} with_interrupt={with_interrupt}"
+        );
+    }
+}
+
+#[test]
+fn json_stringify_fast_path_large_object_aborts_on_interrupt_and_deadline() {
+    use std::time::{Duration, Instant};
+
+    let mut ctx = crate::Context::default();
+    let obj = ctx
+        .eval(crate::Source::from_bytes(
+            r#"
+            const big = {};
+            for (let i = 0; i < 4000; i++) {
+                big['k' + i] = i;
+            }
+            big;
+            "#,
+        ))
+        .expect("build large object");
+
+    // Verify the object uses the fast serializer when healthy.
+    let fast_ok = super::stringify::fast::stringify(&obj, &mut ctx)
+        .expect("healthy fast stringify must succeed");
+    assert!(
+        fast_ok.is_some(),
+        "4000-key plain integer object must serialize on the fast path"
+    );
+
+    // Interrupt aborts inside the large-object named-slot loop.
+    let handle = ctx.interrupt_handle();
+    handle.interrupt();
+    let interrupted = super::stringify::fast::stringify(&obj, &mut ctx)
+        .expect_err("interrupted large object stringify must abort");
+    assert_eq!(
+        interrupted.as_engine(),
+        Some(&crate::error::EngineError::Interrupted)
+    );
+    handle.clear();
+
+    // Expired execution deadline aborts inside the large-object named-slot loop.
+    ctx.replace_execution_deadline(Instant::now().checked_sub(Duration::from_secs(1)));
+    let expired = super::stringify::fast::stringify(&obj, &mut ctx)
+        .expect_err("expired deadline must abort large object stringify");
+    assert_eq!(
+        expired.as_engine(),
+        Some(&crate::error::EngineError::ExecutionDeadlineExceeded)
+    );
+}

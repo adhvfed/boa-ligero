@@ -537,15 +537,24 @@ impl Realm {
 
     #[cfg(feature = "jit")]
     pub(crate) fn clear_jit_backend(&self) {
-        let old = std::mem::replace(
-            &mut *self.inner.jit_backend.borrow_mut(),
-            RealmJitState::Uninitialized,
-        );
-        // A checked-out backend may still return from a host call into native code.
-        if matches!(old, RealmJitState::Active(_)) {
-            self.inner.jit_global_names.borrow_mut().clear();
+        let mut state = self.inner.jit_backend.borrow_mut();
+        match &*state {
+            RealmJitState::CheckedOut => {
+                // Leave `CheckedOut` intact while a checked-out backend is live
+                // on the stack so no second backend can be created for this
+                // realm. The outer check-in will drop it cleanly.
+                self.inner.jit_global_names.borrow_mut().clear();
+            }
+            RealmJitState::Active(_) => {
+                let old = std::mem::replace(&mut *state, RealmJitState::Uninitialized);
+                self.inner.jit_global_names.borrow_mut().clear();
+                drop(state);
+                drop(old);
+            }
+            RealmJitState::Uninitialized | RealmJitState::Retired => {
+                *state = RealmJitState::Uninitialized;
+            }
         }
-        drop(old);
     }
 
     #[cfg(feature = "jit")]

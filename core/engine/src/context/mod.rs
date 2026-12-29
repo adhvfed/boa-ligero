@@ -261,6 +261,7 @@ impl Default for Context {
 
 #[cfg(feature = "jit")]
 pub(crate) struct ContextJitConfig {
+    pub(crate) id: u64,
     pub(crate) thresholds: crate::jit::JitThresholds,
     pub(crate) thresholds_generation: u64,
     pub(crate) diagnostic_limits: Option<crate::jit::JitDiagnosticLimits>,
@@ -273,6 +274,7 @@ impl ContextJitConfig {
     fn new() -> Self {
         let generation = next_jit_config_generation();
         Self {
+            id: generation,
             thresholds: crate::jit::JitThresholds::default(),
             thresholds_generation: generation,
             diagnostic_limits: None,
@@ -344,6 +346,7 @@ impl Context {
     /// realm's backend.
     #[cfg(feature = "jit")]
     pub fn disable_jit(&mut self) {
+        crate::jit::mark_active_backend_disabled(self);
         self.jit_config = None;
         self.active_jit_backend_id = 0;
         self.active_jit_realm_addr = std::ptr::null();
@@ -351,6 +354,12 @@ impl Context {
         self.collects_jit_feedback = false;
         self.vm.reset_native_leaf_entries();
         self.realm().clear_jit_backend();
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_config_id(&self) -> Option<u64> {
+        self.jit_config.as_deref().map(|config| config.id)
     }
 
     /// Check whether this context has the Cranelift tier enabled for the
@@ -500,7 +509,8 @@ impl Context {
         realm: &Realm,
     ) -> Option<Box<crate::jit::JitBackend>> {
         let config = self.jit_config.as_deref()?;
-        let (thresholds, thresholds_gen, diagnostic_limits, diagnostics_gen) = (
+        let (config_id, thresholds, thresholds_gen, diagnostic_limits, diagnostics_gen) = (
+            config.id,
             config.thresholds,
             config.thresholds_generation,
             config.diagnostic_limits,
@@ -511,6 +521,7 @@ impl Context {
             crate::realm::RealmJitState::Uninitialized => {
                 drop(state);
                 let mut backend = Box::new(crate::jit::JitBackend::try_new()?);
+                backend.set_config_id(config_id);
                 backend.sync_context_config(
                     thresholds,
                     thresholds_gen,
@@ -521,6 +532,7 @@ impl Context {
                 Some(backend)
             }
             crate::realm::RealmJitState::Active(mut backend) => {
+                backend.set_config_id(config_id);
                 backend.sync_context_config(
                     thresholds,
                     thresholds_gen,
@@ -545,10 +557,14 @@ impl Context {
         backend: Option<Box<crate::jit::JitBackend>>,
         stats_before: &crate::jit::JitStats,
         retired_stats_after: Option<&crate::jit::JitStats>,
+        checked_out_config_id: Option<u64>,
+        retires_realm: bool,
     ) {
+        let same_config =
+            checked_out_config_id.is_some() && self.jit_config_id() == checked_out_config_id;
         if let Some(backend) = backend {
             let stats_after = backend.stats();
-            if let Some(config) = self.jit_config.as_deref_mut() {
+            if same_config && let Some(config) = self.jit_config.as_deref_mut() {
                 config.stats.add_delta(stats_before, &stats_after);
                 let mut state = realm.jit_state().borrow_mut();
                 debug_assert!(matches!(*state, crate::realm::RealmJitState::CheckedOut));
@@ -562,14 +578,15 @@ impl Context {
                 drop(backend);
             }
         } else {
-            if let (Some(config), Some(stats_after)) =
-                (self.jit_config.as_deref_mut(), retired_stats_after)
+            if same_config
+                && let (Some(config), Some(stats_after)) =
+                    (self.jit_config.as_deref_mut(), retired_stats_after)
             {
                 config.stats.add_delta(stats_before, stats_after);
             }
             let mut state = realm.jit_state().borrow_mut();
             if matches!(*state, crate::realm::RealmJitState::CheckedOut) {
-                *state = if self.jit_config.is_some() {
+                *state = if retires_realm && same_config {
                     crate::realm::RealmJitState::Retired
                 } else {
                     crate::realm::RealmJitState::Uninitialized
@@ -596,12 +613,19 @@ impl Context {
         &mut self,
         f: impl FnOnce(&mut crate::jit::JitBackend) -> R,
     ) -> Option<R> {
-        self.jit_config.as_ref()?;
+        let config_id = self.jit_config_id()?;
         let realm = self.realm().clone();
         let mut backend = self.checkout_realm_jit_backend(&realm)?;
         let stats_before = backend.stats();
         let result = f(&mut backend);
-        self.checkin_realm_jit_backend(&realm, Some(backend), &stats_before, None);
+        self.checkin_realm_jit_backend(
+            &realm,
+            Some(backend),
+            &stats_before,
+            None,
+            Some(config_id),
+            false,
+        );
         Some(result)
     }
 

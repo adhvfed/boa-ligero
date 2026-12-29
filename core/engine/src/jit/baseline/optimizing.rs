@@ -3109,7 +3109,8 @@ fn try_fast_call(
             return Some(BoundaryStatus::Unwound);
         }
         let current = ctx.runtime_limits();
-        if ctx.requires_exact_instruction_budget()
+        if ctx.active_jit_backend_id == 0
+            || ctx.requires_exact_instruction_budget()
             || current.loop_iteration_limit() != u64::MAX
             || current.stack_size_limit() != limits.stack_size_limit()
             || current.recursion_limit() != limits.recursion_limit()
@@ -3357,7 +3358,8 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
         return BoundaryStatus::Unwound;
     }
     let current = ctx.runtime_limits();
-    if ctx.requires_exact_instruction_budget()
+    if ctx.active_jit_backend_id == 0
+        || ctx.requires_exact_instruction_budget()
         || current.loop_iteration_limit() != u64::MAX
         || current.stack_size_limit() != limits.stack_size_limit()
         || current.recursion_limit() != limits.recursion_limit()

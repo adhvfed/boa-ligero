@@ -1,4 +1,4 @@
-mod fast;
+pub(super) mod fast;
 
 use std::rc::Rc;
 

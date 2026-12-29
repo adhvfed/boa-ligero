@@ -101,7 +101,29 @@ fn live_native_runtime(context: &Context) -> Option<NativeRuntime> {
         .then_some(runtime)
 }
 
-fn enter_direct_call(context: &mut Context) -> Option<CompiledEntry> {
+pub(crate) struct DirectCallGuard {
+    context: *const Context,
+    backend_id: u64,
+}
+
+impl Drop for DirectCallGuard {
+    fn drop(&mut self) {
+        NATIVE_RUNTIME.with(|slot| {
+            if let Some(mut runtime) = slot.get()
+                && runtime.backend_id == self.backend_id
+                && std::ptr::eq(runtime.context, self.context)
+            {
+                // SAFETY: `DirectCallGuard` lives strictly inside the enclosing
+                // `with_native_runtime` scope, and all inner `NativeRuntimeScope`
+                // guards have dropped before this guard drops. Updating the
+                // depth counter cannot re-enter the VM or JIT.
+                unsafe { runtime.backend.as_mut() }.leave_native_call();
+            }
+        });
+    }
+}
+
+fn enter_direct_call(context: &mut Context) -> Option<(CompiledEntry, DirectCallGuard)> {
     let frame = context.vm.frame();
     if frame.realm.addr() != context.active_jit_realm_addr {
         return None;
@@ -121,14 +143,59 @@ fn enter_direct_call(context: &mut Context) -> Option<CompiledEntry> {
         CompiledEntry::Specialized(_) => backend.direct_specialized_calls += 1,
         CompiledEntry::Boxed(_) => backend.direct_boxed_calls += 1,
     }
-    Some(entry)
+    Some((
+        entry,
+        DirectCallGuard {
+            context: std::ptr::from_ref(context),
+            backend_id: runtime.backend_id,
+        },
+    ))
 }
 
-pub(crate) fn leave_direct_call(context: &Context) {
-    let mut runtime = live_native_runtime(context).expect("live direct call");
-    // SAFETY: a prepared call holds the caller's native scope until it
-    // returns. Updating the depth counter cannot re-enter the VM or JIT.
-    unsafe { runtime.backend.as_mut() }.leave_native_call();
+/// Temporarily clear the ambient native runtime slot while running `operation`.
+///
+/// Prepared call-free leaves and their direct interpreter continuations use
+/// this so property getters and setters triggered inside them run on the
+/// interpreter path without re-entering the active JIT backend.
+pub(crate) fn suspend_native_runtime<R>(operation: impl FnOnce() -> R) -> R {
+    NATIVE_RUNTIME.with(|slot| {
+        let _scope = NativeRuntimeScope::replace(slot, None);
+        operation()
+    })
+}
+
+/// Mark the ambient native runtime backend for `context`, if any, as disabled
+/// so compiled callers immediately deopt and the outer check-in drops it.
+pub(crate) fn mark_active_backend_disabled(context: &Context) {
+    NATIVE_RUNTIME.with(|slot| {
+        if let Some(mut runtime) = slot.get()
+            && std::ptr::eq(runtime.context, context)
+        {
+            // SAFETY: called from host code running inside `with_native_runtime`
+            // while no `with_native_backend` borrow is active (`NATIVE_RUNTIME`
+            // is cleared whenever `with_native_backend` holds `&mut JitBackend`).
+            unsafe { runtime.backend.as_mut() }.mark_disabled();
+        }
+    });
+}
+
+/// Returns whether restoring `active_jit_backend_id = backend_id` is safe.
+///
+/// If an ambient runtime for `(context, backend_id)` is currently installed,
+/// restoration is permitted only while that backend is still healthy.
+pub(crate) fn native_runtime_allows_restore(context: &Context, backend_id: u64) -> bool {
+    NATIVE_RUNTIME.with(|slot| {
+        if let Some(runtime) = slot.get()
+            && runtime.backend_id == backend_id
+            && std::ptr::eq(runtime.context, context)
+        {
+            // SAFETY: `NATIVE_RUNTIME` is only populated while no mutable borrow
+            // via `with_native_backend` is active.
+            !unsafe { runtime.backend.as_ref() }.should_drop()
+        } else {
+            true
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1797,6 +1864,7 @@ enum JitBackendHealth {
     Compromised,
     RetiringResourceOverrun,
     RetiringCompilationFailure,
+    RetiringDisabled,
 }
 
 /// A source-free point at which the native module returned an error.
@@ -1863,6 +1931,9 @@ fn same_frame_jump_target(instr: &Instruction) -> Option<u32> {
 /// realm.
 pub struct JitBackend {
     id: u64,
+    /// Generation id of the `ContextJitConfig` under which this backend was
+    /// checked out (`0` for standalone test backends).
+    config_id: u64,
     /// Set after generated code returns metadata that cannot be reconciled
     /// with the immutable artifact contract. A compromised backend is never
     /// retained or entered again by the context-owned scheduler.
@@ -2093,6 +2164,7 @@ impl JitBackend {
         let id = NEXT_BACKEND_ID.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             id,
+            config_id: 0,
             health: JitBackendHealth::Active,
             module: ManuallyDrop::new(module),
             next_fn_id: 0,
@@ -2215,6 +2287,25 @@ impl JitBackend {
         true
     }
 
+    /// Run `operation` with `native_call_depth` incremented and unconditionally
+    /// restored on drop (including panic unwind).
+    pub(crate) fn with_native_call<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        struct LeaveNativeCallGuard<'a>(&'a mut JitBackend);
+        impl Drop for LeaveNativeCallGuard<'_> {
+            fn drop(&mut self) {
+                self.0.leave_native_call();
+            }
+        }
+        if !self.enter_native_call() {
+            return None;
+        }
+        let guard = LeaveNativeCallGuard(self);
+        Some(operation(guard.0))
+    }
+
     /// A ready callee reuses the current runtime scope. Check stack headroom
     /// periodically before extending the chain beyond the scheduler limit.
     fn enter_direct_native_call(&mut self) -> bool {
@@ -2239,6 +2330,18 @@ impl JitBackend {
         self.id
     }
 
+    pub(crate) fn set_config_id(&mut self, config_id: u64) {
+        self.config_id = config_id;
+    }
+
+    pub(crate) fn matches_config_id(&self, current: Option<u64>) -> bool {
+        self.config_id == 0 || current == Some(self.config_id)
+    }
+
+    pub(crate) fn should_retire_for_context(&self, context: &Context) -> bool {
+        self.should_drop() || !self.matches_config_id(context.jit_config_id())
+    }
+
     #[cfg(test)]
     const fn is_compromised(&self) -> bool {
         matches!(self.health, JitBackendHealth::Compromised)
@@ -2249,10 +2352,22 @@ impl JitBackend {
         matches!(self.health, JitBackendHealth::RetiringResourceOverrun)
     }
 
+    #[cfg(test)]
     pub(crate) const fn must_retire_before_interpreter(&self) -> bool {
         matches!(
             self.health,
             JitBackendHealth::RetiringResourceOverrun
+                | JitBackendHealth::RetiringCompilationFailure
+        )
+    }
+
+    /// Whether retiring this backend should mark the owning realm `Retired`
+    /// (true for faults/compromise, false for explicit `disable_jit()`).
+    pub(crate) const fn retires_realm(&self) -> bool {
+        matches!(
+            self.health,
+            JitBackendHealth::Compromised
+                | JitBackendHealth::RetiringResourceOverrun
                 | JitBackendHealth::RetiringCompilationFailure
         )
     }
@@ -2263,6 +2378,12 @@ impl JitBackend {
 
     pub(crate) fn mark_compromised(&mut self) {
         self.health = JitBackendHealth::Compromised;
+    }
+
+    pub(crate) fn mark_disabled(&mut self) {
+        if self.health == JitBackendHealth::Active {
+            self.health = JitBackendHealth::RetiringDisabled;
+        }
     }
 
     fn mark_resource_overrun(&mut self) {
@@ -2532,7 +2653,9 @@ impl JitBackend {
         });
         match self.health {
             JitBackendHealth::Active => {}
-            JitBackendHealth::Compromised => return LoopRegionAction::Closed,
+            JitBackendHealth::Compromised | JitBackendHealth::RetiringDisabled => {
+                return LoopRegionAction::Closed;
+            }
             JitBackendHealth::RetiringResourceOverrun
             | JitBackendHealth::RetiringCompilationFailure => {
                 self.update_osr_counters(|counters| {
@@ -2713,7 +2836,8 @@ impl JitBackend {
             JitBackendHealth::Active => {}
             JitBackendHealth::Compromised => return JitLoopScheduleAction::Invalid,
             JitBackendHealth::RetiringResourceOverrun
-            | JitBackendHealth::RetiringCompilationFailure => {
+            | JitBackendHealth::RetiringCompilationFailure
+            | JitBackendHealth::RetiringDisabled => {
                 return JitLoopScheduleAction::Closed;
             }
         }
@@ -3999,7 +4123,7 @@ impl JitBackend {
 
     /// Temporarily expose `self` as the ambient native runtime for `context`
     /// while `operation` runs with exclusive access to `context`.
-    pub(in crate::jit) fn with_native_runtime<R>(
+    pub(crate) fn with_native_runtime<R>(
         &mut self,
         context: &mut Context,
         operation: impl FnOnce(&mut Context) -> R,
@@ -11960,6 +12084,489 @@ mod tests {
         // ...and the helper mutated the real VM stack (value is observable).
         let top = context.vm.stack.pop();
         assert_eq!(top.as_i32(), Some(7));
+    }
+
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    #[test]
+    fn interpreted_eval_nested_eval_callbacks_and_match_lengths_retain_jit() {
+        use crate::Source;
+        use std::time::{Duration, Instant};
+
+        // 1. Hot function inside `(0, eval)(...)`, nested `(0, eval)("(0, eval)(...)")`,
+        //    and throwing/catching exceptions across `eval` all compile and enter JIT.
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        configure_for_tests(&mut ctx, true);
+        let result = ctx
+            .eval(Source::from_bytes(
+                r#"
+                const single = (0, eval)(`
+                    function sum(n) {
+                        let s = 0;
+                        for (let i = 0; i < n; i++) s += i;
+                        return s;
+                    }
+                    sum(100) + sum(100);
+                `);
+                const nested = (0, eval)(`
+                    (0, eval)('function mul(a, b) { let r = 0; for (let i = 0; i < b; i++) r += a; return r; } mul(7, 50) + mul(7, 50);')
+                `);
+                let caught = '';
+                try {
+                    (0, eval)(`
+                        (0, eval)('throw new TypeError("across-eval")')
+                    `);
+                } catch (e) {
+                    caught = e.message;
+                }
+                const afterCatch = (0, eval)(`
+                    function post(n) { let s = 0; for (let i = 0; i < n; i++) s += 2; return s; }
+                    post(40) + post(40);
+                `);
+                `${single}:${nested}:${caught}:${afterCatch}`
+                "#,
+            ))
+            .expect("eval JIT test must succeed");
+        assert_eq!(
+            result,
+            JsValue::from(js_string!("9900:700:across-eval:160"))
+        );
+        let stats = ctx.jit_stats().expect("JIT stats");
+        assert!(
+            stats.native_entries > 0,
+            "hot functions inside (0, eval) must enter JIT: {stats:?}"
+        );
+
+        // 2. Cold top-level script calling Array.prototype.map works under finite
+        //    loop_iteration_limit and an execution deadline, and still enforces tiny limits.
+        let mut cb_ctx = Context::builder().jit(true).build().unwrap();
+        configure_for_tests(&mut cb_ctx, true);
+        cb_ctx
+            .runtime_limits_mut()
+            .set_loop_iteration_limit(100_000_000);
+        cb_ctx.replace_execution_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        let mapped = cb_ctx
+            .eval(Source::from_bytes(
+                r#"
+                const dense = Array.from({ length: 512 }, (_, i) => i);
+                function plus(x, i) { return x + i + 1; }
+                const small = [0, 1, 2, 3];
+                for (let i = 0; i < 64; ++i) small.map(plus);
+                const out = dense.map(plus);
+                out[0] + out[511];
+                "#,
+            ))
+            .expect("cold top-level map must succeed");
+        assert_eq!(mapped, JsValue::new(1024));
+        let cb_stats = cb_ctx.jit_stats().expect("JIT stats");
+        assert!(
+            cb_stats.optimizing.compile_time_ns > 0,
+            "Array.prototype.map from cold top-level script must compile callback kernel: {cb_stats:?}"
+        );
+
+        cb_ctx.runtime_limits_mut().set_loop_iteration_limit(10);
+        let err = cb_ctx
+            .eval(Source::from_bytes("dense.map(plus)"))
+            .expect_err("tiny loop limit must reject dense.map");
+        assert_eq!(
+            err.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+
+        // 3. Fused Counted and MatchLengths RegExp loops run when invoked through `(0, eval)`
+        //    under finite loop_iteration_limit and still enforce tiny limits.
+        let mut re_ctx = Context::builder().jit(true).build().unwrap();
+        configure_for_tests(&mut re_ctx, false);
+        re_ctx
+            .runtime_limits_mut()
+            .set_loop_iteration_limit(100_000_000);
+        crate::builtins::regexp::fused::COUNTED_BATCHES.set(0);
+        let matched_len = re_ctx
+            .eval(Source::from_bytes(
+                r#"
+                function countMatches(text) {
+                    const re = /[a-z]+/g;
+                    let m;
+                    let total = 0;
+                    while ((m = re.exec(text)) !== null) {
+                        total += m[0].length;
+                    }
+                    return total;
+                }
+                function countedExec(n) {
+                    const re = /abc/g;
+                    for (let i = 0; i < n; i++) {
+                        re.exec("xxabcyy");
+                    }
+                    return re.lastIndex;
+                }
+                const s = 'alpha 123 beta 456 gamma '.repeat(20);
+                (0, eval)(
+                    "countMatches(s) + countMatches(s) + countMatches(s) + countedExec(20) + countedExec(20) + countedExec(20)"
+                );
+                "#,
+            ))
+            .expect("RegExp loops invoked through (0, eval) must succeed");
+        assert_eq!(matched_len, JsValue::new(840));
+        assert!(
+            crate::builtins::regexp::fused::COUNTED_BATCHES.get() > 0,
+            "Counted fused RegExp loop must run through (0, eval) under finite loop_iteration_limit"
+        );
+        let re_stats = re_ctx.jit_stats().expect("JIT stats");
+        assert!(
+            re_stats.native_entries > 0,
+            "RegExp functions invoked through (0, eval) must enter JIT: {re_stats:?}"
+        );
+
+        re_ctx.runtime_limits_mut().set_loop_iteration_limit(5);
+        let re_err = re_ctx
+            .eval(Source::from_bytes("countMatches('a b c d e f g h i j')"))
+            .expect_err("tiny loop limit must abort MatchLengths");
+        assert_eq!(
+            re_err.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[test]
+    fn host_callback_disable_jit_and_reenable_inside_compiled_direct_call_and_eval() {
+        use crate::{NativeFunction, Source, property::Attribute, realm::RealmJitState};
+
+        // Case 1: Host callback invoked from a compiled direct callee calls `disable_jit()`.
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        configure_for_tests(&mut ctx, false);
+        let disable_only = NativeFunction::from_fn_ptr(|_, _, context| {
+            context.disable_jit();
+            Ok(JsValue::new(10))
+        })
+        .to_js_function(ctx.realm());
+        ctx.register_global_property(js_string!("disableOnly"), disable_only, Attribute::all())
+            .unwrap();
+
+        let out = ctx
+            .eval(Source::from_bytes(
+                r#"
+                function inner(trigger) {
+                    let s = 1;
+                    for (let i = 0; i < 4; i++) s += i;
+                    return trigger ? s + disableOnly() : s;
+                }
+                function outer(trigger) {
+                    let a = inner(false);
+                    let b = inner(trigger);
+                    return a + b;
+                }
+                // Warm up both `outer` and `inner` so `outer -> inner` uses direct call.
+                outer(false);
+                outer(false);
+                outer(true);
+                "#,
+            ))
+            .expect("disable_jit() from direct compiled callee must not panic");
+        assert_eq!(out, JsValue::new(24));
+        assert!(!ctx.jit_enabled());
+        assert_eq!(ctx.active_jit_backend_id, 0);
+        assert!(ctx.active_jit_realm_addr.is_null());
+        assert!(matches!(
+            *ctx.realm().jit_state().borrow(),
+            RealmJitState::Uninitialized
+        ));
+
+        // Case 2: Host callback calls `disable_jit(); enable_jit(); eval(...)` both
+        // directly from a direct compiled callee and via `(0, eval)(...)`.
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        configure_for_tests(&mut ctx, false);
+        let disable_enable_eval = NativeFunction::from_fn_ptr(|_, _, context| {
+            context.disable_jit();
+            context.enable_jit();
+            context.eval(Source::from_bytes("20 + 22"))
+        })
+        .to_js_function(ctx.realm());
+        ctx.register_global_property(
+            js_string!("disableEnableEval"),
+            disable_enable_eval,
+            Attribute::all(),
+        )
+        .unwrap();
+
+        let out = ctx
+            .eval(Source::from_bytes(
+                r#"
+                function inner(mode) {
+                    let s = 0;
+                    for (let i = 0; i < 4; i++) s += i;
+                    if (mode === 1) return s + disableEnableEval();
+                    if (mode === 2) return s + (0, eval)("disableEnableEval()");
+                    return s;
+                }
+                function outer(mode) {
+                    return inner(0) + inner(mode);
+                }
+                outer(0);
+                outer(0);
+                outer(1) + outer(2);
+                "#,
+            ))
+            .expect("disable_jit(); enable_jit(); eval() inside compiled direct call must succeed");
+        assert_eq!(out, JsValue::new(108));
+        assert!(
+            ctx.jit_enabled(),
+            "re-enabled JIT must remain enabled after outer backend retires cleanly"
+        );
+        assert_eq!(ctx.active_jit_backend_id, 0);
+        assert!(ctx.active_jit_realm_addr.is_null());
+        assert!(
+            !matches!(*ctx.realm().jit_state().borrow(), RealmJitState::CheckedOut),
+            "realm must never stay CheckedOut after check-in"
+        );
+        let after = ctx
+            .eval(Source::from_bytes(
+                "function fresh(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } fresh(10) + fresh(10);",
+            ))
+            .expect("execution after disable/enable cycle must succeed");
+        assert_eq!(after, JsValue::new(90));
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[test]
+    fn host_callback_panic_caught_by_catch_unwind_restores_jit_state_and_cross_realm() {
+        use crate::{NativeFunction, Source, property::Attribute, realm::RealmJitState};
+
+        // 1. Same-realm panic inside a checked-out JIT backend (including nested
+        //    `eval` via `with_native_call` and a warmed-up compiled leaf entry).
+        let mut ctx = Context::builder().jit(true).build().unwrap();
+        ctx.set_jit_thresholds(JitThresholds {
+            function_entries: 4,
+            loop_backedges: 16,
+        });
+        let boom = NativeFunction::from_fn_ptr(|_, _, _| -> crate::JsResult<JsValue> {
+            panic!("intentional host panic inside JIT scheduler");
+        })
+        .to_js_function(ctx.realm());
+        ctx.register_global_property(js_string!("boom"), boom, Attribute::all())
+            .unwrap();
+
+        ctx.eval(Source::from_bytes(
+            r#"
+            function leaf(x) { return x + 1; }
+            function warm(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += leaf(i);
+                return s;
+            }
+            for (let k = 0; k < 10; k++) warm(4);
+            "#,
+        ))
+        .expect("warmup must succeed");
+        assert!(
+            ctx.jit_stats().expect("JIT stats").native_entries > 0,
+            "warmup must compile and enter JIT before testing panic unwind"
+        );
+
+        // Unwind directly through `run_checked_out_jit_backend` -> `with_native_runtime`
+        // -> `(0, eval)` (`with_native_call` + `NativeRuntimeScope`).
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(ctx.eval(Source::from_bytes("(0, eval)('boom()')")));
+        }));
+        assert!(panicked.is_err(), "host panic must unwind");
+        assert_eq!(
+            ctx.active_jit_backend_id, 0,
+            "active_jit_backend_id must be reset to 0 after panic unwind"
+        );
+        assert!(ctx.active_jit_realm_addr.is_null());
+        assert!(
+            !matches!(*ctx.realm().jit_state().borrow(), RealmJitState::CheckedOut),
+            "realm must not remain wedged in CheckedOut after panic unwind"
+        );
+        // Subsequent execution invoking the previously-compiled leaf must not UAF/crash.
+        let recovered = ctx
+            .eval(Source::from_bytes("leaf(41) + warm(4)"))
+            .expect("execution after caught panic must succeed cleanly");
+        assert_eq!(recovered, JsValue::new(52));
+
+        // 2. Cross-realm panic inside a foreign realm checked out via
+        //    `run_cross_realm_until_depth`.
+        let foreign = ctx.create_realm().unwrap();
+        let parent = ctx.enter_realm(foreign.clone());
+        let foreign_boom = NativeFunction::from_fn_ptr(|_, _, _| -> crate::JsResult<JsValue> {
+            panic!("intentional cross-realm host panic inside JIT scheduler");
+        })
+        .to_js_function(ctx.realm());
+        ctx.register_global_property(js_string!("foreignBoom"), foreign_boom, Attribute::all())
+            .unwrap();
+        let foreign_fn = ctx
+            .eval(Source::from_bytes(
+                r#"
+                function foreignLeaf(x) { return x + 2; }
+                function foreignWarm(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s += foreignLeaf(i);
+                    return s;
+                }
+                function foreignRun(shouldPanic) {
+                    if (shouldPanic) foreignBoom();
+                    return foreignLeaf(4);
+                }
+                for (let k = 0; k < 10; k++) foreignWarm(4);
+                foreignRun;
+                "#,
+            ))
+            .expect("foreign warmup must succeed");
+        ctx.enter_realm(parent);
+        ctx.register_global_property(js_string!("foreignRun"), foreign_fn, Attribute::all())
+            .unwrap();
+
+        let parent_realm = ctx.realm().clone();
+        let cross_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(ctx.eval(Source::from_bytes("foreignRun(true)")));
+        }));
+        assert!(
+            cross_panicked.is_err(),
+            "cross-realm host panic must unwind"
+        );
+        assert_eq!(ctx.active_jit_backend_id, 0);
+        assert!(ctx.active_jit_realm_addr.is_null());
+        assert!(!matches!(
+            *parent_realm.jit_state().borrow(),
+            RealmJitState::CheckedOut
+        ));
+        assert!(!matches!(
+            *foreign.jit_state().borrow(),
+            RealmJitState::CheckedOut
+        ));
+        // Subsequent execution invoking the previously-compiled foreign leaf must not UAF/crash.
+        let after_cross = ctx
+            .eval(Source::from_bytes("foreignRun(false) + foreignLeaf(40)"))
+            .expect("post-cross-realm-panic execution must succeed cleanly");
+        assert_eq!(after_cross, JsValue::new(48));
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[test]
+    fn nested_retire_and_interpret_stops_retiring_backend_compiled_execution() {
+        use crate::{NativeFunction, Source, property::Attribute};
+
+        thread_local! {
+            static OBSERVED_ACTIVE_IDS: Cell<(u64, u64)> = const { Cell::new((u64::MAX, u64::MAX)) };
+        }
+
+        for via_eval in [false, true] {
+            let mut ctx = Context::builder().jit(true).build().unwrap();
+            configure_for_tests(&mut ctx, false);
+
+            OBSERVED_ACTIVE_IDS.set((u64::MAX, u64::MAX));
+            let probe_mid = NativeFunction::from_fn_ptr(|_, _, context| {
+                OBSERVED_ACTIVE_IDS
+                    .with(|ids| ids.set((context.active_jit_backend_id, ids.get().1)));
+                Ok(JsValue::new(1))
+            })
+            .to_js_function(ctx.realm());
+            let probe_outer = NativeFunction::from_fn_ptr(|_, _, context| {
+                OBSERVED_ACTIVE_IDS
+                    .with(|ids| ids.set((ids.get().0, context.active_jit_backend_id)));
+                Ok(JsValue::new(2))
+            })
+            .to_js_function(ctx.realm());
+            ctx.register_global_property(js_string!("probeMid"), probe_mid, Attribute::all())
+                .unwrap();
+            ctx.register_global_property(js_string!("probeOuter"), probe_outer, Attribute::all())
+                .unwrap();
+
+            ctx.eval(Source::from_bytes(
+                r#"
+                function afterLeaf(x) { return x + 10; }
+                function trigger(a, b) {
+                    let s = a + b;
+                    for (let i = 0; i < 4; i++) s += i;
+                    return s;
+                }
+                function mid(doRetire, viaEval) {
+                    let res = 0;
+                    if (doRetire) {
+                        if (viaEval) {
+                            res = (0, eval)("function inEval(x, y) { let t = x + y; for (let i = 0; i < 4; i++) t += i; return t; } inEval(3, 4) + inEval(5, 6);");
+                        } else {
+                            res = trigger(3, 4) + trigger(5, 6);
+                        }
+                        res += probeMid() + afterLeaf(1);
+                    } else {
+                        res = afterLeaf(1);
+                    }
+                    return res;
+                }
+                function outer(doRetire, viaEval) {
+                    let a = mid(false, viaEval);
+                    let b = mid(doRetire, viaEval);
+                    let c = doRetire ? probeOuter() + afterLeaf(2) : 0;
+                    return a + b + c;
+                }
+                // Warm up `afterLeaf`, `mid`, and `outer` so `outer -> mid` is compiled.
+                outer(false, false);
+                outer(false, false);
+                "#,
+            ))
+            .expect("warmup must succeed");
+
+            // Force the next compilation attempt (inside `trigger` or `inEval`)
+            // to retire the backend via a module failure.
+            ctx.with_jit_backend_mut(|backend| {
+                backend.set_thresholds(JitThresholds {
+                    function_entries: 1,
+                    loop_backedges: u32::MAX,
+                });
+                backend.admission_min_straight_line_instructions = 0;
+                backend.fail_next_module_stage_for_test(JitModuleFailureStage::NativeDefine);
+            })
+            .expect("checked-in JIT backend");
+
+            let leaf_entries_before = ctx.vm.native_leaf_entries();
+            let result = ctx
+                .eval(Source::from_bytes(if via_eval {
+                    "outer(true, true)"
+                } else {
+                    "outer(true, false)"
+                }))
+                .expect("nested RetireAndInterpret must finish accurately in interpreter");
+            // Expected:
+            // a = afterLeaf(1) = 11
+            // inEval/trigger: (3+4+6) + (5+6+6) = 13 + 17 = 30
+            // b = 30 + probeMid(1) + afterLeaf(1)=11 => 42
+            // c = probeOuter(2) + afterLeaf(2)=12 => 14
+            // total = 11 + 42 + 14 = 67
+            assert_eq!(result, JsValue::new(67), "via_eval={via_eval}");
+            assert_eq!(
+                OBSERVED_ACTIVE_IDS.get(),
+                (0, 0),
+                "active_jit_backend_id must be 0 immediately after nested RetireAndInterpret (via_eval={via_eval})"
+            );
+            assert!(
+                !ctx.jit_enabled(),
+                "retiring backend must retire the realm (via_eval={via_eval})"
+            );
+            assert_eq!(
+                ctx.vm.native_leaf_entries(),
+                leaf_entries_before,
+                "prepared leaves of a retiring backend must not run after nested RetireAndInterpret (via_eval={via_eval})"
+            );
+            assert_eq!(ctx.active_jit_backend_id, 0);
+            assert!(ctx.active_jit_realm_addr.is_null());
+        }
     }
 }
 
