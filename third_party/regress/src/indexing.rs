@@ -498,6 +498,30 @@ fn find_u16_3_lane(block: &[u16; 8], a: u16, b: u16, c: u16) -> Option<usize> {
 
 #[cfg(all(
     feature = "utf16",
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(feature = "prohibit-unsafe")
+))]
+#[inline]
+fn find_u16_lane(block: &[u16; 8], needle: u16) -> Option<usize> {
+    use core::arch::x86_64::{_mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi16};
+    // SAFETY: SSE2 is enabled and the complete 16-byte block is readable.
+    // The unaligned load makes no assumption about the starting code unit.
+    let mask = unsafe {
+        let values = _mm_loadu_si128(block.as_ptr().cast());
+        _mm_movemask_epi8(_mm_cmpeq_epi16(values, _mm_set1_epi16(needle as i16)))
+    };
+    // A matching 16-bit lane contributes two adjacent bits.
+    (mask != 0).then(|| mask.trailing_zeros() as usize / 2)
+}
+
+#[cfg(all(
+    feature = "utf16",
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(feature = "prohibit-unsafe")
+    )),
     not(all(
         target_arch = "aarch64",
         target_endian = "little",
@@ -2260,5 +2284,23 @@ impl<'a, Unit: FixedWidthUnit> InputIndexer for FixedWidthInput<'a, Unit> {
         _bytes: &[u8; N],
     ) -> bool {
         panic!("Should never be matching bytes for fixed-width input");
+    }
+}
+
+#[cfg(all(test, feature = "utf16"))]
+#[test]
+fn utf16_search_returns_the_first_lane_at_every_alignment() {
+    let mut units = [0x00ff; 64];
+    for start in 0..8 {
+        for end in start..=units.len() {
+            assert_eq!(find_u16(&units[start..end], 0xff00), None);
+            for hit in start..end {
+                units[hit] = 0xff00;
+                units[end - 1] = 0xff00;
+                assert_eq!(find_u16(&units[start..end], 0xff00), Some(hit - start));
+                units[hit] = 0x00ff;
+                units[end - 1] = 0x00ff;
+            }
+        }
     }
 }

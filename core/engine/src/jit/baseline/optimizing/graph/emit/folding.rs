@@ -726,6 +726,21 @@ fn canonical_boxed_source(
     }
 }
 
+/// A checked arithmetic fast path can box an integer even when the JS
+/// operation has the more general Number type. Only trust the actual box,
+/// never a numeric conversion that could also accept an integral double.
+pub(super) fn boxed_i32(func: &cranelift_codegen::ir::Function, bits: Value) -> bool {
+    let cranelift_codegen::ir::ValueDef::Result(inst, 0) =
+        func.dfg.value_def(func.dfg.resolve_aliases(bits))
+    else {
+        return false;
+    };
+    matches!(
+        canonical_boxed_source(func, inst),
+        Some(BoxedSource::I32(_))
+    )
+}
+
 fn value_def_block(func: &cranelift_codegen::ir::Function, val: Value) -> Option<Block> {
     use cranelift_codegen::ir::ValueDef;
     match func.dfg.value_def(func.dfg.resolve_aliases(val)) {

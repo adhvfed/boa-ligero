@@ -3,6 +3,89 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    /// Find literal sites where a new instance can overwrite the last one.
+    /// Walk *backwards* from the next allocation. A register is unsafe if its
+    /// value can be observed on a path back to this site, including through
+    /// copies. Paths leaving the loop may use or return the final instance.
+    pub(super) fn reusable_literals(
+        &mut self,
+        plan: &super::super::Plan,
+        undefined: Pair,
+    ) -> FxHashMap<u32, Slot> {
+        // Bound analysis and the extra live roots in a frame.
+        const MAX_REUSABLE_LITERALS: usize = 8;
+        let mut slots = FxHashMap::default();
+        let ops = &plan.operations;
+        if plan.literals.is_empty() || plan.literals.len() > MAX_REUSABLE_LITERALS {
+            return slots;
+        }
+        let mut preds = vec![Vec::new(); ops.len()];
+        for (idx, op) in ops.iter().enumerate() {
+            for pc in op
+                .target
+                .into_iter()
+                .chain(op.step.falls_through().then_some(op.next))
+            {
+                if let Ok(next) = ops.binary_search_by_key(&pc, |op| op.pc) {
+                    preds[next].push(idx);
+                }
+            }
+        }
+        for (start, op) in ops.iter().enumerate() {
+            let Step::EmptyObject(dst) = op.step else {
+                continue;
+            };
+            let Some(keys) = plan.literals.get(&op.pc) else {
+                continue;
+            };
+            // The plan already proves a straight-line, private initialization.
+            let Some(end) = (start + 1..ops.len()).find(|&idx| {
+                let Step::DefineOwnProperty(target, ..) = ops[idx].step else {
+                    return false;
+                };
+                u32::from(target) == u32::from(dst)
+                    && plan
+                        .literal_slots
+                        .get(&ops[idx].pc)
+                        .is_some_and(|&slot| slot as usize + 1 == keys.len())
+            }) else {
+                continue;
+            };
+            let mut unsafe_regs = vec![None; ops.len()];
+            let mut pending = vec![start];
+            // Any previous alias still live at the next allocation may
+            // outlast the overwrite, even if only read on a later exit.
+            unsafe_regs[start] = Some(op.live);
+            while let Some(idx) = pending.pop() {
+                let after = unsafe_regs[idx].expect("visited");
+                for &pred in &preds[idx] {
+                    let prev = &ops[pred];
+                    let before = if pred == end {
+                        // Stop at the completed instance, before traversing
+                        // its own property definitions.
+                        after
+                    } else {
+                        let reads = match prev.step {
+                            Step::Primitive(Primitive::Move(..)) if after & prev.writes == 0 => 0,
+                            _ => prev.reads,
+                        };
+                        (after & !prev.writes) | reads
+                    };
+                    if unsafe_regs[pred].is_none_or(|mask| before & !mask != 0) {
+                        unsafe_regs[pred] = Some(unsafe_regs[pred].unwrap_or(0) | before);
+                        if pred != end {
+                            pending.push(pred);
+                        }
+                    }
+                }
+            }
+            if unsafe_regs[end].is_some_and(|mask| mask & (1u64 << u32::from(dst)) == 0) {
+                slots.insert(op.pc, Slot::new(self.builder, undefined));
+            }
+        }
+        slots
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn analyze_frame_virtuals(
         &mut self,

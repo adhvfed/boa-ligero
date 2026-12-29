@@ -315,6 +315,9 @@ impl Emitter<'_, '_> {
             .expect("loop compaction target");
         let target_classes = frame.classes.state(target_idx);
         let mut slots = Vec::with_capacity(frame.registers.len() + depth + 1);
+        // A reusable instance can be dead in all JS registers on this
+        // backedge, but generated code still holds a reference to it.
+        slots.extend(frame.reusable_literals.values().copied());
         let mut seen_virtuals: FxHashSet<u32> = FxHashSet::default();
         let push_vobj_boxed_fields =
             |slots: &mut Vec<Slot>, vobj: &VirtualObject| {

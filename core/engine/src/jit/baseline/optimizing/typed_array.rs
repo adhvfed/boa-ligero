@@ -1,4 +1,4 @@
-//! Numeric element stores shared by graph code and specialized loop kernels.
+//! Numeric element access shared by graph code and specialized loop kernels.
 
 use crate::builtins::{number::f64_to_int32, typed_array::TypedArrayKind};
 use cranelift_codegen::ir::{
@@ -39,6 +39,31 @@ fn wrapping_integer(builder: &mut FunctionBuilder<'_>, number: Value) -> Value {
     builder.ins().jump(done, &[converted.into()]);
     builder.switch_to_block(done);
     builder.block_params(done)[0]
+}
+
+/// Load a checked numeric element. Preserve the raw bits of unsigned
+/// 32-bit integers so graph code can still box small values as integers.
+/// Callers canonicalize `NaN` values before storing a double in a boxed value.
+pub(super) fn load(
+    builder: &mut FunctionBuilder<'_>,
+    kind: TypedArrayKind,
+    address: Value,
+) -> Value {
+    use TypedArrayKind as K;
+    let flags = MemFlags::trusted();
+    match kind {
+        K::Int8 => builder.ins().sload8(types::I32, flags, address, 0),
+        K::Uint8 | K::Uint8Clamped => builder.ins().uload8(types::I32, flags, address, 0),
+        K::Int16 => builder.ins().sload16(types::I32, flags, address, 0),
+        K::Uint16 => builder.ins().uload16(types::I32, flags, address, 0),
+        K::Int32 | K::Uint32 => builder.ins().load(types::I32, flags, address, 0),
+        K::Float32 => {
+            let value = builder.ins().load(types::F32, flags, address, 0);
+            builder.ins().fpromote(types::F64, value)
+        }
+        K::Float64 => builder.ins().load(types::F64, flags, address, 0),
+        _ => unreachable!("unsupported typed array kind"),
+    }
 }
 
 /// Store an unboxed i32 or f64 into a checked, writable element. The original

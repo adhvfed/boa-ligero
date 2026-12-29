@@ -792,6 +792,7 @@ impl Emitter<'_, '_> {
                                 true,
                                 None,
                                 true,
+                                None,
                                 |this| {
                                     this.helper(
                                         this.signatures.captured,
@@ -1051,7 +1052,8 @@ impl Emitter<'_, '_> {
                         .get(ic_index)
                         .and_then(crate::vm::ElementIC::indexed_kind);
                     let value = self.load_indexed(
-                        frame.function,
+                        frame,
+                        obj_class,
                         op.pc,
                         object,
                         obj_ty.is_object(),

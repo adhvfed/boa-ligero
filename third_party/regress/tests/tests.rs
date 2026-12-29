@@ -2658,3 +2658,38 @@ fn unconditional_match_proof_keeps_assertions_and_preferred_ranges() {
         );
     }
 }
+
+#[cfg(feature = "utf16")]
+#[test]
+fn latin1_range_visitor_matches_full_executor() {
+    let text = b"\xe9aA0 00 123 123456789x\xff\n\rxyzXYZ\xe9\xe9\xe9";
+    for pattern in [
+        r"\d+",
+        r"\d{2,4}",
+        r"\d+?",
+        r"\d*",
+        r"(\d+)",
+        r"\D+",
+        r"[a-z]{1,2}",
+        r"[a-z]+$",
+        r"^\w+",
+        r"[^\s]+",
+        r".+",
+        r"(ab|\d+)",
+        r"(.)\1",
+        "é+",
+        "x",
+    ] {
+        for flags in ["", "i", "iu"] {
+            let regex = regress::Regex::with_flags(pattern, flags).unwrap();
+            for end in 0..=text.len() {
+                let input = &text[..end];
+                let mut actual = Vec::new();
+                regex.for_each_range_latin1(input, |range| actual.push(range));
+                let expected: Vec<_> = regex.find_from_latin1(input, 0).map(|m| m.range).collect();
+                assert_eq!(actual, expected, "/{pattern}/{flags} in {input:?}");
+                assert_eq!(regex.count_ranges_latin1(input), expected.len());
+            }
+        }
+    }
+}

@@ -226,7 +226,7 @@ impl Emitter<'_, '_> {
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
-        self.materialize_fields_inner(template, fields, false, None, miss, load)
+        self.materialize_fields_inner(template, fields, false, None, None, miss, load)
     }
 
     /// Materialize a fixed shape whose fields are known to be non-owning primitives when
@@ -240,7 +240,15 @@ impl Emitter<'_, '_> {
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
-        self.materialize_fields_inner(template, fields, all_primitive, field_types, miss, load)
+        self.materialize_fields_inner(
+            template,
+            fields,
+            all_primitive,
+            field_types,
+            None,
+            miss,
+            load,
+        )
     }
 
     /// Emits an inline bump-pointer / bitmap nursery allocation for a fixed-shape
@@ -258,6 +266,7 @@ impl Emitter<'_, '_> {
         all_primitive: bool,
         field_types: Option<&[KnownType]>,
         skip_slot_rep_checks: bool,
+        reusable: Option<Slot>,
         emit_slow: impl FnOnce(&mut Self) -> Value,
     ) -> Option<Value> {
         use crate::object::shape::shared_shape::SlotRep;
@@ -393,21 +402,7 @@ impl Emitter<'_, '_> {
         let done = self.builder.create_block();
         self.builder.append_block_param(done, WORD);
 
-        // 1. Check `ObjectRoots` capacity.
-        let obj_idx = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            self.objects,
-            offset_of!(ObjectRoots, len) as i32,
-        );
-        let roots_full = self.builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            obj_idx,
-            crate::jit::baseline::optimizing::MAX_ROOTS as i64,
-        );
-        self.check(roots_full, slow);
-
-        // 2. Check no SlotRep::Any field is a Symbol / BigInt; strings are retained inline below.
+        // 1. Check no SlotRep::Any field is a Symbol / BigInt; strings are retained inline below.
         let mut candidate_max_val: Option<Value> = None;
         if any_non_string_check {
             for i in 0..n {
@@ -428,7 +423,7 @@ impl Emitter<'_, '_> {
             }
         }
 
-        // 3. Per-slot SlotRep bounds & object-shape checks.
+        // 2. Per-slot SlotRep bounds & object-shape checks.
         for i in 0..n {
             let val = field_vals[i];
             match checks[i] {
@@ -506,6 +501,51 @@ impl Emitter<'_, '_> {
                 }
             }
         }
+
+        // A private instance can be refilled after the *same* SlotRep and
+        // shape checks as a fresh allocation. Save only successfully rooted
+        // inline instances. A slow allocation can have another layout.
+        let reusable = reusable.filter(|_| all_primitive && !skip_slot_rep_checks);
+        if let Some(saved) = reusable {
+            let previous = saved.get(self.builder).bits;
+            let allocate = self.builder.create_block();
+            self.builder.set_cold_block(allocate);
+            let refill = self.builder.create_block();
+            let empty = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                previous,
+                JsValue::undefined().jit_bits().cast_signed(),
+            );
+            self.builder.ins().brif(empty, allocate, &[], refill, &[]);
+            self.builder.switch_to_block(refill);
+            // Only the inline path below publishes a reusable pointer.
+            // No JS operation can access this instance before its last trip.
+            let object = self.verified_object_ptr(previous, true);
+            for (index, &bits) in field_vals.iter().enumerate() {
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    bits,
+                    object,
+                    (JsObject::JIT_PAYLOAD_OFFSET + index * size_of::<u64>()) as i32,
+                );
+            }
+            self.builder.ins().jump(done, &[previous.into()]);
+            self.builder.switch_to_block(allocate);
+        }
+
+        // 3. Only a fresh allocation needs space in `ObjectRoots`.
+        let obj_idx = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.objects,
+            offset_of!(ObjectRoots, len) as i32,
+        );
+        let roots_full = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            obj_idx,
+            crate::jit::baseline::optimizing::MAX_ROOTS as i64,
+        );
+        self.check(roots_full, slow);
 
         // 4. Load `fast_gc` pointer from `Activation` (invariant across activation).
         let fast_gc = self.builder.ins().load(
@@ -624,48 +664,30 @@ impl Emitter<'_, '_> {
             .ins()
             .iadd_imm(slot, JsObject::JIT_PAYLOAD_OFFSET as i64);
         let words = tpl.words();
-        let big_word_count = words
-            .iter()
-            .enumerate()
-            .filter(|&(idx, &w)| {
-                idx * size_of::<u64>() != JsObject::JIT_STORAGE_DATA_OFFSET && w > 0xffff
-            })
-            .count();
-        let tpl_words_ptr = (big_word_count >= 2).then(|| self.word(words.as_ptr() as usize));
-        let zero_word = words
-            .iter()
-            .enumerate()
-            .any(|(idx, &w)| idx * size_of::<u64>() != JsObject::JIT_STORAGE_DATA_OFFSET && w == 0)
-            .then(|| self.word(0));
-        for (word_idx, &word_val) in words.iter().enumerate() {
-            let byte_off = word_idx * size_of::<u64>();
-            if byte_off == JsObject::JIT_STORAGE_DATA_OFFSET {
+        // The template is immutable and retained by the compiled artifact.
+        // Copy adjacent header words together, excluding the instance-specific
+        // storage pointer. Neither the template nor a GC slot needs 16-byte
+        // alignment, so only mark these accesses non-trapping.
+        let source = self.word(words.as_ptr() as usize);
+        let flags = MemFlags::new().with_notrap();
+        let pointer = JsObject::JIT_STORAGE_DATA_OFFSET / size_of::<u64>();
+        let mut index = 0;
+        while index < words.len() {
+            let offset = (index * size_of::<u64>()) as i32;
+            let value = if index == pointer {
+                index += 1;
+                payload
+            } else if index + 1 < words.len() && index + 1 != pointer {
+                index += 2;
                 self.builder
                     .ins()
-                    .store(MemFlags::trusted(), payload, slot, byte_off as i32);
-            } else if word_val == 0 {
-                self.builder.ins().store(
-                    MemFlags::trusted(),
-                    zero_word.expect("checked above"),
-                    slot,
-                    byte_off as i32,
-                );
-            } else if let Some(src_ptr) = tpl_words_ptr.filter(|_| word_val > 0xffff) {
-                let w = self.builder.ins().load(
-                    WORD,
-                    MemFlags::trusted().with_readonly(),
-                    src_ptr,
-                    byte_off as i32,
-                );
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), w, slot, byte_off as i32);
+                    .load(types::I64X2, flags.with_readonly(), source, offset)
             } else {
-                let w = self.builder.ins().iconst(WORD, word_val.cast_signed());
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), w, slot, byte_off as i32);
-            }
+                let word = self.word(words[index] as usize);
+                index += 1;
+                word
+            };
+            self.builder.ins().store(flags, value, slot, offset);
         }
         for (i, &val) in field_vals.iter().enumerate() {
             let off = (JsObject::JIT_PAYLOAD_OFFSET + i * size_of::<u64>()) as i32;
@@ -778,6 +800,9 @@ impl Emitter<'_, '_> {
             self.objects,
             offset_of!(ObjectRoots, len) as i32,
         );
+        if let Some(saved) = reusable {
+            saved.set(self.builder, Pair { bits: obj_bits });
+        }
         self.builder.ins().jump(done, &[obj_bits.into()]);
 
         // 8. Cold fallback helper.
@@ -791,12 +816,14 @@ impl Emitter<'_, '_> {
         Some(self.builder.block_params(done)[0])
     }
 
-    fn materialize_fields_inner<T: Copy>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn materialize_fields_inner<T: Copy>(
         &mut self,
         template_addr: usize,
         fields: &[T],
         all_primitive: bool,
         field_types: Option<&[KnownType]>,
+        #[cfg_attr(feature = "trace", allow(unused_variables))] reusable: Option<Slot>,
         miss: Block,
         load: impl Fn(T, &mut FunctionBuilder<'_>) -> Pair,
     ) -> Pair {
@@ -821,6 +848,7 @@ impl Emitter<'_, '_> {
                         all_primitive,
                         field_types,
                         false,
+                        reusable,
                         |this| {
                             this.helper(
                                 this.signatures.construct_receiver,
@@ -881,6 +909,7 @@ impl Emitter<'_, '_> {
                         all_primitive,
                         field_types,
                         false,
+                        reusable,
                         |this| {
                             this.helper(
                                 this.signatures.read,
@@ -918,6 +947,7 @@ impl Emitter<'_, '_> {
                         all_primitive,
                         field_types,
                         false,
+                        reusable,
                         |this| {
                             this.helper(
                                 this.signatures.fetch_captured_batch,
@@ -951,6 +981,7 @@ impl Emitter<'_, '_> {
                         all_primitive,
                         field_types,
                         false,
+                        reusable,
                         |this| {
                             let values = this.spill_borrowed_values(fields, &load);
                             let count = this.word(fields.len());
@@ -1011,6 +1042,7 @@ impl Emitter<'_, '_> {
                 vobj.template_ptr,
                 &vfields,
                 all_primitive,
+                None,
                 None,
                 miss,
                 FieldSlot::get_pair,

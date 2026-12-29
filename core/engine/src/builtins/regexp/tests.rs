@@ -1374,3 +1374,19 @@ fn global_matches_preserve_latin1_spelling_and_empty_matches() {
     "#,
     )]);
 }
+
+#[test]
+fn short_global_match_reuse_checks_full_text_and_preserves_last_capture() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const words = ["aaa","aba","aaa","abca","aéa","aéa","a".repeat(33)];
+            const re = /([^ ]+)/g;
+            const input = words.join(" ");
+            const matches = input.match(re);
+            return re.lastIndex === 0 && RegExp.$1 === words[6] && matches.join(" ") === input &&
+                input.replace(re, "x") === "x x x x x x x" && RegExp.$1 === words[6];
+        })()
+    "#,
+    )]);
+}

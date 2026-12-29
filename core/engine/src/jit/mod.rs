@@ -422,6 +422,8 @@ pub struct OptimizingStats {
     pub compile_cpu_ns: u128,
     /// Machine code bytes retained in the optimizing module, including retired entries.
     pub code_bytes: usize,
+    /// Whole-function compiler work charged against the optimizing tier budget.
+    pub compile_work: usize,
     /// Entries into whole-function optimized code.
     pub entries: u64,
     /// Entries that reconstructed VM frames.
@@ -751,6 +753,7 @@ impl JitStats {
             compile_time_ns,
             compile_cpu_ns,
             code_bytes,
+            compile_work,
             entries,
             exits,
             inlined,

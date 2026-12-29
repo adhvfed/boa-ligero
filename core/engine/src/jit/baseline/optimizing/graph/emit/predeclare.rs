@@ -1099,8 +1099,9 @@ impl Emitter<'_, '_> {
     }
 
     /// Initializes validity masks and `primary_holder` inside a lean self-entry body.
-    /// `external_entry` already validated `const_gen` and passed `valid_mask_slots[0]`
-    /// in `valid_mask_in` (and `primary_holder_data` in `holder_in` when `argc <= 1`).
+    /// The external wrapper passes a generation-checked mask and holder.
+    /// A direct caller from another artifact passes zero for the mask and
+    /// starts with no verified facts. Self calls pass their local facts.
     pub(super) fn init_const_mask_cache_lean(
         &mut self,
         valid_mask_in: Value,

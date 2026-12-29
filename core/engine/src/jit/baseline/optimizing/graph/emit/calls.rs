@@ -307,8 +307,23 @@ impl Emitter<'_, '_> {
                 .collect::<Vec<_>>();
             (arms, false)
         };
-        let all_paths_selected =
-            !site.boundary && method_dispatch.is_some_and(|m| m.all_paths_selected.get());
+        // A guarded constant is already the exact function object. Only
+        // skip identity dispatch when the sole target has that same primary
+        // closure. Same-code closures may capture different environments.
+        let known_callee_bits = input_const_objects
+            .get(1)
+            .and_then(Option::as_ref)
+            .map(|obj| JsValue::from(obj.clone()).jit_bits());
+        let constant_target = method_dispatch.is_none()
+            && !site.boundary
+            && targets.len() == 1
+            && known_callee_bits.is_some()
+            && targets[0].function().primary_callee_bits == known_callee_bits;
+        if constant_target {
+            self.builder.ins().jump(dispatch_arms[0].block, &[]);
+        }
+        let all_paths_selected = constant_target
+            || (!site.boundary && method_dispatch.is_some_and(|m| m.all_paths_selected.get()));
         if !has_direct_method && let Some(method) = method_dispatch {
             let selector = self.builder.use_var(method.selector);
             if all_paths_selected {
@@ -678,10 +693,6 @@ impl Emitter<'_, '_> {
                 } else {
                     arm_base_entry
                 };
-                let known_callee_bits = input_const_objects
-                    .get(1)
-                    .and_then(Option::as_ref)
-                    .map(|obj| JsValue::from(obj.clone()).jit_bits());
                 if matches!(target, Call::SelfRecursive(_))
                     && let Some(ref tco) = frame.self_tail_call
                     && tco.pcs.contains(&op.pc)

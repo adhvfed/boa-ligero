@@ -1941,7 +1941,7 @@ impl<'a> Emitter<'a, '_> {
                     let call = self.builder.ins().call_indirect(
                         sig_clone_root,
                         helper,
-                        &[opt_activation, owner_or_slot],
+                        &[opt_activation, bits],
                     );
                     self.builder.inst_results(call)[0]
                 } else {
@@ -3353,33 +3353,18 @@ impl<'a> Emitter<'a, '_> {
         let array = self.layout.arrays[array];
         let flags = MemFlags::trusted();
         match array.storage {
-            ArrayStorage::Typed(TypedArrayKind::Int8) => {
-                self.builder.ins().sload8(types::I32, flags, address, 0)
-            }
-            ArrayStorage::Typed(TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped) => {
-                self.builder.ins().uload8(types::I32, flags, address, 0)
-            }
-            ArrayStorage::Typed(TypedArrayKind::Int16) => {
-                self.builder.ins().sload16(types::I32, flags, address, 0)
-            }
-            ArrayStorage::Typed(TypedArrayKind::Uint16) => {
-                self.builder.ins().uload16(types::I32, flags, address, 0)
-            }
-            ArrayStorage::Typed(TypedArrayKind::Uint32) => {
-                let value = self.builder.ins().load(types::I32, flags, address, 0);
-                self.builder.ins().fcvt_from_uint(types::F64, value)
-            }
-            ArrayStorage::Typed(kind @ (TypedArrayKind::Float32 | TypedArrayKind::Float64)) => {
-                let value = if kind == TypedArrayKind::Float32 {
-                    let value = self.builder.ins().load(types::F32, flags, address, 0);
-                    self.builder.ins().fpromote(types::F64, value)
-                } else {
-                    self.builder.ins().load(types::F64, flags, address, 0)
-                };
-                let bits = self.canonical_double_bits(value);
-                self.builder
-                    .ins()
-                    .bitcast(types::F64, MemFlags::new(), bits)
+            ArrayStorage::Typed(kind) => {
+                let value = super::super::typed_array::load(self.builder, kind, address);
+                match kind {
+                    TypedArrayKind::Uint32 => self.builder.ins().fcvt_from_uint(types::F64, value),
+                    TypedArrayKind::Float32 | TypedArrayKind::Float64 => {
+                        let bits = self.canonical_double_bits(value);
+                        self.builder
+                            .ins()
+                            .bitcast(types::F64, MemFlags::new(), bits)
+                    }
+                    _ => value,
+                }
             }
             _ if array.has_native_lanes() => {
                 let ty = array.element().lane().expect("numeric element").1;
@@ -6383,7 +6368,10 @@ impl<'a> Emitter<'a, '_> {
         let has_unrooted_object = self.layout.inputs.iter().any(|input| {
             matches!(
                 input.source,
-                Source::Named { .. } | Source::Global { .. } | Source::StringProto { .. }
+                Source::Named { .. }
+                    | Source::Global { .. }
+                    | Source::StringProto { .. }
+                    | Source::Binding(_)
             ) && matches!(input.kind, Kind::Object(_) | Kind::String(_))
         });
         if has_unrooted_object {
@@ -7128,7 +7116,7 @@ impl<'a> Emitter<'a, '_> {
                             self.builder
                                 .ins()
                                 .load(types::I64, MemFlags::trusted(), slot, 0);
-                        (bits, slot, false)
+                        (bits, slot, true)
                     } else {
                         let (block, owner) = match input.source {
                             Source::CalleeBinding { code, callee, .. } => {

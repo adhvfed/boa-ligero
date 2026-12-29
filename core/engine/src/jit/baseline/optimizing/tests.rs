@@ -14468,3 +14468,189 @@ fn boxed_baseline_write_invalidates_folded_enum_instance_property() {
         "1:99:1",
     );
 }
+
+#[test]
+fn loop_literals_preserve_the_last_instance_and_all_escaping_aliases() {
+    let stats = differential(
+        r#"
+        function latest(n) {
+            let value;
+            for (let i = 0; i < n; i++) value = {x: i, y: i + 1, z: i + 2};
+            return value;
+        }
+        function last(n, skip) {
+            let value;
+            for (let i = 0; i < n; i++) {
+                if (i === skip) continue;
+                value = { x: i, y: i + 1, z: i + 2 };
+            }
+            return value;
+        }
+        function retain(n, save) {
+            let a, b, original;
+            for (let i = 0; i < n; i++) {
+                if (i === save) original = b;
+                a = { x: i, y: i + 1 };
+                b = a;
+            }
+            return [original, b];
+        }
+        function publish(n, sink) {
+            let value;
+            for (let i = 0; i < n; i++) {
+                value = { x: i, y: i + 1 };
+                if (i === 3) sink[0] = value;
+            }
+            return value;
+        }
+        for (let t = 0; t < 40; t++) {
+            latest(12); last(12, 10); retain(12, 7); publish(12, []);
+        }
+        let first = last(4097, 4096), second = last(8, -1);
+        let long = latest(4097), short = latest(12);
+        let pair = retain(4097, 8), sink = [], final = publish(4097, sink);
+        [first.x, first.y, first.z, first === second, second.x, last(0, 0),
+         pair[0] === pair[1], pair[0].x, pair[1].x,
+         sink[0] === final, sink[0].x, final.y, long.x, short.y, long === short].join(',');
+        "#,
+        "4095,4096,4097,false,7,,false,7,4096,false,3,4097,4096,12,false",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn typed_lexical_load_rechecks_the_view_on_rebinding_and_detachment() {
+    let stats = differential(
+        r#"
+        let view = new Int16Array([1, -2, 3]).subarray(1);
+        function read(i) { return view[i]; }
+        let result = 0;
+        for (let i = 0; i < 100; i++) result += read(i & 1);
+        const before = [read(0), read(2), read(-1)];
+        view.buffer.transfer();
+        const detached = read(0);
+        view = new Uint32Array([4294967295]);
+        const high = read(0);
+        view = new Float32Array([NaN, -0]);
+        const nan = read(0), zero = 1 / read(1);
+        view = [42];
+        [result, ...before, detached, high, nan, zero, read(0)].join(',');
+        "#,
+        "50,-2,,,,4294967295,NaN,-Infinity,42",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn recursive_direct_calls_revalidate_constructor_and_global_facts() {
+    let stats = differential(
+        r#"
+        function Item() {}
+        let item = new Item();
+        var amount = 2;
+        function recursive(value, depth) {
+            if (depth === 0) return value instanceof Item ? amount : -1;
+            return 1 + recursive(value, depth - 1);
+        }
+        function caller(value) { return recursive(value, 3) + recursive(value, 2); }
+        let sum = 0;
+        for (let i = 0; i < 120; i++) sum += caller(item);
+        let primitive = caller(null);
+        amount = 9;
+        let changed = caller(item);
+        Item.prototype = {};
+        let stale = caller(item), fresh = caller(new Item());
+        Object.defineProperty(Item, Symbol.hasInstance, {value: () => true});
+        let custom = caller(0);
+        [sum, primitive, changed, stale, fresh, custom].join(',');
+        "#,
+        "1080,3,23,3,23,23",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn fast_loop_exit_roots_unowned_global_and_lexical_strings_and_objects() {
+    let stats = differential(
+        r#"
+        var gStr = "g".repeat(120) + "!";
+        let lStr = "l".repeat(120) + "?";
+        var gObj = { tag: "global-obj" };
+        let lObj = { tag: "lexical-obj" };
+
+        function readGlobalStr(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) out = gStr;
+            gStr = "x".repeat(120);
+            for (let j = 0; j < 200; j++) ("churn" + j).repeat(16);
+            return out.length + ":" + out[0] + out[out.length - 1];
+        }
+
+        function readLexicalStr(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) out = lStr;
+            lStr = "y".repeat(120);
+            for (let j = 0; j < 200; j++) ("churn" + j).repeat(16);
+            return out.length + ":" + out[0] + out[out.length - 1];
+        }
+
+        function readGlobalAndLexicalObj(n) {
+            let a = null;
+            let b = null;
+            for (let i = 0; i < n; i++) {
+                a = gObj;
+                b = lObj;
+            }
+            gObj = { tag: "replaced-g" };
+            lObj = { tag: "replaced-l" };
+            let junk = [];
+            for (let j = 0; j < 200; j++) junk.push({ j });
+            return a.tag + "|" + b.tag + "|" + junk.length;
+        }
+
+        let res = "";
+        for (let t = 0; t < 40; t++) {
+            gStr = "g".repeat(120) + "!";
+            lStr = "l".repeat(120) + "?";
+            gObj = { tag: "global-obj" };
+            lObj = { tag: "lexical-obj" };
+            res = readGlobalStr(32) + "," + readLexicalStr(32) + "," + readGlobalAndLexicalObj(32);
+        }
+        res;
+        "#,
+        "121:g!,121:l?,global-obj|lexical-obj|200",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn store_indexed_dirty_write_invalidates_const_deps_for_lean_callee() {
+    let stats = differential(
+        r#"
+        function readHole(a) {
+            let v = a[0];
+            return v === undefined ? -1 : v;
+        }
+        function mutateAndRead(target, holey) {
+            target[0] = 42;
+            return readHole(holey);
+        }
+        const scratch = [0];
+        const holey = new Array(2);
+        holey[1] = 7;
+        let warm = 0;
+        for (let i = 0; i < 120; i++) {
+            warm += mutateAndRead(scratch, holey);
+        }
+        let afterProtoWrite;
+        try {
+            afterProtoWrite = mutateAndRead(Array.prototype, holey);
+        } finally {
+            delete Array.prototype[0];
+        }
+        warm + "," + afterProtoWrite + "," + mutateAndRead(scratch, holey);
+        "#,
+        "-120,42,-1",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}

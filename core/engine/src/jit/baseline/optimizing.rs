@@ -4006,6 +4006,7 @@ impl Tier {
     pub(in crate::jit) const fn stats(&self) -> OptimizingStats {
         let mut stats = self.stats;
         stats.code_bytes = self.code_bytes;
+        stats.compile_work = self.work;
         if let Some(profile) = &self.profile {
             stats.inlined = profile.inlined.get();
             stats.direct = profile.direct.get();

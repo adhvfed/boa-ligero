@@ -1214,6 +1214,7 @@ impl Emitter<'_, '_> {
             accumulator,
             loop_iterations,
             root_bases,
+            reusable_literals: FxHashMap::default(),
             loop_max_pc: FxHashMap::default(),
             no_overflow_updates: FxHashSet::default(),
             header_roots_emitted: std::cell::RefCell::new(FxHashMap::default()),
@@ -1406,18 +1407,39 @@ impl Emitter<'_, '_> {
         // An entry guard can reach every backedge, even a for-loop update
         // skipped by the first trip. Require stability across the entire frame,
         // including nested calls and writes through aliases.
-        let frame_loop_stable = !backward_targets.is_empty()
-            && loop_sites.is_empty()
-            && opaque.is_empty()
+        let frame_bindings_stable = !backward_targets.is_empty()
             && !selected.recursive
             && selected.preserves_shapes
             && !matches!(selected.written_globals, WrittenGlobals::All)
             && !has_vclosure_tail
             && construct_miss.is_none();
+        let frame_loop_stable = frame_bindings_stable && loop_sites.is_empty() && opaque.is_empty();
+        // Only ordinary CFG edges may revisit a reuse site. Tail entries
+        // replace the frame, and separate kernels have their own liveness.
+        if !cfg!(feature = "trace")
+            && !backward_targets.is_empty()
+            && loop_sites.is_empty()
+            && opaque.is_empty()
+            && frame.self_tail_call.is_none()
+            && !has_vclosure_tail
+            && construct_miss.is_none()
+            && !function.plan.needs_vm_frame
+            && !function.plan.lazy_vm_env
+        {
+            frame.reusable_literals = self.reusable_literals(&function.plan, undefined);
+        }
         if frame_loop_stable && selected.written_globals.is_empty() && self.no_gc {
             self.predeclare_loop_callees(&mut frame);
         }
-        if frame_loop_stable && selected.written_globals.is_empty() && frame.poison_flag.is_none() {
+        // A read-only numeric kernel cannot replace or resize the global
+        // environment. Reuse the same resolved slot across its short calls.
+        if frame_bindings_stable
+            && selected.written_globals.is_empty()
+            && frame.poison_flag.is_none()
+            && loop_sites
+                .values()
+                .all(|site| !site.may_mutate_const_deps())
+        {
             self.predeclare_global_lexical_slots(&mut frame);
         }
         let frame_clobbered = if frame_loop_stable {

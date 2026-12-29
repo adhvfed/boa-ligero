@@ -141,48 +141,86 @@ impl LegacyRegExpStaticsInner {
     }
 
     #[inline]
-    fn resolve_range(&mut self) {
-        if matches!(self.pending_kind, PendingKind::FullMatch { .. }) {
-            self.resolve_pending();
+    fn needs_resolve(&self, need_captures: bool) -> bool {
+        if need_captures {
+            matches!(
+                self.pending_kind,
+                PendingKind::CapturesOnly | PendingKind::FullMatch { .. }
+            )
+        } else {
+            matches!(self.pending_kind, PendingKind::FullMatch { .. })
         }
     }
+}
 
-    #[inline]
-    fn resolve_captures(&mut self) {
-        if matches!(
-            self.pending_kind,
-            PendingKind::CapturesOnly | PendingKind::FullMatch { .. }
-        ) {
-            self.resolve_pending();
+#[cold]
+fn resolve_legacy_statics_slow(context: &mut Context, need_captures: bool) -> JsResult<()> {
+    let pending = {
+        let statics = context.intrinsics().legacy_regexp_statics();
+        // SAFETY: `LegacyRegExpStatics` lives inside single-threaded `Intrinsics` and
+        // never re-enters JS or calls back into `LegacyRegExpStatics`.
+        let inner = unsafe { &mut *statics.0.get() };
+        if !inner.needs_resolve(need_captures) {
+            return Ok(());
         }
-    }
-
-    #[cold]
-    fn resolve_pending(&mut self) {
-        let kind = self.pending_kind;
-        self.pending_kind = PendingKind::NoCaptures;
-        let Some(matcher) = self.pending_matcher.clone() else {
-            return;
+        let kind = inner.pending_kind;
+        let Some(matcher) = inner.pending_matcher.clone() else {
+            inner.pending_kind = PendingKind::NoCaptures;
+            return Ok(());
         };
-        let full_unicode = self
-            .pending_flags
-            .intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
-        let haystack = MatchInput::new(&self.match_input, full_unicode);
-        let found = match kind {
-            PendingKind::CapturesOnly => haystack.find_at(&matcher, self.match_start, None),
+        (
+            kind,
+            inner.match_input.clone(),
+            inner.match_start,
+            inner.pending_flags,
+            matcher,
+        )
+    };
+    let (kind, match_input, match_start, pending_flags, matcher) = pending;
+    let full_unicode = pending_flags.intersects(RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS);
+    let run = |check: Option<StepCheck<'_>>| {
+        let haystack = MatchInput::new(&match_input, full_unicode);
+        match kind {
+            PendingKind::CapturesOnly => haystack.find_at(&matcher, match_start, check),
             PendingKind::FullMatch { find_last: true } => {
-                haystack.find_from(&matcher, 0, None).last()
+                haystack.find_from(&matcher, 0, check).last()
             }
-            PendingKind::FullMatch { find_last: false } => haystack.find_first(&matcher, 0, None),
-            PendingKind::NoCaptures | PendingKind::Resolved => return,
-        };
-        if let Some(found) = found {
-            self.apply_match_captures(&found);
-        } else if matches!(kind, PendingKind::FullMatch { .. }) {
-            self.match_start = 0;
-            self.match_end = 0;
+            PendingKind::FullMatch { find_last: false } => haystack.find_first(&matcher, 0, check),
+            PendingKind::NoCaptures | PendingKind::Resolved => None,
+        }
+    };
+    let found = if context.requires_execution_checkpoints() {
+        limit_match_with_checkpoints(context, run)?
+    } else {
+        run(None)
+    };
+    let statics = context.intrinsics().legacy_regexp_statics();
+    // SAFETY: Single-threaded, non-reentrant leaf access.
+    let inner = unsafe { &mut *statics.0.get() };
+    if let Some(found) = found {
+        inner.apply_match_captures(&found);
+    } else {
+        inner.pending_kind = PendingKind::NoCaptures;
+        if matches!(kind, PendingKind::FullMatch { .. }) {
+            inner.match_start = 0;
+            inner.match_end = 0;
         }
     }
+    Ok(())
+}
+
+#[inline]
+fn ensure_legacy_statics_resolved(context: &mut Context, need_captures: bool) -> JsResult<()> {
+    let needs = {
+        let statics = context.intrinsics().legacy_regexp_statics();
+        // SAFETY: Single-threaded, non-reentrant leaf access.
+        let inner = unsafe { &*statics.0.get() };
+        inner.needs_resolve(need_captures)
+    };
+    if needs {
+        resolve_legacy_statics_slow(context, need_captures)?;
+    }
+    Ok(())
 }
 
 /// A successful match whose result object is unnecessary. The caller may
@@ -280,8 +318,7 @@ impl LegacyRegExpStatics {
 
     fn last_match(&self) -> JsString {
         // SAFETY: Single-threaded, non-reentrant leaf access.
-        let inner = unsafe { &mut *self.0.get() };
-        inner.resolve_range();
+        let inner = unsafe { &*self.0.get() };
         inner
             .match_input
             .get_expect(inner.match_start..inner.match_end)
@@ -289,22 +326,19 @@ impl LegacyRegExpStatics {
 
     fn left_context(&self) -> JsString {
         // SAFETY: Single-threaded, non-reentrant leaf access.
-        let inner = unsafe { &mut *self.0.get() };
-        inner.resolve_range();
+        let inner = unsafe { &*self.0.get() };
         inner.match_input.get_expect(..inner.match_start)
     }
 
     fn right_context(&self) -> JsString {
         // SAFETY: Single-threaded, non-reentrant leaf access.
-        let inner = unsafe { &mut *self.0.get() };
-        inner.resolve_range();
+        let inner = unsafe { &*self.0.get() };
         inner.match_input.get_expect(inner.match_end..)
     }
 
     fn last_paren(&self) -> JsString {
         // SAFETY: Single-threaded, non-reentrant leaf access.
-        let inner = unsafe { &mut *self.0.get() };
-        inner.resolve_captures();
+        let inner = unsafe { &*self.0.get() };
         if inner.pending_kind == PendingKind::NoCaptures {
             return JsString::default();
         }
@@ -315,8 +349,7 @@ impl LegacyRegExpStatics {
 
     fn paren(&self, index: usize) -> JsString {
         // SAFETY: Single-threaded, non-reentrant leaf access.
-        let inner = unsafe { &mut *self.0.get() };
-        inner.resolve_captures();
+        let inner = unsafe { &*self.0.get() };
         if inner.pending_kind == PendingKind::NoCaptures {
             return JsString::default();
         }
@@ -1728,6 +1761,7 @@ impl RegExp {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         Self::validate_legacy_static_receiver(this, context)?;
+        ensure_legacy_statics_resolved(context, false)?;
         Ok(context
             .intrinsics()
             .legacy_regexp_statics()
@@ -1741,6 +1775,7 @@ impl RegExp {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         Self::validate_legacy_static_receiver(this, context)?;
+        ensure_legacy_statics_resolved(context, true)?;
         Ok(context
             .intrinsics()
             .legacy_regexp_statics()
@@ -1754,6 +1789,7 @@ impl RegExp {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         Self::validate_legacy_static_receiver(this, context)?;
+        ensure_legacy_statics_resolved(context, false)?;
         Ok(context
             .intrinsics()
             .legacy_regexp_statics()
@@ -1767,6 +1803,7 @@ impl RegExp {
         context: &mut Context,
     ) -> JsResult<JsValue> {
         Self::validate_legacy_static_receiver(this, context)?;
+        ensure_legacy_statics_resolved(context, false)?;
         Ok(context
             .intrinsics()
             .legacy_regexp_statics()
@@ -1776,6 +1813,7 @@ impl RegExp {
 
     fn get_legacy_paren(this: &JsValue, index: usize, context: &mut Context) -> JsResult<JsValue> {
         Self::validate_legacy_static_receiver(this, context)?;
+        ensure_legacy_statics_resolved(context, true)?;
         Ok(context
             .intrinsics()
             .legacy_regexp_statics()
@@ -2997,15 +3035,6 @@ impl RegExp {
         Ok(Some(a))
     }
 
-    /// Scan unmetered, non-sticky global matches without allocating captures.
-    /// Plain literals can search the whole buffer in one pass.
-    #[inline]
-    fn latin1_ranges(matcher: &Regex, bytes: &[u8], mut found: impl FnMut(Range)) {
-        if !matcher.for_each_plain_literal_latin1(bytes, &mut found) {
-            matcher.find_ranges_from_latin1(bytes, 0).for_each(found);
-        }
-    }
-
     /// Match with the intrinsic `RegExp` matcher when the observable properties are original.
     pub(crate) fn try_match_builtin(
         rx: &JsObject,
@@ -3085,13 +3114,28 @@ impl RegExp {
             let mut elems = crate::object::DenseElementVec::new();
             let mut last = None;
             if let JsStrVariant::Latin1(bytes) = input.as_str().variant() {
-                Self::latin1_ranges(&regexp.matcher, bytes, |range| {
-                    let value = match range.len() {
-                        0 => StaticJsStrings::EMPTY_STRING,
-                        1 => JsString::from_code_unit(u16::from(bytes[range.start])),
-                        _ => input.slice(range.start, range.end),
+                // Reuse repeated short matches without retaining any extra
+                // strings. Indices survive growth of the dense result buffer.
+                let mut recent: [Option<(&[u8], usize)>; 16] = [None; 16];
+                regexp.matcher.for_each_range_latin1(bytes, |range| {
+                    let value = match &bytes[range.clone()] {
+                        [] => StaticJsStrings::EMPTY_STRING.into(),
+                        &[byte] => JsString::from_code_unit(u16::from(byte)).into(),
+                        part if part.len() <= 32 => {
+                            let slot = &mut recent
+                                [usize::from(part[0] ^ part[part.len() - 1].rotate_left(2)) & 15];
+                            if let Some((previous, index)) = *slot
+                                && part == previous
+                            {
+                                elems.as_slice()[index].clone()
+                            } else {
+                                *slot = Some((part, elems.len()));
+                                input.slice(range.start, range.end).into()
+                            }
+                        }
+                        _ => input.slice(range.start, range.end).into(),
                     };
-                    elems.push(value.into());
+                    elems.push(value);
                     last = Some(range);
                 });
             } else {
@@ -3464,7 +3508,7 @@ impl RegExp {
             let mut result: Option<Latin1JsStringBuilder> = None;
             let mut end = 0;
             let mut last_range = None;
-            Self::latin1_ranges(matcher, in_bytes, |range| {
+            matcher.for_each_range_latin1(in_bytes, |range| {
                 last_range = Some(range.clone());
                 if range.is_empty() && rep_bytes.is_empty() {
                     return;
@@ -3709,20 +3753,28 @@ impl RegExp {
                 false
             };
             let legacy_enabled = borrowed.data().legacy_realm_id == intrinsics.realm_id();
-            let result = replace(
+            if needs_reset {
+                let matcher = Rc::clone(&borrowed.data().matcher);
+                let Ok(mut mut_obj) = object.try_borrow_mut() else {
+                    return None;
+                };
+                mut_obj.properties_mut().storage.set(0, JsValue::new(0));
+                drop(mut_obj);
+                return Some(replace(
+                    &matcher,
+                    flags,
+                    &input,
+                    &replacement,
+                    legacy_enabled,
+                ));
+            }
+            Some(replace(
                 &borrowed.data().matcher,
                 flags,
                 &input,
                 &replacement,
                 legacy_enabled,
-            );
-            if needs_reset {
-                let Ok(mut mut_obj) = object.try_borrow_mut() else {
-                    return None;
-                };
-                mut_obj.properties_mut().storage.set(0, JsValue::new(0));
-            }
-            Some(result)
+            ))
         }
         #[cfg(feature = "trace")]
         {

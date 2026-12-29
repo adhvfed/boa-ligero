@@ -1565,9 +1565,13 @@ pub(in super::super) fn compile(
         realm_clean_env_gen.filter(|_| root_poison_addr == realm_global_poison_addr);
     let passes_holder_in_second =
         selected.has_self_recursion && function.key.arguments <= 1 && has_primary_holder;
+    // A call from another artifact supplies a zero validity mask. With
+    // no primary holder this is a conservative cold entry: all cached facts
+    // must be proved in the callee. A holder can depend on the external
+    // wrapper having checked the cache generation, so keep its restriction.
     let publish_direct_lean = lean_self_entry
         && selected.preserves_shapes
-        && valid_mask_cacheables.first().copied().unwrap_or(0) == 0;
+        && (!has_primary_holder || valid_mask_cacheables.first().copied().unwrap_or(0) == 0);
     let needs_field_rep_check = (check_field_reps && !dependencies.field_reps.deps.is_empty())
         || !dependencies.field_reps.lean_callees.is_empty();
     let needs_const_deps_check = !dependencies.const_deps.deps.is_empty()

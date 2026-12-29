@@ -166,7 +166,7 @@ enum ObjectBuilder {
 }
 
 impl ObjectBuilder {
-    fn new(open: &[Open], context: &Context) -> Self {
+    fn new(open: &[Open], context: &Context, scratch: &mut Vec<JsValue>) -> Self {
         if let Some(Open::Array { values, .. }) = open.last()
             && let Some(previous) = values
                 .as_slice()
@@ -181,9 +181,11 @@ impl ObjectBuilder {
                 && properties.indexed_properties().is_known_empty()
                 && (1..=64).contains(&len)
             {
+                let mut values = std::mem::take(scratch);
+                values.reserve(len);
                 return Self::Predicted {
                     shape: object.shape().clone(),
-                    values: Vec::with_capacity(len),
+                    values,
                 };
             }
         }
@@ -249,15 +251,17 @@ impl ObjectBuilder {
         object
     }
 
-    fn finish(self, context: &Context) -> JsObject {
+    fn finish(self, context: &Context, scratch: &mut Vec<JsValue>) -> JsObject {
         match self {
             Self::Ordinary(object) => object,
             Self::Predicted { shape, mut values } => {
-                if shape.with_named_slots(|slots| slots.iter().len()) == values.len() {
-                    JsObject::from_shape_and_values(shape, values.into_iter(), OrdinaryObject)
+                let object = if shape.with_named_slots(|slots| slots.iter().len()) == values.len() {
+                    JsObject::from_shape_and_values(shape, values.drain(..), OrdinaryObject)
                 } else {
                     Self::replay(&shape, &mut values, context)
-                }
+                };
+                *scratch = values;
+                object
             }
         }
     }
@@ -378,6 +382,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         // value.
         self.charge(1)?;
 
+        // Only closed records release their buffer. A nested object can never
+        // overwrite the pending fields of its parent.
+        let mut scratch = Vec::new();
         let mut open: Vec<Open> = Vec::new();
         let root = 'text: loop {
             // Read the start of a value.
@@ -414,7 +421,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                             }));
                         }
                         self.saw_object = true;
-                        let object = ObjectBuilder::new(&open, self.context);
+                        let object = ObjectBuilder::new(&open, self.context, &mut scratch);
                         let key = self.read_key(&object)?;
                         open.push(Open::Object {
                             object,
@@ -532,7 +539,7 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
                                     unreachable!("the last open item is an object");
                                 };
                                 self.count_value()?;
-                                let object = object.finish(self.context);
+                                let object = object.finish(self.context, &mut scratch);
                                 item = Item {
                                     node: entries
                                         .map(|entries| JsonNode::Object(object.clone(), entries)),
@@ -752,11 +759,20 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
 
         // The integer part: `0`, or a digit from 1 to 9 and more digits.
         let digits_start = self.position;
+        // Only the <= 15 digit case uses this accumulator. Longer decimal
+        // tokens go through the full parser with their original text.
+        let mut magnitude = 0_u64;
         match self.peek() {
             Some(0x30) => self.position += 1,
             Some(0x31..=0x39) => {
-                while let Some(0x30..=0x39) = self.peek() {
+                while let Some(digit @ 0x30..=0x39) = self.peek() {
+                    magnitude = magnitude
+                        .wrapping_mul(10)
+                        .wrapping_add(u64::from(digit - 0x30));
                     self.position += 1;
+                    if self.position - self.charged_position >= NATIVE_WORK_CHUNK {
+                        self.charge_text()?;
+                    }
                 }
             }
             _ => return Err(Failure::Syntax),
@@ -780,10 +796,6 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
 
         // Up to 15 digits are exact in a `f64`, and in a `u64`.
         if is_integer && integer_digits <= 15 {
-            let mut magnitude = 0_u64;
-            for unit in &self.text[digits_start..self.position] {
-                magnitude = magnitude * 10 + u64::from(unit.get() - 0x30);
-            }
             if negative {
                 if magnitude == 0 {
                     return Ok(JsValue::new(-0.0));
@@ -807,6 +819,9 @@ impl<'a, 'ctx, T: Unit> Parser<'a, 'ctx, T> {
         let start = self.position;
         while let Some(0x30..=0x39) = self.peek() {
             self.position += 1;
+            if self.position - self.charged_position >= NATIVE_WORK_CHUNK {
+                self.charge_text()?;
+            }
         }
         if self.position == start {
             Err(Failure::Syntax)

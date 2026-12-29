@@ -1015,16 +1015,19 @@ impl<T: NativeObject> JitInlineTemplate<T> {
         self.inline_capacity
     }
 
+    #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) const fn words(&self) -> &[u64; JsObject::JIT_PAYLOAD_OFFSET / size_of::<u64>()] {
         &self.words
     }
 
+    #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) const fn class(&self) -> usize {
         self.layout.class()
     }
 
+    #[cfg(not(feature = "trace"))]
     #[inline]
     pub(crate) const fn head_size() -> usize {
         size_of::<GcBox<VTableObject<T>>>()

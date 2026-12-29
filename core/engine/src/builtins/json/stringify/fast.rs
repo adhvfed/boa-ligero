@@ -56,7 +56,7 @@ struct Writer {
     charged: usize,
     // Offsets in our own output remain valid across buffer growth. Only a
     // shared shape proves the same ordered data slots on another object.
-    keys: Option<KeyLayout>,
+    keys: Option<Box<KeyLayout>>,
 }
 
 struct KeyLayout {
@@ -202,21 +202,25 @@ impl Writer {
         if !object.has_ordinary_internal_methods()
             || !object.is::<OrdinaryObject>()
             || !indexed.is_known_empty()
-            || !borrowed
-                .shape()
-                .has_prototype(context.intrinsics().constructors().object().prototype_ref())
-            || borrowed.shape().lookup(&self.to_json).is_some()
+        {
+            return Ok(false);
+        }
+        // A shared shape also fixes the prototype and the absence of an
+        // own toJSON. No user code can change either during this traversal.
+        let shape = borrowed.shape();
+        let cached = shape.is_shared()
+            && self
+                .keys
+                .as_ref()
+                .is_some_and(|layout| layout.shape == shape.to_addr_usize());
+        if !cached
+            && (!shape.has_prototype(context.intrinsics().constructors().object().prototype_ref())
+                || shape.lookup(&self.to_json).is_some())
         {
             return Ok(false);
         }
         self.output.push(b'{');
-        let shape = borrowed.shape();
-        if shape.is_shared()
-            && self
-                .keys
-                .as_ref()
-                .is_some_and(|layout| layout.shape == shape.to_addr_usize())
-        {
+        if cached {
             // A nested value may replace the cache. Hold the matching layout
             // locally until this whole record has been emitted.
             let layout = self.keys.take().expect("matched layout");
@@ -264,7 +268,7 @@ impl Writer {
                 }
             }
             if layout.is_some() {
-                self.keys = layout;
+                self.keys = layout.map(Box::new);
             }
             self.output.push(b'}');
             Ok(true)

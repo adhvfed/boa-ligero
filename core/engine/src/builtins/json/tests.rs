@@ -714,3 +714,33 @@ fn repeated_keys_preserve_escapes_nested_layouts_and_getter_order() {
     "#,
     )]);
 }
+
+#[test]
+fn latin1_plain_prefix_finds_the_first_special_byte() {
+    for first in 0..=255 {
+        for next in 0..=255 {
+            let bytes = [b'a', b'b', b'c', first, next, b' ', 0xff, b'z', b'"'];
+            let expected = bytes
+                .iter()
+                .position(|&b| b < 32 || b == b'"' || b == b'\\')
+                .unwrap();
+            assert_eq!(super::plain_prefix(&bytes), expected);
+        }
+    }
+}
+
+#[test]
+fn json_repeated_records_keep_nested_values_and_number_boundaries() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const records = JSON.parse('[{"a":0,"b":[{"x":1},{"x":2}]},{"a":-0,"b":[{"x":3},{"x":4}]},{"a":1,"a":2,"c":3}]');
+            if (!Object.is(records[1].a, -0) || records[1].b[0].x !== 3 ||
+                JSON.stringify(records[2]) !== '{"a":2,"c":3}') return false;
+            const numbers = ['-2147483648', '2147483648', '999999999999999', '1000000000000001',
+                '18446744073709551616', '-1.235e+20', '0.03', '9'.repeat(5000)];
+            return numbers.every(text => Object.is(JSON.parse(text), Number(text)));
+        })()
+    "#,
+    )]);
+}

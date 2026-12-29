@@ -572,20 +572,34 @@ impl Regex {
         true
     }
 
+    /// Visit all non-overlapping Latin-1 ranges without materializing captures.
+    /// For metered execution use [`Self::find_ranges_from_latin1_checked`] instead.
+    #[cfg(feature = "utf16")]
+    #[inline]
+    pub fn for_each_range_latin1(&self, text: &[u8], mut found: impl FnMut(Range)) {
+        if !self.for_each_plain_literal_latin1(text, &mut found)
+            && !self
+                .cr
+                .fixed_span
+                .as_ref()
+                .is_some_and(|span| span.visit_runs_latin1(&self.cr, text, &mut found))
+        {
+            self.find_ranges_from_latin1(text, 0).for_each(found);
+        }
+    }
+
     /// Counts non-overlapping Latin-1 matches without materializing captures.
     #[cfg(feature = "utf16")]
     pub fn count_ranges_latin1(&self, text: &[u8]) -> usize {
-        if let Some(literal) = &self.cr.plain_literal {
-            if let Some(&[byte]) = literal.latin1_bytes.as_deref()
-                && !literal.anchored
-            {
-                return memchr::memchr_iter(byte, text).count();
-            }
-            let mut count = 0;
-            self.for_each_plain_literal_latin1(text, |_| count += 1);
-            return count;
+        if let Some(literal) = &self.cr.plain_literal
+            && let Some(&[byte]) = literal.latin1_bytes.as_deref()
+            && !literal.anchored
+        {
+            return memchr::memchr_iter(byte, text).count();
         }
-        self.find_ranges_from_latin1(text, 0).count()
+        let mut count = 0;
+        self.for_each_range_latin1(text, |_| count += 1);
+        count
     }
 
     /// Returns an iterator for matches found in 'text' starting at index `start`.

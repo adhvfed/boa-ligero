@@ -402,8 +402,8 @@ impl Json {
 }
 
 /// Length of the Latin-1 prefix free of quotes, backslashes and control bytes.
-/// Subtraction can propagate a borrow to the next byte, so inspect a candidate
-/// word byte by byte. A word with no high bits set is safe to skip in full.
+/// A borrow can only create extra hits *after* a real hit. Use little-endian
+/// words so the least significant hit always identifies the first special byte.
 #[inline]
 fn plain_prefix(bytes: &[u8]) -> usize {
     const ONES: u64 = 0x0101_0101_0101_0101;
@@ -411,12 +411,13 @@ fn plain_prefix(bytes: &[u8]) -> usize {
     let zero = |x: u64| x.wrapping_sub(ONES) & !x;
     let mut pos = 0;
     while let Some(block) = bytes[pos..].first_chunk::<8>() {
-        let word = u64::from_ne_bytes(*block);
+        let word = u64::from_le_bytes(*block);
         let controls = word.wrapping_sub(ONES * 0x20) & !word;
         let quotes = zero(word ^ (ONES * 0x22));
         let slashes = zero(word ^ (ONES * 0x5c));
-        if (controls | quotes | slashes) & HIGH != 0 {
-            break;
+        let hits = (controls | quotes | slashes) & HIGH;
+        if hits != 0 {
+            return pos + (hits.trailing_zeros() / 8) as usize;
         }
         pos += 8;
     }

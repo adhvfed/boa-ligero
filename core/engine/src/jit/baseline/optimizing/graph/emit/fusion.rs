@@ -459,7 +459,13 @@ impl Emitter<'_, '_> {
                     // A later expression can allocate or overwrite the source.
                     self.retain_cached_pair(value, false, deferred_miss);
                 }
-                types[index] = ty;
+                types[index] = if matches!(ty, KnownType::Number)
+                    && boxed_i32(self.builder.func, value.bits)
+                {
+                    KnownType::Int32
+                } else {
+                    ty
+                };
                 debug_assert_eq!(index, def.prefix_len);
                 def.fields[index] = value.bits;
                 def.prefix_len += 1;
@@ -495,11 +501,12 @@ impl Emitter<'_, '_> {
         let field_types = &types[..len];
         let last_miss = cold_misses.last().expect("one or more definitions").0;
         let bits = self
-            .materialize_fields_typed(
+            .materialize_fields_inner(
                 meta_ptr,
                 &def.fields[..len],
                 field_types.iter().all(|t| t.is_non_owning()),
                 Some(field_types),
+                frame.reusable_literals.get(&op.pc).copied(),
                 last_miss,
                 |bits, _| Pair { bits },
             )
@@ -2028,7 +2035,8 @@ impl Emitter<'_, '_> {
                     .get(ic_index)
                     .and_then(crate::vm::ElementIC::indexed_kind);
                 let value = self.load_indexed(
-                    frame.function,
+                    frame,
+                    obj_class,
                     idx_op.pc,
                     obj_pair,
                     obj_ty.is_object(),

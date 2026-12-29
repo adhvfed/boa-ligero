@@ -205,6 +205,76 @@ impl FixedSpan {
         Some(Self(ops.into_boxed_slice()))
     }
 
+    /// An entire program consisting of one non-empty character run has
+    /// no continuation to backtrack into. Scan each maximal run once, even
+    /// when a short run fails the minimum. Keep empty matches on the normal
+    /// path so that advancement stays with the executor.
+    #[inline]
+    pub(crate) fn visit_runs_latin1(
+        &self,
+        re: &CompiledRegex,
+        text: &[u8],
+        found: &mut impl FnMut(Range),
+    ) -> bool {
+        let Some(Op::Run {
+            atom,
+            min,
+            max,
+            skip,
+        }) = self.0.first()
+        else {
+            return false;
+        };
+        if *min == 0 || !matches!(&self.0[*skip..], [Op::Accept]) {
+            return false;
+        }
+        // Dispatch once per search. A single contiguous ASCII class
+        // needs only one unsigned range comparison per input byte.
+        if let Atom::Ascii(bitmap) = atom {
+            let bits = u128::from_le_bytes(bitmap.0);
+            let start = bits.trailing_zeros();
+            let width = bits.count_ones();
+            if width > 0 && start + width + bits.leading_zeros() == 128 {
+                Self::visit_runs(text, *min, *max, found, |byte| {
+                    byte.wrapping_sub(start as u8) < width as u8
+                });
+            } else {
+                Self::visit_runs(text, *min, *max, found, |byte| bitmap.contains(byte));
+            }
+        } else {
+            Self::visit_runs(text, *min, *max, found, |byte| {
+                atom.contains(re, u32::from(byte))
+            });
+        }
+        true
+    }
+
+    #[inline]
+    fn visit_runs(
+        text: &[u8],
+        min: usize,
+        max: usize,
+        found: &mut impl FnMut(Range),
+        matches: impl Fn(u8) -> bool,
+    ) {
+        let mut pos = 0;
+        while pos < text.len() {
+            if !matches(text[pos]) {
+                pos += 1;
+                continue;
+            }
+            let start = pos;
+            let limit = start.saturating_add(max).min(text.len());
+            pos += 1;
+            while pos < limit && matches(text[pos]) {
+                pos += 1;
+            }
+            if pos - start >= min {
+                found(start..pos);
+            }
+        }
+    }
+
     pub(crate) fn find<Unit: FixedWidthUnit>(
         &self,
         re: &CompiledRegex,
