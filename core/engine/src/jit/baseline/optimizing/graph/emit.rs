@@ -24,6 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Context, JsObject, JsString, JsValue,
+    builtins::function::ThisMode,
     object::{
         IndexedProperties, ObjectStorage, PROTOTYPE, PropertyMap,
         internal_methods::{
@@ -72,7 +73,7 @@ use super::{
     frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function,
     get_private_field, global, global_declarative_slot, in_private, init_frame_binding,
     init_frame_bindings_batch, inspect_const_instanceof, instance_of, is_proper_tail_return,
-    is_speculative_length_i32, is_speculative_store_ic, length,
+    is_speculative_length_i32, is_speculative_store_ic, length, lexical_this,
     mark_object_storage_non_gc_owned_jit, materialize_lazy_vm_env, materialize_live_virtual_object,
     materialize_live_virtual_object_1, materialize_live_virtual_object_2,
     materialize_live_virtual_object_2_any, materialize_live_virtual_object_2_prim,

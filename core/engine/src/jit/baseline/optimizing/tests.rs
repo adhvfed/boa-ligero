@@ -5,6 +5,7 @@ use crate::{Context, JsValue, NativeFunction, Source, jit::JitThresholds, js_str
 use super::{OptimizingStats, Tier};
 
 mod host_borrows;
+mod lexical_this;
 mod mapped_arguments;
 
 fn optimizing_context() -> Context {

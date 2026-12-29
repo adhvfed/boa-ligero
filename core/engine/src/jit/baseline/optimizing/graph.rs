@@ -500,6 +500,7 @@ enum ConcatThird {
 #[derive(Clone, Copy)]
 enum Step {
     This(RegisterOperand),
+    LexicalThis(RegisterOperand),
     Argument(RegisterOperand, usize),
     Accumulator(RegisterOperand),
     FromAccumulator(RegisterOperand),
@@ -586,7 +587,13 @@ impl Step {
     fn decode(instruction: &Instruction, code: &CodeBlock) -> Option<Self> {
         use Instruction as I;
         Some(match *instruction {
-            I::This { dst } => Self::This(dst),
+            I::This { dst } => {
+                if code.this_mode == ThisMode::Lexical {
+                    Self::LexicalThis(dst)
+                } else {
+                    Self::This(dst)
+                }
+            }
             I::GetArgument { dst, index } => Self::Argument(dst, index.into()),
             I::SetAccumulator { src } => Self::Accumulator(src),
             I::SetRegisterFromAccumulator { dst } => Self::FromAccumulator(dst),
@@ -848,6 +855,7 @@ impl Step {
         let bit = |register: RegisterOperand| 1_u64 << u32::from(register);
         let (mut reads, writes) = match self {
             Self::This(dst)
+            | Self::LexicalThis(dst)
             | Self::Argument(dst, _)
             | Self::FromAccumulator(dst)
             | Self::Pop(Some(dst))
@@ -1363,7 +1371,7 @@ impl Plan {
             && baseline
                 .operations
                 .iter()
-                .any(|op| super::needs_lexical_receiver(code, &op.instruction))
+                .any(|op| super::needs_unsupported_lexical_receiver(code, &op.instruction))
         {
             return None;
         }
@@ -2865,6 +2873,7 @@ impl Plan {
                     | Step::Captured(_, _)
                     | Step::Literal(_, _)
                     | Step::This(_)
+                    | Step::LexicalThis(_)
                     | Step::Argument(_, _)
                     | Step::FromAccumulator(_)
                     | Step::Pop(_)
@@ -4021,6 +4030,9 @@ impl Plan {
                 Step::This(dst) => {
                     let ty = input_types.first().copied().unwrap_or(KnownType::Any);
                     state[reg(dst)] = if strict { ty } else { ty.refine_object() };
+                }
+                Step::LexicalThis(dst) => {
+                    state[reg(dst)] = KnownType::Any;
                 }
                 Step::Global(dst, _, Some(cache))
                 | Step::CaptureGlobalLocator(Some(dst), _, Some(cache)) => {
@@ -5633,7 +5645,7 @@ impl Plan {
                         };
                     }
                     Step::Jump | Step::LoopIteration => {}
-                    Step::This(dst) => {
+                    Step::This(dst) | Step::LexicalThis(dst) => {
                         state[reg(dst)] = FloatDemand::None;
                     }
                     Step::Argument(dst, arg) => {
@@ -11692,6 +11704,39 @@ extern "C" fn instance_of(cache: *const InstanceOfCache, lhs_bits: u64, rhs_bits
         }
         None => 2,
     }
+}
+
+/// Resolves the live lexical `this` binding for a `ThisMode::Lexical` closure
+/// from the environments captured on `callee_bits`.
+///
+/// Writes the NaN-boxed `JsValue` bits to `out_bits` and returns `1` on success,
+/// or returns `0` when generated code must deopt to the interpreter (e.g. an
+/// uninitialized derived-constructor `this` binding, active object borrow, or
+/// non-ordinary/cross-realm callee).
+extern "C" fn lexical_this(function: *const Function, callee_bits: u64, out_bits: *mut u64) -> u8 {
+    // SAFETY: `function` stays live for the artifact's lifetime, `callee_bits` is
+    // a live value on the active JIT frame, and `out_bits` is an aligned writable slot.
+    let function = unsafe { &*function };
+    let Some(object) =
+        (unsafe { object_value_from_bits(&callee_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
+        return 0;
+    };
+    if *ordinary.realm() != function.realm {
+        return 0;
+    }
+    let Some(bits) = ordinary
+        .environments
+        .jit_this_binding_bits(ordinary.realm().global_this())
+    else {
+        return 0;
+    };
+    // SAFETY: Caller supplies an aligned writable `*mut u64`.
+    unsafe { out_bits.write(bits) };
+    1
 }
 
 /// The address of an initialized binding in an environment that the live callee

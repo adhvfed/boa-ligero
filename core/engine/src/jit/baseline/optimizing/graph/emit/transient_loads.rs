@@ -268,6 +268,7 @@ pub(super) fn compute_frame_return_transient_calls(
                 | Step::Captured(_, _)
                 | Step::Literal(_, _)
                 | Step::This(_)
+                | Step::LexicalThis(_)
                 | Step::Argument(_, _)
                 | Step::PopBinding
                 | Step::CheckReturn
@@ -960,6 +961,7 @@ pub(super) fn compute_frame_transient_shared_loads(
                 | Step::Captured(_, _)
                 | Step::Literal(_, _)
                 | Step::This(_)
+                | Step::LexicalThis(_)
                 | Step::Argument(_, _)
                 | Step::PopBinding
                 | Step::CheckReturn
@@ -2254,6 +2256,7 @@ pub(super) fn compute_frame_no_gc_object_loads(
                 | Step::Captured(..)
                 | Step::Literal(..)
                 | Step::This(..)
+                | Step::LexicalThis(..)
                 | Step::Argument(..)
                 | Step::PopBinding
                 | Step::CheckReturn

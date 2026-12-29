@@ -102,6 +102,7 @@ impl Emitter<'_, '_> {
         }
         match op.step {
             Step::This(_)
+            | Step::LexicalThis(_)
             | Step::Argument(..)
             | Step::Accumulator(_)
             | Step::FromAccumulator(_)
@@ -437,6 +438,7 @@ impl Emitter<'_, '_> {
         }
         match op.step {
             Step::This(_)
+            | Step::LexicalThis(_)
             | Step::Argument(..)
             | Step::Accumulator(_)
             | Step::FromAccumulator(_)
@@ -636,6 +638,7 @@ impl Emitter<'_, '_> {
             | Step::DefVar(..)
             | Step::Interpret => true,
             Step::This(..)
+            | Step::LexicalThis(..)
             | Step::Argument(..)
             | Step::Push(..)
             | Step::Pop(..)

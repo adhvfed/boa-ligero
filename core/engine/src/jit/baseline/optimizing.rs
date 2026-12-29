@@ -42,9 +42,8 @@ mod graph;
 pub(super) mod loops;
 mod typed_array;
 
-/// Graph entries, OSR and inlined calls can only supply the call-site
-/// receiver. An arrow resolves these operations in an enclosing environment.
-/// Captured names (including outer arguments) use ordinary binding guards.
+/// Operations that read the lexical receiver in an enclosing environment.
+/// OSR loops exclude these because they only carry the call-site receiver.
 fn needs_lexical_receiver(code: &CodeBlock, instruction: &Instruction) -> bool {
     code.this_mode == ThisMode::Lexical
         && matches!(
@@ -56,6 +55,11 @@ fn needs_lexical_receiver(code: &CodeBlock, instruction: &Instruction) -> bool {
                 | Instruction::SuperCallDerived
                 | Instruction::BindThisValue { .. }
         )
+}
+
+/// The optimizing graph can resolve plain `this` with `Step::LexicalThis`.
+fn needs_unsupported_lexical_receiver(code: &CodeBlock, instruction: &Instruction) -> bool {
+    needs_lexical_receiver(code, instruction) && !matches!(instruction, Instruction::This { .. })
 }
 
 const MAX_ARGUMENTS: usize = 12;

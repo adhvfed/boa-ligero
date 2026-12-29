@@ -59,6 +59,12 @@ pub(super) struct VClosureDefState {
     pub(super) materialized_slot: StackSlot,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum VClosureThisSource {
+    Pair(Pair),
+    Slot(Slot),
+}
+
 #[derive(Clone)]
 pub(super) struct ActiveVClosureFrame {
     pub(super) vclosure_id: Option<u32>,
@@ -67,6 +73,11 @@ pub(super) struct ActiveVClosureFrame {
     pub(super) own_scope_stack_idx: Option<u32>,
     pub(super) lazy_vm_env: Option<LazyVmEnvState>,
     pub(super) defined_vclosures: Vec<u32>,
+    pub(super) is_lexical_this: bool,
+    pub(super) is_strict: bool,
+    pub(super) has_virtual_this: bool,
+    pub(super) this_source: VClosureThisSource,
+    pub(super) global_this_bits: u64,
 }
 
 pub(super) struct VClosureTailTarget {

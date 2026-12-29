@@ -674,6 +674,7 @@ pub(super) fn find_escaped_classes(
 
         match op.step {
             Step::This(_)
+            | Step::LexicalThis(_)
             | Step::Argument(_, _)
             | Step::Accumulator(_)
             | Step::FromAccumulator(_)
@@ -1343,7 +1344,11 @@ pub(super) fn callee_input_escapes(
     spec: &VirtualSpec,
     self_materializes: bool,
 ) -> bool {
-    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 || spec.growing {
+    if callee_selected.materializes
+        || !callee_selected.virtual_closures.is_empty()
+        || input_idx >= callee.key.arguments + 2
+        || spec.growing
+    {
         return true;
     }
     let opaque = plan_opaque_pcs(callee, callee_selected);
@@ -1488,6 +1493,7 @@ pub(super) fn virtual_array_escapes(
         }
         match op.step {
             Step::This(_)
+            | Step::LexicalThis(_)
             | Step::Argument(_, _)
             | Step::Accumulator(_)
             | Step::FromAccumulator(_)
@@ -1724,7 +1730,10 @@ pub(super) fn callee_virtual_array_input_escapes(
     self_materializes: bool,
     depth: u8,
 ) -> bool {
-    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 {
+    if callee_selected.materializes
+        || !callee_selected.virtual_closures.is_empty()
+        || input_idx >= callee.key.arguments + 2
+    {
         return true;
     }
     let opaque = plan_opaque_pcs(callee, callee_selected);
@@ -1762,7 +1771,10 @@ pub(super) fn callee_deferred_array_escapes(
     self_materializes: bool,
     depth: u8,
 ) -> bool {
-    if callee_selected.materializes || input_idx >= callee.key.arguments + 2 {
+    if callee_selected.materializes
+        || !callee_selected.virtual_closures.is_empty()
+        || input_idx >= callee.key.arguments + 2
+    {
         return true;
     }
     let opaque = plan_opaque_pcs(callee, callee_selected);

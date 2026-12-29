@@ -868,6 +868,40 @@ impl EnvironmentStack {
         Ok(None)
     }
 
+    /// Returns the NaN-boxed `JsValue` bits of the live lexical `this` binding
+    /// for a `ThisMode::Lexical` function, falling back to `global_this` when no
+    /// enclosing function or module environment provides one.
+    ///
+    /// Returns `None` when the enclosing function environment has an
+    /// uninitialized `this` binding (a derived constructor before `super()`),
+    /// signaling the JIT to deopt so the interpreter throws `ReferenceError`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn jit_this_binding_bits(&self, global_this: &JsObject) -> Option<u64> {
+        for (env, _) in self.iter_from_tip() {
+            if let Environment::Declarative(decl) = env {
+                match decl.kind() {
+                    DeclarativeEnvironmentKind::Lexical(_)
+                    | DeclarativeEnvironmentKind::Global(_) => {}
+                    DeclarativeEnvironmentKind::Module(_) => {
+                        return Some(JsValue::undefined().jit_bits());
+                    }
+                    DeclarativeEnvironmentKind::Function(func) => {
+                        if let core::ops::ControlFlow::Break(binding) = func.jit_this_binding_bits()
+                        {
+                            return binding;
+                        }
+                    }
+                }
+            }
+        }
+        Some(JsValue::from(global_this.clone()).jit_bits())
+    }
+
     /// Push a new object environment on the environments stack.
     pub(crate) fn push_object(&mut self, object: JsObject) {
         bump_env_layout_gen();

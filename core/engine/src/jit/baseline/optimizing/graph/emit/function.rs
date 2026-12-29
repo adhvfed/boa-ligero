@@ -1319,6 +1319,16 @@ impl Emitter<'_, '_> {
         }
         let vclosure_frame_depth = self.vclosure_frames.len();
         if frame.vclosure_frame_pushed {
+            let this_source = if let Some(ref tco) = frame.self_tail_call {
+                VClosureThisSource::Slot(tco.input_slots[0])
+            } else if let Some(ref slots) = frame.vclosure_tail_input_slots {
+                VClosureThisSource::Slot(slots[0])
+            } else {
+                VClosureThisSource::Pair(frame.inputs[0])
+            };
+            let has_virtual_this = input_virtuals.first().is_some_and(Option::is_some)
+                || input_virtual_arrays.first().is_some_and(Option::is_some);
+            let global_this_bits = JsValue::from(function.realm.global_this().clone()).jit_bits();
             self.vclosure_frames.push(ActiveVClosureFrame {
                 vclosure_id,
                 function_ptr: std::ptr::from_ref::<Function>(&**function) as usize,
@@ -1326,6 +1336,11 @@ impl Emitter<'_, '_> {
                 own_scope_stack_idx: function.plan.own_scope_stack_idx,
                 lazy_vm_env: lazy_vm_env.clone(),
                 defined_vclosures: own_defined_vclosures.clone(),
+                is_lexical_this: code.this_mode == ThisMode::Lexical,
+                is_strict: code.strict(),
+                has_virtual_this,
+                this_source,
+                global_this_bits,
             });
         }
         if let Some((vc_id, true)) = vclosure {

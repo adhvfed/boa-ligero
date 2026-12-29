@@ -129,6 +129,10 @@ impl Emitter<'_, '_> {
                 }
                 reg(dst).set_pair(self.builder, this);
             }
+            S::LexicalThis(dst) => {
+                let value = self.emit_lexical_this(frame, miss);
+                reg(dst).set_pair(self.builder, value);
+            }
             S::Argument(dst, index) => {
                 let value = frame
                     .input(self.builder, index + 2)

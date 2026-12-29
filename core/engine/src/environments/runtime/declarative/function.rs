@@ -199,6 +199,26 @@ impl FunctionEnvironment {
         self.bindings.jit_write_slot(index, value)
     }
 
+    /// Skip lexical environments. Stop at a binding, bailing to the interpreter
+    /// for an uninitialized derived constructor before `super()`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn jit_this_binding_bits(&self) -> core::ops::ControlFlow<Option<u64>> {
+        use core::ops::ControlFlow::{Break, Continue};
+
+        // SAFETY: Single-threaded VM; reference does not escape and
+        // `ThisBindingStatus::Initialized` is never overwritten once set.
+        match unsafe { &*self.slots.this.get() } {
+            ThisBindingStatus::Lexical => Continue(()),
+            ThisBindingStatus::Uninitialized => Break(None),
+            ThisBindingStatus::Initialized(this) => Break(Some(this.jit_bits())),
+        }
+    }
+
     /// Gets the binding value from the environment by it's index.
     ///
     /// # Panics

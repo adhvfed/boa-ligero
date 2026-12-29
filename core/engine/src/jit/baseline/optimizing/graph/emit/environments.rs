@@ -145,6 +145,102 @@ impl Emitter<'_, '_> {
         None
     }
 
+    /// Resolves `Step::LexicalThis` from the authoritative live lexical
+    /// environment: either the innermost enclosing non-lexical virtual-closure
+    /// host frame, or the captured environments on `frame.captured_callee`.
+    pub(super) fn emit_lexical_this(&mut self, frame: &Frame<'_>, miss: Block) -> Pair {
+        let enclosing_this = if frame.vclosure_id.is_some() && !self.vclosure_frames.is_empty() {
+            let end = if frame.vclosure_frame_pushed {
+                self.vclosure_frames.len().saturating_sub(1)
+            } else {
+                self.vclosure_frames.len()
+            };
+            let mut found = None;
+            for vf in self.vclosure_frames[..end].iter().rev() {
+                if !vf.is_lexical_this {
+                    found = Some((
+                        vf.has_virtual_this,
+                        vf.is_strict,
+                        vf.this_source,
+                        vf.global_this_bits,
+                    ));
+                    break;
+                }
+                if vf.vclosure_id.is_none() {
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if let Some((has_virtual_this, is_strict, this_source, global_this_bits)) = enclosing_this {
+            if has_virtual_this {
+                let failed = self.builder.ins().iconst(types::I8, 1);
+                self.check(failed, miss);
+                return self.immediate(JsValue::undefined().jit_bits());
+            }
+            let raw_this = match this_source {
+                VClosureThisSource::Pair(pair) => pair,
+                VClosureThisSource::Slot(slot) => slot.get(self.builder),
+            };
+            let resolved_bits = if is_strict {
+                raw_this.bits
+            } else {
+                let tag = self.tag(raw_this.bits);
+                let is_object = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                );
+                let check_nullish = self.builder.create_block();
+                let done = self.builder.create_block();
+                self.builder.append_block_param(done, WORD);
+                self.builder.ins().brif(
+                    is_object,
+                    done,
+                    &[raw_this.bits.into()],
+                    check_nullish,
+                    &[],
+                );
+                self.builder.switch_to_block(check_nullish);
+                let not_nullish = self.builder.ins().icmp_imm(
+                    IntCC::NotEqual,
+                    tag,
+                    jit_tag(JsValue::JIT_NULLISH_TAG),
+                );
+                self.check(not_nullish, miss);
+                let global_bits = self.immediate(global_this_bits).bits;
+                self.builder.ins().jump(done, &[global_bits.into()]);
+                self.builder.switch_to_block(done);
+                self.builder.block_params(done)[0]
+            };
+            let joined = self.builder.create_block();
+            self.builder.append_block_param(joined, WORD);
+            self.retain_loaded_bits_no_gc(resolved_bits, false, joined, miss);
+            self.builder.switch_to_block(joined);
+            return Pair {
+                bits: self.builder.block_params(joined)[0],
+            };
+        }
+        let out = self.call_result.values(self.builder, 1);
+        let function = self.word(std::ptr::from_ref::<Function>(&**frame.function) as usize);
+        let ok = self.helper(
+            self.signatures.lexical_this,
+            lexical_this as *const () as usize,
+            &[function, frame.captured_callee.bits, out],
+        );
+        self.require_nonzero(ok, miss);
+        let bits = self.builder.ins().load(WORD, MemFlags::trusted(), out, 0);
+        let joined = self.builder.create_block();
+        self.builder.append_block_param(joined, WORD);
+        self.retain_loaded_bits_no_gc(bits, false, joined, miss);
+        self.builder.switch_to_block(joined);
+        Pair {
+            bits: self.builder.block_params(joined)[0],
+        }
+    }
+
     pub(super) fn load_captured_at(
         &mut self,
         frame: &Frame<'_>,
