@@ -1,12 +1,21 @@
 //! Tests of calls to native functions, from bytecode and from native code.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
+use boa_gc::{Finalize, Trace};
 use indoc::indoc;
 
 use crate::{
     Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source,
-    js_str, js_string, object::FunctionObjectBuilder, property::Attribute, realm::Realm,
+    context::{ContextBuilder, HostHooks},
+    js_str, js_string,
+    object::FunctionObjectBuilder,
+    property::Attribute,
+    realm::Realm,
 };
 
 /// Describe the receiver and the arguments of a call.
@@ -30,6 +39,7 @@ fn register(context: &mut Context, name: JsString, length: usize, function: Nati
 fn assert_no_native_runs(context: &Context, realm: &Realm) {
     assert!(!context.vm.shadow_stack.runs_native_function());
     assert!(context.native_caller_realm().is_none());
+    assert!(context.native_entry_caller_realm().is_none());
     assert_eq!(context.vm.host_call_depth, 0);
     assert_eq!(context.realm(), realm);
 }
@@ -458,4 +468,439 @@ fn errors_through_native_functions_keep_their_backtraces() {
             "{script}"
         );
     }
+}
+
+#[derive(Clone, Trace, Finalize)]
+struct RealmTable {
+    realms: Vec<Realm>,
+    #[unsafe_ignore_trace]
+    names: Vec<&'static str>,
+}
+
+impl RealmTable {
+    fn label(&self, realm: Option<&Realm>) -> &'static str {
+        let Some(realm) = realm else {
+            return "none";
+        };
+        self.realms
+            .iter()
+            .zip(&self.names)
+            .find_map(|(candidate, name)| (candidate == realm).then_some(*name))
+            .unwrap_or("unknown")
+    }
+
+    fn describe(&self, context: &Context) -> JsValue {
+        let current = self.label(Some(context.realm()));
+        let immediate = self.label(context.native_caller_realm());
+        let entry = self.label(context.native_entry_caller_realm());
+        JsString::from(format!("{current}|{immediate}|{entry}")).into()
+    }
+}
+
+fn make_provenance_probe(table: RealmTable, target: &Realm) -> JsObject {
+    let probe = NativeFunction::from_copy_closure_with_captures(
+        |_, args, table: &RealmTable, context| {
+            let limit = context.runtime_limits().backtrace_limit();
+            if limit <= 1 {
+                assert_eq!(context.stack_frames().len(), limit);
+            }
+            if args.first().is_some_and(JsValue::to_boolean) {
+                return Err(JsNativeError::typ().with_message("probe failure").into());
+            }
+            Ok(table.describe(context))
+        },
+        table,
+    );
+    FunctionObjectBuilder::new(target, probe).build().into()
+}
+
+fn make_provenance_ctor(table: RealmTable, target: &Realm) -> JsObject {
+    let ctor = NativeFunction::from_copy_closure_with_captures(
+        |_, args, table: &RealmTable, context| {
+            if args.first().is_some_and(JsValue::to_boolean) {
+                return Err(JsNativeError::typ().with_message("ctor failure").into());
+            }
+            let info = table.describe(context);
+            let instance = JsObject::with_object_proto(context.intrinsics());
+            instance.set(js_string!("info"), info, false, context)?;
+            Ok(instance.into())
+        },
+        table,
+    );
+    FunctionObjectBuilder::new(target, ctor)
+        .constructor(true)
+        .build()
+        .into()
+}
+
+fn make_proxy_traps(
+    table: &RealmTable,
+    target: &Realm,
+    set_record: &JsObject,
+) -> (JsObject, JsObject) {
+    let get_trap = NativeFunction::from_copy_closure_with_captures(
+        |_, _, table: &RealmTable, context| Ok(table.describe(context)),
+        table.clone(),
+    );
+    let set_trap = NativeFunction::from_copy_closure_with_captures(
+        |_, _, (table, record): &(RealmTable, JsObject), context| {
+            let info = table.describe(context);
+            record.set(js_string!("last"), info, false, context)?;
+            Ok(JsValue::from(true))
+        },
+        (table.clone(), set_record.clone()),
+    );
+    (
+        FunctionObjectBuilder::new(target, get_trap).build().into(),
+        FunctionObjectBuilder::new(target, set_trap).build().into(),
+    )
+}
+
+fn make_checked_invoker(realm: &Realm, table: RealmTable) -> JsObject {
+    let invoker = NativeFunction::from_copy_closure_with_captures(
+        |_, args, table: &RealmTable, context| {
+            let before_immediate = context.native_caller_realm().cloned();
+            let before_entry = context.native_entry_caller_realm().cloned();
+            let before_desc = table.describe(context);
+            let callback = args.get_or_undefined(0).as_callable().expect("callable");
+            let result =
+                callback.call(&JsValue::undefined(), args.get(1..).unwrap_or(&[]), context);
+            assert_eq!(context.native_caller_realm().cloned(), before_immediate);
+            assert_eq!(context.native_entry_caller_realm().cloned(), before_entry);
+            assert_eq!(table.describe(context), before_desc);
+            result
+        },
+        table,
+    );
+    FunctionObjectBuilder::new(realm, invoker).build().into()
+}
+
+fn setup_provenance_world(context: &mut Context) -> Realm {
+    let caller = context.realm().clone();
+    let middle = context.create_realm().unwrap();
+    let middle2 = context.create_realm().unwrap();
+    let target = context.create_realm().unwrap();
+    let callback = context.create_realm().unwrap();
+    let eval_realm = context.create_realm().unwrap();
+
+    let table = RealmTable {
+        realms: vec![
+            caller.clone(),
+            middle.clone(),
+            middle2.clone(),
+            target.clone(),
+            callback.clone(),
+            eval_realm.clone(),
+        ],
+        names: vec!["caller", "middle", "middle2", "target", "callback", "eval"],
+    };
+
+    let set_record = JsObject::with_null_proto();
+    let probe = make_provenance_probe(table.clone(), &target);
+    let ctor = make_provenance_ctor(table.clone(), &target);
+    let (trap_get, trap_set) = make_proxy_traps(&table, &target, &set_record);
+    let middle_invoke = make_checked_invoker(&middle, table.clone());
+    let second_invoker = make_checked_invoker(&middle2, table);
+
+    for (name, val) in [
+        ("probe", JsValue::from(probe.clone())),
+        ("ProbeCtor", JsValue::from(ctor)),
+        ("trapGet", JsValue::from(trap_get)),
+        ("trapSet", JsValue::from(trap_set)),
+        ("setRecord", JsValue::from(set_record)),
+        ("middle", JsValue::from(middle.global_object().clone())),
+        ("middleInvoke", JsValue::from(middle_invoke)),
+        ("middle2Invoke", JsValue::from(second_invoker)),
+        (
+            "evalRealm",
+            JsValue::from(eval_realm.global_object().clone()),
+        ),
+    ] {
+        caller
+            .global_object()
+            .set(JsString::from(name), val, false, context)
+            .unwrap();
+    }
+
+    let proxy = context
+        .eval(Source::from_bytes(
+            "globalThis.proxy = new Proxy({}, { get: trapGet, set: trapSet }); globalThis.proxy",
+        ))
+        .unwrap();
+
+    for realm in [&callback, &eval_realm] {
+        for (name, val) in [
+            ("probe", JsValue::from(probe.clone())),
+            ("proxy", proxy.clone()),
+            ("middle", JsValue::from(middle.global_object().clone())),
+        ] {
+            realm
+                .global_object()
+                .set(JsString::from(name), val, false, context)
+                .unwrap();
+        }
+    }
+
+    let prev = context.enter_realm(callback);
+    let callbacks = context
+        .eval(Source::from_bytes(indoc! {r#"
+            ({
+                direct() { return probe(); },
+                nested() { return middle.Reflect.apply(probe, undefined, []); },
+                proxyGet() { return middle.Reflect.get(proxy, "x"); },
+                tailDirect() { "use strict"; return probe(); },
+                tailNested() { "use strict"; return middle.Reflect.apply(probe, undefined, []); },
+                tailThrow() { "use strict"; return middle.Reflect.apply(probe, undefined, [true]); },
+            })
+        "#}))
+        .unwrap();
+    context.enter_realm(prev);
+    caller
+        .global_object()
+        .set(js_string!("callbacks"), callbacks, false, context)
+        .unwrap();
+
+    caller
+}
+
+const PROVENANCE_SCRIPT: &str = indoc! {r#"
+    function checkDirect() {
+        return probe();
+    }
+    function checkBuiltins() {
+        const a = middle.Function.prototype.call.call(probe, undefined);
+        const b = middle.Function.prototype.apply.call(probe, undefined, []);
+        const c = middle.Reflect.apply(probe, undefined, []);
+        const d = middle.Reflect.get(proxy, "x");
+        middle.Reflect.set(proxy, "x", 1);
+        const e = setRecord.last;
+        middle.Reflect.set(proxy, { toString() { return "x"; } }, 2);
+        const f = setRecord.last;
+        middle.Object.assign(proxy, { x: 3 });
+        const g = setRecord.last;
+        const h = middleInvoke(middle2Invoke, probe);
+        const i = new ProbeCtor().info;
+        const j = middle.Reflect.construct(ProbeCtor, []).info;
+        return [a, b, c, d, e, f, g, h, i, j].join(",");
+    }
+    function checkCallbacksAndTailCalls() {
+        const out = [];
+        middle.Array.prototype.forEach.call([0], () => {
+            out.push(middle.Reflect.apply(probe, undefined, []));
+        });
+        out.push(middle.Array.prototype.map.call([0], callbacks.direct)[0]);
+        out.push(middle.Array.prototype.map.call([0], callbacks.nested)[0]);
+        out.push(middle.Array.prototype.map.call([0], callbacks.proxyGet)[0]);
+        out.push(middle.Array.prototype.map.call([0], callbacks.tailNested)[0]);
+        out.push(middleInvoke(callbacks.direct));
+        out.push(middleInvoke(callbacks.nested));
+        out.push(middleInvoke(callbacks.tailDirect));
+        out.push(middleInvoke(callbacks.tailNested));
+        return out.join(",");
+    }
+    function checkEval() {
+        const a = evalRealm.eval("probe()");
+        const b = evalRealm.eval("middle.Reflect.apply(probe, undefined, [])");
+        const c = middle.Reflect.apply(
+            evalRealm.eval,
+            undefined,
+            ["middle.Reflect.get(proxy, 'x')"]
+        );
+        const d = eval("middle.Reflect.apply(probe, undefined, [])");
+        return [a, b, c, d].join(",");
+    }
+    function checkThrows() {
+        let caught = 0;
+        for (const fn of [
+            () => probe(true),
+            () => middle.Reflect.apply(probe, undefined, [true]),
+            () => middle.Reflect.construct(ProbeCtor, [true]),
+            () => evalRealm.eval("middle.Reflect.apply(probe, undefined, [true])"),
+            () => middleInvoke(probe, true),
+            () => middleInvoke(callbacks.tailThrow),
+        ]) {
+            try { fn(); } catch (e) { if (e && e.name === "TypeError") caught++; }
+        }
+        return caught;
+    }
+
+    let last = "";
+    for (let iter = 0; iter < ITERATIONS; iter++) {
+        last = [
+            checkDirect(),
+            checkBuiltins(),
+            checkCallbacksAndTailCalls(),
+            checkEval(),
+            checkThrows(),
+        ].join(";");
+    }
+    last
+"#};
+
+fn expected_provenance_output() -> String {
+    [
+        "target|caller|caller",
+        &[
+            "target|middle|caller",
+            "target|middle|caller",
+            "target|middle|caller",
+            "target|middle|caller",
+            "target|middle|caller",
+            "target|middle|caller",
+            "target|middle|caller",
+            "target|middle2|caller",
+            "target|caller|caller",
+            "target|middle|caller",
+        ]
+        .join(","),
+        &[
+            "target|middle|caller",
+            "target|callback|callback",
+            "target|middle|callback",
+            "target|middle|callback",
+            "target|middle|callback",
+            "target|callback|callback",
+            "target|middle|callback",
+            "target|callback|callback",
+            "target|middle|callback",
+        ]
+        .join(","),
+        &[
+            "target|eval|eval",
+            "target|middle|eval",
+            "target|middle|eval",
+            "target|middle|caller",
+        ]
+        .join(","),
+        "6",
+    ]
+    .join(";")
+}
+
+fn run_native_entry_provenance_suite(context: &mut Context, iterations: usize) {
+    let caller = setup_provenance_world(context);
+    let script = format!("const ITERATIONS = {iterations};\n{PROVENANCE_SCRIPT}");
+    let result = context.eval(Source::from_bytes(&script)).unwrap();
+    assert_eq!(
+        result.to_string(context).unwrap().to_std_string_escaped(),
+        expected_provenance_output()
+    );
+    assert_no_native_runs(context, &caller);
+}
+
+#[test]
+fn native_entry_caller_realm_tracks_provenance_interpreter_and_backtrace_limits() {
+    for limit in [0, 1, 16] {
+        #[cfg(feature = "jit")]
+        let mut context = ContextBuilder::new().jit(false).build().unwrap();
+        #[cfg(not(feature = "jit"))]
+        let mut context = Context::default();
+
+        context.runtime_limits_mut().set_backtrace_limit(limit);
+        run_native_entry_provenance_suite(&mut context, 3);
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn native_entry_caller_realm_tracks_provenance_with_jit() {
+    for limit in [0, 1, 16] {
+        let mut context = ContextBuilder::new().jit(true).build().unwrap();
+        context.set_jit_thresholds(crate::jit::JitThresholds {
+            function_entries: 1,
+            loop_backedges: 1,
+        });
+        context.runtime_limits_mut().set_backtrace_limit(limit);
+        run_native_entry_provenance_suite(&mut context, 40);
+    }
+}
+
+#[test]
+fn native_entry_caller_realm_is_none_while_js_frame_runs_above_native() {
+    type EvalObservation = (bool, Option<Realm>, Option<Realm>);
+
+    struct EvalProbeHooks {
+        seen: Rc<RefCell<Vec<EvalObservation>>>,
+    }
+
+    impl HostHooks for EvalProbeHooks {
+        fn ensure_can_compile_strings(
+            &self,
+            _realm: Realm,
+            _parameters: &[JsString],
+            _body: &JsString,
+            direct: bool,
+            context: &mut Context,
+        ) -> JsResult<()> {
+            self.seen.borrow_mut().push((
+                direct,
+                context.native_caller_realm().cloned(),
+                context.native_entry_caller_realm().cloned(),
+            ));
+            Ok(())
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut context = ContextBuilder::new()
+        .host_hooks(Rc::new(EvalProbeHooks { seen: seen.clone() }))
+        .build()
+        .unwrap();
+
+    let caller = context.realm().clone();
+    let middle = context.create_realm().unwrap();
+    let callback = context.create_realm().unwrap();
+    let eval_realm = context.create_realm().unwrap();
+
+    let middle_invoke = NativeFunction::from_copy_closure(|_, args, context| {
+        let cb = args.get_or_undefined(0).as_callable().expect("callable");
+        cb.call(&JsValue::undefined(), &[], context)
+    });
+    let middle_invoke = FunctionObjectBuilder::new(&middle, middle_invoke).build();
+    caller
+        .global_object()
+        .set(
+            js_string!("middleInvoke"),
+            middle_invoke,
+            false,
+            &mut context,
+        )
+        .unwrap();
+
+    callback
+        .global_object()
+        .set(
+            js_string!("evalRealm"),
+            eval_realm.global_object().clone(),
+            false,
+            &mut context,
+        )
+        .unwrap();
+    let prev = context.enter_realm(callback.clone());
+    let cb = context
+        .eval(Source::from_bytes(
+            "(function () { eval('1'); evalRealm.eval('2'); })",
+        ))
+        .unwrap();
+    context.enter_realm(prev);
+    caller
+        .global_object()
+        .set(js_string!("cb"), cb, false, &mut context)
+        .unwrap();
+
+    context
+        .eval(Source::from_bytes("middleInvoke(cb);"))
+        .unwrap();
+
+    let observed = seen.borrow();
+    assert_eq!(observed.len(), 2);
+    // Direct `eval('1')` inside the JS callback runs above `middleInvoke` without a new
+    // native entry: `native_caller_realm()` retains its legacy value (`caller`), while
+    // `native_entry_caller_realm()` returns `None` rather than crossing the JS frame.
+    assert_eq!(observed[0], (true, Some(caller.clone()), None));
+    // Indirect `evalRealm.eval('2')` enters a new native call from `callback`.
+    assert_eq!(observed[1], (false, Some(callback.clone()), Some(callback)));
+    drop(observed);
+
+    assert_no_native_runs(&context, &caller);
 }

@@ -1213,6 +1213,7 @@ fn execute_tail_call(
     if switched_realm {
         context.vm.frames[base_depth - 1].swap_realm(&mut caller_realm);
     }
+    let prev_chain_floor = context.vm.shadow_stack.push_tail_call_barrier();
     let call_res = match object.__call__(argument_count).resolve(context) {
         Err(err) if switched_realm => Err(match err.into_opaque(context) {
             Ok(val) => JsError::from_opaque(val),
@@ -1220,6 +1221,10 @@ fn execute_tail_call(
         }),
         other => other,
     };
+    context
+        .vm
+        .shadow_stack
+        .pop_tail_call_barrier(prev_chain_floor);
     if switched_realm {
         context.vm.frames[base_depth - 1].swap_realm(&mut caller_realm);
     }

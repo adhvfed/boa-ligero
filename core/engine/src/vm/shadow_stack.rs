@@ -185,6 +185,9 @@ impl Display for DisplayShadowEntry<'_> {
 struct NativeEntry {
     /// The number of frames when the call started. The entry sits above the last of them.
     depth: usize,
+    /// Index in `ShadowStack::natives` of the first entry in the current uninterrupted
+    /// chain of native calls. Never crosses a JavaScript frame, including a proper tail call.
+    chain_start: usize,
     /// The native function object. The entry keeps it alive while it runs.
     function: JsObject,
     /// The realm that was current when the call started.
@@ -214,6 +217,10 @@ impl NativeEntry {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ShadowStack {
     natives: Vec<NativeEntry>,
+    /// Lower bound in `natives` that a newly pushed native call may merge into as part of
+    /// an uninterrupted native chain. Raised across proper tail calls that pop their
+    /// JavaScript frame before invoking the callee.
+    chain_floor: usize,
 }
 
 impl ShadowStack {
@@ -226,15 +233,21 @@ impl ShadowStack {
         caller_realm: Realm,
         native_source_info: NativeSourceInfo,
     ) {
+        let index = self.natives.len();
         // A native function that calls another one without a frame between them
-        // reports the call site of the inner one.
-        if let Some(last) = self.natives.last_mut()
+        // shares its chain entry and reports the call site of the inner one.
+        let chain_start = if index > self.chain_floor
+            && let Some(last) = self.natives.last_mut()
             && last.depth == depth
         {
             last.source_info = native_source_info;
-        }
+            last.chain_start
+        } else {
+            index
+        };
         self.natives.push(NativeEntry {
             depth,
+            chain_start,
             function,
             caller_realm,
             source_info: native_source_info,
@@ -252,6 +265,42 @@ impl ShadowStack {
     #[inline]
     pub(crate) fn native_caller_realm(&self) -> Option<&Realm> {
         self.natives.last().map(|entry| &entry.caller_realm)
+    }
+
+    /// The realm that entered the current uninterrupted chain of native calls above
+    /// `frame_depth`, if a native function is directly executing at the top of the
+    /// call stack.
+    ///
+    /// Returns `None` when no native function is running or when a JavaScript frame
+    /// (including an `eval` frame, callback, or proper tail call) sits above the most
+    /// recent native entry.
+    #[inline]
+    pub(crate) fn native_entry_caller_realm(&self, frame_depth: usize) -> Option<&Realm> {
+        if self.natives.len() <= self.chain_floor {
+            return None;
+        }
+        let top = self.natives.last()?;
+        if top.depth != frame_depth {
+            return None;
+        }
+        self.natives
+            .get(top.chain_start)
+            .map(|entry| &entry.caller_realm)
+    }
+
+    /// Record a JavaScript frame boundary across a proper tail call whose frame
+    /// has already been popped before invoking the callee.
+    #[inline]
+    pub(crate) fn push_tail_call_barrier(&mut self) -> usize {
+        let previous = self.chain_floor;
+        self.chain_floor = self.natives.len();
+        previous
+    }
+
+    /// Restore the chain floor saved by [`ShadowStack::push_tail_call_barrier`].
+    #[inline]
+    pub(crate) fn pop_tail_call_barrier(&mut self, previous: usize) {
+        self.chain_floor = previous;
     }
 
     /// Whether a native function runs, or called the bytecode that runs.
@@ -369,6 +418,9 @@ impl ShadowStack {
 
     #[cfg(feature = "native-backtrace")]
     pub(crate) fn patch_last_native(&mut self, depth: usize, new_source_info: NativeSourceInfo) {
+        if self.natives.len() <= self.chain_floor {
+            return;
+        }
         let Some(last) = self.natives.last_mut() else {
             return;
         };

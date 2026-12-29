@@ -1084,6 +1084,30 @@ impl Context {
         self.vm.shadow_stack.native_caller_realm()
     }
 
+    /// Returns the realm that entered the current uninterrupted chain of native
+    /// calls, never crossing a JavaScript frame.
+    ///
+    /// Unlike [`Self::native_caller_realm`], which reports the immediate caller's
+    /// realm (so a cross-realm built-in such as `Reflect.get`, `Reflect.set`,
+    /// `Function.prototype.call`, or `Object.assign` reports the built-in's realm
+    /// to any nested native function or proxy trap it invokes), this returns the
+    /// realm that initiated the current contiguous run of native calls.
+    ///
+    /// Any JavaScript frame (including ordinary callbacks, `eval` frames, and
+    /// proper tail calls) starts a new boundary: while JavaScript executes above
+    /// an outer native call this returns `None`, and any native call made from
+    /// that JavaScript code reports that JavaScript frame's realm rather than
+    /// the outer native chain's caller. This accessor is independent of
+    /// [`RuntimeLimits::backtrace_limit`][crate::vm::RuntimeLimits::backtrace_limit]
+    /// and performs no allocations.
+    #[inline]
+    #[must_use]
+    pub fn native_entry_caller_realm(&self) -> Option<&Realm> {
+        self.vm
+            .shadow_stack
+            .native_entry_caller_realm(self.vm.frames.len())
+    }
+
     /// Set the value of trace on the context
     #[cfg(feature = "trace")]
     #[inline]
@@ -2150,11 +2174,13 @@ mod native_caller_realm_tests {
         let origin = context.realm().clone();
         let destination = context.create_realm().unwrap();
         assert!(context.native_caller_realm().is_none());
+        assert!(context.native_entry_caller_realm().is_none());
 
         let inner = NativeFunction::from_copy_closure_with_captures(
             |_, args, (origin, destination), context| {
                 assert_eq!(context.realm(), origin);
                 assert_eq!(context.native_caller_realm(), Some(destination));
+                assert_eq!(context.native_entry_caller_realm(), Some(origin));
                 if args.first().is_some_and(JsValue::to_boolean) {
                     return Err(JsNativeError::typ().with_message("nested failure").into());
                 }
@@ -2167,12 +2193,14 @@ mod native_caller_realm_tests {
             |_, _, (origin, destination, inner), context| {
                 assert_eq!(context.realm(), destination);
                 assert_eq!(context.native_caller_realm(), Some(origin));
+                assert_eq!(context.native_entry_caller_realm(), Some(origin));
                 let active = context.active_function_object();
                 for throws in [false, true] {
                     let result = inner.call(&JsValue::undefined(), &[throws.into()], context);
                     assert_eq!(result.is_err(), throws);
                     assert_eq!(context.realm(), destination);
                     assert_eq!(context.native_caller_realm(), Some(origin));
+                    assert_eq!(context.native_entry_caller_realm(), Some(origin));
                     assert_eq!(context.active_function_object(), active);
                 }
                 Ok(JsValue::undefined())
@@ -2192,6 +2220,7 @@ mod native_caller_realm_tests {
             |_, _, (origin, destination), context| {
                 assert_eq!(context.realm(), destination);
                 assert_eq!(context.native_caller_realm(), Some(origin));
+                assert_eq!(context.native_entry_caller_realm(), Some(origin));
                 Err(JsNativeError::typ().with_message("outer failure").into())
             },
             (origin.clone(), destination.clone()),
@@ -2209,6 +2238,7 @@ mod native_caller_realm_tests {
             .unwrap();
         assert_eq!(context.realm(), &origin);
         assert!(context.native_caller_realm().is_none());
+        assert!(context.native_entry_caller_realm().is_none());
         assert!(!context.vm.shadow_stack.runs_native_function());
     }
 }
