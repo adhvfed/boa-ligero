@@ -3421,3 +3421,320 @@ fn fifth_inlined_loop_callee_does_not_inline_builtin_past_recursion_limit() {
     );
     assert!(stats.entries > 0, "{stats:?}");
 }
+
+fn build_preemption_opt_context() -> Context {
+    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
+    let mut tier = super::Tier::new(4, true).expect("host optimizer");
+    tier.loops.threshold = 2;
+    optimized
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    optimized.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    optimized
+}
+
+fn assert_inner_while_preemption_and_loop_limit_parity(
+    setup_source: &str,
+    short_on_long_array_call: &str,
+    preempt_call: &str,
+    within_limit_call: &str,
+    within_limit_expected: &str,
+) {
+    use crate::error::{EngineError, RuntimeLimitError};
+
+    // 1. A TypedArray store-only inner `while` must not qualify for hoisted
+    // length-based preemption budgeting (`outer_preemption_budgeted`):
+    // - On a length-20 TypedArray with 1 inner trip (6-7 total iters < 16),
+    //   hoisted budgeting would demand `>= 27` iters and spuriously preempt.
+    // - On a length-2 TypedArray with 500 inner trips, hoisted budgeting would
+    //   demand only `9 < 16` iters and skip per-iteration preemption entirely.
+    let mut optimized = build_preemption_opt_context();
+    let interrupt = optimized.interrupt_handle();
+    optimized
+        .eval(Source::from_bytes(setup_source))
+        .expect("warm");
+    let before = optimized.jit_stats().expect("stats").optimizing;
+    assert!(
+        before.loop_compiled > 0 && before.loop_entries > 0,
+        "{before:?}"
+    );
+
+    interrupt.interrupt();
+    optimized.preemption_countdown = 16;
+    optimized.execution_deadline_check_countdown = u8::MAX;
+    let short = optimized
+        .eval(Source::from_bytes(short_on_long_array_call))
+        .expect("typed-array store inner while must not hoist length-based preemption budget");
+    assert_eq!(short, crate::JsValue::from(20));
+    let after_short = optimized.jit_stats().expect("stats").optimizing;
+    assert!(
+        after_short.loop_entries > before.loop_entries,
+        "{before:?} -> {after_short:?}"
+    );
+    let short_iters = after_short
+        .loop_iterations
+        .saturating_sub(before.loop_iterations);
+    assert!(
+        (1..=10).contains(&short_iters),
+        "unexpected short-call iter count {short_iters} ({before:?} -> {after_short:?})"
+    );
+
+    optimized.preemption_countdown = 16;
+    optimized.execution_deadline_check_countdown = u8::MAX;
+    let err = optimized
+        .eval(Source::from_bytes(preempt_call))
+        .expect_err("preempted inner while loop must fail");
+    assert_eq!(err.as_engine(), Some(&EngineError::Interrupted), "{err}");
+    let after = optimized.jit_stats().expect("stats").optimizing;
+    assert!(
+        after.loop_entries > after_short.loop_entries,
+        "{after_short:?} -> {after:?}"
+    );
+    let preempt_iters = after
+        .loop_iterations
+        .saturating_sub(after_short.loop_iterations);
+    assert!(
+        (1..=32).contains(&preempt_iters),
+        "expected preemption inside inner while loop, ran {preempt_iters} iters ({after_short:?} -> {after:?})"
+    );
+    interrupt.clear();
+
+    // 2. Finite `loop_iteration_limit` enforcement and JIT-vs-interpreter parity
+    // after warming up the optimizing tier.
+    let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
+    let mut limited_jit = build_preemption_opt_context();
+    for context in [&mut interpreter, &mut limited_jit] {
+        context
+            .eval(Source::from_bytes(setup_source))
+            .expect("warm");
+        context.runtime_limits_mut().set_loop_iteration_limit(200);
+        let value = context
+            .eval(Source::from_bytes(within_limit_call))
+            .expect("within limit")
+            .as_string()
+            .expect("string result")
+            .to_std_string_escaped();
+        assert_eq!(value, within_limit_expected);
+
+        context.runtime_limits_mut().set_loop_iteration_limit(32);
+        let err = context
+            .eval(Source::from_bytes(preempt_call))
+            .expect_err("loop_iteration_limit must fail");
+        assert_eq!(
+            err.as_engine(),
+            Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+        );
+    }
+}
+
+#[test]
+fn typed_array_store_inner_while_retains_preemption_and_loop_limit_direct() {
+    assert_inner_while_preemption_and_loop_limit_parity(
+        r#"
+        function touch(a, n) {
+            var s = 0;
+            while (--n >= 0) {
+                s = (s + a[n] + a[n]) | 0;
+            }
+            return s;
+        }
+        function run(src, dst, outer, inner) {
+            var total = 0;
+            var j = 0;
+            for (var i = 0; i < outer; ++i) {
+                total = (total + touch(src, 4)) | 0;
+                j = 0;
+                while (j < inner) {
+                    dst[j] = (dst[0] + i) | 0;
+                    ++j;
+                }
+            }
+            return total;
+        }
+        const src = new Int32Array([1, 2, 3, 4]);
+        const dst = new Int32Array(2);
+        const dst20 = new Int32Array(20);
+        for (var w = 0; w < 16; ++w) {
+            dst[0] = 0;
+            dst[1] = 0;
+            run(src, dst, 4, 2);
+        }
+        "#,
+        "run(src, dst20, 1, 1)",
+        "run(src, dst, 1, 500)",
+        "(function() { const out = new Int32Array(2); return [run(src, out, 2, 12), out[0], out[1]].join(','); })()",
+        "40,1,2",
+    );
+}
+
+#[test]
+fn typed_array_store_inner_while_retains_preemption_and_loop_limit_inlined_callee() {
+    assert_inner_while_preemption_and_loop_limit_parity(
+        r#"
+        function leaf(a, n) {
+            var s = 0;
+            while (--n >= 0) {
+                s = (s + a[n] + a[n]) | 0;
+            }
+            return s;
+        }
+        function mid(src, dst, outer, inner) {
+            var total = 0;
+            var j = 0;
+            for (var i = 0; i < outer; ++i) {
+                total = (total + leaf(src, 4)) | 0;
+                j = 0;
+                while (j < inner) {
+                    dst[j] = (dst[0] + i) | 0;
+                    ++j;
+                }
+            }
+            return total;
+        }
+        function driver(src, dst, reps, outer, inner) {
+            var total = 0;
+            for (var r = 0; r < reps; ++r) {
+                total = (total + mid(src, dst, outer, inner)) | 0;
+            }
+            return total;
+        }
+        const src = new Int32Array([1, 2, 3, 4]);
+        const dst = new Int32Array(2);
+        const dst20 = new Int32Array(20);
+        for (var w = 0; w < 16; ++w) {
+            dst[0] = 0;
+            dst[1] = 0;
+            driver(src, dst, 4, 2, 2);
+        }
+        "#,
+        "driver(src, dst20, 1, 1, 1)",
+        "driver(src, dst, 1, 1, 500)",
+        "(function() { const out = new Int32Array(2); return [driver(src, out, 2, 2, 12), out[0], out[1]].join(','); })()",
+        "80,2,3",
+    );
+}
+
+#[test]
+fn typed_array_read_and_ordinary_array_inner_while_loops_preserve_jit_parity() {
+    use crate::error::EngineError;
+
+    let setup = r#"
+        function leaf(a, n) {
+            var s = 0;
+            while (--n >= 0) {
+                s = (s + a[n] + a[n]) | 0;
+            }
+            return s;
+        }
+        function runTypedRead(src, dst, outer) {
+            var total = 0;
+            var j = 0;
+            for (var i = 0; i < outer; ++i) {
+                total = (total + leaf(src, 4)) | 0;
+                j = 0;
+                while (src[j] > 0) {
+                    dst[j] = (src[j] + i) | 0;
+                    ++j;
+                }
+            }
+            return (total + dst[0] + dst[1] + dst[2] + j) | 0;
+        }
+        function runOrdinaryStore(src, arr, outer, inner) {
+            var total = 0;
+            var j = 0;
+            for (var i = 0; i < outer; ++i) {
+                total = (total + leaf(src, 4)) | 0;
+                j = 0;
+                while (j < inner) {
+                    arr[j] = (i + j) | 0;
+                    ++j;
+                }
+            }
+            return (total + arr[0] + arr[1] + arr[2] + arr[3]) | 0;
+        }
+        function driverTypedRead(src, dst, reps, outer) {
+            var total = 0;
+            for (var r = 0; r < reps; ++r) {
+                total = (total + runTypedRead(src, dst, outer)) | 0;
+            }
+            return total;
+        }
+        function driverOrdinaryStore(src, arr, reps, outer, inner) {
+            var total = 0;
+            for (var r = 0; r < reps; ++r) {
+                total = (total + runOrdinaryStore(src, arr, outer, inner)) | 0;
+            }
+            return total;
+        }
+        const src = new Int32Array([1, 2, 3, 0]);
+        const srcAllPos = new Int32Array([1, 2, 3, 4]);
+        const dst = new Int32Array(4);
+        const arr = [0, 0, 0, 0];
+        const src20 = new Int32Array(20);
+        src20[0] = 1;
+        const dst20 = new Int32Array(20);
+        const arr20 = [];
+        for (var k = 0; k < 20; ++k) arr20[k] = 0;
+        var directRead = 0;
+        var directOrd = 0;
+        var calleeRead = 0;
+        var calleeOrd = 0;
+        for (var w = 0; w < 16; ++w) {
+            directRead = runTypedRead(src, dst, 4);
+            directOrd = runOrdinaryStore(src, arr, 4, 4);
+            calleeRead = driverTypedRead(src, dst, 4, 4);
+            calleeOrd = driverOrdinaryStore(src, arr, 4, 4, 4);
+        }
+    "#;
+    let parity_source = format!(
+        "{setup}\nconst oobRead = runTypedRead(srcAllPos, dst, 2);\n\
+         [directRead, directOrd, calleeRead, calleeOrd, oobRead].join(',');"
+    );
+    let stats = differential_opt(&parity_source, "66,66,264,264,53");
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0 && stats.loop_iterations > 200,
+        "{stats:?}"
+    );
+
+    // TypedArray reads and non-appendable ordinary-array stores still prove
+    // bounded exits, so length-20 arrays with 1 inner trip budget `>= 27` iters:
+    // they succeed with countdown 64 and preempt in the prologue/preheader at 16.
+    let mut optimized = build_preemption_opt_context();
+    let interrupt = optimized.interrupt_handle();
+    optimized.eval(Source::from_bytes(setup)).expect("warm");
+    for (call, expected) in [
+        ("runTypedRead(src20, dst20, 1)", 4),
+        ("runOrdinaryStore(src, arr20, 1, 1)", 12),
+        ("driverTypedRead(src20, dst20, 1, 1)", 4),
+        ("driverOrdinaryStore(src, arr20, 1, 1, 1)", 12),
+    ] {
+        let before = optimized.jit_stats().expect("stats").optimizing;
+        interrupt.interrupt();
+        optimized.preemption_countdown = 64;
+        optimized.execution_deadline_check_countdown = u8::MAX;
+        let ok = optimized
+            .eval(Source::from_bytes(call))
+            .expect("budgeted call fits within countdown 64");
+        assert_eq!(ok, crate::JsValue::from(expected), "{call}");
+        let after_ok = optimized.jit_stats().expect("stats").optimizing;
+        assert!(
+            after_ok.loop_entries > before.loop_entries,
+            "{call}: {before:?} -> {after_ok:?}"
+        );
+
+        optimized.preemption_countdown = 16;
+        optimized.execution_deadline_check_countdown = u8::MAX;
+        let err = optimized
+            .eval(Source::from_bytes(call))
+            .expect_err("exiting inner while must still hoist length-based preemption budget");
+        assert_eq!(
+            err.as_engine(),
+            Some(&EngineError::Interrupted),
+            "{call}: {err}"
+        );
+        interrupt.clear();
+    }
+}

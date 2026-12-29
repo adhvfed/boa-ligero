@@ -10001,13 +10001,41 @@ impl<'a> Emitter<'a, '_> {
         }
     }
 
+    /// Return `(array, key)` when `step` exits the loop kernel on an
+    /// out-of-range index into a non-boxed, non-appendable array.
+    ///
+    /// Typed array stores skip out-of-bounds writes without exiting, so only
+    /// typed loads and non-appendable ordinary array accesses provide this
+    /// guarantee.
+    fn exiting_bounded_array_access(
+        &self,
+        step: Step,
+        state: &State,
+        appendable_mask: u64,
+    ) -> Option<(usize, u8)> {
+        let (object, key, is_store) = match step {
+            Step::Load(_, object, key, _) => (object, key, false),
+            Step::Store(object, key, _) => (object, key, true),
+            _ => return None,
+        };
+        let (array, _) = self.layout.element_of(state, object);
+        if self.layout.arrays[array].is_boxed()
+            || (appendable_mask & (1_u64 << array)) != 0
+            || (is_store && self.layout.arrays[array].is_typed())
+        {
+            return None;
+        }
+        Some((array, key))
+    }
+
     /// Check whether a single inner `Step::Iteration` at `inner_iter_idx` is
     /// bounded per outer iteration by the length of a non-appendable dense
     /// array (e.g. carry propagation `while (x[j] >= DV) { x[j] -= DV; x[++j]++; }`).
     ///
     /// Returns `Some(arr)` when every cycle through `inner_iter_idx` (staying
     /// inside `(cmp_idx + 1)..ops.len()`) contains no calls, strictly increments
-    /// an `Int` register `r` by `+1`, and accesses `arr[r + c]` (`c in 0..=1`).
+    /// an `Int` register `r` by `+1`, and accesses `arr[r + c]` (`c in 0..=1`)
+    /// through a step that exits the kernel on out-of-range indices.
     fn find_bounded_inner_while_array(
         &self,
         cmp_idx: usize,
@@ -10104,13 +10132,11 @@ impl<'a> Emitter<'a, '_> {
             let Some(st) = self.layout.states[i] else {
                 continue;
             };
-            let (Step::Load(_, obj, _, _) | Step::Store(obj, _, _)) = op.step else {
+            let Some((arr, _)) =
+                self.exiting_bounded_array_access(op.step, &st, self.appendable_arrays)
+            else {
                 continue;
             };
-            let (arr, _) = self.layout.element_of(&st, obj);
-            if self.layout.arrays[arr].is_boxed() || self.appendable_arrays & (1_u64 << arr) != 0 {
-                continue;
-            }
             if !inner_arrays.contains(&arr) {
                 inner_arrays.push(arr);
             }
@@ -10151,14 +10177,13 @@ impl<'a> Emitter<'a, '_> {
                         continue;
                     };
                     let op = &ops[i];
-                    if let Step::Load(_, obj, key, _) | Step::Store(obj, key, _) = op.step {
-                        let (op_arr, _) = self.layout.element_of(&st, obj);
-                        if op_arr == arr
-                            && matches!(st[usize::from(key)], Some(h) if h.kind == Kind::Int)
-                            && matches!(vals[usize::from(key)], Some(InnerVal::Base(d)) if (0..=1).contains(&d))
-                        {
-                            checked = true;
-                        }
+                    if let Some((op_arr, key)) =
+                        self.exiting_bounded_array_access(op.step, &st, self.appendable_arrays)
+                        && op_arr == arr
+                        && matches!(st[usize::from(key)], Some(h) if h.kind == Kind::Int)
+                        && matches!(vals[usize::from(key)], Some(InnerVal::Base(d)) if (0..=1).contains(&d))
+                    {
+                        checked = true;
                     }
                     match op.step {
                         Step::Constant(dst, Kind::Int, bits) => {
@@ -10509,16 +10534,12 @@ impl<'a> Emitter<'a, '_> {
             }
             if let CalleeStep::Loop(step) = ops[i].step {
                 inner_writes |= step.effects().1;
-                if let Step::Load(_, obj, _, _) | Step::Store(obj, _, _) = step
-                    && let Some(st) = call.states[i]
+                if let Some(st) = call.states[i]
+                    && let Some((arr, _)) =
+                        self.exiting_bounded_array_access(step, &st, append_in_loop)
+                    && !inner_arrays.contains(&arr)
                 {
-                    let (arr, _) = self.layout.element_of(&st, obj);
-                    if !self.layout.arrays[arr].is_boxed()
-                        && (append_in_loop & (1_u64 << arr)) == 0
-                        && !inner_arrays.contains(&arr)
-                    {
-                        inner_arrays.push(arr);
-                    }
+                    inner_arrays.push(arr);
                 }
             }
         }
@@ -10558,16 +10579,14 @@ impl<'a> Emitter<'a, '_> {
                         continue;
                     };
                     let op = &ops[i];
-                    if let CalleeStep::Loop(Step::Load(_, obj, key, _) | Step::Store(obj, key, _)) =
-                        op.step
+                    if let CalleeStep::Loop(step) = op.step
+                        && let Some((op_arr, key)) =
+                            self.exiting_bounded_array_access(step, &st, append_in_loop)
+                        && op_arr == arr
+                        && matches!(st[usize::from(key)], Some(h) if h.kind == Kind::Int)
+                        && matches!(vals[usize::from(key)], Some(InnerVal::Base(d)) if (0..=1).contains(&d))
                     {
-                        let (op_arr, _) = self.layout.element_of(&st, obj);
-                        if op_arr == arr
-                            && matches!(st[usize::from(key)], Some(h) if h.kind == Kind::Int)
-                            && matches!(vals[usize::from(key)], Some(InnerVal::Base(d)) if (0..=1).contains(&d))
-                        {
-                            checked = true;
-                        }
+                        checked = true;
                     }
                     match op.step {
                         CalleeStep::Loop(Step::Constant(dst, Kind::Int, bits)) => {
