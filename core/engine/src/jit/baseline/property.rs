@@ -17,7 +17,7 @@ use crate::{
             VTABLE_MASK_BORROW_OR_NON_ORDINARY_OWN_WRITE, VTABLE_MASK_BORROW_OR_NOT_READS_NAMED,
             VTABLE_TAG_ORDINARY,
         },
-        shape::Shape,
+        shape::{Shape, SharedShape},
     },
     vm::{
         CodeBlock, NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
@@ -129,9 +129,8 @@ impl Access {
         };
         let (object, _) = emitter.object_with_tag_mask(boxed, false, true, mask);
         let cache = code.ic[usize::from(self.cache)].native_own_slot();
-        let (cached, expected) = emitter.cached_shape(&cache);
         let actual = emitter.clean_shape_identity(object);
-        emitter.require_shape(actual, expected);
+        let cached = emitter.guard_cached_shape(&cache, actual);
 
         if self.write {
             let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
@@ -491,12 +490,11 @@ impl ReadReceiver {
             miss,
             cold: false,
         };
-        let (cached, expected) = emitter.cached_shape(cache);
         let clean_shape = emitter
             .builder
             .ins()
             .band_imm(self.shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
-        emitter.require_shape(clean_shape, expected);
+        let cached = emitter.guard_cached_shape(cache, clean_shape);
         let index = emitter.cached_index(cached);
         emitter.data_slot(self.data, index)
     }
@@ -692,12 +690,11 @@ impl WriteReceiver {
             miss,
             cold: false,
         };
-        let (cached, expected) = emitter.cached_shape(cache);
         let clean_shape = emitter
             .builder
             .ins()
             .band_imm(self.shape, !(Shape::JIT_INLINE_STORAGE_BIT as i64));
-        emitter.require_shape(clean_shape, expected);
+        let cached = emitter.guard_cached_shape(cache, clean_shape);
         let writable = emitter.load(types::I8, cached, offset_of!(NativeOwnSlot, writable));
         emitter.require(writable, 1);
         let min_bits = emitter.load(types::I64, cached, offset_of!(NativeOwnSlot, min_bits));
@@ -1149,13 +1146,27 @@ impl Emitter<'_, '_> {
             .band_imm(raw, !(Shape::JIT_INLINE_STORAGE_BIT as i64))
     }
 
-    fn cached_shape(&mut self, cache: &NativeOwnCache) -> (Value, Value) {
+    /// For both reads and writes, compare `actual` (with only
+    /// `Shape::JIT_INLINE_STORAGE_BIT` masked off) against the cached
+    /// `SharedShape` `GcBox` pointer first, then—in a fresh block where
+    /// `actual` is proven to be a live `SharedShape` pointer—require its
+    /// immutable monotone `layout_id` to match the cached ID.
+    ///
+    /// `self.load` uses `MemFlags::trusted()` (aligned and notrap, without
+    /// `can_move` or `readonly`), so Cranelift cannot speculate the live-shape
+    /// load across the pointer check or reuse it across collection.
+    fn guard_cached_shape(&mut self, cache: &NativeOwnCache, actual: Value) -> Value {
         let cached = self
             .builder
             .ins()
             .iconst(types::I64, cache.slot_ptr() as i64);
         let expected = self.load(types::I64, cached, offset_of!(NativeOwnSlot, shape));
-        (cached, expected)
+        self.require_shape(actual, expected);
+        let live_id = self.load(types::I64, actual, SharedShape::JIT_LAYOUT_ID_OFFSET);
+        let expected_id = self.load(types::I64, cached, offset_of!(NativeOwnSlot, layout_id));
+        let id_ok = self.builder.ins().icmp(IntCC::Equal, live_id, expected_id);
+        self.guard(id_ok);
+        cached
     }
 
     fn require_shape(&mut self, actual: Value, expected: Value) {

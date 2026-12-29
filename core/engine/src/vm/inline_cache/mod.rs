@@ -557,7 +557,7 @@ pub(crate) struct InlineCache {
     #[unsafe_ignore_trace]
     has_chain: Cell<bool>,
 
-    /// Whether `native_own` has ever been populated by the JIT.
+    /// Whether the JIT has an own-slot guard to maintain at this site.
     #[cfg(all(
         feature = "jit",
         target_pointer_width = "64",

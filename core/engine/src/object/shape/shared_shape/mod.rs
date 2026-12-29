@@ -35,6 +35,32 @@ use crate::{
 ))]
 pub(crate) const SLOT_SHAPE_LIMIT: usize = 16;
 
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+thread_local! {
+    static NEXT_LAYOUT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[inline]
+fn next_layout_id() -> u64 {
+    NEXT_LAYOUT_ID.with(|cell| {
+        let id = cell.get();
+        let next = id
+            .checked_add(1)
+            .expect("SharedShape layout ID counter overflowed u64");
+        cell.set(next);
+        id
+    })
+}
+
 /// Global monotonic generation bumped whenever any [`SharedShape`] widens one
 /// of its per-slot representation masks (`owning_slots`, `non_int32_slots`,
 /// `non_number_slots`, `non_bool_slots`, `non_object_slots`,
@@ -313,6 +339,17 @@ struct Inner {
         not(feature = "jsvalue-enum")
     ))]
     slot_shape_weaks: GcRefCell<Vec<Option<WeakGc<Inner>>>>,
+
+    /// Immutable monotone per-thread ID distinguishing this [`SharedShape`]
+    /// from any later allocation that reuses the same `GcBox` address. Never `0`.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    // SAFETY: Plain integer ID, needs no tracing.
+    #[unsafe_ignore_trace]
+    layout_id: u64,
 }
 
 impl Inner {
@@ -343,6 +380,27 @@ impl SharedShape {
         not(feature = "jsvalue-enum")
     ))]
     pub(crate) const JIT_VALUE_OFFSET: usize = boa_gc::GcBox::<Inner>::VALUE_OFFSET;
+
+    /// Byte offset of the immutable monotone layout ID from a [`SharedShape`]'s
+    /// `GcBox` header address.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_LAYOUT_ID_OFFSET: usize =
+        boa_gc::GcBox::<Inner>::VALUE_OFFSET + std::mem::offset_of!(Inner, layout_id);
+
+    /// Returns the immutable nonzero monotone layout ID of this [`SharedShape`].
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn layout_id(&self) -> u64 {
+        self.inner.layout_id
+    }
 
     /// Returns `true` if no live object carrying this shape has ever
     /// transitioned away from it or lost its inline storage bit.
@@ -1188,6 +1246,12 @@ impl SharedShape {
                 not(feature = "jsvalue-enum")
             ))]
             slot_shape_weaks: GcRefCell::new(Vec::new()),
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            layout_id: next_layout_id(),
         })
     }
 
@@ -1251,6 +1315,12 @@ impl SharedShape {
                 not(feature = "jsvalue-enum")
             ))]
             slot_shape_weaks,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            layout_id: next_layout_id(),
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -1351,6 +1421,12 @@ impl SharedShape {
                 not(feature = "jsvalue-enum")
             ))]
             slot_shape_weaks,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            layout_id: next_layout_id(),
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -1430,6 +1506,12 @@ impl SharedShape {
                     not(feature = "jsvalue-enum")
                 ))]
                 slot_shape_weaks,
+                #[cfg(all(
+                    feature = "jit",
+                    target_pointer_width = "64",
+                    not(feature = "jsvalue-enum")
+                ))]
+                layout_id: next_layout_id(),
             };
             let shape = Self::new(inner_shape);
 
@@ -1522,6 +1604,12 @@ impl SharedShape {
                 not(feature = "jsvalue-enum")
             ))]
             slot_shape_weaks,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            layout_id: next_layout_id(),
         });
         self.forward_transitions()
             .insert_integrity(level, &shape.inner);
@@ -1603,6 +1691,12 @@ impl SharedShape {
                 not(feature = "jsvalue-enum")
             ))]
             slot_shape_weaks,
+            #[cfg(all(
+                feature = "jit",
+                target_pointer_width = "64",
+                not(feature = "jsvalue-enum")
+            ))]
+            layout_id: next_layout_id(),
         })
     }
 

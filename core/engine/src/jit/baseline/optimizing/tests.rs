@@ -13326,3 +13326,54 @@ fn global_env_resize_gen_invalidates_cached_declarative_binding_slots() {
         "42|255|5600"
     );
 }
+
+#[test]
+fn optimized_property_fallbacks_release_foreign_receivers() {
+    let mut context = Context::builder().jit(true).build().unwrap();
+    let mut tier = Tier::new(8, true).unwrap();
+    tier.collect = true;
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .unwrap();
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+    context
+        .eval(Source::from_bytes(
+            "function read(o) {return o.x;}
+         function write(o,x) {'use strict'; o.x=x; return o.x;}
+         function add(o,x) {'use strict'; o.y=x; return o.y;}
+         const shapes = Array.from({length:16}, (_, i) => ({ ['a'+i]:i, x:1 }));
+         for (let i=0;i<512;++i) {
+            const warm = shapes[i%16];
+            read(warm); write(warm,i); add({ ['a'+(i%16)]:i }, i);
+         }",
+        ))
+        .unwrap();
+    for operation in ["read(item)", "write(item,3)", "add(item,3)"] {
+        let foreign = context.create_realm().unwrap();
+        let weak = foreign.global_object().downgrade();
+        let parent = context.enter_realm(foreign);
+        let object = context.eval(Source::from_bytes("({first:0,x:3})")).unwrap();
+        context.enter_realm(parent);
+        context
+            .register_global_property(
+                js_string!("item"),
+                object,
+                crate::property::Attribute::all(),
+            )
+            .unwrap();
+        let check = format!(
+            "{{ let n = 0; for (let i = 0; i < 64; i++) n += {operation}; item = null; n }}"
+        );
+        let result = context.eval(Source::from_bytes(&check)).unwrap();
+        assert_eq!(result, JsValue::from(192));
+        boa_gc::force_collect();
+        assert!(
+            weak.upgrade().is_none(),
+            "retained foreign object after {operation}"
+        );
+    }
+    assert!(context.jit_stats().unwrap().optimizing.entries > 100);
+}

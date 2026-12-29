@@ -954,6 +954,81 @@ fn boxed_named_slot_hits_and_replays_property_misses() {
     not(feature = "trace")
 ))]
 #[test]
+fn boxed_named_slots_release_foreign_realms_and_keep_live_layouts_hot() {
+    let mut ctx = context(true, 1, 1);
+    ctx.with_jit_backend_mut(|backend| backend.optimizing = None);
+    let script = crate::Script::parse(
+        Source::from_bytes(
+            "function update(o, value) {
+                'use strict';
+                const previous = o.x;
+                o.x = value;
+                return previous;
+            }
+            const warm = { x: 1 };
+            update(warm, 2);
+            update(warm, 3);
+            update(warm, 4);",
+        ),
+        None,
+        &mut ctx,
+    )
+    .unwrap();
+    let code = script.codeblock(&mut ctx).unwrap();
+    let update = code.constant_function(code.global_fns[0].function_index as usize);
+    script.evaluate(&mut ctx).unwrap();
+    let hits = || {
+        let ic = &update.compiled_if_ready().unwrap().ic;
+        [ic[0].native_own_hits(), ic[1].native_own_hits()]
+    };
+    // Each call uses the same compiled code, with changing layouts and prototypes.
+    for source in ["({ x: 3 })", "({ a: 1, x: 3 })", "({ a: 1, b: 2, x: 3 })"] {
+        let foreign = ctx.create_realm().unwrap();
+        let weak = foreign.global_object().downgrade();
+        let parent = ctx.enter_realm(foreign);
+        let object = ctx.eval(Source::from_bytes(source)).unwrap();
+        ctx.enter_realm(parent);
+        ctx.register_global_property(
+            js_string!("item"),
+            object,
+            crate::property::Attribute::all(),
+        )
+        .unwrap();
+
+        // First encounter the foreign layout on the normal miss path.
+        ctx.eval(Source::from_bytes("update(item, 3)")).unwrap();
+        for collect in [boa_gc::force_collect_young, boa_gc::force_collect] {
+            collect();
+            let before = hits();
+            let valid = ctx
+                .eval(Source::from_bytes(
+                    "update(item, 4) === 3 && update(item, 5) === 4
+                 && update(item, 3) === 5 && item.x === 3",
+                ))
+                .unwrap();
+            assert_eq!(valid, JsValue::from(true));
+            assert_eq!(
+                hits(),
+                [before[0] + 3, before[1] + 3],
+                "live property reads and writes should hit immediately after collection"
+            );
+            assert!(weak.is_upgradable());
+        }
+        ctx.eval(Source::from_bytes("item = null;")).unwrap();
+        boa_gc::force_collect();
+        assert!(
+            weak.upgrade().is_none(),
+            "an IC outlived the last foreign object"
+        );
+    }
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum"),
+    not(feature = "trace")
+))]
+#[test]
 fn boxed_super_slot_keeps_the_receiver_and_respects_borrows() {
     let source = r#"
         const parent = { x: 10 };
