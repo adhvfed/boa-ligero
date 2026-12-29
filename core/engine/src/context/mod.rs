@@ -966,12 +966,11 @@ impl Context {
     /// Returns the execution deadline last set with
     /// [`Self::replace_execution_deadline`], or `None` if no deadline is set.
     ///
-    /// This returns only the embedder-requested deadline, not the synthetic
-    /// internal deadline installed for [`Self::interrupt_handle`], and does
-    /// not reset interpreter or JIT check countdowns.
+    /// Reading the deadline preserves the interpreter and JIT check countdowns.
+    /// The synthetic deadline used by [`Self::interrupt_handle`] stays private.
     #[inline]
     #[must_use]
-    pub const fn execution_deadline(&self) -> Option<Instant> {
+    pub const fn requested_execution_deadline(&self) -> Option<Instant> {
         self.requested_deadline
     }
 

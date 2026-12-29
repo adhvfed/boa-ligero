@@ -608,12 +608,12 @@ fn an_interrupt_handle_keeps_the_requested_deadline() {
 #[test]
 fn execution_deadline_reads_requested_deadline_without_resetting_countdowns() {
     let mut plain = Context::default();
-    assert_eq!(plain.execution_deadline(), None);
+    assert_eq!(plain.requested_execution_deadline(), None);
     assert!(!plain.has_execution_deadline());
 
     let outer = Instant::now() + Duration::from_secs(3600);
     assert_eq!(plain.replace_execution_deadline(Some(outer)), None);
-    assert_eq!(plain.execution_deadline(), Some(outer));
+    assert_eq!(plain.requested_execution_deadline(), Some(outer));
     assert_eq!(
         plain.eval(Source::from_bytes("1 + 1")).unwrap(),
         JsValue::new(2)
@@ -622,17 +622,17 @@ fn execution_deadline_reads_requested_deadline_without_resetting_countdowns() {
     assert!(countdown > 0);
     #[cfg(feature = "jit")]
     let jit_countdown = plain.preemption_countdown;
-    assert_eq!(plain.execution_deadline(), Some(outer));
+    assert_eq!(plain.requested_execution_deadline(), Some(outer));
     assert_eq!(plain.execution_deadline_check_countdown, countdown);
     #[cfg(feature = "jit")]
     assert_eq!(plain.preemption_countdown, jit_countdown);
     assert_eq!(plain.replace_execution_deadline(None), Some(outer));
-    assert_eq!(plain.execution_deadline(), None);
+    assert_eq!(plain.requested_execution_deadline(), None);
     assert!(!plain.has_execution_deadline());
 
     let mut context = Context::default();
     let handle = context.interrupt_handle();
-    assert_eq!(context.execution_deadline(), None);
+    assert_eq!(context.requested_execution_deadline(), None);
     assert!(context.has_execution_deadline());
     assert_eq!(
         context.eval(Source::from_bytes("1 + 1")).unwrap(),
@@ -644,7 +644,7 @@ fn execution_deadline_reads_requested_deadline_without_resetting_countdowns() {
     assert!(synthetic_deadline.is_some());
     #[cfg(feature = "jit")]
     let interrupt_jit_countdown = context.preemption_countdown;
-    assert_eq!(context.execution_deadline(), None);
+    assert_eq!(context.requested_execution_deadline(), None);
     assert_eq!(
         context.execution_deadline_check_countdown,
         interrupt_countdown
@@ -654,7 +654,7 @@ fn execution_deadline_reads_requested_deadline_without_resetting_countdowns() {
     assert_eq!(context.preemption_countdown, interrupt_jit_countdown);
 
     handle.interrupt();
-    assert_eq!(context.execution_deadline(), None);
+    assert_eq!(context.requested_execution_deadline(), None);
     assert_eq!(
         context.execution_deadline_check_countdown,
         interrupt_countdown
@@ -672,7 +672,7 @@ fn execution_deadline_reads_requested_deadline_without_resetting_countdowns() {
     handle.clear();
 
     assert_eq!(context.replace_execution_deadline(Some(outer)), None);
-    assert_eq!(context.execution_deadline(), Some(outer));
+    assert_eq!(context.requested_execution_deadline(), Some(outer));
     assert_eq!(
         context.eval(Source::from_bytes("1 + 1")).unwrap(),
         JsValue::new(2)
@@ -681,29 +681,29 @@ fn execution_deadline_reads_requested_deadline_without_resetting_countdowns() {
     assert!(outer_countdown > 0);
     #[cfg(feature = "jit")]
     let outer_jit_countdown = context.preemption_countdown;
-    assert_eq!(context.execution_deadline(), Some(outer));
+    assert_eq!(context.requested_execution_deadline(), Some(outer));
     assert_eq!(context.execution_deadline_check_countdown, outer_countdown);
     #[cfg(feature = "jit")]
     assert_eq!(context.preemption_countdown, outer_jit_countdown);
 
-    let inner = outer - Duration::from_secs(60);
+    let inner = outer.checked_sub(Duration::from_secs(60)).unwrap();
     assert_eq!(context.replace_execution_deadline(Some(inner)), Some(outer));
-    assert_eq!(context.execution_deadline(), Some(inner));
+    assert_eq!(context.requested_execution_deadline(), Some(inner));
     assert_eq!(context.replace_execution_deadline(Some(outer)), Some(inner));
-    assert_eq!(context.execution_deadline(), Some(outer));
+    assert_eq!(context.requested_execution_deadline(), Some(outer));
     assert_eq!(context.replace_execution_deadline(None), Some(outer));
-    assert_eq!(context.execution_deadline(), None);
+    assert_eq!(context.requested_execution_deadline(), None);
     assert!(context.has_execution_deadline());
 
     let expired = Instant::now();
     assert_eq!(context.replace_execution_deadline(Some(expired)), None);
-    assert_eq!(context.execution_deadline(), Some(expired));
+    assert_eq!(context.requested_execution_deadline(), Some(expired));
     let err = context.eval(Source::from_bytes("1")).unwrap_err();
     assert_eq!(
         err.as_engine(),
         Some(&EngineError::ExecutionDeadlineExceeded)
     );
-    assert_eq!(context.execution_deadline(), Some(expired));
+    assert_eq!(context.requested_execution_deadline(), Some(expired));
 }
 
 #[test]
