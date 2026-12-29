@@ -277,12 +277,33 @@ impl Emitter<'_, '_> {
         }
     }
 
+    // Both a callee exit and a guard miss on an elided method arm can
+    // capture this frame directly, bypassing the literal's normal miss edge.
+    fn deferred_exit_snapshot(&mut self, frame: &Frame<'_>, saved: &Snapshot) -> Option<Snapshot> {
+        let def = self.deferred_literal_exit?;
+        if def.frame_ptr != std::ptr::from_ref(frame) as usize
+            || def.function_ptr != saved.function as usize
+            || !saved
+                .state
+                .get(def.obj_reg as usize)
+                .is_some_and(Option::is_some)
+        {
+            return None;
+        }
+        let bits = self.materialize_deferred_exit(def);
+        let mut patched = saved.clone();
+        patched.state[def.obj_reg as usize] = Some(SnapshotValue::Concrete(Pair { bits }));
+        Some(patched)
+    }
+
     pub(super) fn capture_exit_for_frame(
         &mut self,
         frame: &Frame<'_>,
         pc: u32,
         snapshot: &Snapshot,
     ) {
+        let patched = self.deferred_exit_snapshot(frame, snapshot);
+        let snapshot = patched.as_ref().unwrap_or(snapshot);
         let has_vclosure_chain = !self.vclosure_frames.is_empty();
         if has_vclosure_chain {
             let skip_last_lazy_env = pc == 0 && frame.vclosure_frame_pushed;
@@ -374,36 +395,8 @@ impl Emitter<'_, '_> {
                 },
             );
         }
-        let patched_saved;
-        let saved = if let Some(def) = self.deferred_literal_exit
-            && def.frame_ptr == std::ptr::from_ref(frame) as usize
-            && def.function_ptr == saved.function as usize
-            && saved
-                .state
-                .get(def.obj_reg as usize)
-                .is_some_and(Option::is_some)
-        {
-            let bits = self.materialize_deferred_exit(def);
-            let mut state = saved.state.clone();
-            state[def.obj_reg as usize] = Some(SnapshotValue::Concrete(Pair { bits }));
-            patched_saved = Snapshot {
-                function: saved.function,
-                inputs: match &saved.inputs {
-                    SnapshotInputs::Stack(v) => SnapshotInputs::Stack(*v),
-                    SnapshotInputs::Ssa(v) => SnapshotInputs::Ssa(v.clone()),
-                },
-                pc: saved.pc,
-                operands: saved.operands,
-                has_loop_count: saved.has_loop_count,
-                loop_iterations: saved.loop_iterations,
-                live_registers: saved.live_registers,
-                state,
-                is_construct: saved.is_construct,
-            };
-            &patched_saved
-        } else {
-            saved
-        };
+        let patched = self.deferred_exit_snapshot(frame, saved);
+        let saved = patched.as_ref().unwrap_or(saved);
         if frame.lazy_vm_env.is_some() {
             self.emit_ensure_lazy_vm_env_materialized(frame, false, false);
             self.capture_frame(saved, &mut materialized);

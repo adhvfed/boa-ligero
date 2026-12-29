@@ -1133,6 +1133,16 @@ impl Array {
         let callback = args.get_or_undefined(0).as_callable().ok_or_else(|| {
             JsNativeError::typ().with_message("Array.prototype.forEach: invalid callback function")
         })?;
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(any(feature = "trace", feature = "jsvalue-enum"))
+        ))]
+        if let Some(result) =
+            Self::iterate_integers(leaves::Iteration::ForEach, &o, len, &callback, context)
+        {
+            return Ok(result);
+        }
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for k in 0..len {
@@ -1737,6 +1747,17 @@ impl Array {
         // first missing element of `O` ends that, and the values collected so far move to `A`.
         let pristine = u32::try_from(len).is_ok() && Self::has_pristine_species(&o, context);
         let mut collected = DenseElementVec::new();
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(any(feature = "trace", feature = "jsvalue-enum"))
+        ))]
+        if pristine
+            && let Some(result) =
+                Self::iterate_integers(leaves::Iteration::Map, &o, len, &callback, context)
+        {
+            return Ok(result);
+        }
         let mut a = if pristine {
             None
         } else {
@@ -3119,6 +3140,17 @@ impl Array {
         let mut collected = DenseElementVec::new();
 
         // 5. Let k be 0.
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(any(feature = "trace", feature = "jsvalue-enum"))
+        ))]
+        if a.is_none()
+            && let Some(result) =
+                Self::iterate_integers(leaves::Iteration::Filter, &o, length, &callback, context)
+        {
+            return Ok(result);
+        }
         // 6. Let to be 0.
         let mut to = 0u32;
         // 7. Repeat, while k < len,

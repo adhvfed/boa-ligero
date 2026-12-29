@@ -4143,7 +4143,7 @@ fn indexed_writes_handle_append_reverse_fill_and_descriptor_guards() {
 #[test]
 fn wide_register_functions_and_looping_call_chains_reclaim_roots_cleanly() {
     const SOURCE: &str = r#"
-        // Uses >32 local registers to verify MAX_REGISTERS = 64 eligibility and deopt state.
+        // Keep more than 32 locals live across a loop and a deopt.
         function wideLocals(x, triggerDeopt) {
             let a0 = x + 1, a1 = x + 2, a2 = x + 3, a3 = x + 4;
             let a4 = x + 5, a5 = x + 6, a6 = x + 7, a7 = x + 8;
@@ -13852,6 +13852,7 @@ fn megamorphic_own_slots_revalidate_layout_and_prototype_changes() {
 #[test]
 fn loop_concat_preserves_shared_prefixes_and_widens() {
     super::graph::UNIQUE_APPENDS.set(0);
+    super::graph::INLINE_APPENDS.set(0);
     differential(
         r#"
         function build(s, suffix, n) {
@@ -13867,15 +13868,22 @@ fn loop_concat_preserves_shared_prefixes_and_widens() {
             for(let i=0; i<n; ++i) s = s + "a";
             return s;
         }
-        for (let i=0; i<48; ++i) {grow(96); build("","x",96)}
+        // Three-byte suffixes use the general unique-owner helper.
+        function triples(n) {
+            let s = "";
+            for(let i=0; i<n; ++i) s = s + "abc";
+            return s;
+        }
+        for (let i=0; i<48; ++i) {grow(96); triples(96); build("","x",96)}
         const prefix = grow(80);
         const wide = build(prefix,"Ω",55);
         [prefix.length, wide.length, wide.indexOf(":"), wide.charCodeAt(80),
-          wide.charCodeAt(208), wide.charCodeAt(209), grow(512).length].join(",");
+          wide.charCodeAt(208), wide.charCodeAt(209), grow(512).length, triples(123).length].join(",");
         "#,
-        "80,264,128,937,97,937,512",
+        "80,264,128,937,97,937,512,369",
     );
     assert!(super::graph::UNIQUE_APPENDS.get() > 0);
+    assert!(super::graph::INLINE_APPENDS.get() > 0);
 }
 
 #[test]
@@ -14001,4 +14009,462 @@ fn self_inlining_keeps_the_exact_first_failing_depth() {
         );
         differential_with_setup(source, &expected, setup);
     }
+}
+
+#[test]
+fn dense_callback_guards_and_arithmetic_exits() {
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, true);
+    let source = r#"
+        const a=Array.from({length:512},(_,i)=>i);
+        function plus(x,i) { return x+i+1; }
+        const positive = x=>x>255;
+        function run() {
+            const result=a.map(plus);
+            const kept=a.filter(positive);
+            a.forEach(plus);
+            return [result[0],result[511],kept.length,kept[0]].join();
+        }
+        for(let i=0;i<32;i++)run();
+        const normal=run();
+        a[400]=2147483647;
+        let overflow=a.map(plus)[400];
+        const mul=x=>x*-1;
+        for(let i=0;i<16;i++)a.map(mul);
+        [normal,overflow,Object.is(a.map(mul)[0],-0)].join();
+    "#;
+    let value = context.eval(Source::from_bytes(source)).unwrap();
+    assert_eq!(
+        value.as_string().unwrap().to_std_string_escaped(),
+        "1,1023,256,256,2147484048,true"
+    );
+    let entries = context
+        .with_jit_backend(|backend| {
+            backend
+                .optimizing
+                .as_ref()
+                .unwrap()
+                .callbacks
+                .values()
+                .flatten()
+                .count()
+        })
+        .unwrap();
+    assert!(
+        entries >= 2,
+        "expected native arithmetic and comparison callbacks, got {entries}"
+    );
+}
+
+#[test]
+fn dense_callbacks_observe_mutation_holes_species_and_abrupt_completion() {
+    differential(
+        r#"
+        const a=Array.from({length:300},(_,i)=>i);
+        const f=x=>x+1;
+        for(let i=0;i<24;i++)a.map(f);
+        delete a[5];
+        const hole=a.map(f);
+        const proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,5,{get(){return 40;}});
+        Object.setPrototypeOf(a,proto);
+        const inherited=a.map(f)[5];
+        let seen=0;
+        const changed=a.map(function(v,k,source){
+            if(k===0){source[1]=this.x;source.length=10;}
+            seen++; return v;
+        },{x:91});
+        let speciesCalls=0;
+        class Derived extends Array {
+            static get [Symbol.species](){speciesCalls++;return class {constructor(n){this.n=n;}};}
+        }
+        const b=new Derived(...Array.from({length:300},(_,i)=>i));
+        const custom=b.map(f);
+        const filtered=b.filter(x=>x<2);
+        let failed="";
+        try{b.forEach((x,i)=>{if(i===123)throw i;});}catch(e){failed=String(e);}
+        [5 in hole,inherited,seen,changed.length,changed[1],10 in changed,speciesCalls,
+         custom.n,custom[299],filtered.n,filtered[1],failed].join();
+    "#,
+        "false,41,10,300,91,false,2,300,300,0,1,123",
+    );
+}
+
+#[test]
+fn empty_arrays_keep_realm_shape_and_indexed_semantics_after_collection() {
+    differential_with_setup(
+        r#"
+        function make(flag){return flag?[]:new Array();}
+        let saved=[];
+        for(let i=0;i<100;i++){const a=make(i&1);a.push({v:i});saved.push(a);}
+        collectNow();
+        let calls=0;
+        Object.defineProperty(Array.prototype,0,{configurable:true,set(v){calls+=v;}});
+        const a=make(true), b=make(false);
+        a[0]=2; b[0]=3;
+        delete Array.prototype[0];
+        const original=Array;
+        Array=function(){return {marker:73};};
+        const c=make(false), d=make(true);
+        Array=original;
+        [a.length,b.length,c.marker,Array.isArray(d),calls,saved[99][0].v,saved[0]!==saved[2]].join();
+    "#,
+        "0,0,73,true,5,99,true",
+        |context| {
+            context
+                .register_global_builtin_callable(
+                    js_string!("collectNow"),
+                    0,
+                    NativeFunction::from_copy_closure(|_, _, _| {
+                        boa_gc::force_collect();
+                        Ok(JsValue::undefined())
+                    }),
+                )
+                .unwrap();
+        },
+    );
+}
+
+#[test]
+fn guarded_call_inline_preserves_receiver_and_changes_target() {
+    let stats = differential(
+        r#"
+        function plus(x){return this.n+x;}
+        function times(x){return this.n*x;}
+        function invoke(f,o,x){return f.call(o,x);}
+        const receiver={n:9};
+        let sum=0;
+        for(let i=0;i<160;i++) sum+=invoke(i%2?plus:times,receiver,2);
+        plus.call=function(){return 123;};
+        [sum,invoke(plus,receiver,5),invoke(times,receiver,5)].join();
+    "#,
+        "2320,123,45",
+    );
+    assert!(stats.inlined > 0, "{stats:?}");
+}
+
+#[test]
+fn short_latin1_literal_append_keeps_aliases_across_refills() {
+    differential(
+        r#"
+        function grow(n,save){
+            let s="", old="";
+            for(let i=0;i<n;i++){
+                if(i===save)old=s;
+                s=s+"ab";
+            }
+            return old+":"+s;
+        }
+        function self(s,n){for(let i=0;i<n;i++)s=s+s;return s;}
+        for(let i=0;i<30;i++){grow(100,49);self("xy",6);}
+        const s=grow(512,80);
+        [s.length,s.indexOf(":"),s.slice(158,165),s.slice(-5),self("xy",9).length].join();
+    "#,
+        "1185,160,ab:abab,babab,1024",
+    );
+}
+
+#[test]
+fn wide_deopt_keeps_upper_registers_after_coercion() {
+    let mut source = String::from("function wide(x, y) {");
+    for index in 0..48 {
+        write!(&mut source, "let a{index}=x+{index};").unwrap();
+    }
+    source.push_str("let total=y+1;");
+    for index in 0..48 {
+        write!(&mut source, "total+=a{index};").unwrap();
+    }
+    source.push_str(
+        "return total;} for(let i=0;i<48;i++)wide(i,1);String(wide(2,{valueOf(){return 7;}}));",
+    );
+    let stats = differential(&source, "1232");
+    assert!(stats.entries > 20 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn constructor_constants_guard_identity_and_own_properties() {
+    differential(
+        r#"
+        function Level(n) {this.value=n;}
+        Level.DEFAULT=new Level(9);
+        function read(){return Level.DEFAULT.value;}
+        for(let i=0;i<64;i++)read();
+        const a=read();
+        Level.DEFAULT.value=17;
+        const b=read();
+        Level.DEFAULT=new Level(21);
+        const c=read();
+        let calls=0;
+        Object.defineProperty(Level,"DEFAULT",{get(){calls++;return new Level(27);}});
+        [a,b,c,read(),calls].join();
+    "#,
+        "9,17,21,27,1",
+    );
+}
+
+#[test]
+fn recursive_allocations_preserve_context_and_global_effects() {
+    differential(
+        r#"
+        let writes=0;
+        function chain(n, value){
+            writes++;
+            if(!n)return value;
+            const link={value,n};
+            return chain(n-1,link);
+        }
+        for(let i=0;i<64;i++)chain(10,null);
+        const list=chain(128,null);
+        [writes,list.n,list.value.n,list.value.value.n].join();
+    "#,
+        "833,1,2,3",
+    );
+}
+
+#[test]
+fn dense_callback_respects_new_iteration_limit_after_warmup() {
+    use crate::error::{EngineError, RuntimeLimitError};
+
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, true);
+    context
+        .eval(Source::from_bytes(
+            r#"
+            const dense = Array.from({length:512}, (_, i) => i);
+            function run(){ return dense.map(x=>x+1); }
+            for (let i=0;i<32;i++) run();
+            "#,
+        ))
+        .unwrap();
+    context.runtime_limits_mut().set_loop_iteration_limit(3);
+    let error = context.eval(Source::from_bytes("run()")).unwrap_err();
+    assert_eq!(
+        error.as_engine(),
+        Some(&EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration))
+    );
+}
+
+#[test]
+fn recursive_allocations_stop_before_the_same_side_effect_at_tight_limits() {
+    let source = r#"
+        let writes=0;
+        function walk(n, tail) {
+            ++writes;
+            if (!n) return tail;
+            const node = {n, tail};
+            return walk(n-1, node);
+        }
+        for (let i=0;i<48;i++) walk(2,null);
+        let out=[];
+        for(let n=4;n<=15;n++){
+            writes=0;
+            try { out.push(walk(n,null).n); } catch(e){ out.push(e.name); }
+            out.push(writes);
+        }
+        out.join();
+    "#;
+    for limit in [9, 10, 11] {
+        let setup = |ctx: &mut Context| ctx.runtime_limits_mut().set_recursion_limit(limit);
+        let mut reference = Context::builder().jit(false).build().unwrap();
+        setup(&mut reference);
+        let expected = reference
+            .eval(Source::from_bytes(source))
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_escaped();
+        assert!(expected.starts_with("1,5,") && expected.contains("RangeError"));
+        differential_with_setup(source, &expected, setup);
+    }
+}
+
+#[test]
+fn wide_registers_survive_a_materialized_call_and_collection() {
+    let mut source = String::from("function wide(x) {");
+    for index in 0..48 {
+        write!(&mut source, "let a{index}=x+{index};").unwrap();
+    }
+    source.push_str("let total=visit();");
+    for index in 0..48 {
+        write!(&mut source, "total+=a{index};").unwrap();
+    }
+    source.push_str("return total;} for(let i=0;i<32;i++)wide(i);String(wide(3));");
+    let stats = differential_with_setup(&source, "1279", |context| {
+        context
+            .register_global_builtin_callable(
+                js_string!("visit"),
+                0,
+                NativeFunction::from_copy_closure(|_, _, _| {
+                    boa_gc::force_collect();
+                    Ok(JsValue::from(7))
+                }),
+            )
+            .unwrap();
+    });
+    assert!(stats.entries > 10 && stats.boundaries > 0, "{stats:?}");
+}
+
+#[test]
+fn dense_callbacks_preserve_js_types_and_non_integer_results() {
+    differential(
+        r#"
+        const dense = Array.from({length:320},(_,i)=>i-10);
+        const check = x=>x<0;
+        const bits = (x,i)=>(x<<i)^(i>>x);
+        const owner = {delta:9};
+        function add(x){return this.delta+x;}
+        const proxy = new Proxy(bits, { apply(f,t,args){return args[1]+10;} });
+        function run() {
+            let bools = dense.map(check);
+            let out = dense.map(bits);
+            let keep = dense.filter(check);
+            return [typeof bools[0],bools[10],keep.length,keep[9],out[10],out[32],
+                    dense.map(add, owner)[0],dense.map(proxy)[11],
+                    dense.map((x,i,a)=>a[319-i])[0]].join();
+        }
+        for(let i=0;i<32;i++)run();
+        run();
+        "#,
+        "boolean,false,10,-1,10,22,-1,21,309",
+    );
+}
+
+#[test]
+fn deferred_literal_elided_method_guard_restores_callee_and_object() {
+    super::graph::LITERAL_EXIT_PREFIX.set(None);
+    super::graph::FORCE_LITERAL_ARM_MISS.set(true);
+    let stats = differential(
+        r#"
+        function Box(n) { this.n = n; }
+        Box.prototype.read = function(x) { return this.n + x; };
+        function make(box, x) { return {a: 1, b: box.read(x), c: 3}; }
+        const box = new Box(7);
+        let sum = 0;
+        for (let i = 0; i < 80; ++i) {
+            const obj = make(box, i);
+            sum += obj.a + obj.b + obj.c;
+        }
+        String(sum);
+        "#,
+        "4040",
+    );
+    super::graph::FORCE_LITERAL_ARM_MISS.set(false);
+    assert_eq!(super::graph::LITERAL_EXIT_PREFIX.get(), Some(1));
+    assert!(stats.exits > 0 && stats.inherited_loads > 0, "{stats:?}");
+}
+
+#[test]
+fn deferred_literal_exit_observes_only_the_completed_prefix() {
+    use crate::object::shape::shared_shape::SlotRep;
+
+    super::graph::LITERAL_EXIT_PREFIX.set(None);
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, true);
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+        let calls = 0;
+        const source = {get n() { ++calls; return 7; }};
+        function may_bail(x) { return x < 0 ? source.n : x + 1; }
+        function make(x) { return {a: 1, b: may_bail(x), c: 3}; }
+        for (let i = 0; i < 100; ++i) make(i);
+        // The same int32 input type gets past entry guards. The cold
+        // accessor requires the interpreter inside the inlined callee.
+        const o = make(-1);
+        if (calls !== 1 || Object.keys(o).join() !== "a,b,c" ||
+            o.a !== 1 || o.b !== 7 || o.c !== 3) throw Error("bad literal");
+        o;
+    "#,
+        ))
+        .unwrap();
+    let stats = context.jit_stats().unwrap().optimizing;
+    assert_eq!(
+        super::graph::LITERAL_EXIT_PREFIX.get(),
+        Some(1),
+        "{stats:?}"
+    );
+    let shape = result
+        .as_object()
+        .unwrap()
+        .borrow()
+        .shape()
+        .to_shared()
+        .unwrap();
+    for i in 0..3 {
+        assert_eq!(shape.slot_rep(i), SlotRep::Int32);
+    }
+}
+
+#[test]
+fn sparse_filter_releases_unused_dense_capacity() {
+    use crate::object::IndexedPropertiesRef;
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, true);
+    let result = context
+        .eval(Source::from_bytes(
+            r#"
+        const input = Array.from({length: 16384}, (_, i) => i);
+        function select() { return input.filter(x => x < 2); }
+        for (let i = 0; i < 16; ++i) select();
+        select();
+    "#,
+        ))
+        .unwrap();
+    let object = result.as_object().unwrap();
+    let array = object.borrow();
+    let IndexedPropertiesRef::DenseI32(values) = array.properties().indexed_properties().as_ref()
+    else {
+        panic!("expected dense integers");
+    };
+    assert_eq!(values.as_slice(), &[0, 1]);
+    assert!(values.capacity() < 8192);
+}
+
+#[test]
+fn lean_self_entry_dirty_write_does_not_reuse_stale_primary_holder() {
+    differential(
+        r#"
+        var g = 1;
+        let f = function (a, b) {
+            g = g + 1;
+            if (a <= 0) return g;
+            if (a === 2) {
+                b.p0 = 1; b.p1 = 1; b.p2 = 1; b.p3 = 1;
+                b.p4 = 1; b.p5 = 1; b.p6 = 1; b.p7 = 1;
+                b.p8 = 1; b.p9 = 1; b.p10 = 1; b.p11 = 1;
+                b.p12 = 1; b.p13 = 1; b.p14 = 1; b.p15 = 1;
+            }
+            return f(a - 1, b);
+        };
+        for (let i = 0; i < 40; ++i) {
+            f(2, {});
+        }
+        const before = g;
+        const after = f(2, globalThis);
+        [after - before, g - before, globalThis.p15].join(":");
+        "#,
+        "3:3:1",
+    );
+}
+
+#[test]
+fn boxed_baseline_write_invalidates_folded_enum_instance_property() {
+    differential(
+        r#"
+        function Color(v) { this.x = v; }
+        Color.RED = new Color(1);
+        function read() { return Color.RED.x; }
+        function mutate(o, v) { try { o.x = v; } catch (e) {} }
+        const dummy = new Color(0);
+        for (let i = 0; i < 500; ++i) read();
+        for (let i = 0; i < 500; ++i) mutate(dummy, i);
+        const a = read();
+        mutate(Color.RED, 99);
+        const b = read();
+        mutate(Color.RED, 1);
+        const c = read();
+        [a, b, c].join(":");
+        "#,
+        "1:99:1",
+    );
 }

@@ -1193,6 +1193,36 @@ impl Plan {
         !self.needs_vm_frame && self.bytecodes <= MAX_INLINE_BYTECODES
     }
 
+    fn call_inline_depth(&self, loop_root: bool, is_fn_call: bool) -> usize {
+        if is_fn_call {
+            MAX_INLINE_DEPTH
+        } else if loop_root || self.is_tiny_leaf() {
+            MAX_INLINE_DEPTH + 2
+        } else {
+            MAX_INLINE_DEPTH
+        }
+    }
+
+    // Only specialize Function.prototype.call for small, read-only leaves.
+    // In particular, constructor chains must stay on native dispatch.
+    fn fn_call_inlineable(&self) -> bool {
+        self.is_tiny_leaf()
+            && self.operations.iter().all(|op| {
+                matches!(
+                    op.step,
+                    Step::This(..)
+                        | Step::Argument(..)
+                        | Step::Primitive(..)
+                        | Step::Literal(..)
+                        | Step::Load(..)
+                        | Step::Length(..)
+                        | Step::Accumulator(..)
+                        | Step::CheckReturn
+                        | Step::Return
+                )
+            })
+    }
+
     pub(super) fn has_tail_call(&self) -> bool {
         self.operations.iter().any(|op| op.is_tail_call)
     }
@@ -6971,26 +7001,19 @@ fn collect_dependencies(
                                         || callee_targets.iter().any(|t| visited.contains(t))
                             ))
                     });
-                    let mono_inlineable = targets.len() == 1
-                        && !is_fn_call
-                        && (if loop_root && function.plan.has_loop_count {
-                            callee.plan.loop_root_mono_inlineable()
-                        } else {
-                            callee.plan.mono_inlineable()
-                        } || constructs_final_shape_init(tier, callee));
-                    let poly_inlineable = (2..=4).contains(&targets.len())
-                        && !is_fn_call
-                        && depth < 2
-                        && if loop_root {
-                            callee.plan.loop_root_poly_inlineable()
-                                || (targets.len() == 2
-                                    && loop_root_poly_ctor_inlineable(tier, callee))
-                        } else {
-                            callee.plan.poly_inlineable()
-                        };
-                    let inlineable = tier.can_inline_callee(candidate);
+                    let extended = !is_fn_call
+                        && extended_inline_candidate(
+                            tier,
+                            function,
+                            callee,
+                            targets.len(),
+                            loop_root,
+                            depth,
+                        );
+                    let inlineable = (!is_fn_call || callee.plan.fn_call_inlineable())
+                        && tier.can_inline_callee(candidate);
                     let extra_inlineable = !inlineable
-                        && (mono_inlineable || poly_inlineable)
+                        && extended
                         && !tier.has_unresolved_construct(callee)
                         && !tier.has_boundary_call(callee)
                         && !candidate.target.materializes.get()
@@ -6998,11 +7021,7 @@ fn collect_dependencies(
                             .artifact
                             .as_ref()
                             .is_some_and(|artifact| artifact.may_materialize());
-                    let max_depth = if loop_root {
-                        MAX_INLINE_DEPTH + 2
-                    } else {
-                        MAX_INLINE_DEPTH
-                    };
+                    let max_depth = callee.plan.call_inline_depth(loop_root, is_fn_call);
                     let estimated_cost = callee_ops
                         + if callee.plan.has_nested_calls {
                             MAX_INLINE_BYTECODES
@@ -7251,6 +7270,37 @@ fn loop_root_poly_ctor_inlineable(tier: &Tier, function: &Function) -> bool {
                 .as_ref()
                 .is_some_and(|init| !returns_result || init.returns_non_object)
     })
+}
+
+/// Dependency discovery and selection must allow the same candidates.
+/// Function.prototype.call dispatch guards the builtin identity and shifts
+/// the receiver and arguments before entering the ordinary inline body.
+fn extended_inline_candidate(
+    tier: &Tier,
+    parent: &Function,
+    callee: &Function,
+    targets: usize,
+    loop_root: bool,
+    depth: usize,
+) -> bool {
+    match targets {
+        1 => {
+            (if loop_root && parent.plan.has_loop_count {
+                callee.plan.loop_root_mono_inlineable()
+            } else {
+                callee.plan.mono_inlineable()
+            }) || constructs_final_shape_init(tier, callee)
+        }
+        2..=4 if depth < 2 => {
+            if loop_root {
+                callee.plan.loop_root_poly_inlineable()
+                    || (targets == 2 && loop_root_poly_ctor_inlineable(tier, callee))
+            } else {
+                callee.plan.poly_inlineable()
+            }
+        }
+        _ => false,
+    }
 }
 
 fn has_poly_call_site(tier: &Tier, function: &Function) -> bool {
@@ -8794,30 +8844,22 @@ fn choose(
                         }
                         continue;
                     }
-                    let mono_inlineable = targets.len() == 1
-                        && fn_call.is_none()
-                        && (if loop_root && function.plan.has_loop_count {
-                            callee.plan.loop_root_mono_inlineable()
-                        } else {
-                            callee.plan.mono_inlineable()
-                        } || constructs_final_shape_init(tier, callee));
-                    let poly_inlineable = (2..=4).contains(&targets.len())
-                        && fn_call.is_none()
-                        && ancestors.len() <= 2
-                        && if loop_root {
-                            callee.plan.loop_root_poly_inlineable()
-                                || (targets.len() == 2
-                                    && loop_root_poly_ctor_inlineable(tier, callee))
-                        } else {
-                            callee.plan.poly_inlineable()
-                        };
-                    let max_depth = if loop_root || callee.plan.is_tiny_leaf() {
-                        MAX_INLINE_DEPTH + 2
-                    } else {
-                        MAX_INLINE_DEPTH
-                    };
+                    let extended = fn_call.is_none()
+                        && extended_inline_candidate(
+                            tier,
+                            function,
+                            callee,
+                            targets.len(),
+                            loop_root,
+                            ancestors.len() - 1,
+                        );
+                    let max_depth = callee.plan.call_inline_depth(loop_root, fn_call.is_some());
                     let inline = if ancestors.len() <= max_depth
-                        && (callee.plan.inlineable() || mono_inlineable || poly_inlineable)
+                        && (if fn_call.is_some() {
+                            callee.plan.fn_call_inlineable()
+                        } else {
+                            callee.plan.inlineable() || extended
+                        })
                         && !compiling.contains(&key)
                         && (!op.is_tail_call || !callee.plan.has_tail_call())
                     {
@@ -10638,6 +10680,9 @@ extern "C" fn concat_string_range(
 #[cfg(test)]
 thread_local! {
     pub(super) static UNIQUE_APPENDS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static FORCE_LITERAL_ARM_MISS: Cell<bool> = const { Cell::new(false) };
+    pub(super) static LITERAL_EXIT_PREFIX: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(super) static INLINE_APPENDS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The inline guards proved that the last root belongs to this frame,
@@ -14313,14 +14358,31 @@ pub(super) extern "C" fn materialize_virtual_object(
             .inline_alloc
             .as_ref()
             .map_or(count, JitInlineTemplate::inline_capacity);
+        // Deferred literals can exit before their last definition. Each key
+        // appended exactly one transition. Only observe the completed prefix,
+        // leaving the remaining definitions to the interpreter.
+        let mut shape = template.final_shape.clone();
+        for _ in count..template.keys.len() {
+            shape = Shape::from(
+                shape
+                    .with_shared(|s| s.previous().cloned())
+                    .flatten()
+                    .expect("literal key has a parent shape"),
+            );
+        }
         let obj = JsObject::from_shape_and_values_with_capacity(
-            template.final_shape.clone(),
+            shape,
             unsafe { std::slice::from_raw_parts(values, count) }
                 .iter()
                 .cloned(),
             inline_capacity,
             OrdinaryObject,
         );
+        #[cfg(test)]
+        if count < template.keys.len() {
+            assert_eq!(obj.borrow().shape().keys(), &template.keys[..count]);
+            LITERAL_EXIT_PREFIX.set(Some(count));
+        }
         let boxed = Box::new(JsValue::from(obj));
         let ptr = ptr::from_ref(&*boxed);
         unsafe {

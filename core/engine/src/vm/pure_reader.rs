@@ -4099,6 +4099,9 @@ impl PurePropertyWriteLoopPlan {
                 _ => return None,
             };
 
+            if value_register == Some(current_object) || constant_register == Some(current_object) {
+                return None;
+            }
             let Instruction::SetPropertyByName {
                 value,
                 object,
@@ -4208,7 +4211,17 @@ impl PurePropertyWriteLoopPlan {
         let Some(object) = object.as_object() else {
             return self.suppress_for_frame(context);
         };
-        if !object.is_ordinary() {
+        // A write to the global object (or its prototype under a custom host)
+        // could replace the binding used to resolve the receiver on the very
+        // next iteration.
+        if !object.is_ordinary()
+            || JsObject::equals(&object, &context.global_object())
+            || context
+                .global_object()
+                .prototype()
+                .as_ref()
+                .is_some_and(|proto| JsObject::equals(&object, proto))
+        {
             return self.suppress_for_frame(context);
         }
         let mut stable_guard_miss = false;
@@ -4495,6 +4508,9 @@ fn binding_data_value(
                 return None;
             }
             let global = context.global_object();
+            if !global.is_ordinary() {
+                return None;
+            }
             cached_named_data_property_value(code, &global, ic_index)
         }
         _ => None,
@@ -5834,6 +5850,30 @@ mod tests {
         assert_eq!(context.vm.pure_property_write_loop_reductions, 1);
         assert_eq!(context.vm.pure_property_write_loop_iterations_elided, 8);
         assert_eq!(context.vm.pure_property_write_loop_writes_elided, 24);
+    }
+
+    #[test]
+    fn property_write_loop_reloads_a_global_that_overwrites_itself() {
+        let mut context = Context::default();
+        let result = context
+            .eval(Source::from_bytes(
+                r#"
+            "use strict";
+            var target = globalThis;
+            function write(start, limit) {
+                for (let i = start; i < limit; ++i) target.target = i;
+            }
+            // Prime both ICs with the same global shape before starting at 1.
+            write(0, 1);
+            target = globalThis;
+            let caught = false;
+            try { write(1, 10); } catch (e) { caught = e instanceof TypeError; }
+            caught && target === 1;
+        "#,
+            ))
+            .unwrap();
+        assert_eq!(result, JsValue::new(true));
+        assert_eq!(context.vm.pure_property_write_loop_reductions, 0);
     }
 
     #[test]

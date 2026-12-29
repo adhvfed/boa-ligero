@@ -13,8 +13,14 @@ use std::{
 #[repr(C, align(8))]
 pub(crate) struct GrowableString {
     header: HeapHeader,
-    start: usize,
+    pub(crate) start: usize,
     backing: Backing,
+    // The JIT cannot depend on the layouts of Backing, Rc, or Box. Both
+    // pointers refer into immutable allocations owned by the Latin1 Rc.
+    // The end Cell is shared by every range, even after a prepend.
+    pub(crate) latin1_data: *mut u8,
+    pub(crate) latin1_end: *const Cell<usize>,
+    pub(crate) latin1_capacity: usize,
 }
 
 #[derive(Clone)]
@@ -123,10 +129,21 @@ fn utf16_units(value: JsStr<'_>) -> CodeUnits<'_, u16> {
 impl GrowableString {
     fn into_string(backing: Backing, start: usize, length: usize) -> JsString {
         let latin1 = matches!(backing, Backing::Latin1(_));
+        let (latin1_data, latin1_end, latin1_capacity) = match &backing {
+            Backing::Latin1(buffer) => (
+                buffer.data(),
+                ptr::from_ref(&buffer.end),
+                buffer.units.len(),
+            ),
+            Backing::Utf16(_) => (ptr::null_mut(), ptr::null(), 0),
+        };
         let string = Box::new(Self {
             header: HeapHeader::new(StringHeader::new(length, JsStringKind::Growable, latin1)),
             start,
             backing,
+            latin1_data,
+            latin1_end,
+            latin1_capacity,
         });
         JsString {
             ptr: ptr::NonNull::from(Box::leak(string)).cast(),

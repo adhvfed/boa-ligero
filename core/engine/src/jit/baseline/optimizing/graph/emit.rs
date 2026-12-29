@@ -998,9 +998,11 @@ pub(in super::super) fn compile(
     context.func.signature.returns.push(AbiParam::new(WORD));
     let self_inline_stack = max_inline_stack(function, selected);
     let self_inline_depth = max_inline_depth(selected);
+    // Self calls share the current artifact and its full clobber set.
+    // Allocation and writes do not require a VM frame. Only publish this
+    // entry to other artifacts under a shape-preserving contract below.
     let lean_self_entry = selected.has_self_recursion
         && !selected.materializes
-        && selected.preserves_shapes
         && function.key.arguments <= 2
         && !function.plan.has_virtual_arguments
         && !function.plan.lazy_vm_env
@@ -1563,8 +1565,9 @@ pub(in super::super) fn compile(
         realm_clean_env_gen.filter(|_| root_poison_addr == realm_global_poison_addr);
     let passes_holder_in_second =
         selected.has_self_recursion && function.key.arguments <= 1 && has_primary_holder;
-    let publish_direct_lean =
-        lean_self_entry && valid_mask_cacheables.first().copied().unwrap_or(0) == 0;
+    let publish_direct_lean = lean_self_entry
+        && selected.preserves_shapes
+        && valid_mask_cacheables.first().copied().unwrap_or(0) == 0;
     let needs_field_rep_check = (check_field_reps && !dependencies.field_reps.deps.is_empty())
         || !dependencies.field_reps.lean_callees.is_empty();
     let needs_const_deps_check = !dependencies.const_deps.deps.is_empty()

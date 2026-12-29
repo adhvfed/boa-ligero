@@ -1116,7 +1116,7 @@ impl Emitter<'_, '_> {
         if let Some((_, holder_var)) = self.primary_holder {
             let value = if let Some(h) = holder_in {
                 h
-            } else if self.const_mask_cache_addr != 0 {
+            } else if self.const_mask_cache_addr != 0 && self.self_preserves_shapes {
                 let cache = self.word(self.const_mask_cache_addr);
                 self.builder.ins().load(
                     WORD,

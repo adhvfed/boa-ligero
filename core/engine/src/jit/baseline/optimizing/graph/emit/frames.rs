@@ -417,7 +417,7 @@ pub(super) struct DeferredLiteralExit {
     pub(super) meta_ptr: usize,
     pub(super) function_ptr: usize,
     pub(super) fields: [Value; 8],
-    pub(super) len: usize,
+    pub(super) prefix_len: usize,
 }
 
 impl MethodDispatch<'_> {
@@ -456,6 +456,7 @@ pub(super) enum SnapshotValue {
     VirtualClosure(u32),
 }
 
+#[derive(Clone)]
 pub(super) struct Snapshot {
     pub(super) function: *const Function,
     pub(super) inputs: SnapshotInputs,
@@ -468,6 +469,7 @@ pub(super) struct Snapshot {
     pub(super) is_construct: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum SnapshotInputs {
     Stack(Value),
     Ssa(Vec<SnapshotValue>),

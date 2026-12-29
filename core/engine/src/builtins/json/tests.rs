@@ -693,3 +693,24 @@ fn speculative_stringify_checks_own_to_json_before_scanning_properties() {
     "#,
     )]);
 }
+
+#[test]
+fn repeated_keys_preserve_escapes_nested_layouts_and_getter_order() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const rows = Array.from({length: 50}, (_, i) => ({
+                'a"b': i, 'c\nd': { inner: i + 1 }, more: 'x'.repeat(100)
+            }));
+            const reference = JSON.stringify(rows, (key, value) => value);
+            if (JSON.stringify(rows) !== reference) return false;
+            let calls = 0;
+            Object.defineProperty(rows[30], 'more', {
+                get() { ++calls; rows[31].more = 'changed'; return 7; }
+            });
+            const parsed = JSON.parse(JSON.stringify(rows));
+            return calls === 1 && parsed[30].more === 7 && parsed[31].more === 'changed';
+        })()
+    "#,
+    )]);
+}

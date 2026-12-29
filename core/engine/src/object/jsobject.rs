@@ -90,6 +90,14 @@ impl JsObject {
     pub(crate) fn object_mutation_epoch() -> u64 {
         OBJECT_MUTATION_EPOCH.with(std::cell::Cell::get)
     }
+
+    /// Returns a pointer to the thread-local object mutation epoch cell for
+    /// JIT fast-path writes that bypass `try_borrow_mut`.
+    #[cfg(all(feature = "jit", not(feature = "jsvalue-enum")))]
+    #[inline]
+    pub(crate) fn object_mutation_epoch_ptr() -> *mut u64 {
+        OBJECT_MUTATION_EPOCH.with(std::cell::Cell::as_ptr)
+    }
 }
 
 /// Garbage collected `Object`.

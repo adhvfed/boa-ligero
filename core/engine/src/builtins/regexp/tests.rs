@@ -1359,3 +1359,18 @@ fn global_ranges_preserve_captures_case_folding_and_observable_exec() {
         "#,
     )]);
 }
+
+#[test]
+fn global_matches_preserve_latin1_spelling_and_empty_matches() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const text = "ab CD ax ab aB ab ".repeat(100);
+            const result = text.match(/[a-z]+/gi);
+            return result.length === 600 && result.join(" ") + " " === text &&
+                "aÉz".match(/./g).join() === "a,É,z" &&
+                "xyz".match(/(?:)/g).join() === ",,,";
+        })()
+    "#,
+    )]);
+}

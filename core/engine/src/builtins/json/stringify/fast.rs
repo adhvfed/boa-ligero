@@ -39,6 +39,7 @@ pub(super) fn stringify(value: &JsValue, context: &mut Context) -> JsResult<Opti
         ancestors: arrayvec::ArrayVec::new(),
         to_json,
         charged: 0,
+        keys: None,
     };
     if !writer.value(value, context)? || writer.output.len() > StringBuiltin::MAX_STRING_LENGTH {
         return Ok(None);
@@ -53,6 +54,14 @@ struct Writer {
     ancestors: arrayvec::ArrayVec<usize, FAST_DEPTH>,
     to_json: PropertyKey,
     charged: usize,
+    // Offsets in our own output remain valid across buffer growth. Only a
+    // shared shape proves the same ordered data slots on another object.
+    keys: Option<KeyLayout>,
+}
+
+struct KeyLayout {
+    shape: usize,
+    fields: arrayvec::ArrayVec<(std::ops::Range<usize>, u32), 16>,
 }
 
 impl Writer {
@@ -201,7 +210,35 @@ impl Writer {
             return Ok(false);
         }
         self.output.push(b'{');
-        borrowed.shape().with_named_slots(|slots| {
+        let shape = borrowed.shape();
+        if shape.is_shared()
+            && self
+                .keys
+                .as_ref()
+                .is_some_and(|layout| layout.shape == shape.to_addr_usize())
+        {
+            // A nested value may replace the cache. Hold the matching layout
+            // locally until this whole record has been emitted.
+            let layout = self.keys.take().expect("matched layout");
+            for (i, (prefix, slot)) in layout.fields.iter().enumerate() {
+                if !self.separator(i, context)? {
+                    return Ok(false);
+                }
+                self.output.extend_from_within(prefix.clone());
+                if !self.value(&properties.storage[*slot as usize], context)? {
+                    return Ok(false);
+                }
+            }
+            self.keys = Some(layout);
+            self.output.push(b'}');
+            return Ok(true);
+        }
+        shape.with_named_slots(|slots| {
+            let mut layout =
+                (shape.is_shared() && (1..=16).contains(&slots.iter().len())).then(|| KeyLayout {
+                    shape: shape.to_addr_usize(),
+                    fields: arrayvec::ArrayVec::new(),
+                });
             for (i, (key, slot)) in slots.iter().enumerate() {
                 let PropertyKey::String(key) = key else {
                     return Ok(false);
@@ -209,14 +246,25 @@ impl Writer {
                 if slot.attributes.is_accessor_descriptor()
                     || !slot.attributes.contains(SlotAttributes::ENUMERABLE)
                     || !self.separator(i, context)?
-                    || !self.quote(key, context)?
                 {
                     return Ok(false);
                 }
+                let start = self.output.len();
+                if !self.quote(key, context)? {
+                    return Ok(false);
+                }
                 self.output.push(b':');
+                if self.output.len() - start > NATIVE_WORK_CHUNK / 16 {
+                    layout = None;
+                } else if let Some(layout) = &mut layout {
+                    layout.fields.push((start..self.output.len(), slot.index));
+                }
                 if !self.value(&properties.storage[slot.index as usize], context)? {
                     return Ok(false);
                 }
+            }
+            if layout.is_some() {
+                self.keys = layout;
             }
             self.output.push(b'}');
             Ok(true)

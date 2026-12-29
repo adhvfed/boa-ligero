@@ -303,7 +303,7 @@ impl Emitter<'_, '_> {
             return None;
         }
         let obj_bit = 1_u64 << u32::from(obj_reg);
-        let mut defined = 0u8;
+        let mut defined = 0usize;
         let limit = (op_index + 12 * keys.len()).min(ops.len());
         for scan in (op_index + 1)..limit {
             let cur = &ops[scan];
@@ -323,14 +323,11 @@ impl Emitter<'_, '_> {
                 && u32::from(target) == u32::from(obj_reg)
             {
                 let &slot_index = frame.function.plan.literal_slots.get(&cur.pc)?;
-                if slot_index as usize >= keys.len()
-                    || u32::from(src) == u32::from(obj_reg)
-                    || (defined & (1 << slot_index)) != 0
-                {
+                if slot_index as usize != defined || u32::from(src) == u32::from(obj_reg) {
                     return None;
                 }
-                defined |= 1 << slot_index;
-                if defined.count_ones() as usize == keys.len() {
+                defined += 1;
+                if defined == keys.len() {
                     return frame.blocks.contains_key(&cur.next).then_some(
                         DeferredObjectLiteralFusion {
                             template: Box::new(MaterializeTemplate::for_literal(
@@ -386,8 +383,9 @@ impl Emitter<'_, '_> {
 
     pub(super) fn materialize_deferred_exit(&mut self, def: DeferredLiteralExit) -> Value {
         let template = self.word(def.meta_ptr);
-        let fields = self.spill_borrowed_values(&def.fields[..def.len], |bits, _| Pair { bits });
-        let count = self.word(def.len);
+        let fields =
+            self.spill_borrowed_values(&def.fields[..def.prefix_len], |bits, _| Pair { bits });
+        let count = self.word(def.prefix_len);
         let owner = self.helper(
             self.signatures.read,
             materialize_virtual_object as *const () as usize,
@@ -434,7 +432,7 @@ impl Emitter<'_, '_> {
             meta_ptr,
             function_ptr,
             fields: [undef.bits; 8],
-            len,
+            prefix_len: 0,
         };
         let prev_deferred = self.deferred_literal_exit.replace(def);
         let mut types = [KnownType::Any; 8];
@@ -462,7 +460,9 @@ impl Emitter<'_, '_> {
                     self.retain_cached_pair(value, false, deferred_miss);
                 }
                 types[index] = ty;
+                debug_assert_eq!(index, def.prefix_len);
                 def.fields[index] = value.bits;
+                def.prefix_len += 1;
                 self.deferred_literal_exit = Some(def);
                 if k != fusion.end_index {
                     self.forget(frame.result_resets.get(&step_op.pc));
@@ -491,8 +491,7 @@ impl Emitter<'_, '_> {
             }
         }
         self.deferred_literal_exit = prev_deferred;
-        // Use the same guarded nursery path, refills and widening rules
-        // as other fixed-shape materializations.
+        debug_assert_eq!(def.prefix_len, len);
         let field_types = &types[..len];
         let last_miss = cold_misses.last().expect("one or more definitions").0;
         let bits = self

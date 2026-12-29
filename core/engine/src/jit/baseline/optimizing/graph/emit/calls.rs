@@ -636,6 +636,15 @@ impl Emitter<'_, '_> {
                 };
                 let arm_miss = self.builder.create_block();
                 self.builder.set_cold_block(arm_miss);
+                // Elided targets are currently inline-only, so one_call can
+                // omit every entry guard. Exercise this edge deterministically.
+                #[cfg(test)]
+                if self.deferred_literal_exit.is_some()
+                    && super::super::FORCE_LITERAL_ARM_MISS.get()
+                {
+                    let fail = self.builder.ins().iconst(types::I8, 1);
+                    self.check(fail, arm_miss);
+                }
                 let arm_entry = FrameEntry {
                     inputs: &arm_inputs,
                     ..arm_base_entry

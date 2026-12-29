@@ -1046,3 +1046,44 @@ fn unique_append_reuses_only_a_private_header() {
     assert_eq!(wide.as_str().get_expect(35..), JsStr::utf16(&[0xd800, 120]));
     assert_eq!(value.len(), 35);
 }
+
+#[test]
+fn growable_jit_view_tracks_the_backing_frontier() {
+    let x = JsString::from("x");
+    let mut old = JsString::from("a".repeat(64))
+        .concat_with(&x)
+        .concat_with(&x);
+    let extended = old.concat_with(&x);
+    // This header has no aliases, but the initialized end is owned by
+    // the newer range. A write through the old length would corrupt it.
+    assert!(!old.try_append_unique(JsStr::latin1(b"y")));
+    assert_eq!(extended.as_str().get_expect(64..), JsStr::latin1(b"xxx"));
+    let mut prepended = x.concat_with(&extended);
+    assert!(prepended.try_append_unique(JsStr::latin1(b"z")));
+    for (value, at_end) in [(&old, false), (&extended, false), (&prepended, true)] {
+        assert_eq!(value.kind(), JsStringKind::Growable);
+        assert!(value.as_str().is_latin1());
+        // SAFETY: Each value is a live growable Latin-1 header. Its backing
+        // owns the Cell and the complete initialized range inspected here.
+        unsafe {
+            let ptr = value.ptr.as_ptr();
+            let offset = |n| ptr.byte_add(n).cast::<usize>().read();
+            let start = offset(JsString::JIT_GROWABLE_START_OFFSET);
+            let capacity = offset(JsString::JIT_GROWABLE_CAPACITY_OFFSET);
+            let end = ptr
+                .byte_add(JsString::JIT_GROWABLE_END_OFFSET)
+                .cast::<*const std::cell::Cell<usize>>()
+                .read();
+            let data = ptr
+                .byte_add(JsString::JIT_GROWABLE_DATA_OFFSET)
+                .cast::<*const u8>()
+                .read();
+            assert_eq!(start + value.len() == (*end).get(), at_end);
+            assert!((*end).get() <= capacity);
+            assert_eq!(
+                std::slice::from_raw_parts(data.add(start), value.len()),
+                value.as_str().as_latin1().unwrap()
+            );
+        }
+    }
+}

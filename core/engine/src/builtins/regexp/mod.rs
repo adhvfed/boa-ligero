@@ -3085,27 +3085,13 @@ impl RegExp {
             let mut elems = crate::object::DenseElementVec::new();
             let mut last = None;
             if let JsStrVariant::Latin1(bytes) = input.as_str().variant() {
-                // Repeated tokens can share an immutable string. Keep only
-                // indices into the result, and compare the actual bytes even
-                // for /i (the result preserves the original spelling).
-                let mut recent = [usize::MAX; 32];
                 Self::latin1_ranges(&regexp.matcher, bytes, |range| {
-                    let matched = &bytes[range.clone()];
-                    let value = if let Some(index) = recent.get_mut(matched.len()) {
-                        if let Some(previous) = elems.as_slice().get(*index)
-                            && previous
-                                .as_string_borrowed()
-                                .is_some_and(|s| s.as_str().as_latin1() == Some(matched))
-                        {
-                            previous.clone()
-                        } else {
-                            *index = elems.len();
-                            input.slice(range.start, range.end).into()
-                        }
-                    } else {
-                        input.get_expect(range.clone()).into()
+                    let value = match range.len() {
+                        0 => StaticJsStrings::EMPTY_STRING,
+                        1 => JsString::from_code_unit(u16::from(bytes[range.start])),
+                        _ => input.slice(range.start, range.end),
                     };
-                    elems.push(value);
+                    elems.push(value.into());
                     last = Some(range);
                 });
             } else {

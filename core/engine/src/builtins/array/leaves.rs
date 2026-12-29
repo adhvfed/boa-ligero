@@ -15,6 +15,88 @@ use crate::{
     },
 };
 
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
+#[derive(Clone, Copy)]
+pub(super) enum Iteration {
+    Map,
+    Filter,
+    ForEach,
+}
+
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(any(feature = "trace", feature = "jsvalue-enum"))
+))]
+impl Array {
+    /// Map and filter callers have already established pristine species.
+    /// Packed own data properties shadow the entire prototype chain. Only a
+    /// pure arithmetic callback may run with this borrow held.
+    pub(super) fn iterate_integers(
+        operation: Iteration,
+        object: &crate::JsObject,
+        length: u64,
+        callback: &crate::JsObject,
+        context: &mut Context,
+    ) -> Option<JsValue> {
+        if length < 256 || !object.is_array() {
+            return None;
+        }
+        let array = object.try_borrow().ok()?;
+        let len = plain_dense_length(&array, context)?;
+        if len as u64 != length {
+            return None;
+        }
+        let IndexedPropertiesRef::DenseI32(values) =
+            array.properties().indexed_properties().as_ref()
+        else {
+            return None;
+        };
+        let output = context.with_integer_callback(callback, |call, boolean| {
+            if boolean && matches!(operation, Iteration::Map) {
+                return None;
+            }
+            let mut output = if matches!(operation, Iteration::ForEach) {
+                DenseI32Vec::new()
+            } else {
+                DenseI32Vec::with_capacity(len)
+            };
+            for (index, &value) in values.as_slice().iter().enumerate() {
+                let result = call(value, index as i32)?;
+                match operation {
+                    Iteration::Map => output.push(result),
+                    Iteration::Filter if result != 0 => output.push(value),
+                    _ => {}
+                }
+            }
+            if matches!(operation, Iteration::Filter) && output.len() * 2 < len {
+                output.shrink_to_fit();
+            }
+            Some(output)
+        })?;
+        drop(array);
+        if matches!(operation, Iteration::ForEach) {
+            return Some(JsValue::undefined());
+        }
+        Some(
+            context
+                .intrinsics()
+                .templates()
+                .array()
+                .create_with_indexed_properties(
+                    Array,
+                    [JsValue::new(output.len())],
+                    IndexedProperties::dense_i32(output),
+                )
+                .into(),
+        )
+    }
+}
+
 /// How far a prototype chain goes before a leaf gives up on it.
 const MAX_CHAIN: usize = 4;
 

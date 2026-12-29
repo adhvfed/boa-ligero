@@ -109,6 +109,137 @@ impl Emitter<'_, '_> {
         (left, right)
     }
 
+    /// Specialize short Latin-1 literals. The owning root and all possible
+    /// borrowed aliases have already been checked. A unique header may still
+    /// describe an older range of a shared backing buffer, so the initialized
+    /// end of that buffer, not just the header length, guards the store.
+    fn append_latin1_literal(&mut self, lhs: Value, rhs: Value, literal: &JsValue, joined: Block) {
+        let Some(piece) = literal.as_string_borrowed() else {
+            return;
+        };
+        let view = piece.as_str();
+        let Some(bytes) = view.as_latin1() else {
+            return;
+        };
+        let (ty, word) = match bytes {
+            [a] => (types::I8, i64::from(*a)),
+            [a, b] => (types::I16, i64::from(u16::from_ne_bytes([*a, *b]))),
+            [a, b, c, d] => (types::I32, i64::from(u32::from_ne_bytes([*a, *b, *c, *d]))),
+            _ => return,
+        };
+        let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
+        let n = bytes.len();
+        let other =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, rhs, literal.jit_bits().cast_signed());
+        self.check(other, fallback);
+        let tag = self.tag(lhs);
+        let wrong =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, tag, jit_tag(JsValue::JIT_STRING_TAG));
+        self.check(wrong, fallback);
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(lhs, JsValue::JIT_POINTER_MASK.cast_signed());
+        let header = self.builder.ins().load(WORD, MemFlags::trusted(), ptr, 0);
+        let kind = self
+            .builder
+            .ins()
+            .band_imm(header, (1 << JsString::JIT_TAG_BITS) - 1);
+        let wrong = self.builder.ins().icmp_imm(
+            IntCC::NotEqual,
+            kind,
+            JsString::JIT_GROWABLE_LATIN1_TAG as i64,
+        );
+        self.check(wrong, fallback);
+        let refs = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsString::JIT_REFCOUNT_OFFSET as i32,
+        );
+        let shared = self.builder.ins().icmp_imm(IntCC::NotEqual, refs, 1);
+        self.check(shared, fallback);
+        let len = self
+            .builder
+            .ins()
+            .ushr_imm(header, i64::from(JsString::JIT_TAG_BITS));
+        let too_long = self.builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            len,
+            (crate::builtins::string::String::MAX_STRING_LENGTH - n) as i64,
+        );
+        self.check(too_long, fallback);
+        let start = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsString::JIT_GROWABLE_START_OFFSET as i32,
+        );
+        let end_cell = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsString::JIT_GROWABLE_END_OFFSET as i32,
+        );
+        let end = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), end_cell, 0);
+        let expected = self.builder.ins().iadd(start, len);
+        let stale = self.builder.ins().icmp(IntCC::NotEqual, end, expected);
+        self.check(stale, fallback);
+        let capacity = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsString::JIT_GROWABLE_CAPACITY_OFFSET as i32,
+        );
+        let next = self.builder.ins().iadd_imm(end, n as i64);
+        let full = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, next, capacity);
+        self.check(full, fallback);
+        let data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsString::JIT_GROWABLE_DATA_OFFSET as i32,
+        );
+        let dst = self.builder.ins().iadd(data, end);
+        let value = self.builder.ins().iconst(ty, word);
+        let updated = self
+            .builder
+            .ins()
+            .iadd_imm(header, (n as i64) << JsString::JIT_TAG_BITS);
+        self.builder.ins().store(MemFlags::new(), value, dst, 0);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), next, end_cell, 0);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), updated, ptr, 0);
+        #[cfg(test)]
+        {
+            extern "C" fn record_append(_: *mut Activation) {
+                super::super::INLINE_APPENDS.with(|n| n.set(n.get() + 1));
+            }
+            let target = self.word(record_append as *const () as usize);
+            self.builder.ins().call_indirect(
+                self.signatures.mark_construct,
+                target,
+                &[self.activation],
+            );
+        }
+        self.builder.ins().jump(joined, &[lhs.into()]);
+        self.builder.switch_to_block(fallback);
+    }
+
     /// JIT registers borrow their bits. A refcount of one alone cannot
     /// exclude an alias in another register, a caller or a virtual object.
     /// Restrict destructive appends to local arithmetic loops, check all
@@ -189,6 +320,17 @@ impl Emitter<'_, '_> {
         let same = self.builder.ins().icmp(IntCC::Equal, lhs.bits, acc.bits);
         let aliases = self.builder.ins().bor(aliases, same);
         self.check(aliases, fallback);
+        if !self.preemption_checks
+            && let Some(previous) = op_index.checked_sub(1)
+            && let Step::Literal(_, index) = plan.operations[previous].step
+        {
+            self.append_latin1_literal(
+                lhs.bits,
+                rhs.bits,
+                &frame.function.literals[&index],
+                joined,
+            );
+        }
         let ok = self.helper(
             self.signatures.construct_receiver,
             append_owned_string as *const () as usize,

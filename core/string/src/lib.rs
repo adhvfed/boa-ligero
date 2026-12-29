@@ -536,6 +536,19 @@ impl JsString {
     #[doc(hidden)]
     pub const JIT_STATIC_FLAG: u64 = StringHeader::STATIC;
 
+    /// Exact tag for the growable one-byte string layout.
+    #[doc(hidden)]
+    pub const JIT_GROWABLE_LATIN1_TAG: u64 = StringHeader::GROWABLE;
+    #[doc(hidden)]
+    pub const JIT_GROWABLE_START_OFFSET: usize = std::mem::offset_of!(GrowableString, start);
+    #[doc(hidden)]
+    pub const JIT_GROWABLE_DATA_OFFSET: usize = std::mem::offset_of!(GrowableString, latin1_data);
+    #[doc(hidden)]
+    pub const JIT_GROWABLE_END_OFFSET: usize = std::mem::offset_of!(GrowableString, latin1_end);
+    #[doc(hidden)]
+    pub const JIT_GROWABLE_CAPACITY_OFFSET: usize =
+        std::mem::offset_of!(GrowableString, latin1_capacity);
+
     /// Bit shift of the code unit length stored in `StringHeader`.
     #[doc(hidden)]
     pub const JIT_TAG_BITS: u32 = StringHeader::TAG_BITS;

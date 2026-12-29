@@ -13,7 +13,6 @@ use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Gc, Trace, Tracer, with_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-#[cfg(not(feature = "trace"))]
 use crate::object::PROTOTYPE;
 #[cfg(not(feature = "trace"))]
 use crate::vm::{opcode::ReceiverApplyForward, read_data_through_chain};
@@ -37,6 +36,8 @@ use crate::{
 };
 use boa_ast::scope::BindingLocatorScope;
 
+#[cfg(not(feature = "trace"))]
+mod callback;
 mod graph;
 pub(super) mod loops;
 mod typed_array;
@@ -972,7 +973,32 @@ impl Function {
         {
             ConstSlotValue::Primitive(current.jit_bits())
         } else {
-            ConstSlotValue::Snapshot(self.snapshot_constant_value(current)?)
+            // A constructor can own enum-like instances with its own
+            // prototype. Only retain flat, ordinary records here. The same
+            // identity, shape and slot guards as plain namespaces still
+            // protect the constructor and each subsequent field read.
+            let snapshot = self.snapshot_constant_value(current).or_else(|| {
+                if !OrdinaryFunction::is_function_object(object) {
+                    return None;
+                }
+                let prototype = borrowed
+                    .properties()
+                    .get_own_named_data_property_value(&PROTOTYPE.into())?
+                    .as_object_borrowed()?;
+                let child = current.as_object_borrowed()?;
+                if !child.is_ordinary() || !child.has_ordinary_internal_methods() {
+                    return None;
+                }
+                let record = child.try_borrow().ok()?;
+                let props = record.properties();
+                (record.shape().is_shared()
+                    && record.shape().has_prototype(&prototype)
+                    && props.indexed_properties().is_known_empty()
+                    && props.storage.len() <= 8
+                    && props.storage.iter().all(|v| !v.is_object()))
+                .then(|| Box::new(current.clone()))
+            })?;
+            ConstSlotValue::Snapshot(snapshot)
         };
         Some((
             GlobalSlot {
@@ -3854,6 +3880,8 @@ pub(in crate::jit) struct Tier {
     type_names: Box<[JsValue; graph::TYPE_NAMES.len()]>,
     stats: OptimizingStats,
     pub(super) loops: loops::Loops,
+    #[cfg(not(feature = "trace"))]
+    callbacks: FxHashMap<u64, Option<callback::Kernel>>,
     #[cfg(test)]
     collect: bool,
 }
@@ -3968,6 +3996,8 @@ impl Tier {
             type_names: Box::new(graph::TYPE_NAMES.map(|name| JsValue::from(JsString::from(name)))),
             stats: OptimizingStats::default(),
             loops: loops::Loops::new(threshold),
+            #[cfg(not(feature = "trace"))]
+            callbacks: FxHashMap::default(),
             #[cfg(test)]
             collect: false,
         }))

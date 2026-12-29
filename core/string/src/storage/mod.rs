@@ -28,7 +28,7 @@ impl StringHeader {
     const UTF16: u64 = 1;
     const SLICE: u64 = 2;
     pub(crate) const STATIC: u64 = 4;
-    const GROWABLE: u64 = 8;
+    pub(crate) const GROWABLE: u64 = 8;
     const GROWTH_CANDIDATE: u64 = 16;
     pub(crate) const NON_SIMPLE_LATIN1_MASK: u64 = Self::SLICE | Self::GROWABLE | Self::UTF16;
     pub(crate) const TAG_BITS: u32 = 5;

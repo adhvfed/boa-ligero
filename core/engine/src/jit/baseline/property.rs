@@ -172,6 +172,23 @@ impl Access {
                 .store(MemFlags::trusted(), hits, counter, 0);
         }
 
+        // Boxed-baseline property writes bypass `JsObject::try_borrow_mut`,
+        // so bump the thread-local object mutation epoch before mutating the
+        // slot. Optimizing-tier re-entry observes this and refreshes any
+        // epoch-guarded constant-folded reads (e.g. namespace/enum properties).
+        if self.write {
+            let epoch_ptr = emitter.builder.ins().iconst(
+                types::I64,
+                JsObject::object_mutation_epoch_ptr() as usize as i64,
+            );
+            let epoch = emitter.load(types::I64, epoch_ptr, 0);
+            let next_epoch = emitter.builder.ins().iadd_imm(epoch, 1);
+            emitter
+                .builder
+                .ins()
+                .store(MemFlags::trusted(), next_epoch, epoch_ptr, 0);
+        }
+
         // The guards and copy execute without JS reentry or collection.
         // Primitive bits can be copied directly. For reference values, Rust
         // clones the source and releases the old destination.
