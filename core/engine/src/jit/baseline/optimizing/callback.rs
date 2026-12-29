@@ -39,7 +39,7 @@ impl Context {
         {
             return None;
         }
-        let function = callback.downcast_ref::<OrdinaryFunction>()?;
+        let function = callback.try_downcast_ref::<OrdinaryFunction>()?;
         let code = function.compiled_codeblock()?;
         if function.realm().addr() != self.active_jit_realm_addr
             || !code.enters_directly_after_short_method()

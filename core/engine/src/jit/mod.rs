@@ -2717,6 +2717,9 @@ impl JitBackend {
                 return JitLoopScheduleAction::Closed;
             }
         }
+        if boa_gc::jit::has_active_borrows() {
+            return JitLoopScheduleAction::Closed;
+        }
         // Most loops of a program run a few times. A state lasts as long as
         // the backend, so only code that keeps looping gets one.
         let (_, code_backedges) = code.jit_hotness(self.id);
@@ -2882,7 +2885,7 @@ impl JitBackend {
         key: JitCacheKey,
         context: &mut Context,
     ) -> JitLoopScheduleAction {
-        if self.health != JitBackendHealth::Active {
+        if self.health != JitBackendHealth::Active || boa_gc::jit::has_active_borrows() {
             return JitLoopScheduleAction::Closed;
         }
         let Some(cached) = self.loop_cache.get(&key) else {
@@ -3952,6 +3955,9 @@ impl JitBackend {
         pc: u32,
         osr: bool,
     ) -> Option<u64> {
+        if boa_gc::jit::has_active_borrows() {
+            return None;
+        }
         let charge_execution_checkpoints = context.requires_exact_instruction_budget();
         let charge_loop_iterations = context.runtime_limits().loop_iteration_limit() != u64::MAX;
         // Only the boxed baseline checks for a kernel at loop headers.
@@ -3999,6 +4005,10 @@ impl JitBackend {
         pc: u32,
         osr: bool,
     ) -> u64 {
+        debug_assert!(
+            !boa_gc::jit::has_active_borrows(),
+            "baseline JIT entry must be gated while GcRefCell borrows are active"
+        );
         context.give_back_prepaid_instructions();
         if osr {
             self.record_loop_entry();

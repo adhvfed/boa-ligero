@@ -1781,11 +1781,42 @@ impl JsObject {
     #[track_caller]
     #[inline]
     pub fn downcast_ref<T: NativeObject>(&self) -> Option<Ref<'_, T>> {
+        let obj = self
+            .try_borrow_typed::<T>()?
+            .expect("Object already mutably borrowed");
+        Some(Ref::map(obj, Object::data))
+    }
+
+    #[inline]
+    fn try_borrow_typed<T: NativeObject>(
+        &self,
+    ) -> Option<StdResult<Ref<'_, Object<T>>, BorrowError>> {
         if !self.is::<T>() {
             return None;
         }
-        // SAFETY: the runtime type check above established that the data is a `T`.
-        Some(unsafe { self.downcast_ref_unchecked::<T>() })
+        Some(self.try_borrow().map(|obj| {
+            // SAFETY: the runtime type check above established that the data is a `T`.
+            unsafe { GcRef::cast::<Object<T>>(obj) }
+        }))
+    }
+
+    /// Downcasts a reference to the object's inner data if the object is of type `T`
+    /// and is not currently mutably borrowed.
+    #[cfg(any(feature = "jit", test))]
+    #[must_use]
+    #[inline]
+    pub(crate) fn try_downcast_ref<T: NativeObject>(&self) -> Option<Ref<'_, T>> {
+        let obj = self.try_borrow_as::<T>()?;
+        Some(Ref::map(obj, Object::data))
+    }
+
+    /// Immutably borrows the typed `Object<T>` if the object is of type `T`
+    /// and is not currently mutably borrowed.
+    #[cfg(any(feature = "jit", test))]
+    #[must_use]
+    #[inline]
+    pub(crate) fn try_borrow_as<T: NativeObject>(&self) -> Option<Ref<'_, Object<T>>> {
+        self.try_borrow_typed::<T>()?.ok()
     }
 
     /// Downcasts a reference to the object's inner data as `T` without

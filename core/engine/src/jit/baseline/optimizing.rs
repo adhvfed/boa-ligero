@@ -2352,6 +2352,9 @@ fn try_fast_construct(
     argc: usize,
     result: *mut Value,
 ) -> Option<BoundaryStatus> {
+    if boa_gc::jit::has_active_borrows() {
+        return None;
+    }
     let callee_obj = callee_val.as_object_borrowed()?;
     if !OrdinaryFunction::is_function_object(&callee_obj) {
         return None;
@@ -2761,6 +2764,9 @@ fn try_fast_call(
     argc: usize,
     result: *mut Value,
 ) -> Option<BoundaryStatus> {
+    if boa_gc::jit::has_active_borrows() {
+        return None;
+    }
     let caller_fn = unsafe { &*frame.function };
     let caller_registers = caller_fn.code().register_count as usize;
     let first = caller_registers + frame.operands - argc - 2;

@@ -6512,7 +6512,7 @@ fn dense_array_value_at(
 ) -> Option<(IndexedKind, JsValue)> {
     let value = context.vm.get_register(register as usize);
     let receiver = value.as_object_borrowed()?;
-    let object = receiver.borrow();
+    let object = receiver.try_borrow().ok()?;
     let ic = context
         .vm
         .frame()
@@ -6521,6 +6521,7 @@ fn dense_array_value_at(
         .get(ic_index as usize)?;
     let Some(kind) = ic.matches(object.shape()) else {
         // A typed array never seeds an element cache, and needs no guard beyond its type.
+        drop(object);
         return typed_array_value_at(&receiver, index);
     };
     let value = object.properties().get_indexed_data_property(index)?;
@@ -6664,7 +6665,7 @@ fn dense_array_index_of_at(
     if !object.uses_ordinary_property_reads() {
         return None;
     }
-    let object = object.borrow();
+    let object = object.try_borrow().ok()?;
     let ic = context
         .vm
         .frame()
@@ -6762,7 +6763,7 @@ extern "C" fn jit_pure_reader_range_i32_guarded(
     let Some(function_object) = function.as_object() else {
         return JIT_GUARD_FAIL_BIT;
     };
-    let Some(ordinary) = function_object.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = function_object.try_downcast_ref::<OrdinaryFunction>() else {
         return JIT_GUARD_FAIL_BIT;
     };
     if !ordinary.codeblock().is_ordinary() || ordinary.codeblock().is_class_constructor() {
@@ -6851,7 +6852,7 @@ fn dense_array_wrapping_sum_i32(
             Err(status) => return Some(status),
         };
         let object = value.as_object_borrowed()?;
-        let object = object.borrow();
+        let object = object.try_borrow().ok()?;
         let ic = context
             .vm
             .frame()
@@ -7564,6 +7565,11 @@ extern "C" fn jit_set_property_by_name(
         (value.into(), object.into(), ic_index.into()),
         context,
     ) {
+        Ok(()) if boa_gc::jit::has_active_borrows() => JitExit::encode_with_reason(
+            JitExitKind::Deopt,
+            JitExitReason::EntryGuard,
+            context.vm.frame().pc,
+        ),
         Ok(()) => 0,
         Err(error) => context.jit_handle_error(error),
     }
@@ -7586,6 +7592,7 @@ pub(super) fn call_prepared_leaf(
         || context.requires_exact_instruction_budget()
         || context.runtime_limits().loop_iteration_limit() != u64::MAX
         || context.active_jit_observes_interpreted_sites
+        || boa_gc::jit::has_active_borrows()
     {
         return None;
     }
@@ -7651,7 +7658,7 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
     let Some(object) = function.as_object() else {
         return JIT_GUARD_FAIL_BIT;
     };
-    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
         return JIT_GUARD_FAIL_BIT;
     };
     if !ordinary.codeblock().is_ordinary() || ordinary.codeblock().is_class_constructor() {
@@ -7669,16 +7676,36 @@ extern "C" fn jit_call_ordinary(context: *mut Context, argument_count: u32) -> u
         &mut InternalMethodCallContext::new(context),
     );
     match call.and_then(|call| call.resolve(context)) {
+        Ok(true) if boa_gc::jit::has_active_borrows() => JitExit::encode_with_reason(
+            JitExitKind::Deopt,
+            JitExitReason::EntryGuard,
+            continuation_pc,
+        ),
         Ok(true) => 0,
         Ok(false) => {
             if let Some(status) =
                 call_prepared_leaf(context, caller_depth, caller_code_id, continuation_pc)
             {
+                if status == 0 && boa_gc::jit::has_active_borrows() {
+                    return JitExit::encode_with_reason(
+                        JitExitKind::Deopt,
+                        JitExitReason::EntryGuard,
+                        continuation_pc,
+                    );
+                }
                 return status;
             }
             let status = context.jit_finish_call(caller_depth, continuation_pc);
             if status == u64::from(continuation_pc) {
-                0
+                if boa_gc::jit::has_active_borrows() {
+                    JitExit::encode_with_reason(
+                        JitExitKind::Deopt,
+                        JitExitReason::EntryGuard,
+                        continuation_pc,
+                    )
+                } else {
+                    0
+                }
             } else {
                 status
             }
@@ -7698,7 +7725,8 @@ extern "C" fn jit_call_optimized(context: *mut Context, argument_count: u32, pc:
             super::baseline::try_optimized_call(context, argument_count as usize, pc, next)
         {
             if status == u64::from(next) {
-                if context.requires_exact_instruction_budget() {
+                if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows()
+                {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
                         JitExitReason::EntryGuard,
@@ -7731,8 +7759,8 @@ extern "C" fn jit_call_generic(context: *mut Context, pc: u32) -> u64 {
         OPCODE_HANDLERS[Opcode::Call as usize],
     );
     if status == u64::from(next) {
-        if context.requires_exact_instruction_budget() {
-            // A host callback can activate an instruction budget.
+        if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows() {
+            // A host callback can activate an instruction budget or leak a borrow.
             return JitExit::encode_with_reason(
                 JitExitKind::Deopt,
                 JitExitReason::EntryGuard,

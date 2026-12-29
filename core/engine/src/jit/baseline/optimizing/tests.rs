@@ -4,6 +4,26 @@ use crate::{Context, JsValue, NativeFunction, Source, jit::JitThresholds, js_str
 
 use super::{OptimizingStats, Tier};
 
+mod host_borrows;
+
+fn optimizing_context() -> Context {
+    let mut context = Context::builder().jit(true).build().expect("JIT context");
+    install_collecting_optimizer(&mut context);
+    context
+}
+
+fn install_collecting_optimizer(context: &mut Context) {
+    let mut tier = Tier::new(8, true).expect("host optimizer");
+    tier.collect = true;
+    context
+        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
+        .expect("baseline");
+    context.set_jit_thresholds(JitThresholds {
+        function_entries: 1,
+        loop_backedges: 1,
+    });
+}
+
 fn differential(source: &str, expected: &str) -> OptimizingStats {
     differential_with_setup(source, expected, |_| {})
 }
@@ -14,16 +34,7 @@ fn differential_with_setup(
     setup: impl Fn(&mut Context),
 ) -> OptimizingStats {
     let mut interpreter = Context::builder().jit(false).build().expect("interpreter");
-    let mut optimized = Context::builder().jit(true).build().expect("JIT context");
-    let mut tier = Tier::new(8, true).expect("host optimizer");
-    tier.collect = true;
-    optimized
-        .with_jit_backend_mut(|backend| backend.optimizing = Some(tier))
-        .expect("baseline");
-    optimized.set_jit_thresholds(JitThresholds {
-        function_entries: 1,
-        loop_backedges: 1,
-    });
+    let mut optimized = optimizing_context();
     setup(&mut interpreter);
     setup(&mut optimized);
 
@@ -14494,6 +14505,81 @@ fn boxed_baseline_write_invalidates_folded_enum_instance_property() {
         "#,
         "1:99:1",
     );
+}
+
+#[test]
+fn dense_callback_respects_active_borrows_and_exclusive_callback_borrow() {
+    use crate::object::builtins::JsFunction;
+
+    let mut context = Context::builder().jit(true).build().unwrap();
+    crate::jit::configure_for_tests(&mut context, true);
+    let probe_borrow = NativeFunction::from_fn_ptr(|_this, args, ctx| {
+        let cb = args[0].as_object().expect("callback");
+        let _exclusive = cb.borrow_mut();
+        let ran = ctx.with_integer_callback(&cb, |_, _| Some(())).is_some();
+        Ok(JsValue::from(ran))
+    });
+    context
+        .register_global_builtin_callable(js_string!("probeExclusiveCallback"), 1, probe_borrow)
+        .unwrap();
+    context
+        .eval(Source::from_bytes(
+            r#"
+            var dense = Array.from({ length: 512 }, (_, i) => i);
+            function plus(x, i) { return x + i + 1; }
+            function run() { return dense.map(plus)[511]; }
+            const small = [0, 1, 2, 3];
+            for (let i = 0; i < 64; ++i) small.map(plus);
+            if (probeExclusiveCallback(plus) !== false) {
+                throw new Error("exclusive callback borrow must decline integer callback");
+            }
+            "#,
+        ))
+        .unwrap();
+    let dense = context
+        .global_object()
+        .get(js_string!("dense"), &mut context)
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let run = JsFunction::from_object(
+        context
+            .global_object()
+            .get(js_string!("run"), &mut context)
+            .unwrap()
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let callback_count = |ctx: &Context| {
+        ctx.with_jit_backend(|backend| {
+            backend
+                .optimizing
+                .as_ref()
+                .unwrap()
+                .callbacks
+                .values()
+                .flatten()
+                .count()
+        })
+        .unwrap()
+    };
+    assert_eq!(callback_count(&context), 0);
+    {
+        let _shared = dense.borrow();
+        assert!(boa_gc::jit::has_active_borrows());
+        assert_eq!(
+            run.call(&JsValue::undefined(), &[], &mut context).unwrap(),
+            JsValue::from(1023)
+        );
+        assert_eq!(callback_count(&context), 0);
+    }
+    assert!(!boa_gc::jit::has_active_borrows());
+    assert_eq!(
+        run.call(&JsValue::undefined(), &[], &mut context).unwrap(),
+        JsValue::from(1023)
+    );
+    assert_eq!(callback_count(&context), 1);
 }
 
 #[test]

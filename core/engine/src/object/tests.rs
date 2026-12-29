@@ -14,15 +14,25 @@ fn downcasts_only_borrow_matching_data_and_release_each_guard() {
             .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
             .is_none()
     );
+    assert!(object.try_downcast_ref::<OrdinaryObject>().is_none());
+    assert!(object.try_borrow_as::<OrdinaryObject>().is_none());
     assert!(object.try_borrow().is_err());
     drop(exclusive);
 
     let first = object.downcast_ref::<OrdinaryObject>().unwrap();
-    let second = object.downcast_ref::<OrdinaryObject>().unwrap();
+    let second = object.try_downcast_ref::<OrdinaryObject>().unwrap();
+    let third = object.try_borrow_as::<OrdinaryObject>().unwrap();
+    assert!(
+        object
+            .try_downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+            .is_none()
+    );
     assert!(object.try_borrow_mut().is_err());
     drop(first);
     assert!(object.try_borrow_mut().is_err());
     drop(second);
+    assert!(object.try_borrow_mut().is_err());
+    drop(third);
     assert!(object.try_borrow_mut().is_ok());
 }
 

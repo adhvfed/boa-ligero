@@ -43,7 +43,7 @@ impl Array {
         callback: &crate::JsObject,
         context: &mut Context,
     ) -> Option<JsValue> {
-        if length < 256 || !object.is_array() {
+        if length < 256 || !object.is_array() || boa_gc::jit::has_active_borrows() {
             return None;
         }
         let array = object.try_borrow().ok()?;

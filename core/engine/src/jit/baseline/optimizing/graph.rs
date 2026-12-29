@@ -11188,10 +11188,7 @@ pub(super) fn binding_env_unpoisoned_ref(
     let Some(object) = (unsafe { callee.as_ref() }).and_then(JsValue::as_object_borrowed) else {
         return false;
     };
-    if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
-        return false;
-    }
-    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
         return false;
     };
     ordinary
@@ -11237,12 +11234,7 @@ pub(super) extern "C" fn binding_env_poison_flag(
         return &raw const ALWAYS_POISONED;
     };
     #[cfg(feature = "trace")]
-    let Some(ordinary) = ({
-        if object.try_borrow().is_err() {
-            return &raw const ALWAYS_POISONED;
-        }
-        object.downcast_ref::<OrdinaryFunction>()
-    }) else {
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
         return &raw const ALWAYS_POISONED;
     };
     match ordinary
@@ -11416,10 +11408,7 @@ extern "C" fn get_private_field(
     let Some(callee_obj) = callee_val.as_object_borrowed() else {
         return 0;
     };
-    if callee_obj.try_borrow().is_err() {
-        return 0;
-    }
-    let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = callee_obj.try_downcast_ref::<OrdinaryFunction>() else {
         return 0;
     };
     let Some(obj_val) = (unsafe { object_value_from_bits(&obj_bits) }) else {
@@ -11477,10 +11466,7 @@ extern "C" fn set_private_field(
     let Some(callee_obj) = callee_val.as_object_borrowed() else {
         return 0;
     };
-    if callee_obj.try_borrow().is_err() {
-        return 0;
-    }
-    let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = callee_obj.try_downcast_ref::<OrdinaryFunction>() else {
         return 0;
     };
     let Some(obj_val) = (unsafe { object_value_from_bits(&obj_bits) }) else {
@@ -11521,10 +11507,7 @@ extern "C" fn in_private(
     let Some(callee_obj) = callee_val.as_object_borrowed() else {
         return 2;
     };
-    if callee_obj.try_borrow().is_err() {
-        return 2;
-    }
-    let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = callee_obj.try_downcast_ref::<OrdinaryFunction>() else {
         return 2;
     };
     let Some(rhs_val) = (unsafe { object_value_from_bits(&rhs_bits) }) else {
@@ -11724,10 +11707,7 @@ extern "C" fn captured_slot(
     else {
         return ptr::null();
     };
-    if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
-        return ptr::null();
-    }
-    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
         return ptr::null();
     };
     if ordinary
@@ -11768,10 +11748,7 @@ extern "C" fn write_captured(
     else {
         return 0;
     };
-    if !OrdinaryFunction::is_function_object(&object) || object.try_borrow().is_err() {
-        return 0;
-    }
-    let Some(ordinary) = object.downcast_ref::<OrdinaryFunction>() else {
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
         return 0;
     };
     if ordinary
@@ -12148,13 +12125,7 @@ extern "C" fn fetch_captured_slots_batch_cached(
         return 0;
     };
     #[cfg(feature = "trace")]
-    let Some(ordinary) = ({
-        if object.try_borrow().is_err() {
-            clear_on_fail(cache, out_slots);
-            return 0;
-        }
-        object.downcast_ref::<OrdinaryFunction>()
-    }) else {
+    let Some(ordinary) = object.try_downcast_ref::<OrdinaryFunction>() else {
         clear_on_fail(cache, out_slots);
         return 0;
     };
@@ -12371,8 +12342,8 @@ pub(super) extern "C" fn materialize_virtual_closure(
         {
             Some(envs.snapshot_for_closure())
         } else if let Some(callee_val) = unsafe { object_value_from_bits(&fallback_callee_bits) }
-            && let Some(callee_obj) = callee_val.as_object()
-            && let Some(ordinary) = callee_obj.downcast_ref::<OrdinaryFunction>()
+            && let Some(callee_obj) = callee_val.as_object_borrowed()
+            && let Some(ordinary) = callee_obj.try_downcast_ref::<OrdinaryFunction>()
         {
             Some(ordinary.environments.clone())
         } else {

@@ -864,7 +864,8 @@ extern "C" fn call_optimizing(
         }
         if let Some(status) = status {
             if status == u64::from(*next) {
-                if context.requires_exact_instruction_budget() {
+                if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows()
+                {
                     return JitExit::encode_with_reason(
                         JitExitKind::Deopt,
                         JitExitReason::EntryGuard,
@@ -919,7 +920,7 @@ extern "C" fn call_tail(
     if status != u64::from(next) {
         return status;
     }
-    if context.requires_exact_instruction_budget() {
+    if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows() {
         return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
     }
     if context.preemption_countdown <= 0
@@ -980,7 +981,7 @@ extern "C" fn call<const CONSTRUCT: bool>(
     if status != u64::from(next) {
         return status;
     }
-    if context.requires_exact_instruction_budget() {
+    if context.requires_exact_instruction_budget() || boa_gc::jit::has_active_borrows() {
         return JitExit::encode_with_reason(JitExitKind::Deopt, JitExitReason::EntryGuard, next);
     }
     if context.preemption_countdown <= 0
@@ -1187,7 +1188,8 @@ extern "C" fn read_indexed_data(context: *mut Context, dst: u32, object: u32, ke
             return typed_array_get_index(&object, index);
         }
         object
-            .borrow()
+            .try_borrow()
+            .ok()?
             .properties()
             .get_indexed_data_property(index)
     })();
