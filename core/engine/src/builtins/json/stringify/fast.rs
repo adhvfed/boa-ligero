@@ -27,19 +27,23 @@ pub(super) fn stringify(value: &JsValue, context: &mut Context) -> JsResult<Opti
     let object = constructors.object().prototype_ref();
     let array = constructors.array().prototype_ref();
     let to_json = PropertyKey::from(js_string!("toJSON"));
-    if object.borrow().prototype().is_some()
-        || !array.borrow().shape().has_prototype(object)
-        || object.borrow().shape().lookup(&to_json).is_some()
-        || array.borrow().shape().lookup(&to_json).is_some()
+    let (Ok(object_ref), Ok(array_ref)) = (object.try_borrow(), array.try_borrow()) else {
+        return Ok(None);
+    };
+    if object_ref.prototype().is_some()
+        || !array_ref.shape().has_prototype(object)
+        || object_ref.shape().lookup(&to_json).is_some()
+        || array_ref.shape().lookup(&to_json).is_some()
     {
         return Ok(None);
     }
+    drop((object_ref, array_ref));
     let mut writer = Writer {
         output: Latin1JsStringBuilder::new(),
         ancestors: arrayvec::ArrayVec::new(),
         to_json,
         charged: 0,
-        keys: None,
+        keys: Default::default(),
     };
     if !writer.value(value, context)? || writer.output.len() > StringBuiltin::MAX_STRING_LENGTH {
         return Ok(None);
@@ -56,9 +60,13 @@ struct Writer {
     charged: usize,
     // Offsets in our own output remain valid across buffer growth. Only a
     // shared shape proves the same ordered data slots on another object.
-    keys: Option<Box<KeyLayout>>,
+    // Keep one reusable layout per nesting level. Nested records can reuse
+    // their own keys without displacing a parent's layout. Only allocate a
+    // field table when that depth first encounters a cacheable record.
+    keys: [Option<Box<KeyLayout>>; FAST_DEPTH],
 }
 
+#[derive(Default)]
 struct KeyLayout {
     shape: usize,
     fields: arrayvec::ArrayVec<(std::ops::Range<usize>, u32), 16>,
@@ -153,7 +161,9 @@ impl Writer {
     }
 
     fn container(&mut self, object: &JsObject, context: &mut Context) -> JsResult<bool> {
-        let borrowed = object.borrow();
+        let Ok(borrowed) = object.try_borrow() else {
+            return Ok(false);
+        };
         let properties = borrowed.properties();
         let indexed = properties.indexed_properties();
         if object.is_array()
@@ -208,9 +218,10 @@ impl Writer {
         // A shared shape also fixes the prototype and the absence of an
         // own toJSON. No user code can change either during this traversal.
         let shape = borrowed.shape();
+        // value() has already pushed this object onto the bounded stack.
+        let depth = self.ancestors.len() - 1;
         let cached = shape.is_shared()
-            && self
-                .keys
+            && self.keys[depth]
                 .as_ref()
                 .is_some_and(|layout| layout.shape == shape.to_addr_usize());
         if !cached
@@ -221,9 +232,8 @@ impl Writer {
         }
         self.output.push(b'{');
         if cached {
-            // A nested value may replace the cache. Hold the matching layout
-            // locally until this whole record has been emitted.
-            let layout = self.keys.take().expect("matched layout");
+            // Only move the pointer while recursively writing the values.
+            let layout = self.keys[depth].take().expect("matched layout");
             for (i, (prefix, slot)) in layout.fields.iter().enumerate() {
                 if !self.separator(i, context)? {
                     return Ok(false);
@@ -233,16 +243,21 @@ impl Writer {
                     return Ok(false);
                 }
             }
-            self.keys = Some(layout);
+            self.keys[depth] = Some(layout);
             self.output.push(b'}');
             return Ok(true);
         }
         shape.with_named_slots(|slots| {
-            let mut layout =
-                (shape.is_shared() && (1..=16).contains(&slots.iter().len())).then(|| KeyLayout {
-                    shape: shape.to_addr_usize(),
-                    fields: arrayvec::ArrayVec::new(),
-                });
+            // The root has no siblings that could reuse its keys.
+            let mut layout = (depth != 0
+                && shape.is_shared()
+                && (1..=16).contains(&slots.iter().len()))
+            .then(|| {
+                let mut layout = self.keys[depth].take().unwrap_or_default();
+                layout.shape = shape.to_addr_usize();
+                layout.fields.clear();
+                layout
+            });
             for (i, (key, slot)) in slots.iter().enumerate() {
                 let PropertyKey::String(key) = key else {
                     return Ok(false);
@@ -268,7 +283,7 @@ impl Writer {
                 }
             }
             if layout.is_some() {
-                self.keys = layout.map(Box::new);
+                self.keys[depth] = layout;
             }
             self.output.push(b'}');
             Ok(true)

@@ -716,6 +716,68 @@ fn repeated_keys_preserve_escapes_nested_layouts_and_getter_order() {
 }
 
 #[test]
+fn repeated_keys_are_scoped_to_the_record_layout_and_depth() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const rows = [];
+            for (let i = 0; i < 48; ++i) {
+                const data = {};
+                for (let j = 0; j < (i % 6 < 3 ? 16 : 17); ++j) {
+                    data['slot"\n' + j] = i * 20 + j;
+                }
+                const child = i % 8 < 4 ? {a: data, b: i} : {b: i, a: data};
+                rows.push({child, payload: 'x'.repeat(100 + i), copy: child});
+            }
+            function agrees() {
+                return JSON.stringify(rows) === JSON.stringify(rows, (_, value) => value);
+            }
+            if (!agrees()) return false;
+            rows[3].child.a = {['\\'.repeat(8192)]: 1};
+            if (!agrees()) return false;
+            Object.defineProperty(rows[30].child, 'a', {enumerable: false});
+            return agrees();
+        })()
+    "#,
+    )]);
+}
+
+#[test]
+fn speculative_stringify_falls_back_on_exclusive_prototype_borrow() {
+    use crate::object::builtins::JsFunction;
+
+    let mut ctx = crate::Context::default();
+    let stringify = JsFunction::from_object(
+        ctx.eval(crate::Source::from_bytes("JSON.stringify"))
+            .unwrap()
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let obj = ctx.eval(crate::Source::from_bytes("({ a: 1 })")).unwrap();
+    let object_proto = ctx.intrinsics().constructors().object().prototype();
+    let array_proto = ctx.intrinsics().constructors().array().prototype();
+    {
+        let _exclusive = object_proto.borrow_mut();
+        assert_eq!(
+            stringify
+                .call(&JsValue::undefined(), &[JsValue::from(42)], &mut ctx)
+                .unwrap(),
+            JsValue::from(js_string!("42"))
+        );
+    }
+    {
+        let _exclusive = array_proto.borrow_mut();
+        assert_eq!(
+            stringify
+                .call(&JsValue::undefined(), &[obj], &mut ctx)
+                .unwrap(),
+            JsValue::from(js_string!(r#"{"a":1}"#))
+        );
+    }
+}
+
+#[test]
 fn latin1_plain_prefix_finds_the_first_special_byte() {
     for first in 0..=255 {
         for next in 0..=255 {
