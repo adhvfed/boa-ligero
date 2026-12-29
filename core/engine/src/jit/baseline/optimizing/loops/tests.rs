@@ -1383,7 +1383,7 @@ fn int32_views_keep_overlapping_writes_in_program_order() {
         "#,
         "-2147483648,-2147483521",
     );
-    assert_eq!(stats.loop_iterations, 0, "{stats:?}");
+    assert!(stats.loop_iterations >= 110, "{stats:?}");
 }
 
 #[test]
@@ -3141,4 +3141,283 @@ fn unit_multiplier_inner_loop_versioning_preserves_ieee754() {
         let stats = run(source, &expected);
         assert!(stats.loop_iterations > 0, "{stats:?}");
     }
+}
+
+#[test]
+fn typed_stores_convert_and_reload_the_physical_lane() {
+    for kind in [
+        "Int8",
+        "Uint8",
+        "Uint8Clamped",
+        "Int16",
+        "Uint16",
+        "Int32",
+        "Uint32",
+        "Float32",
+        "Float64",
+    ] {
+        let source = format!(
+            r#"
+            const pattern = [NaN, Infinity, -Infinity, -0, 0.5, 1.5, 2.5, 254.5,
+                255.5, -129.75, 65535.9, 16777217, 4294967295, -4294967297.25,
+                2 ** 63 + 2048, -(2 ** 64) - 4096];
+            const input = Float64Array.from({{length: 512}}, (_, i) => pattern[i % 16]);
+            const expected = new {kind}Array(input);
+            const backing = new {kind}Array(514).fill(17);
+            const view = backing.subarray(1, 513);
+            const seen = new Float64Array(512);
+            function copy(src, dst, out) {{
+                for (let i = 0; i < 512; i++) {{
+                    dst[i] = src[i];
+                    out[i] = dst[i];
+                }}
+            }}
+            copy(input, view, seen);
+            [backing[0], backing[513], expected.every((x,i) =>
+                Object.is(x, view[i]) && Object.is(x, seen[i]))].join();
+        "#
+        );
+        let stats = differential(&source, "17,17,true");
+        assert!(stats.loop_iterations >= 490, "{kind}: {stats:?}");
+    }
+}
+
+#[test]
+fn typed_stores_in_inlined_arrows_invalidate_overlapping_views() {
+    let stats = differential_opt(
+        r#"
+        const store = (dst, i, x) => { dst[i] = x; };
+        function run(src, dst) {
+            let changes = 0;
+            for (let i = 0; i < 512; i++) {
+                const old = src[i];
+                store(dst, i, old + 1);
+                changes += src[i] - old;
+            }
+            return changes;
+        }
+        const buffer = new ArrayBuffer(2048);
+        const a = new Int32Array(buffer), b = new Int32Array(buffer);
+        const results = [];
+        for (let i = 0; i < 12; ++i) results.push(run(a, b));
+        [results.every(x => x === 512), a[511], run(a, a), a[0]].join();
+        "#,
+        "true,12,512,13",
+    );
+    assert!(stats.loop_iterations > 5000, "{stats:?}");
+}
+
+#[test]
+fn typed_stores_never_append_and_check_the_actual_view_on_reentry() {
+    let stats = differential(
+        r#"
+        function fill(a, n) {
+            "use strict";
+            for (let i = -2; i < n; i++) a[i] = i + 1;
+        }
+        const storage = new Uint8Array(260).fill(9);
+        const view = storage.subarray(2, 258);
+        Object.defineProperty(view, "length", {value: 1000});
+        fill(view, 512);
+        const result = [storage[1], storage[2], storage[256], storage[257], storage[258]];
+        const moved = new Uint8Array(storage.buffer.transfer());
+        fill(view, 512);
+        const rab = new ArrayBuffer(32, {maxByteLength: 512});
+        const dynamic = new Uint8Array(rab);
+        fill(dynamic, 512);
+        rab.resize(4);
+        fill(dynamic, 512);
+        result.concat([moved[258], dynamic.length, dynamic[3]]).join();
+        "#,
+        "9,1,255,0,9,9,4,4",
+    );
+    assert!(stats.loop_iterations > 240, "{stats:?}");
+}
+
+#[test]
+fn typed_stores_invalidate_loads_through_different_widths_and_offsets() {
+    let stats = differential_opt(
+        r#"
+        const write = (a, i) => { a[i] = 65535; };
+        function overwrite(words, bytes) {
+            let changes = 0;
+            for (let i = 0; i < 512; ++i) {
+                const old = bytes[2*i + 1];
+                write(words, i);
+                changes += bytes[2*i + 1] - old;
+            }
+            return changes;
+        }
+        const all = new Uint8Array(1028);
+        const bytes = all.subarray(2);
+        const words = new Uint16Array(all.buffer, 2, 512);
+        let changes = 0;
+        for (let i = 0; i < 16; ++i) {
+            all.fill(1);
+            changes += overwrite(words, bytes);
+        }
+        [changes, all[1], all[1025], all[1026]].join();
+        "#,
+        "2080768,1,255,1",
+    );
+    assert!(stats.loop_iterations > 6000, "{stats:?}");
+}
+
+#[test]
+fn arrow_loop_reserves_nested_deopt_frames_near_recursion_limit() {
+    let stats = differential_opt_with(
+        r#"
+        const g = (a, i) => a[i] + 1;
+        const f = (a, i) => i < 0 ? 0 : g(a, i);
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += f(a, i);
+            return total;
+        }
+        const a = new Int32Array(128);
+        function descend(n) { return n ? descend(n - 1) + 1 : sum(a); }
+        for (let i = 0; i < 64; ++i) sum(a);
+        // Script and 29 callers leave two frames for sum -> f -> g.
+        // The i32 overflow in g would require restoring all three.
+        a[64] = 2147483647;
+        let error;
+        try { descend(28); } catch (e) { error = e.name; }
+        [error, descend(27)].join();
+        "#,
+        "RangeError,2147483802",
+        |ctx| ctx.runtime_limits_mut().set_recursion_limit(32),
+    );
+    assert!(
+        stats.entries > 32 && stats.loop_iterations > 4096,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn recursive_arrow_with_calling_loop_checks_each_entry_depth() {
+    let stats = differential_opt_with(
+        r#"
+        const inc = (a, i, n) => n === 0 ? a[i] + 1 : 1;
+        const run = (n, a) => {
+            let total = 0;
+            for (let i = 0; i < 64; ++i) total += inc(a, i, n);
+            return n ? total + run(n - 1, a) : total;
+        };
+        const a = new Int32Array(64);
+        for (let i = 0; i < 64; ++i) run(3, a);
+        // Only the innermost call sees the overflowing addition.
+        a[32] = 2147483647;
+        let error;
+        try { run(30, a); } catch (e) { error = e.name; }
+        [error, run(29, a)].join();
+        "#,
+        "RangeError,2147485567",
+        |ctx| ctx.runtime_limits_mut().set_recursion_limit(32),
+    );
+    assert!(
+        stats.entries > 32 && stats.loop_iterations > 8192,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn arrow_loop_restores_all_five_inlined_callees() {
+    let stats = differential_opt(
+        r#"
+        const g = (a, i) => a[i] + 1;
+        const f = (a, i) => i < 0 ? 0 : g(a, i);
+        const h = (a, i) => f(a, i);
+        const j = (a, i) => h(a, i);
+        const k = (a, i) => i < 0 ? 0 : j(a, i);
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += k(a, i);
+            return total;
+        }
+        const a = new Int32Array(128);
+        for (let i = 0; i < 32; ++i) sum(a);
+        a[64] = 2147483647;
+        String(sum(a));
+        "#,
+        "2147483775",
+    );
+    assert!(
+        stats.loop_iterations > 2048 && stats.loop_exits > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn typed_array_loop_clamps_unboxed_i32_stores() {
+    let stats = differential(
+        r#"
+        function fill(a) {
+            for (let i = 0; i < 512; ++i) a[i] = (i - 128) | 0;
+        }
+        const a = new Uint8ClampedArray(512);
+        fill(a);
+        String(a.every((v, i) => v === Math.max(0, Math.min(i - 128, 255))));
+        "#,
+        "true",
+    );
+    assert!(
+        stats.loop_iterations > 490 && stats.loop_exits == 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn baseline_calling_loop_charges_host_reentry() {
+    let stats = differential_with(
+        r#"
+        const inc = x => x + 1;
+        function sum() {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) {
+                if (i >= 8) total += inc(i);
+            }
+            return total;
+        }
+        for (let i = 0; i < 32; ++i) sum();
+        // The eval frame and its host reentry leave room for sum but not inc.
+        let error;
+        try { eval("sum()"); } catch (e) { error = e.name; }
+        [error, sum()].join();
+        "#,
+        "RangeError,8220",
+        |ctx| {
+            ctx.runtime_limits_mut().set_recursion_limit(32);
+            ctx.runtime_limits_mut().set_host_frame_cost(29);
+        },
+    );
+    assert!(stats.loop_iterations > 2048, "{stats:?}");
+}
+
+#[test]
+fn fifth_inlined_loop_callee_does_not_inline_builtin_past_recursion_limit() {
+    let stats = differential_with(
+        r#"
+        const g = (a, i) => Math.floor(a[i]);
+        const f = (a, i) => i < 0 ? 0 : g(a, i);
+        const h = (a, i) => f(a, i);
+        const j = (a, i) => h(a, i);
+        const k = (a, i) => i < 0 ? 0 : j(a, i);
+        function sum(a) {
+            let total = 0;
+            for (let i = 0; i < 128; ++i) total += k(a, i);
+            return total;
+        }
+        const a = new Int32Array(128);
+        function descend(n) { return n ? descend(n - 1) + 1 : sum(a); }
+        for (let i = 0; i < 64; ++i) sum(a);
+        let error = "ok";
+        try { descend(24); } catch (e) { error = e.name; }
+        [error, sum(a)].join();
+        "#,
+        "RangeError,0",
+        |ctx| {
+            ctx.runtime_limits_mut().set_recursion_limit(32);
+        },
+    );
+    assert!(stats.entries > 0, "{stats:?}");
 }

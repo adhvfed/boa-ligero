@@ -240,7 +240,7 @@ impl Emitter<'_, '_> {
                     {
                         return None;
                     }
-                    is_tail_return_after_call(ops, idx).then_some(op.pc)
+                    is_proper_tail_return(ops, idx).then_some(op.pc)
                 })
                 .collect()
         } else {
@@ -250,7 +250,6 @@ impl Emitter<'_, '_> {
             input_ptr,
             self_tail_call,
             vclosure_tail_input_slots,
-            vclosure_tail_depth_var,
             vclosure_tail_entry_bases,
             vclosure_tail_compact_buf,
             root_bases,
@@ -269,8 +268,6 @@ impl Emitter<'_, '_> {
                 }
                 (Some(buf_addr), Some(input_buf))
             };
-            let depth_var = self.builder.declare_var(WORD);
-            self.builder.def_var(depth_var, depth);
             let entry_root_bases = self
                 .reclaims_roots
                 .then(|| (self.root_count::<true>(), self.root_count::<false>()));
@@ -290,11 +287,9 @@ impl Emitter<'_, '_> {
                     pcs: self_tail_call_pcs,
                     input_slots,
                     input_buf,
-                    depth_var,
                     entry_root_bases,
                     compact_buf,
                 }),
-                None,
                 None,
                 None,
                 None,
@@ -305,8 +300,6 @@ impl Emitter<'_, '_> {
                 .iter()
                 .map(|&pair| Slot::new(self.builder, pair))
                 .collect();
-            let depth_var = self.builder.declare_var(WORD);
-            self.builder.def_var(depth_var, depth);
             let entry_root_bases = self.reclaims_roots.then(|| {
                 let obj_var = self.builder.declare_var(WORD);
                 let own_var = self.builder.declare_var(WORD);
@@ -330,7 +323,6 @@ impl Emitter<'_, '_> {
                 None,
                 None,
                 Some(input_slots),
-                Some(depth_var),
                 entry_root_bases,
                 Some(compact_buf),
                 root_bases,
@@ -338,7 +330,7 @@ impl Emitter<'_, '_> {
         } else {
             let root_bases = (self.reclaims_roots && function.plan.has_loop_count)
                 .then(|| RootBases::Static(self.root_count::<true>(), self.root_count::<false>()));
-            (input_ptr, None, None, None, None, None, root_bases)
+            (input_ptr, None, None, None, None, root_bases)
         };
         let blocks: FxHashMap<_, _> = function
             .plan
@@ -1296,7 +1288,6 @@ impl Emitter<'_, '_> {
                 || vclosure.is_some()
                 || (!self.vclosure_frames.is_empty() && lazy_vm_env.is_some()),
             vclosure_tail_input_slots: vclosure_tail_input_slots.clone(),
-            vclosure_tail_depth_var,
         };
         let mut own_defined_vclosures: Vec<u32> = Vec::new();
         if !selected.virtual_closures.is_empty() {
@@ -1341,9 +1332,7 @@ impl Emitter<'_, '_> {
                 vc_id,
                 VClosureTailTarget {
                     entry_block: frame.blocks[&0],
-                    inline_depth: max_inline_depth(selected),
                     input_slots: vclosure_tail_input_slots.expect("has_vclosure_tail input slots"),
-                    depth_var: vclosure_tail_depth_var.expect("has_vclosure_tail depth var"),
                     entry_root_bases: vclosure_tail_entry_bases,
                     compact_buf: vclosure_tail_compact_buf.expect("has_vclosure_tail compact buf"),
                     vclosure_frame_depth,

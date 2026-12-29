@@ -308,21 +308,42 @@ pub struct ArrayBuffer {
 }
 
 impl ArrayBuffer {
+    /// Displacement from the cached pointer cell to the backing object's
+    /// borrow flag. A host may hold a slice even when the view is unborrowed.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) const JIT_BORROW_FROM_DATA_SLOT: i32 = {
+        type Object = crate::object::Object<ArrayBuffer>;
+        type Cell = boa_gc::GcRefCell<Object>;
+        Cell::BORROW_OFFSET as i32
+            - (Cell::VALUE_OFFSET
+                + Object::JIT_DATA_OFFSET
+                + std::mem::offset_of!(Self, jit_data_ptr)) as i32
+    };
+
     #[inline]
-    fn init_jit_data_ptr(
-        data: Option<&Block>,
+    fn owned_jit_data_ptr(
+        bytes: &mut AlignedVec<u8>,
         max_byte_len: Option<u64>,
         immutable: bool,
-    ) -> Cell<*mut u8> {
-        let ptr = if !immutable
-            && max_byte_len.is_none()
-            && let Some(Block::Owned(vec)) = data
-        {
-            vec.as_ptr().cast_mut()
+    ) -> *mut u8 {
+        if !immutable && max_byte_len.is_none() {
+            bytes.as_mut_ptr()
         } else {
             ptr::null_mut()
-        };
-        Cell::new(ptr)
+        }
+    }
+
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn jit_data_ptr(&self) -> Option<NonNull<u8>> {
+        NonNull::new(self.jit_data_ptr.get())
     }
 
     #[inline]
@@ -331,18 +352,14 @@ impl ArrayBuffer {
     }
 
     #[inline]
-    fn restore_owned_data(&mut self, bytes: AlignedVec<u8>) {
-        let ptr = if !self.immutable && self.max_byte_len.is_none() {
-            bytes.as_ptr().cast_mut()
-        } else {
-            ptr::null_mut()
-        };
+    fn restore_owned_data(&mut self, mut bytes: AlignedVec<u8>) {
+        let ptr = Self::owned_jit_data_ptr(&mut bytes, self.max_byte_len, self.immutable);
         self.data = Some(Block::Owned(bytes));
         self.jit_data_ptr.set(ptr);
     }
 
-    pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
-        let jit_ptr = data.as_ptr().cast_mut();
+    pub(crate) fn from_data(mut data: AlignedVec<u8>, detach_key: JsValue) -> Self {
+        let jit_ptr = Self::owned_jit_data_ptr(&mut data, None, false);
         Self {
             data: Some(Block::Owned(data)),
             max_byte_len: None,
@@ -1248,18 +1265,17 @@ impl ArrayBuffer {
             .array_buffer()
             .prototype();
 
-        let new_data = Some(Block::Owned(bytes));
         let immutable = MODE == 2;
-        let new_jit_ptr = Self::init_jit_data_ptr(new_data.as_ref(), new_max_len, immutable);
+        let new_jit_ptr = Self::owned_jit_data_ptr(&mut bytes, new_max_len, immutable);
         Ok(JsObject::from_proto_and_data_with_shared_shape(
             context.root_shape(),
             prototype,
             ArrayBuffer {
-                data: new_data,
+                data: Some(Block::Owned(bytes)),
                 max_byte_len: new_max_len,
                 detach_key: JsValue::undefined(),
                 immutable,
-                jit_data_ptr: new_jit_ptr,
+                jit_data_ptr: Cell::new(new_jit_ptr),
             },
         )
         .into())
@@ -1302,23 +1318,22 @@ impl ArrayBuffer {
         //     a. If it is not possible to create a Data Block block consisting of maxByteLength bytes, throw a RangeError exception.
         //     b. NOTE: Resizable ArrayBuffers are designed to be implementable with in-place growth. Implementations may
         //        throw if, for example, virtual memory cannot be reserved up front.
-        let block = create_byte_data_block(byte_len, max_byte_len, context)?;
+        let mut block = create_byte_data_block(byte_len, max_byte_len, context)?;
 
-        let data = Some(Block::Owned(block));
-        let jit_data_ptr = Self::init_jit_data_ptr(data.as_ref(), max_byte_len, false);
+        let jit_data_ptr = Self::owned_jit_data_ptr(&mut block, max_byte_len, false);
         let obj = JsObject::new(
             context.root_shape(),
             prototype,
             Self {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
-                data,
+                data: Some(Block::Owned(block)),
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,
                 detach_key: JsValue::undefined(),
                 immutable: false,
-                jit_data_ptr,
+                jit_data_ptr: Cell::new(jit_data_ptr),
             },
         );
 

@@ -70,8 +70,8 @@ use super::{
     fetch_captured_slots_batch_cached, find_const_instanceof_miss_chain, float_rem,
     frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function,
     get_private_field, global, global_declarative_slot, in_private, init_frame_binding,
-    init_frame_bindings_batch, inspect_const_instanceof, instance_of, is_speculative_length_i32,
-    is_speculative_store_ic, is_tail_return_after_call, length,
+    init_frame_bindings_batch, inspect_const_instanceof, instance_of, is_proper_tail_return,
+    is_speculative_length_i32, is_speculative_store_ic, length,
     mark_object_storage_non_gc_owned_jit, materialize_lazy_vm_env, materialize_live_virtual_object,
     materialize_live_virtual_object_1, materialize_live_virtual_object_2,
     materialize_live_virtual_object_2_any, materialize_live_virtual_object_2_prim,
@@ -889,7 +889,12 @@ impl Dependencies {
 }
 
 fn max_inline_depth(selected: &Selected) -> usize {
-    let mut depth = 1usize;
+    // A built-in still needs room for a call, even when its body lowers
+    // to one instruction. At the depth limit resume in the VM before any
+    // side effects of that call, including on recursive backedges.
+    let mut depth = 1 + selected
+        .loop_call_frames
+        .max(usize::from(!selected.intrinsics.is_empty()));
     for site in selected.calls.values() {
         for target in &site.targets {
             if let Call::Inline(_, callee_selected) = target {
@@ -912,7 +917,7 @@ fn max_inline_depth(selected: &Selected) -> usize {
 
 fn max_inline_stack(function: &Function, selected: &Selected) -> usize {
     let base = function.frame_stack();
-    let mut stack = base;
+    let mut stack = base + selected.loop_call_frames * super::MAX_FRAME_STACK;
     for site in selected.calls.values() {
         for target in &site.targets {
             if let Call::Inline(callee, callee_selected) = target {
@@ -959,7 +964,7 @@ fn has_root_self_tail_call(function: &Function, selected: &Selected) -> bool {
                 .targets
                 .iter()
                 .any(|t| matches!(t, Call::SelfRecursive(_)))
-            && is_tail_return_after_call(ops, idx)
+            && is_proper_tail_return(ops, idx)
     })
 }
 

@@ -447,6 +447,4 @@ pub(super) struct Frame<'a> {
     pub(super) vclosure_frame_pushed: bool,
     /// Mutable input slots when this virtual closure frame has tail-call back-edges.
     pub(super) vclosure_tail_input_slots: Option<Vec<Slot>>,
-    /// Mutable depth variable when this virtual closure frame has tail-call back-edges.
-    pub(super) vclosure_tail_depth_var: Option<Variable>,
 }

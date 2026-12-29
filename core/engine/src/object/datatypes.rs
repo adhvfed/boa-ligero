@@ -293,6 +293,8 @@ impl<T> ObjectData<T> {
     pub(crate) fn new(value: T) -> Self {
         // force assertion to trigger when we instantiate `ObjectData<T>::new`.
         let () = Self::OBJECT_DATA_ALIGNMENT_REQUIREMENT;
+        // Object::JIT_DATA_OFFSET addresses the payload through this wrapper.
+        const { assert!(std::mem::offset_of!(Self, data) == 0) };
 
         Self { data: value }
     }

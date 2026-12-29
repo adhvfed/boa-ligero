@@ -39,7 +39,7 @@ use super::{
     },
     Activation, ArrayStorage, Binary, CalleeDeoptFrame, CalleePlan, CalleeStep, Entry, Exit,
     Failure, FastFunction, Kernel, KernelDeps, Kind, LoopOperation, MAX_ARRAYS, MAX_CALL_ARGS,
-    MAX_INLINE_DEPTH, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK, Site, Source,
+    MAX_CALL_FRAMES, MAX_LOOP_OPERANDS, MAX_MUTABLE_SLOTS, MAX_REGISTERS, MAX_WORK, Site, Source,
     Step, Target, Tier, TypedArrayKind, View,
     analysis::{CalleeCall, Held, InlinedCall, Layout, OperandState, State, write as write_state},
     append_fast_dense, bit,
@@ -201,10 +201,10 @@ enum Mode<'a> {
         object_pairs_slot: Option<StackSlot>,
         array_owners_slot: Option<StackSlot>,
         deopt_operands_slot: Option<StackSlot>,
-        deopt_callee_inputs_slots: [Option<StackSlot>; MAX_INLINE_DEPTH],
-        deopt_callee_regs_slots: [Option<StackSlot>; MAX_INLINE_DEPTH],
-        deopt_callee_operands_slots: [Option<StackSlot>; MAX_INLINE_DEPTH],
-        deopt_callee_frame_slots: [Option<StackSlot>; MAX_INLINE_DEPTH],
+        deopt_callee_inputs_slots: [Option<StackSlot>; MAX_CALL_FRAMES],
+        deopt_callee_regs_slots: [Option<StackSlot>; MAX_CALL_FRAMES],
+        deopt_callee_operands_slots: [Option<StackSlot>; MAX_CALL_FRAMES],
+        deopt_callee_frame_slots: [Option<StackSlot>; MAX_CALL_FRAMES],
         out_view_slot: Option<StackSlot>,
         mutable_slot_ptrs: Option<StackSlot>,
         max_callee_regs: usize,
@@ -777,18 +777,19 @@ impl<'a> Emitter<'a, '_> {
     }
 
     fn compute_appendable_arrays(site: &Site, layout: &Layout, blocks: &[Option<Block>]) -> u64 {
-        let owns_hoisted_len = |array: usize| {
+        let can_append = |array: usize| {
             let arr_input = layout.arrays[array].input;
-            layout.inputs.iter().any(|input| {
-                matches!(
-                    input.source,
-                    Source::Named {
-                        object: len_obj,
-                        length: true,
-                        ..
-                    } if len_obj == arr_input
-                )
-            })
+            !layout.arrays[array].is_typed()
+                && !layout.inputs.iter().any(|input| {
+                    matches!(
+                        input.source,
+                        Source::Named {
+                            object: len_obj,
+                            length: true,
+                            ..
+                        } if len_obj == arr_input
+                    )
+                })
         };
         let mut mask = 0_u64;
         if layout.phase_count == 1 {
@@ -798,7 +799,7 @@ impl<'a> Emitter<'a, '_> {
                     && Self::store_is_appendable(site, layout, blocks, index)
                 {
                     let (array, _) = layout.element_of(&state, object);
-                    if !owns_hoisted_len(array) {
+                    if can_append(array) {
                         mask |= 1_u64 << array;
                     }
                 }
@@ -808,7 +809,7 @@ impl<'a> Emitter<'a, '_> {
             let (first_loop_header, _, _) = Self::compute_callee_reg_analysis(call);
             if let Some((bounds, _)) = Bounds::for_callee(call, first_loop_header, layout)
                 && let Some(fill) = &bounds.fill
-                && !owns_hoisted_len(fill.array)
+                && can_append(fill.array)
             {
                 mask |= 1_u64 << fill.array;
             }
@@ -819,7 +820,7 @@ impl<'a> Emitter<'a, '_> {
                         && Self::callee_store_is_appendable(layout, call, ci)
                     {
                         let (array, _) = layout.element_of(&state, object);
-                        if !owns_hoisted_len(array) {
+                        if can_append(array) {
                             mask |= 1_u64 << array;
                         }
                     }
@@ -3040,7 +3041,7 @@ impl<'a> Emitter<'a, '_> {
         failure: Failure,
     ) {
         let stack_len = self.callee_stack.len();
-        debug_assert!(stack_len > 0 && stack_len <= MAX_INLINE_DEPTH);
+        debug_assert!(stack_len > 0 && stack_len <= MAX_CALL_FRAMES);
         let leaf_depth = stack_len - 1;
         // Nested callees (`leaf_depth > hoisted.depth`) all share the same
         // `caller_ci`, so their `compute_callee_hoisted_iters` fixup is emitted
@@ -3280,6 +3281,7 @@ impl<'a> Emitter<'a, '_> {
         operands: &OperandState,
         object: u8,
         key_reg: u8,
+        skip_store: Option<Block>,
     ) -> (Kind, Value, Value) {
         let (array, element) = self.layout.element_of(state, object);
         let Operand(kind, mut key) = self.operand(state, key_reg);
@@ -3306,6 +3308,12 @@ impl<'a> Emitter<'a, '_> {
                 .builder
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, offset, len);
+            if let Some(done) = skip_store {
+                // An invalid typed index ignores a numeric write. Neither the
+                // bounds proof nor the address dominates the skipped path.
+                self.guard_fast(outside, done);
+                return (element, self.element_address(array, data, offset), key);
+            }
             self.check(outside, index, state, operands, Failure::Other);
         }
         // `len <= i32::MAX`, so passing `offset < len` guarantees `0 <= key <= i32::MAX - 1`.
@@ -3986,7 +3994,7 @@ impl<'a> Emitter<'a, '_> {
                     Some(val)
                 } else {
                     let (kind, address, key_i32) =
-                        self.element(index, state, operands, object, key);
+                        self.element(index, state, operands, object, key, None);
                     let val = self.load_element(array, address);
                     if kind == Kind::Int
                         && let Some(wm) = self.wide_mac_dirty
@@ -4024,6 +4032,21 @@ impl<'a> Emitter<'a, '_> {
             }
             Step::Store(object, key, value) => {
                 let (array, kind) = self.layout.element_of(state, object);
+                if let ArrayStorage::Typed(element) = self.layout.arrays[array].storage {
+                    let done = self.builder.create_block();
+                    let Operand(_, value) = self.operand(state, value);
+                    let (_, address, _) =
+                        self.element(index, state, operands, object, key, Some(done));
+                    super::super::typed_array::store(self.builder, element, address, value);
+                    self.builder.ins().jump(done, &[]);
+                    self.builder.seal_block(done);
+                    self.builder.switch_to_block(done);
+                    // A narrower lane or Float32 can change the value. Reload
+                    // through the actual view, including overlapping aliases.
+                    self.invalidate_loaded_elems_for_store(Some(array));
+                    self.last_store = None;
+                    return None;
+                }
                 let is_appendable = if let Some(callee) = self.callee() {
                     !self.layout.mutable_props.is_empty()
                         && Self::callee_store_is_appendable(self.layout, callee.call, index)
@@ -4241,7 +4264,8 @@ impl<'a> Emitter<'a, '_> {
                     self.last_store = Some((array, store_val, done_addr));
                     return None;
                 }
-                let (kind, address, key_i32) = self.element(index, state, operands, object, key);
+                let (kind, address, key_i32) =
+                    self.element(index, state, operands, object, key, None);
                 let value = self.operand(state, value);
                 let value = if kind == Kind::Double {
                     self.double(value)
@@ -7568,16 +7592,25 @@ impl<'a> Emitter<'a, '_> {
                         );
                         let has_slot = self.builder.ins().icmp_imm(IntCC::NotEqual, data_slot, 0);
                         let inline_view = self.builder.create_block();
-                        let fallback_view = self.builder.create_block();
-                        self.builder.set_cold_block(fallback_view);
-                        let ready_view = self.builder.create_block();
-                        self.builder.append_block_param(ready_view, types::I64);
-                        self.builder.append_block_param(ready_view, types::I64);
+                        // The dynamic-length fallback is read-only. A store
+                        // requires a fixed, mutable view on every entry.
+                        let fallback_view = if array.read_only {
+                            let block = self.builder.create_block();
+                            self.builder.set_cold_block(block);
+                            block
+                        } else {
+                            miss
+                        };
                         self.builder
                             .ins()
                             .brif(has_slot, inline_view, &[], fallback_view, &[]);
 
                         self.builder.switch_to_block(inline_view);
+                        if !array.read_only {
+                            let borrowed =
+                                super::super::typed_array::buffer_borrow(self.builder, data_slot);
+                            self.guard_fast(borrowed, miss);
+                        }
                         let buf_ptr =
                             self.builder
                                 .ins()
@@ -7605,6 +7638,14 @@ impl<'a> Emitter<'a, '_> {
                             JsObject::JIT_TYPED_ARRAY_BYTE_OFFSET_OFFSET as i32,
                         );
                         let data = self.builder.ins().iadd(buf_ptr, byte_off);
+                        if !array.read_only {
+                            self.views.push((data, len));
+                            self.view_vars.push(None);
+                            continue;
+                        }
+                        let ready_view = self.builder.create_block();
+                        self.builder.append_block_param(ready_view, types::I64);
+                        self.builder.append_block_param(ready_view, types::I64);
                         self.builder
                             .ins()
                             .jump(ready_view, &[data.into(), len.into()]);
@@ -7652,41 +7693,7 @@ impl<'a> Emitter<'a, '_> {
                         self.view_vars.push(None);
                         continue;
                     }
-                    let owner = pairs[usize::from(array.input)].1;
-                    let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        size_of::<View>() as u32,
-                        3,
-                    ));
-                    let out = self.builder.ins().stack_addr(types::I64, slot, 0);
-                    let helper = self.builder.ins().iconst(
-                        types::I64,
-                        read_fast_typed_view as *const () as usize as i64,
-                    );
-                    let call = self.builder.ins().call_indirect(
-                        sig_read_typed_view,
-                        helper,
-                        &[owner, out],
-                    );
-                    let actual = self.builder.inst_results(call)[0];
-                    let failed = self
-                        .builder
-                        .ins()
-                        .icmp_imm(IntCC::NotEqual, actual, kind as i64);
-                    self.guard_fast(failed, miss);
-                    let data = self.builder.ins().stack_load(
-                        types::I64,
-                        slot,
-                        offset_of!(View, data) as i32,
-                    );
-                    let len = self.builder.ins().stack_load(
-                        types::I64,
-                        slot,
-                        offset_of!(View, len) as i32,
-                    );
-                    self.views.push((data, len));
-                    self.view_vars.push(None);
-                    continue;
+                    unreachable!("only supported numeric views have a kernel representation");
                 }
                 let (obj_ptr, tag_borrow) =
                     if let Some(&(obj_ptr, prepared)) = prepared_receivers.get(&array.input) {
@@ -7828,6 +7835,11 @@ impl<'a> Emitter<'a, '_> {
             if written_arrays != 0 {
                 for ro in 0..self.layout.arrays.len() {
                     if (written_arrays & (1_u64 << ro)) != 0 {
+                        continue;
+                    }
+                    // Distinct typed views can share bytes, even with different
+                    // widths or offsets. Object inequality proves nothing here.
+                    if self.layout.arrays[ro].is_typed() && self.layout.writes_typed_array() {
                         continue;
                     }
                     let ro_bits = pairs[usize::from(self.layout.arrays[ro].input)].0;
@@ -15391,7 +15403,10 @@ impl<'a> Emitter<'a, '_> {
                 continue;
             }
             let (array, elem_kind) = self.layout.element_of(&state_h, obj_reg);
-            if elem_kind != Kind::Int || (self.appendable_arrays & (1_u64 << array)) != 0 {
+            if elem_kind != Kind::Int
+                || self.layout.arrays[array].is_typed()
+                || (self.appendable_arrays & (1_u64 << array)) != 0
+            {
                 continue;
             }
             if !state_h[usize::from(key_reg)].is_some_and(|held| held.kind == Kind::Int) {
@@ -16331,10 +16346,10 @@ fn compile_fast(
             object_pairs_slot: None,
             array_owners_slot: None,
             deopt_operands_slot: None,
-            deopt_callee_inputs_slots: [None; MAX_INLINE_DEPTH],
-            deopt_callee_regs_slots: [None; MAX_INLINE_DEPTH],
-            deopt_callee_operands_slots: [None; MAX_INLINE_DEPTH],
-            deopt_callee_frame_slots: [None; MAX_INLINE_DEPTH],
+            deopt_callee_inputs_slots: [None; MAX_CALL_FRAMES],
+            deopt_callee_regs_slots: [None; MAX_CALL_FRAMES],
+            deopt_callee_operands_slots: [None; MAX_CALL_FRAMES],
+            deopt_callee_frame_slots: [None; MAX_CALL_FRAMES],
             out_view_slot: None,
             mutable_slot_ptrs: None,
             max_callee_regs,

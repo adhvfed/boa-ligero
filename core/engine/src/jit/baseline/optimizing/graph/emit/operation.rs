@@ -1835,7 +1835,8 @@ impl Emitter<'_, '_> {
             }
             S::Call(argc) => {
                 if let Some(&vc_id) = frame.selected.vclosure_tail_calls.get(&op.pc) {
-                    self.emit_vclosure_tail_call(frame, op, argc, vc_id, miss);
+                    debug_assert!(op.is_tail_call);
+                    self.emit_vclosure_tail_call(frame, op, argc, vc_id);
                     next = None;
                 } else if let Some(site) = frame.selected.virtual_closures.get(&op.pc) {
                     self.emit_vclosure_call(frame, op_index, op, argc, site, callers, miss);
@@ -1846,7 +1847,7 @@ impl Emitter<'_, '_> {
                     frame.accumulator.set(self.builder, undefined);
                 } else if frame.selected.boundary_calls.contains(&op.pc) && callers.is_empty() {
                     if op.is_tail_call {
-                        let cur_depth = frame.current_depth(self.builder);
+                        let cur_depth = frame.depth;
                         let depth = self.builder.ins().iadd_imm(cur_depth, 1);
                         self.emit_tail_call_depth_check(depth, miss);
                     }

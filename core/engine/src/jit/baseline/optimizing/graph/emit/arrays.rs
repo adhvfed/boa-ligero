@@ -1519,19 +1519,17 @@ impl Emitter<'_, '_> {
         Pair::block_params(self.builder, joined)
     }
 
-    /// Inline fast path for fixed-length, attached, non-external `TypedArray` indexed loads.
-    /// Falls back to `slow` on non-TypedArray objects, detached/shared/resizable buffers,
-    /// out-of-bounds/negative indices, or unsupported element kinds (`BigInt64`/`Float16`).
-    #[allow(clippy::similar_names)]
-    fn emit_typed_array_load(
+    /// A non-null slot certifies a supported fixed-length, engine-owned,
+    /// unshared, mutable view. Reload its contents on every access: a previous
+    /// call can detach the buffer while leaving the view itself unchanged.
+    fn typed_array_access(
         &mut self,
         object_bits: Value,
         known_object: bool,
         index: Value,
-        joined: Block,
         slow: Block,
-    ) {
-        use crate::builtins::typed_array::TypedArray;
+        skip_store: Option<Block>,
+    ) -> (Value, Value, Value) {
         use crate::object::internal_methods::VTABLE_TAG_TYPED_ARRAY;
 
         if !known_object {
@@ -1574,6 +1572,12 @@ impl Emitter<'_, '_> {
         let no_slot = self.builder.ins().icmp_imm(IntCC::Equal, data_slot, 0);
         self.check(no_slot, slow);
 
+        if skip_store.is_some() {
+            // A store needs exclusive access to the backing bytes. Keep the
+            // read path on its existing JIT entry and call-boundary guards.
+            let borrowed = runtime::typed_array::buffer_borrow(self.builder, data_slot);
+            self.check(borrowed, slow);
+        }
         let buf_ptr = self
             .builder
             .ins()
@@ -1592,7 +1596,7 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
-        self.check(oob, slow);
+        self.check(oob, skip_store.unwrap_or(slow));
 
         let byte_off = self.builder.ins().load(
             WORD,
@@ -1607,6 +1611,22 @@ impl Emitter<'_, '_> {
             obj_ptr,
             JsObject::JIT_TYPED_ARRAY_KIND_OFFSET as i32,
         );
+
+        (base, idx64, kind)
+    }
+
+    #[allow(clippy::similar_names)]
+    fn emit_typed_array_load(
+        &mut self,
+        object_bits: Value,
+        known_object: bool,
+        index: Value,
+        joined: Block,
+        slow: Block,
+    ) {
+        use crate::builtins::typed_array::TypedArray;
+        let (base, idx64, kind) =
+            self.typed_array_access(object_bits, known_object, index, slow, None);
 
         let k_i32 = self.builder.create_block();
         let not_i32 = self.builder.create_block();
@@ -1780,6 +1800,57 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[boxed.bits.into()]);
     }
 
+    fn emit_typed_array_store(
+        &mut self,
+        base: Value,
+        index: Value,
+        tag: Value,
+        value: Value,
+        done: Block,
+        slow: Block,
+    ) {
+        use crate::builtins::typed_array::{TypedArray, TypedArrayKind as K};
+
+        // Signed and unsigned stores of the same width write identical bits.
+        for (kind, equivalent) in [
+            (K::Int32, Some(K::Uint32)),
+            (K::Uint8, Some(K::Int8)),
+            (K::Uint8Clamped, None),
+            (K::Int16, Some(K::Uint16)),
+            (K::Float64, None),
+            (K::Float32, None),
+        ] {
+            let matches = self.builder.ins().icmp_imm(
+                IntCC::Equal,
+                tag,
+                i64::from(TypedArray::jit_kind_for(kind)),
+            );
+            let matches = if let Some(other) = equivalent {
+                let also = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    i64::from(TypedArray::jit_kind_for(other)),
+                );
+                self.builder.ins().bor(matches, also)
+            } else {
+                matches
+            };
+            let store = self.create_block();
+            let next = self.create_block();
+            self.builder.ins().brif(matches, store, &[], next, &[]);
+            self.builder.switch_to_block(store);
+            let offset = self
+                .builder
+                .ins()
+                .ishl_imm(index, i64::from(kind.element_size().trailing_zeros()));
+            let address = self.builder.ins().iadd(base, offset);
+            runtime::typed_array::store(self.builder, kind, address, value);
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(next);
+        }
+        self.builder.ins().jump(slow, &[]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn store_indexed(
         &mut self,
@@ -1801,7 +1872,14 @@ impl Emitter<'_, '_> {
         self.dependencies.array_proto_metas.push(meta);
 
         let fallback = self.builder.create_block();
-        self.builder.set_cold_block(fallback);
+        let try_typed_array = observed_kind.is_none()
+            && !matches!(
+                known_array,
+                Some(KnownArray::Static | KnownArray::HoistedDense { .. })
+            );
+        if !try_typed_array {
+            self.builder.set_cold_block(fallback);
+        }
         let done = self.builder.create_block();
 
         let (obj_ptr, tag, hdr, idx64) = self.dense_index::<false>(
@@ -1955,6 +2033,24 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(done, &[]);
 
         self.builder.switch_to_block(fallback);
+        if try_typed_array {
+            let slow_write = self.builder.create_block();
+            self.builder.set_cold_block(slow_write);
+            // Only Numbers may skip [[Set]]: even an invalid integer index
+            // must run observable value coercion. Preserve -0 for float stores.
+            let value = match src_slot {
+                RegSlot::I32(var) | RegSlot::F64(var) => self.builder.use_var(var),
+                _ if src_ty.is_int32() => self.read_i32(src_slot, src_ty, slow_write),
+                _ => {
+                    let pair = src_slot.get_pair(self.builder);
+                    self.number(pair, slow_write)
+                }
+            };
+            let (base, offset, kind) =
+                self.typed_array_access(object.bits, known_object, index, slow_write, Some(done));
+            self.emit_typed_array_store(base, offset, kind, value, done, slow_write);
+            self.builder.switch_to_block(slow_write);
+        }
         self.with_cold(|this| {
             let src_fallback = src_slot.get_pair(this.builder);
             let meta_ptr = this.word(meta_addr);

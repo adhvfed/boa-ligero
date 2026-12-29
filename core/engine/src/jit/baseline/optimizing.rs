@@ -32,13 +32,30 @@ use crate::{
     string::StaticJsStrings,
     vm::{
         ActiveRunnable, BindingReference, CallFrameFlags, CodeBlock, NativeNamedSlot,
-        opcode::{IndexOperand, OPCODE_HANDLERS, Opcode},
+        opcode::{IndexOperand, Instruction, OPCODE_HANDLERS, Opcode},
     },
 };
 use boa_ast::scope::BindingLocatorScope;
 
 mod graph;
 pub(super) mod loops;
+mod typed_array;
+
+/// Graph entries, OSR and inlined calls can only supply the call-site
+/// receiver. An arrow resolves these operations in an enclosing environment.
+/// Captured names (including outer arguments) use ordinary binding guards.
+fn needs_lexical_receiver(code: &CodeBlock, instruction: &Instruction) -> bool {
+    code.this_mode == ThisMode::Lexical
+        && matches!(
+            instruction,
+            Instruction::This { .. }
+                | Instruction::NewTarget { .. }
+                | Instruction::SuperCall { .. }
+                | Instruction::SuperCallSpread
+                | Instruction::SuperCallDerived
+                | Instruction::BindThisValue { .. }
+        )
+}
 
 const MAX_ARGUMENTS: usize = 12;
 const MAX_FRAMES: usize = 24;
@@ -1815,7 +1832,8 @@ fn prepare_frame(
     let ordinary = object
         .downcast_ref::<OrdinaryFunction>()
         .expect("ordinary callee");
-    let normalized = ordinary.codeblock().strict() || object_this;
+    let normalized = ordinary.codeblock().this_mode != ThisMode::Lexical
+        && (ordinary.codeblock().strict() || object_this);
     prepare_function_call::<false>(
         object,
         ordinary,
@@ -6413,7 +6431,9 @@ impl PreparedEntry {
                     current.mark_jit_entry_attempted();
                     // The fresh frame can resume through an existing baseline
                     // loop at its next backedge after the guard failure.
-                    if current.code_block().strict() || frame.inputs[0].is_object() {
+                    if current.code_block().this_mode != ThisMode::Lexical
+                        && (current.code_block().strict() || frame.inputs[0].is_object())
+                    {
                         current.mark_this_value_cached();
                     }
                     frame.restore_state(ctx);

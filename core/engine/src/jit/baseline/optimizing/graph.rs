@@ -1008,7 +1008,7 @@ pub(super) struct LocalClosureCandidate {
     pub(super) entry_call_pc: u32,
     /// Argument count at `entry_call_pc`.
     pub(super) entry_argc: usize,
-    /// Whether `entry_call_pc` is in tail position (`is_tail_return_after_call`).
+    /// Whether `entry_call_pc` is a proper tail call.
     pub(super) entry_is_tail: bool,
 }
 
@@ -1035,6 +1035,12 @@ impl VClosureAbsState {
             acc: VClosureAbs::Other,
         }
     }
+}
+
+/// Only `CallTail` can discard the caller. A regular call followed by a return
+/// still needs a distinct frame on deopt so the VM can enforce its limits.
+fn is_proper_tail_return(ops: &[Operation], call_idx: usize) -> bool {
+    ops[call_idx].is_tail_call && is_tail_return_after_call(ops, call_idx)
 }
 
 /// Returns `true` if `ops[call_idx]` (a `Step::Call`) flows directly into
@@ -1310,7 +1316,6 @@ impl Plan {
             || !code.handlers.is_empty()
             || code.has_sloppy_direct_eval()
             || code.has_binding_identifier()
-            || code.this_mode == ThisMode::Lexical
             || code.register_count as usize > MAX_REGISTERS
         {
             return None;
@@ -1318,6 +1323,15 @@ impl Plan {
 
         let baseline = super::super::Plan::new(code).ok()?;
         if baseline.operations.len() > MAX_BYTECODES {
+            return None;
+        }
+        // Include cold branches: a later bailout can resume at any of them.
+        if code.this_mode == ThisMode::Lexical
+            && baseline
+                .operations
+                .iter()
+                .any(|op| super::needs_lexical_receiver(code, &op.instruction))
+        {
             return None;
         }
         let mut pending = vec![(0, 0, ArrayVec::<BindingRef, MAX_BINDINGS>::new())];
@@ -1467,7 +1481,7 @@ impl Plan {
                 .iter()
                 .enumerate()
                 .any(|(i, op)| plan.can_return[i] && matches!(op.step, Step::Construct(_)));
-        if !plan.needs_vm_frame {
+        if !plan.needs_vm_frame && code.this_mode != ThisMode::Lexical {
             plan.pure_constructor = plan.compute_pure_constructor(false);
             plan.pure_constructor_with_construct =
                 plan.materializes && plan.compute_pure_constructor(true);
@@ -1725,13 +1739,10 @@ impl Plan {
                 let child = code.constant_function(fn_index);
                 let child = child.lazy_compiled.get().cloned().unwrap_or(child);
                 if child.is_ordinary()
-                    && !child.is_generator()
-                    && !child.is_async()
                     && !child.is_class_constructor()
                     && child.handlers.is_empty()
                     && !child.has_sloppy_direct_eval()
                     && !child.has_binding_identifier()
-                    && child.this_mode != ThisMode::Lexical
                 {
                     get_sites.push((op_index, op.pc, fn_index));
                 }
@@ -2049,7 +2060,7 @@ impl Plan {
                 continue;
             }
             let (call_idx, entry_call_pc, entry_argc) = call_sites[cid][0];
-            let entry_is_tail = is_tail_return_after_call(&self.operations, call_idx);
+            let entry_is_tail = is_proper_tail_return(&self.operations, call_idx);
             self.local_closures.push(LocalClosureCandidate {
                 get_pc,
                 fn_index,
@@ -6535,6 +6546,8 @@ pub(super) struct Selected {
     pub(super) vclosure_tail_calls: FxHashMap<u32, u32>,
     /// Per-operation abstract virtual closure reference states for cold deopt snapshots.
     pub(super) vclosure_abs_states: Option<Vec<VClosureAbsState>>,
+    /// Extra frames a loop kernel can restore on top of this function.
+    loop_call_frames: usize,
     depth: usize,
     stack: usize,
     frame_stack: usize,
@@ -7770,7 +7783,7 @@ fn compute_vclosure_frame_analysis(
                         let avc = active_vclosures.iter().find(|a| a.id == vc_id)?;
                         if argc != avc.argc
                             || !avc.tail_reachable
-                            || !is_tail_return_after_call(ops, op_index)
+                            || !is_proper_tail_return(ops, op_index)
                         {
                             return None;
                         }
@@ -7996,6 +8009,7 @@ fn choose(
         vclosure_ref_loads,
         vclosure_tail_calls,
         vclosure_abs_states,
+        loop_call_frames: 0,
         depth: 1,
         stack: registers + function.plan.stack,
         frame_stack: function.frame_stack(),
@@ -8019,10 +8033,9 @@ fn choose(
         .iter()
         .any(super::loops::Site::has_calls)
     {
-        selected.depth = selected.depth.max(2);
-        selected.stack = selected
-            .stack
-            .max(registers + function.plan.stack + MAX_FRAME_STACK);
+        selected.loop_call_frames = super::loops::MAX_CALL_FRAMES;
+        selected.depth += selected.loop_call_frames;
+        selected.stack += selected.loop_call_frames * MAX_FRAME_STACK;
         selected.frame_stack = selected.frame_stack.max(MAX_FRAME_STACK);
     }
     let mut all_constructs_pure = true;
@@ -8487,6 +8500,7 @@ fn choose(
                     } else if matches!(kind, Intrinsic::String) {
                         may_allocate_gc = true;
                     }
+                    selected.depth = selected.depth.max(2);
                     selected
                         .intrinsics
                         .insert(op.pc, (callee.jit_bits(), *kind));

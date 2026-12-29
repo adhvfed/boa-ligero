@@ -16,8 +16,6 @@ pub(super) struct SelfTailCallState {
     /// on non-lean tail-recursive functions so wide functions don't keep all inputs live
     /// across every cold exit block.
     pub(super) input_buf: Option<StackSlot>,
-    /// Mutable recursion depth (initialized from entry `depth`).
-    pub(super) depth_var: Variable,
     /// Root counts captured once before `blocks[&0]` for tail-call root compaction.
     pub(super) entry_root_bases: Option<(Value, Value)>,
     /// Stack buffer of `argc + 1` owner pointers for `compact_loop_roots`.
@@ -73,9 +71,7 @@ pub(super) struct ActiveVClosureFrame {
 
 pub(super) struct VClosureTailTarget {
     pub(super) entry_block: Block,
-    pub(super) inline_depth: usize,
     pub(super) input_slots: Vec<Slot>,
-    pub(super) depth_var: Variable,
     pub(super) entry_root_bases: Option<(Variable, Variable)>,
     pub(super) compact_buf: StackSlot,
     pub(super) vclosure_frame_depth: usize,
@@ -95,16 +91,6 @@ impl Frame<'_> {
             slots.get(index).map(|slot| slot.get(builder))
         } else {
             self.inputs.get(index).copied()
-        }
-    }
-
-    pub(super) fn current_depth(&self, builder: &mut FunctionBuilder<'_>) -> Value {
-        if let Some(ref tco) = self.self_tail_call {
-            builder.use_var(tco.depth_var)
-        } else if let Some(depth_var) = self.vclosure_tail_depth_var {
-            builder.use_var(depth_var)
-        } else {
-            self.depth
         }
     }
 

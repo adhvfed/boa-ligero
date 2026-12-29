@@ -836,7 +836,11 @@ impl Bounds {
         let mut copy_reg: Option<u8> = None;
         let mut copy = None;
         let mut arithmetic = Vec::new();
-        let mut can_mac = rotation == 0;
+        // Bulk dense writes and limb scans assume full-width lanes, array
+        // identity alias checks and no conversion on store.
+        let typed_writes = layout.writes_typed_array();
+        can_bulk &= !typed_writes;
+        let mut can_mac = rotation == 0 && !typed_writes;
         let mut mac_sym: [Option<MacSym>; MAX_REGISTERS] = std::array::from_fn(|index| {
             registers[index]
                 .is_some()

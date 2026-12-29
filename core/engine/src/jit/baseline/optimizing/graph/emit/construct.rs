@@ -118,7 +118,7 @@ impl Emitter<'_, '_> {
                 }
             }
             self.emit_virtual_construct_guard(child_meta_idx, miss);
-            let cur_depth = frame.current_depth(self.builder);
+            let cur_depth = frame.depth;
             let depth = self.builder.ins().iadd_imm(cur_depth, 1);
 
             let undefined = self.immediate(JsValue::undefined().jit_bits());
@@ -232,7 +232,7 @@ impl Emitter<'_, '_> {
                 }
             }
             self.emit_virtual_construct_guard(meta_idx, miss);
-            let cur_depth = frame.current_depth(self.builder);
+            let cur_depth = frame.depth;
             let depth = self.builder.ins().iadd_imm(cur_depth, 1);
 
             let undefined = self.immediate(JsValue::undefined().jit_bits());
@@ -431,7 +431,7 @@ impl Emitter<'_, '_> {
             }
         }
 
-        let cur_depth = frame.current_depth(self.builder);
+        let cur_depth = frame.depth;
         let depth = self.builder.ins().iadd_imm(cur_depth, 1);
         if !matches!(target, Call::Inline(..)) {
             let max_depth = self.builder.ins().load(
@@ -817,7 +817,7 @@ impl Emitter<'_, '_> {
                     value.store(self.builder, input_ptr, index);
                 }
                 let prev_active = callee_materializes.then(|| {
-                    let cur_depth = frame.current_depth(self.builder);
+                    let cur_depth = frame.depth;
                     self.push_active_frames(
                         callers,
                         saved.as_ref().expect("materializing construct snapshot"),

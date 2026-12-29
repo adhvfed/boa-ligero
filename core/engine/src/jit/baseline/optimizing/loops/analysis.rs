@@ -32,11 +32,16 @@ enum ArrayAccess {
 }
 
 impl ArrayAccess {
-    fn supports(self, storage: ArrayStorage) -> bool {
+    fn supports(self, storage: ArrayStorage, object: &JsObject) -> bool {
         match storage {
             ArrayStorage::DenseI32 | ArrayStorage::DenseF64 => true,
+            // Do not compile a kernel whose write guard cannot pass, even
+            // when the same view was first classified by a read.
+            ArrayStorage::Typed(_) => {
+                matches!(self, Self::Read { .. })
+                    || super::View::typed_array(object, false).is_some()
+            }
             ArrayStorage::Boxed => matches!(self, Self::Read { allow_boxed: true }),
-            ArrayStorage::Typed(_) => matches!(self, Self::Read { .. }),
         }
     }
 }
@@ -819,7 +824,7 @@ impl Layout {
             .inlined_calls
             .remove(&node)
             .and_then(|prev| (prev.callee_input == callee_input).then_some(prev.plan));
-        let mut active_codes = Vec::with_capacity(MAX_INLINE_DEPTH + 1);
+        let mut active_codes = Vec::with_capacity(super::MAX_CALL_FRAMES);
         let mut budget_ops = self.total_inlined_ops(site);
         match self.analyze_inlined_call(
             site,
@@ -1073,50 +1078,52 @@ impl Layout {
                                 && existing.args == call_args
                             {
                                 resolved = Some(existing.return_kind);
-                            } else if let Some(builtin) =
-                                self.guarded_builtin(nested_input, call_recv, &call_args)
-                            {
-                                nested_calls.insert(ci, builtin);
-                                resolved = Some(Kind::Int);
                             } else if depth < MAX_INLINE_DEPTH {
-                                let (reused_plan, prev_ops) = match nested_calls.remove(&ci) {
-                                    Some(CalleeCall::Inlined(c)) => {
-                                        let ops = c.total_ops();
-                                        let plan =
-                                            (c.callee_input == nested_input).then_some(c.plan);
-                                        (plan, ops)
-                                    }
-                                    _ => (None, 0),
-                                };
-                                *budget_ops = budget_ops.saturating_sub(prev_ops);
-                                let saved_budget = *budget_ops;
-                                match self.analyze_inlined_call(
-                                    site,
-                                    reader,
-                                    mutable_targets,
-                                    call_recv,
-                                    nested_input,
-                                    call_args,
-                                    depth + 1,
-                                    active_codes,
-                                    budget_ops,
-                                    reused_plan,
-                                ) {
-                                    Ok(inner) => {
-                                        let ret = inner.return_kind;
-                                        nested_calls
-                                            .insert(ci, CalleeCall::Inlined(Box::new(inner)));
-                                        resolved = Some(ret);
-                                    }
-                                    Err(
-                                        err @ (Rejection::MutableProp
-                                        | Rejection::Input(_)
-                                        | Rejection::BudgetExceeded),
-                                    ) => {
-                                        return Err(err);
-                                    }
-                                    Err(Rejection::Unsupported | Rejection::ObjectSwap) => {
-                                        *budget_ops = saved_budget;
+                                if let Some(builtin) =
+                                    self.guarded_builtin(nested_input, call_recv, &call_args)
+                                {
+                                    nested_calls.insert(ci, builtin);
+                                    resolved = Some(Kind::Int);
+                                } else {
+                                    let (reused_plan, prev_ops) = match nested_calls.remove(&ci) {
+                                        Some(CalleeCall::Inlined(c)) => {
+                                            let ops = c.total_ops();
+                                            let plan =
+                                                (c.callee_input == nested_input).then_some(c.plan);
+                                            (plan, ops)
+                                        }
+                                        _ => (None, 0),
+                                    };
+                                    *budget_ops = budget_ops.saturating_sub(prev_ops);
+                                    let saved_budget = *budget_ops;
+                                    match self.analyze_inlined_call(
+                                        site,
+                                        reader,
+                                        mutable_targets,
+                                        call_recv,
+                                        nested_input,
+                                        call_args,
+                                        depth + 1,
+                                        active_codes,
+                                        budget_ops,
+                                        reused_plan,
+                                    ) {
+                                        Ok(inner) => {
+                                            let ret = inner.return_kind;
+                                            nested_calls
+                                                .insert(ci, CalleeCall::Inlined(Box::new(inner)));
+                                            resolved = Some(ret);
+                                        }
+                                        Err(
+                                            err @ (Rejection::MutableProp
+                                            | Rejection::Input(_)
+                                            | Rejection::BudgetExceeded),
+                                        ) => {
+                                            return Err(err);
+                                        }
+                                        Err(Rejection::Unsupported | Rejection::ObjectSwap) => {
+                                            *budget_ops = saved_budget;
+                                        }
                                     }
                                 }
                             }
@@ -1765,6 +1772,12 @@ impl Layout {
         Ok(kind)
     }
 
+    pub(super) fn writes_typed_array(&self) -> bool {
+        self.arrays
+            .iter()
+            .any(|array| array.is_typed() && !array.read_only)
+    }
+
     fn array(
         &mut self,
         reader: Reader<'_>,
@@ -1773,6 +1786,9 @@ impl Layout {
         access: ArrayAccess,
     ) -> Result<(), Rejection> {
         let read_only = matches!(access, ArrayAccess::Read { .. });
+        let obj = self.values[usize::from(input)]
+            .as_object_borrowed()
+            .ok_or(Rejection::Unsupported)?;
         let existing = self
             .arrays
             .iter()
@@ -1784,17 +1800,14 @@ impl Layout {
             });
         if let Some(pos) = existing {
             let array = &mut self.arrays[pos];
-            if !access.supports(array.storage) {
+            if !access.supports(array.storage, &obj) {
                 return Err(Rejection::Unsupported);
             }
             array.read_only &= read_only;
             return Ok(());
         }
-        let obj = self.values[usize::from(input)]
-            .as_object_borrowed()
-            .ok_or(Rejection::Unsupported)?;
         let storage = ArrayStorage::classify(&obj)
-            .filter(|&storage| access.supports(storage))
+            .filter(|&storage| access.supports(storage, &obj))
             .ok_or(Rejection::Unsupported)?;
         if storage != ArrayStorage::Boxed
             && allow_aliases

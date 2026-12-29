@@ -48,18 +48,24 @@ pub(super) fn leaf_for(function: NativeFunctionPointer) -> Option<LeafFunction> 
         .map(|index| table[index].1)
 }
 
-/// Run `script` in two contexts, one that uses leaves and one that does not. The script must
-/// return a string that describes what it saw. Returns the number of calls that a leaf completed
-/// in the first one.
+/// Compare the string returned by `script` with and without leaves in the
+/// interpreter and, when available, the JIT. Count interpreter leaf calls.
 #[cfg(test)]
 pub(crate) fn run_with_and_without_leaves(script: &str) -> u64 {
     use crate::Source;
 
+    // Count VM leaves in the interpreter. Once a recursive function gets
+    // hot, JIT intrinsics can replace most of these calls without entering
+    // the VM leaf path at all. Check the JIT result independently below.
     let mut with = Context::default();
+    #[cfg(feature = "jit")]
+    with.disable_jit();
     let expected = with
         .eval(Source::from_bytes(script))
         .expect("the script must not throw");
     let mut without = Context::default();
+    #[cfg(feature = "jit")]
+    without.disable_jit();
     without.vm.disabled.leaves = true;
     let actual = without
         .eval(Source::from_bytes(script))
@@ -69,6 +75,18 @@ pub(crate) fn run_with_and_without_leaves(script: &str) -> u64 {
         "with leaves: {expected:?}\nwithout leaves: {actual:?}"
     );
     assert_eq!(without.vm.native_builtin_fast_calls, 0);
+    #[cfg(feature = "jit")]
+    for disabled in [false, true] {
+        let mut optimized = Context::default();
+        optimized.vm.disabled.leaves = disabled;
+        let result = optimized
+            .eval(Source::from_bytes(script))
+            .expect("JIT program");
+        assert_eq!(result, expected, "JIT with leaves disabled = {disabled}");
+        if disabled {
+            assert_eq!(optimized.vm.native_builtin_fast_calls, 0);
+        }
+    }
     with.vm.native_builtin_fast_calls
 }
 

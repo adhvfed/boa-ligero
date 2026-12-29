@@ -32,7 +32,7 @@ use crate::{
     builtins::{
         Math,
         array_buffer::BufferObject,
-        function::{OrdinaryFunction, ThisMode},
+        function::OrdinaryFunction,
         string::String as JsStringBuiltin,
         typed_array::{BuiltinTypedArray, TypedArray, TypedArrayKind},
     },
@@ -89,6 +89,8 @@ const MAX_LOOP_OPERANDS: usize = 12;
 const MAX_CALLEE_OPERATIONS: usize = 256;
 /// Maximum recursive inlining depth inside a fast-entry loop kernel.
 const MAX_INLINE_DEPTH: usize = 4;
+/// A kernel can enter one callee and inline another frame at each nesting level.
+pub(super) const MAX_CALL_FRAMES: usize = MAX_INLINE_DEPTH + 1;
 /// Each distinct set of input types needs its own kernel.
 const MAX_KERNELS: usize = 4;
 /// Rejected layouts and replaced kernels also count as attempts.
@@ -636,6 +638,9 @@ impl CalleeStep {
                 .ok()
                 .filter(|register| usize::from(*register) < MAX_REGISTERS)
         };
+        if super::needs_lexical_receiver(code, instruction) {
+            return None;
+        }
         match *instruction {
             I::GetArgument { dst, index } => Some(Self::GetArgument(
                 reg(dst)?,
@@ -714,7 +719,6 @@ impl CalleePlan {
             || !code.handlers.is_empty()
             || code.has_function_scope()
             || code.has_binding_identifier()
-            || code.this_mode == ThisMode::Lexical
             || code.register_count as usize > MAX_REGISTERS
         {
             return None;
@@ -849,7 +853,6 @@ impl CalleePlan {
             || !code.handlers.is_empty()
             || code.has_function_scope()
             || code.has_binding_identifier()
-            || code.this_mode == ThisMode::Lexical
             || code.register_count as usize > MAX_REGISTERS
         {
             return false;
@@ -1342,7 +1345,7 @@ fn read_typed_array_length(object: &JsObject, context: Option<&Context>) -> Opti
     if context.is_some_and(Context::exceeds_runtime_limits) {
         return None;
     }
-    let (_, view) = View::typed_array(object)?;
+    let (_, view) = View::typed_array(object, true)?;
     let key = PropertyKey::from(StaticJsStrings::LENGTH);
     let receiver = object.try_borrow().ok()?;
     if receiver.shape().lookup(&key).is_some() {
@@ -1847,7 +1850,7 @@ enum ArrayStorage {
     DenseF64,
     /// Boxed or holey values checked one load at a time.
     Boxed,
-    /// A read-only view of an unshared, engine-owned buffer.
+    /// A numeric view of an unshared, engine-owned buffer.
     Typed(TypedArrayKind),
 }
 
@@ -1907,6 +1910,10 @@ impl Array {
         )
     }
 
+    fn is_typed(self) -> bool {
+        matches!(self.storage, ArrayStorage::Typed(_))
+    }
+
     fn is_boxed(self) -> bool {
         self.storage == ArrayStorage::Boxed
     }
@@ -1934,7 +1941,7 @@ impl ArrayStorage {
     fn classify(object: &JsObject) -> Option<Self> {
         use crate::object::IndexedPropertiesRef;
         if !object.is_array() {
-            return View::typed_array(object).map(|(kind, _)| Self::Typed(kind));
+            return View::typed_array(object, true).map(|(kind, _)| Self::Typed(kind));
         }
         match object
             .try_borrow()
@@ -2110,6 +2117,9 @@ impl Site {
         let mut has_cold_deopt = false;
         let mut loop_operations = Vec::with_capacity(count);
         for (op, _) in range.iter().zip(&member).filter(|(_, member)| **member) {
+            if super::needs_lexical_receiver(code, &op.instruction) {
+                return None;
+            }
             let step = match Step::decode(&op.instruction, allow_calls) {
                 Some(step) => step,
                 // A failed VM summary leaves the original call and update
@@ -2610,10 +2620,14 @@ impl Site {
             let op = &self.operations[index];
             match op.step {
                 Step::ColdDeopt => continue,
-                Step::Hoisted(dst, source @ Source::Binding(_))
-                    if !source.is_global_lexical(code) =>
-                {
-                    regs[usize::from(dst)] = Producer::FrameBinding;
+                Step::Hoisted(dst, source @ Source::Binding(_)) => {
+                    // A top-level const callback has the same entry identity
+                    // guard as a global function, even for a discarded result.
+                    regs[usize::from(dst)] = if source.is_global_lexical(code) {
+                        Producer::Global
+                    } else {
+                        Producer::FrameBinding
+                    };
                 }
                 Step::Hoisted(dst, Source::Global { .. }) => {
                     regs[usize::from(dst)] = Producer::Global;
@@ -3186,9 +3200,11 @@ impl Site {
         // materialization (`Snapshot::restore` -> `prepare_function_call`) can
         // never hit recursion/stack limits.
         let limits = context.runtime_limits();
-        let max_frames = MAX_INLINE_DEPTH + 1;
-        let max_stack = max_frames * (MAX_REGISTERS + MAX_LOOP_OPERANDS + MAX_CALL_ARGS + 4);
-        if context.vm.frames.len().saturating_add(max_frames) >= limits.recursion_limit()
+        let max_stack = MAX_CALL_FRAMES * (MAX_REGISTERS + MAX_LOOP_OPERANDS + MAX_CALL_ARGS + 4);
+        if limits
+            .recursion_depth(context.vm.frames.len(), context.vm.host_call_depth)
+            .saturating_add(MAX_CALL_FRAMES)
+            >= limits.recursion_limit()
             || context.vm.stack.len().saturating_add(max_stack) >= limits.stack_size_limit()
         {
             return None;
@@ -4910,10 +4926,11 @@ struct View {
 }
 
 impl View {
-    /// Borrow the current native-endian range. The input keeps the view and
-    /// its buffer alive, and kernels cannot call JS, resize, detach, or
-    /// write typed arrays. Never cache the address across kernel entries.
-    fn typed_array(object: &JsObject) -> Option<(TypedArrayKind, Self)> {
+    /// The input roots the view and buffer. Kernels cannot run JS, resize,
+    /// detach or collect. Revalidate the pointer on every entry. Use the
+    /// buffer's raw pointer, never a shared slice, for a writable view:
+    /// multiple inputs can cover overlapping ranges in the same allocation.
+    fn typed_array(object: &JsObject, read_only: bool) -> Option<(TypedArrayKind, Self)> {
         object.try_borrow().ok()?;
         let array = object.downcast_ref::<TypedArray>()?;
         let kind = array.kind();
@@ -4921,9 +4938,25 @@ impl View {
         let BufferObject::Buffer(buffer) = array.viewed_array_buffer() else {
             return None;
         };
+        if !read_only {
+            // No host slice may be live. Nothing can re-enter between this
+            // check and the end of the kernel.
+            buffer.try_borrow_mut().ok()?;
+        }
         let buffer = buffer.try_borrow().ok()?;
         let buffer = buffer.data();
-        if buffer.is_external() {
+        if !array.jit_data_slot.is_null() {
+            let data = buffer
+                .jit_data_ptr()?
+                .as_ptr()
+                .wrapping_add(array.byte_offset() as usize);
+            let len = array.jit_length;
+            return i32::try_from(len)
+                .is_ok()
+                .then_some((kind, Self { data, len }));
+        }
+        // Only reads can use the current length of a resizable buffer.
+        if !read_only || buffer.is_external() {
             return None;
         }
         let bytes = buffer.bytes()?;
@@ -5004,7 +5037,7 @@ extern "C" fn read_fast_typed_view(owner: *const JsValue, out: *mut View) -> i32
     // SAFETY: the input owner is live until the kernel returns.
     let Some((kind, view)) = (unsafe { owner.as_ref() })
         .and_then(JsValue::as_object_borrowed)
-        .and_then(|object| View::typed_array(&object))
+        .and_then(|object| View::typed_array(&object, true))
     else {
         return -1;
     };
@@ -5069,6 +5102,16 @@ impl Kernel {
         }
         let mut borrows = ArrayVec::<_, MAX_ARRAYS>::new();
         for (index, array) in self.arrays.iter().enumerate() {
+            // Check each typed view's own access mode, even for duplicate
+            // inputs: an earlier read-only input cannot authorize a write.
+            if let ArrayStorage::Typed(expected) = array.storage {
+                let (kind, view) = View::typed_array(&objects[index], array.read_only)?;
+                if kind != expected {
+                    return None;
+                }
+                activation.views[index].write(view);
+                continue;
+            }
             // Two inputs can hold the same array. They share its borrow,
             // and generated code keeps their accesses in program order.
             if let Some(same) = objects[..index]
@@ -5079,14 +5122,6 @@ impl Kernel {
                     return None;
                 }
                 activation.views[index] = activation.views[same];
-                continue;
-            }
-            if let ArrayStorage::Typed(expected) = array.storage {
-                let (kind, view) = View::typed_array(&objects[index])?;
-                if kind != expected {
-                    return None;
-                }
-                activation.views[index].write(view);
                 continue;
             }
             if !objects[index].is_array() || array.is_boxed() {

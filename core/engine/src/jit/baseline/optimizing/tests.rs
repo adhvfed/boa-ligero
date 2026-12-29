@@ -13377,3 +13377,415 @@ fn optimized_property_fallbacks_release_foreign_receivers() {
     }
     assert!(context.jit_stats().unwrap().optimizing.entries > 100);
 }
+
+#[test]
+fn arrow_callbacks_inline_in_graph_and_loop_calls() {
+    let stats = differential(
+        r#"
+        const inc = x => x + 1;
+        function invoke(x) { return inc(x); }
+        let sum = 0;
+        for (let i = 0; i < 300; i++) sum += invoke(i);
+        String(sum);
+        "#,
+        "45150",
+    );
+    assert!(stats.inlined > 100, "{stats:?}");
+
+    let stats = differential(
+        r#"
+        const scale = x => (x * 3 + 1) | 0;
+        function run(n) {
+            let sum = 0;
+            for (let i = 0; i < n; ++i) sum = (sum + scale(i)) | 0;
+            return sum;
+        }
+        let sum = 0;
+        for (let r = 0; r < 20; r++) sum += run(1000);
+        String(sum);
+        "#,
+        "29990000",
+    );
+    assert!(stats.loop_iterations > 10000, "{stats:?}");
+}
+
+#[test]
+fn arrow_captures_and_bailouts_preserve_effects_and_exceptions() {
+    let stats = differential(
+        r#"
+        function counter(n) { return x => n += x; }
+        const a = counter(0), b = counter(1000);
+        const twice = x => x * 2;
+        const record = { value: 3 };
+        let calls = 0;
+        const apply = obj => { calls++; return twice(obj.value); };
+        let total = 0;
+        for (let i = 0; i < 150; ++i) {
+            a(1); b(-1);
+            total += apply(record);
+        }
+        let error;
+        try { apply({ get value() { throw "boom"; } }); } catch (e) { error = e; }
+        const defaults = (x = 5, ...tail) => x + tail.length;
+        const local = n => { const add = x => x + n; return add(7); };
+        for (let i = 0; i < 100; i++) local(i);
+        [a(0), b(0), total, error, calls, apply({value:"4"}), local(3),
+         defaults(undefined, 1, 2), [2,3].map(twice).join("-")].join(":");
+        "#,
+        "150:850:900:boom:151:8:10:7:4-6",
+    );
+    assert!(stats.entries > 100 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn arrow_lexical_receivers_arguments_super_and_new_target() {
+    differential(
+        r#"
+        class Base { get name() { return this.id; } }
+        class Derived extends Base {
+            constructor(id) {
+                const read = () => this;
+                let unbound;
+                try { read(); } catch (e) { unbound = e instanceof ReferenceError; }
+                super();
+                this.id = id;
+                this.read = read;
+                this.info = () => [super.name, arguments[0], new.target === Derived, unbound].join("-");
+            }
+        }
+        const original = new Derived(42);
+        const other = { id: 99, read: original.read, info: original.info };
+        function make(n) {
+            "use strict";
+            return i => i < 0 ? this : arguments[0] + i;
+        }
+        const fn = make.call(17, 5);
+        let sum = 0;
+        for (let r = 0; r < 100; ++r) {
+            if (other.read() !== original || other.read.call(other) !== original) throw "receiver";
+            sum += fn.call(other, r);
+        }
+        const plain = x => x + 1;
+        for (let i = 0; i < 100; i++) plain(i);
+        let rejected;
+        try { new plain(); } catch (e) { rejected = e instanceof TypeError; }
+        [other.info(), sum, fn.call(other, -1), rejected, "prototype" in plain].join(":");
+        "#,
+        "42-42-true-true:5450:17:true:false",
+    );
+}
+
+#[test]
+fn typed_stores_in_graph_cover_numeric_conversions_without_exits() {
+    for kind in [
+        "Int8",
+        "Uint8",
+        "Uint8Clamped",
+        "Int16",
+        "Uint16",
+        "Int32",
+        "Uint32",
+        "Float32",
+        "Float64",
+    ] {
+        let source = format!(
+            r#"
+            function put(a, i, x) {{ return a[i] = x; }}
+            const input = [0.5, 1.5, 2.5, 254.5, 255.5, -0, -1.9, NaN,
+                65535.75, 16777217, 4294967295, -4294967297, Infinity,
+                -Infinity, 2 ** 63 + 2048, -(2 ** 64) - 4096];
+            const expected = new {kind}Array(input);
+            const view = new {kind}Array(16);
+            let ok = true;
+            for (let r = 0; r < 16; r++) {{
+                for (let i = 0; i < 16; i++) {{
+                    const value = put(view, i, input[i]);
+                    ok = ok && Object.is(value, input[i]) && Object.is(view[i], expected[i]);
+                }}
+                put(view, -1, 99);
+                put(view, 16, 99);
+            }}
+            [ok, view.length, view[-1], view[16]].join();
+        "#
+        );
+        let stats = differential(&source, "true,16,,");
+        assert!(stats.entries > 200 && stats.exits < 5, "{kind}: {stats:?}");
+    }
+}
+
+#[test]
+fn typed_stores_preserve_key_and_value_coercion_and_bigint_errors() {
+    differential(
+        r#"
+        function put(a, i, x) { "use strict"; return a[i] = x; }
+        const a = new Uint8Array(2);
+        for (let i = 0; i < 200; ++i) put(a, i & 1, i);
+        let conversions = 0;
+        const value = {valueOf() { ++conversions; return 21; }};
+        for (const key of [-1, 1.5, "-0", "1.5", "NaN", "Infinity", "4294967295"])
+            put(a, key, value);
+        put(a, "01", value);
+        put(a, -0, 17);
+        put(a, "1", 18);
+        let caught = 0;
+        const b = new BigInt64Array(1);
+        put(b, 0, -7n);
+        try { put(b, 1, 4); } catch (e) { caught += e instanceof TypeError; }
+        try { put(a, 20, 4n); } catch (e) { caught += e instanceof TypeError; }
+        try { put(a, 0, {valueOf() { throw "boom"; }}); } catch (e) { caught += e === "boom"; }
+        [a.join(), conversions, a["01"] === value, Object.keys(a).join(), b[0], caught].join(":");
+        "#,
+        "17,18:7:true:0,1,01:-7:3",
+    );
+}
+
+#[test]
+fn typed_stores_recheck_after_getters_calls_and_value_coercion() {
+    differential(
+        r#"
+        function copy(dst, src) {
+            for (let i = 0; i < 256; ++i) dst[i] = src[i];
+        }
+        const src = Array.from({length: 256}, (_, i) => i + 1);
+        const a = new Int32Array(256);
+        for (let r = 0; r < 30; ++r) copy(a, src);
+        a.fill(-1);
+        let moved, effects = 0;
+        Object.defineProperty(src, 128, {get() {
+            ++effects; moved = new Int32Array(a.buffer.transfer()); return 99;
+        }});
+        copy(a, src);
+        const b = new Int32Array(256);
+        let detached;
+        function put(dst, i, x) { dst[i] = x; }
+        for (let i = 0; i < 256; i++) {
+            put(b, i, i === 192 ? {valueOf() {
+                ++effects; detached = new Int32Array(b.buffer.transfer()); return 42;
+            }} : 11);
+        }
+        function shrink(buffer) { ++effects; buffer.resize(8); return 13; }
+        function fill(view, buffer) {
+            for (let i = 0; i < 256; i++) view[i] = i === 160 ? shrink(buffer) : 7;
+        }
+        const rab = new ArrayBuffer(256, {maxByteLength: 512});
+        const dynamic = new Uint8Array(rab);
+        fill(dynamic, rab);
+        rab.resize(256);
+        [effects, a.length, moved[127], moved[128], moved[255], b.length,
+         detached[191], detached[192], dynamic[7], dynamic[160], dynamic[255]].join();
+        "#,
+        "3,0,128,-1,-1,0,11,0,7,0,0",
+    );
+}
+
+#[test]
+fn arrow_nested_environment_survives_osr_and_a_cold_receiver_read() {
+    differential(
+        r#"
+        function outer(n) {
+            "use strict";
+            return x => {
+                const saved = n + x;
+                return (stop, values) => {
+                    let sum = 0;
+                    for (let i = 0; i < values.length; i++) {
+                        sum += values[i];
+                        if (i === stop) return this.base + arguments[0] + saved + sum;
+                    }
+                    return sum;
+                };
+            };
+        }
+        const make = outer.call({base: 100}, 7);
+        let f;
+        for (let i = 0; i < 64; i++) f = make.call({base: -1}, i);
+        const other = {base: 0, f};
+        const a = new Int32Array(512).fill(1);
+        let total = 0;
+        for (let i = 0; i < 32; i++) total += other.f(-1, a);
+        [total, other.f(400, a), f.call(null, 511, a)].join();
+        "#,
+        "16384,578,689",
+    );
+}
+
+#[test]
+fn typed_stores_recheck_mixed_receivers_and_immutable_or_shared_buffers() {
+    differential(
+        r#"
+        function set(a, x) { "use strict"; a[0] = x; return a[0]; }
+        const u = new Uint16Array(1);
+        for (let i = 0; i < 128; i++) set(u, i);
+        const immutable = new Uint16Array(u.buffer.transferToImmutable());
+        let error;
+        try { set(immutable, 9); } catch (e) { error = e instanceof TypeError; }
+        const shared = new Uint8Array(new SharedArrayBuffer(4, {maxByteLength: 16}));
+        const result = [error, immutable[0], set(shared, -2), set([3], 4), set(new Int8Array(1), 255)];
+        const a = new Float64Array(1);
+        function setKey(key) { a[key] = key; }
+        for (let i = 0; i < 128; i++) setKey(0);
+        setKey(-0);
+        result.concat(Object.is(a[0], -0)).join();
+        "#,
+        "true,127,254,4,-1,true",
+    );
+}
+
+#[test]
+fn arrow_arguments_come_from_the_enclosing_call_even_after_a_bailout() {
+    let stats = differential(
+        r#"
+        function make(value) {
+            return obj => {
+                const n = obj.n;
+                return n === 3 ? arguments : arguments[0] + n;
+            };
+        }
+        const one = make(1), two = make(2);
+        const input = {n: 3};
+        let sum = 0;
+        for (let i = 0; i < 128; i++) sum += one(input)[0] + two(input)[0];
+        let hits = 0;
+        const changed = {get n() { ++hits; return 10; }};
+        [sum, one.call(null, changed, 99), two(changed), hits].join();
+        "#,
+        "384,11,12,2",
+    );
+    assert!(stats.entries > 100 && stats.exits > 0, "{stats:?}");
+}
+
+#[test]
+fn typed_stores_in_graph_reload_overlapping_views() {
+    let stats = differential(
+        r#"
+        function update(bytes, words, x) {
+            const old = bytes[1];
+            words[0] = x;
+            return bytes[1] - old;
+        }
+        const bytes = new Uint8Array(8);
+        const words = new Uint16Array(bytes.buffer, 2, 1);
+        const other = bytes.subarray(2, 4);
+        let total = 0;
+        for (let i = 0; i < 128; i++) {
+            total += update(other, words, 65535);
+            total -= update(other, words, 0);
+        }
+        [total, bytes.join("")].join();
+        "#,
+        "65280,00000000",
+    );
+    assert!(stats.entries > 200 && stats.exits < 5, "{stats:?}");
+}
+
+#[test]
+fn sloppy_arrow_tail_returns_keep_each_recursive_frame() {
+    let stats = differential_with_setup(
+        r#"
+        const f = n => n <= 0 ? 0 : f(n - 1);
+        function local(n) {
+            const step = k => k <= 0 ? 0 : step(k - 1);
+            return step(n);
+        }
+        let entered = 0, finished = 0;
+        const run = () => { entered++; Math.sqrt(4); finished++; return run(); };
+        for (let i = 0; i < 64; ++i) {
+            f(4);
+            local(4);
+            try { run(); } catch (e) { if (!(e instanceof RangeError)) throw e; }
+        }
+        entered = finished = 0;
+        const errors = [];
+        try { f(600); } catch (e) { errors.push(e.name); }
+        try { local(600); } catch (e) { errors.push(e.name); }
+        try { run(); } catch (e) { errors.push(e.name); }
+        [errors.join(), entered, finished].join("|");
+        "#,
+        "RangeError,RangeError,RangeError|31|30",
+        |ctx| ctx.runtime_limits_mut().set_recursion_limit(32),
+    );
+    assert!(stats.entries > 64 && stats.direct > 0, "{stats:?}");
+}
+
+#[test]
+fn strict_arrow_tail_calls_can_reuse_the_frame() {
+    let stats = differential_with_setup(
+        r#"
+        "use strict";
+        const f = n => n <= 0 ? 7 : f(n - 1);
+        function local(n) {
+            const step = k => k <= 0 ? 8 : step(k - 1);
+            return step(n);
+        }
+        for (let i = 0; i < 64; ++i) { f(4); local(4); }
+        [f(600), local(600)].join();
+        "#,
+        "7,8",
+        |ctx| ctx.runtime_limits_mut().set_recursion_limit(32),
+    );
+    assert!(stats.entries > 64, "{stats:?}");
+}
+
+#[test]
+fn arrow_call_bind_and_direct_eval_keep_lexical_this() {
+    let stats = differential(
+        r#"
+        function factory() { return x => this.base + x; }
+        const arrow = factory.call({base: 10});
+        const bound = arrow.bind({base: -1}, 3);
+        function strictFactory() {
+            "use strict";
+            return x => x < 0 ? eval("this") : x + 1;
+        }
+        const read = strictFactory.call(17);
+        let sum = 0;
+        for (let i = 0; i < 128; ++i) sum += arrow.call(42, i) + bound() + read(i);
+        [sum, arrow.call(42, 4), bound.call(null), read.call(42, -1)].join();
+        "#,
+        "19328,14,13,17",
+    );
+    assert!(stats.entries > 100, "{stats:?}");
+}
+
+#[test]
+fn typed_array_stores_respect_exotic_keys_and_symbol_conversion() {
+    let stats = differential(
+        r#"
+        let sets = 0;
+        class Bytes extends Uint8Array {
+            set 0(x) { ++sets; }
+            set 1(x) { ++sets; }
+            set extra(x) { sets += x; }
+        }
+        function put(a, key, x) { "use strict"; return a[key] = x; }
+        const bytes = new Bytes(1);
+        for (let i = 0; i < 128; ++i) put(bytes, 0, i);
+        put(bytes, 1, 21);
+        put(bytes, "extra", 3);
+        const empty = Object.freeze(new Uint8Array(0));
+        const result = put(empty, 0, 77);
+        let errors = 0;
+        for (const view of [bytes, empty]) {
+            try { put(view, 0, Symbol()); } catch (e) { errors += e instanceof TypeError; }
+        }
+        [bytes[0], bytes[1], sets, Object.isFrozen(empty), result, empty[0], errors].join();
+        "#,
+        "127,,3,true,77,,2",
+    );
+    assert!(stats.entries > 100, "{stats:?}");
+}
+
+#[test]
+fn typed_array_graph_clamps_unboxed_i32_stores() {
+    let stats = differential(
+        r#"
+        function put(a, x) { a[0] = x | 0; return a[0]; }
+        const a = new Uint8ClampedArray(1);
+        let sum = 0;
+        for (let i = 0; i < 512; ++i) sum += put(a, i - 128);
+        [sum, put(a, -2147483648), put(a, 2147483647)].join();
+        "#,
+        "65280,0,255",
+    );
+    assert!(stats.entries > 500 && stats.exits < 5, "{stats:?}");
+}
