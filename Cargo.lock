@@ -505,7 +505,7 @@ dependencies = [
  "thin-vec",
  "thiserror",
  "time",
- "timezone_provider",
+ "timezone_provider 1.0.0",
  "tinystr",
  "web-time",
  "writeable",
@@ -4481,10 +4481,16 @@ dependencies = [
  "icu_locale_core",
  "ixdtf",
  "num-traits",
- "timezone_provider",
+ "timezone_provider 0.2.6",
  "tinystr",
  "writeable",
 ]
+
+[[package]]
+name = "temporal_utils"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac381140719b7f1951b3c1766f71eee3c3c72ab59fcdb85509a09f7a09567be3"
 
 [[package]]
 name = "termcolor"
@@ -4619,6 +4625,18 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89ec4f4eebb4817fde02a411aedc7ac5f66c89c68c49e5d4b17a8139f077af52"
 dependencies = [
+ "tinystr",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "timezone_provider"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "381c13b3dc290419eadd62daa471cf8e63b39f497c540998dc5ed0a3ae13ba07"
+dependencies = [
+ "temporal_utils",
  "tinystr",
  "zerofrom",
  "zerotrie",
