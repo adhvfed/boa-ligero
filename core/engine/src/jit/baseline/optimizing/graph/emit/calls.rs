@@ -171,6 +171,20 @@ impl Emitter<'_, '_> {
                         input_aliases.push(self.alias_for_class(frame, class));
                     }
                 }
+                // Sloppy-mode `Function.prototype.call(thisArg, ...)` boxes primitives and
+                // substitutes `globalThis` for null/undefined. Guard `thisArg` is an object
+                // before entering any sloppy callee so non-objects fall back cleanly.
+                let needs_this_obj_guard = !input_types[0].is_object()
+                    && site.targets.iter().any(|t| !t.function().code().strict());
+                if needs_this_obj_guard {
+                    let this_tag = self.tag(inputs[0].bits);
+                    let not_obj = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        this_tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(not_obj, dispatch_miss);
+                }
                 (
                     actual_callee,
                     inputs,
@@ -258,7 +272,7 @@ impl Emitter<'_, '_> {
             shared_virtuals,
             shared_virtual_arrays,
         };
-        let call_depth = frame.depth;
+        let call_depth = frame.current_depth(self.builder);
         let entry = FrameEntry {
             loop_batch: frame.loop_callees.get(&op.pc).map(|last| last.batch),
             input_ptr: None,
@@ -560,8 +574,12 @@ impl Emitter<'_, '_> {
             SlotCacheMutation::All
         };
         let mut any_allocated = !preserve_inline_cache;
+        let mut merged_field_rep_dirty = std::mem::take(&mut self.field_rep_dirty);
+        let mut merged_const_deps_dirty = std::mem::take(&mut self.const_deps_dirty);
         let call_epoch = self.clobber_epoch;
         for arm in dispatch_arms {
+            self.field_rep_dirty = FieldRepDirty::None;
+            self.const_deps_dirty = false;
             let target = &targets[arm.target_idx];
             self.builder.seal_block(arm.block);
             self.builder.switch_to_block(arm.block);
@@ -751,12 +769,16 @@ impl Emitter<'_, '_> {
             self.facts.truncate(arm_facts_base);
             any_mutated.merge(&self.slot_cache_mutated);
             any_allocated |= self.slot_cache_allocated;
+            merged_field_rep_dirty.merge(std::mem::take(&mut self.field_rep_dirty));
+            merged_const_deps_dirty |= std::mem::take(&mut self.const_deps_dirty);
         }
         self.emit_caller_exit_block(frame, &call_exit, &saved, frame.caller_exit);
         if let Some(fallback) = fallback {
+            self.field_rep_dirty = FieldRepDirty::None;
+            self.const_deps_dirty = false;
             self.builder.switch_to_block(fallback);
             if op.is_tail_call {
-                let cur_depth = frame.depth;
+                let cur_depth = frame.current_depth(self.builder);
                 let depth = self.builder.ins().iadd_imm(cur_depth, 1);
                 self.emit_tail_call_depth_check(depth, miss);
             }
@@ -768,11 +790,15 @@ impl Emitter<'_, '_> {
                 runtime::call_boundary::<false> as *const () as usize,
                 miss,
             );
+            merged_field_rep_dirty.merge(std::mem::take(&mut self.field_rep_dirty));
+            merged_const_deps_dirty |= std::mem::take(&mut self.const_deps_dirty);
             let result = frame.operands[first].get(self.builder);
             self.builder.ins().jump(returned, &[result.bits.into()]);
         }
         self.builder.seal_block(returned);
         self.builder.switch_to_block(returned);
+        self.field_rep_dirty = merged_field_rep_dirty;
+        self.const_deps_dirty = merged_const_deps_dirty;
         saved_mutated.merge(&any_mutated);
         self.slot_cache_mutated = saved_mutated;
         self.slot_cache_allocated = saved_allocated || any_allocated;
@@ -1369,8 +1395,14 @@ impl Emitter<'_, '_> {
             shared_virtual_arrays: Vec::new(),
         };
 
-        let cur_depth = frame.depth;
+        let cur_depth = frame.current_depth(self.builder);
         let next_depth = self.builder.ins().iadd_imm(cur_depth, 1);
+        if self.in_sloppy_vclosure() {
+            self.emit_sloppy_depth_check(next_depth, miss);
+        }
+        let saved_remaining = (!op.is_tail_call
+            && (site.has_sloppy_tail_calls || self.in_sloppy_vclosure()))
+        .then(|| self.subtract_remaining_stack(site.callee.frame_stack()));
         self.dependencies.inlined_callers.push(site.callee.key);
         self.event(0);
 
@@ -1406,7 +1438,7 @@ impl Emitter<'_, '_> {
                 return_transient: None,
                 return_no_gc_object: false,
                 is_construct: false,
-                vclosure: Some((site.id, site.has_tail_calls)),
+                vclosure: Some((site.id, site.has_tail_calls, site.has_sloppy_tail_calls)),
                 float_demand: FloatDemandHint::default(),
             },
         );
@@ -1414,6 +1446,14 @@ impl Emitter<'_, '_> {
 
         self.builder.seal_block(returned);
         self.builder.switch_to_block(returned);
+        if let Some(saved_rem) = saved_remaining {
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                saved_rem,
+                self.activation,
+                offset_of!(Activation, remaining_stack) as i32,
+            );
+        }
         let value = Pair::block_params(self.builder, returned);
         frame.operands[first].set(self.builder, value);
         self.known_valid_masks = KnownValidMasks::default();
@@ -1430,6 +1470,7 @@ impl Emitter<'_, '_> {
         op: &Operation,
         argc: usize,
         vc_id: u32,
+        miss: Block,
     ) {
         const HIGH_WATER: i64 = (runtime::MAX_ROOTS / 2) as i64;
         const URGENT_WATER: i64 = (runtime::MAX_ROOTS - 128) as i64;
@@ -1438,9 +1479,26 @@ impl Emitter<'_, '_> {
         let target = &self.vclosure_targets[&vc_id];
         let entry_block = target.entry_block;
         let input_slots = target.input_slots.clone();
+        let depth_var = target.depth_var;
+        let target_frame_stack = target.frame_stack;
+        let target_inline_stack = target.inline_stack;
         let entry_root_bases = target.entry_root_bases;
         let compact_buf = target.compact_buf;
         let vclosure_frame_depth = target.vclosure_frame_depth;
+
+        let sloppy_next_depth = if op.is_tail_call {
+            None
+        } else {
+            let cur_depth = frame.current_depth(self.builder);
+            let next_depth = self.builder.ins().iadd_imm(cur_depth, 1);
+            self.emit_sloppy_tail_overflow_check(
+                next_depth,
+                target_frame_stack,
+                target_inline_stack,
+                miss,
+            );
+            Some(next_depth)
+        };
 
         #[cfg(test)]
         {
@@ -1590,6 +1648,9 @@ impl Emitter<'_, '_> {
             }
         }
 
+        if let Some(next_depth) = sloppy_next_depth {
+            self.builder.def_var(depth_var, next_depth);
+        }
         self.builder.ins().jump(entry_block, &[]);
     }
 }

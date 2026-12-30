@@ -264,7 +264,7 @@ impl Emitter<'_, '_> {
 
         let ops = &function.plan.operations;
         let has_array_cand = input_virtual_arrays.iter().any(Option::is_some)
-            || (!self.scratch_array_claimed
+            || (usize::from(self.scratch_arrays_claimed) < runtime::SCRATCH_ARRAY_LANES
                 && ops.iter().any(|op| {
                     matches!(op.step, Step::NewArray(_))
                         || (matches!(op.step, Step::Construct(0))
@@ -803,7 +803,7 @@ impl Emitter<'_, '_> {
             FxHashMap::default();
         let mut virtual_deferred_arrays: FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)> =
             FxHashMap::default();
-        let mut owned_virtual_array: Option<VirtualArray> = None;
+        let mut owned_virtual_arrays: Vec<VirtualArray> = Vec::new();
 
         for (index, opt) in input_virtual_arrays.iter().enumerate() {
             if let Some(va) = opt {
@@ -835,12 +835,43 @@ impl Emitter<'_, '_> {
         }
 
         let has_tail_call = ops.iter().any(|op| op.is_tail_call);
-        if !self.scratch_array_claimed && !has_tail_call {
+        if usize::from(self.scratch_arrays_claimed) < runtime::SCRATCH_ARRAY_LANES && !has_tail_call
+        {
             let loops: Vec<(u32, u32)> = ops
                 .iter()
                 .filter_map(|op| op.target.filter(|&t| t <= op.pc).map(|t| (t, op.pc)))
                 .collect();
-            let in_loop = |pc: u32| loops.iter().any(|&(h, l)| h <= pc && pc <= l);
+            let live_at_enclosing_header = |check_classes: &[u32], op_pc: u32| -> bool {
+                loops.iter().any(|&(h, l)| {
+                    if !(h <= op_pc && op_pc <= l) {
+                        return false;
+                    }
+                    let Ok(h_idx) = ops.binary_search_by_key(&h, |o| o.pc) else {
+                        return true;
+                    };
+                    let hop = &ops[h_idx];
+                    if check_classes.contains(&classes.accumulator(h_idx)) {
+                        return true;
+                    }
+                    for s in 0..hop.depth {
+                        if check_classes.contains(&classes.operand(h_idx, s)) {
+                            return true;
+                        }
+                    }
+                    let mut live = hop.live;
+                    while live != 0 {
+                        let r = live.trailing_zeros() as u8;
+                        live &= live - 1;
+                        if check_classes.contains(&classes.register(
+                            h_idx,
+                            crate::vm::opcode::RegisterOperand::from(u32::from(r)),
+                        )) {
+                            return true;
+                        }
+                    }
+                    false
+                })
+            };
             let returned_classes: FxHashSet<u32> = ops
                 .iter()
                 .enumerate()
@@ -870,8 +901,10 @@ impl Emitter<'_, '_> {
                 .collect();
             deferred_cands.sort_unstable_by_key(|&(cls, _, _)| cls);
             for (cls, op_pc, spec) in deferred_cands {
-                if in_loop(op_pc)
-                    || coalesced_classes.contains(&cls)
+                if usize::from(self.scratch_arrays_claimed) >= runtime::SCRATCH_ARRAY_LANES {
+                    break;
+                }
+                if coalesced_classes.contains(&cls)
                     || edge_classes.contains(&cls)
                     || returned_classes.contains(&cls)
                 {
@@ -887,6 +920,26 @@ impl Emitter<'_, '_> {
                 let Some(field_idx) = vobj.slot_of(&spec.key) else {
                     continue;
                 };
+                let mut check_classes = vec![cls];
+                for (op_index, op) in ops.iter().enumerate() {
+                    if !reachable[op_index] || !can_return[op_index] {
+                        continue;
+                    }
+                    if let Step::Load(_, src, ic_index) = op.step
+                        && classes.register(op_index, src) == cls
+                    {
+                        let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
+                        if key == spec.key {
+                            let dst_cls = classes.result(op_index, 0);
+                            if dst_cls != 0 && !check_classes.contains(&dst_cls) {
+                                check_classes.push(dst_cls);
+                            }
+                        }
+                    }
+                }
+                if live_at_enclosing_header(&check_classes, op_pc) {
+                    continue;
+                }
                 if virtual_array_escapes(
                     function,
                     selected,
@@ -902,18 +955,20 @@ impl Emitter<'_, '_> {
                 ) {
                     continue;
                 }
+                let lane = self.scratch_arrays_claimed;
+                self.scratch_arrays_claimed += 1;
                 let id = self.next_virtual_id;
                 self.next_virtual_id += 1;
-                let (base, len, active) = self.scratch_array_vars;
+                let (base, len, active) = self.scratch_array_vars[usize::from(lane)];
                 let va = VirtualArray {
                     id,
+                    lane,
                     base,
                     len,
                     active,
                     function_ptr: std::ptr::from_ref(function) as usize,
                 };
-                self.scratch_array_claimed = true;
-                owned_virtual_array = Some(va);
+                owned_virtual_arrays.push(va);
                 virtual_deferred_arrays.insert(
                     op_pc,
                     (
@@ -923,21 +978,8 @@ impl Emitter<'_, '_> {
                         va,
                     ),
                 );
-                for (op_index, op) in ops.iter().enumerate() {
-                    if !reachable[op_index] || !can_return[op_index] {
-                        continue;
-                    }
-                    if let Step::Load(_, src, ic_index) = op.step
-                        && classes.register(op_index, src) == cls
-                    {
-                        let key: PropertyKey = function.code().ic[ic_index].name.clone().into();
-                        if key == spec.key {
-                            let dst_cls = classes.result(op_index, 0);
-                            if dst_cls != 0 {
-                                virtual_arrays.insert(dst_cls, va);
-                            }
-                        }
-                    }
+                for &dst_cls in &check_classes[1..] {
+                    virtual_arrays.insert(dst_cls, va);
                 }
                 if let Some(vobj_mut) = virtuals.get_mut(&cls) {
                     vobj_mut.deferred_array = Some(DeferredArray {
@@ -946,62 +988,66 @@ impl Emitter<'_, '_> {
                         array: va,
                     });
                 }
-                break;
             }
 
-            // 2. Otherwise try a standalone non-escaping `[]` or `new Array()`.
-            if !self.scratch_array_claimed {
-                for (op_index, op) in ops.iter().enumerate() {
-                    if !reachable[op_index] || !can_return[op_index] || in_loop(op.pc) {
-                        continue;
-                    }
-                    let array_callee_bits = match op.step {
-                        Step::NewArray(_) => None,
-                        Step::Construct(0) => {
-                            let Some(ConstructSite::Array { callee_bits }) =
-                                selected.constructs.get(&op.pc)
-                            else {
-                                continue;
-                            };
-                            Some(*callee_bits)
-                        }
-                        _ => continue,
-                    };
-                    let cls = classes.result(op_index, 0);
-                    if cls == 0 || virtual_arrays.contains_key(&cls) {
-                        continue;
-                    }
-                    if virtual_array_escapes(
-                        function,
-                        selected,
-                        classes,
-                        opaque,
-                        &reachable,
-                        can_return,
-                        &afters,
-                        &[cls],
-                        None,
-                        self.self_materializes,
-                        0,
-                    ) {
-                        continue;
-                    }
-                    let id = self.next_virtual_id;
-                    self.next_virtual_id += 1;
-                    let (base, len, active) = self.scratch_array_vars;
-                    let va = VirtualArray {
-                        id,
-                        base,
-                        len,
-                        active,
-                        function_ptr: std::ptr::from_ref(function) as usize,
-                    };
-                    self.scratch_array_claimed = true;
-                    owned_virtual_array = Some(va);
-                    virtual_arrays.insert(cls, va);
-                    virtual_array_creations.insert(op.pc, (va, array_callee_bits));
+            // 2. Otherwise try standalone non-escaping `[]` or `new Array()`.
+            for (op_index, op) in ops.iter().enumerate() {
+                if usize::from(self.scratch_arrays_claimed) >= runtime::SCRATCH_ARRAY_LANES {
                     break;
                 }
+                if !reachable[op_index] || !can_return[op_index] {
+                    continue;
+                }
+                let array_callee_bits = match op.step {
+                    Step::NewArray(_) => None,
+                    Step::Construct(0) => {
+                        let Some(ConstructSite::Array { callee_bits }) =
+                            selected.constructs.get(&op.pc)
+                        else {
+                            continue;
+                        };
+                        Some(*callee_bits)
+                    }
+                    _ => continue,
+                };
+                let cls = classes.result(op_index, 0);
+                if cls == 0
+                    || virtual_arrays.contains_key(&cls)
+                    || live_at_enclosing_header(&[cls], op.pc)
+                {
+                    continue;
+                }
+                if virtual_array_escapes(
+                    function,
+                    selected,
+                    classes,
+                    opaque,
+                    &reachable,
+                    can_return,
+                    &afters,
+                    &[cls],
+                    None,
+                    self.self_materializes,
+                    0,
+                ) {
+                    continue;
+                }
+                let lane = self.scratch_arrays_claimed;
+                self.scratch_arrays_claimed += 1;
+                let id = self.next_virtual_id;
+                self.next_virtual_id += 1;
+                let (base, len, active) = self.scratch_array_vars[usize::from(lane)];
+                let va = VirtualArray {
+                    id,
+                    lane,
+                    base,
+                    len,
+                    active,
+                    function_ptr: std::ptr::from_ref(function) as usize,
+                };
+                owned_virtual_arrays.push(va);
+                virtual_arrays.insert(cls, va);
+                virtual_array_creations.insert(op.pc, (va, array_callee_bits));
             }
         }
 
@@ -1012,7 +1058,7 @@ impl Emitter<'_, '_> {
             virtual_deferred_arrays,
             virtual_arrays,
             virtual_array_creations,
-            owned_virtual_array,
+            owned_virtual_arrays,
             virtual_op_states,
             virtual_edges,
         }

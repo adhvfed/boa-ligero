@@ -25,13 +25,15 @@ pub use r#static::StaticString;
 pub(crate) struct StringHeader(u64);
 
 impl StringHeader {
-    const UTF16: u64 = 1;
+    pub(crate) const UTF16: u64 = 1;
     const SLICE: u64 = 2;
     pub(crate) const STATIC: u64 = 4;
     pub(crate) const GROWABLE: u64 = 8;
     const GROWTH_CANDIDATE: u64 = 16;
+    pub(crate) const INTERNED: u64 = 32;
+    pub(crate) const NON_SIMPLE_MASK: u64 = Self::SLICE | Self::GROWABLE;
     pub(crate) const NON_SIMPLE_LATIN1_MASK: u64 = Self::SLICE | Self::GROWABLE | Self::UTF16;
-    pub(crate) const TAG_BITS: u32 = 5;
+    pub(crate) const TAG_BITS: u32 = 6;
     pub(crate) const MAX_LEN: usize = (u64::MAX >> Self::TAG_BITS) as usize;
 
     #[inline]
@@ -51,6 +53,12 @@ impl StringHeader {
     }
 
     #[inline]
+    pub(crate) const fn new_interned(len: usize, latin1: bool) -> Self {
+        let base = Self::new(len, JsStringKind::Static, latin1);
+        Self(base.0 | Self::INTERNED)
+    }
+
+    #[inline]
     pub(crate) const fn len(self) -> usize {
         (self.0 >> Self::TAG_BITS) as usize
     }
@@ -58,6 +66,16 @@ impl StringHeader {
     #[inline]
     pub(crate) const fn is_static(self) -> bool {
         self.0 & Self::STATIC != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_interned(self) -> bool {
+        self.0 & Self::INTERNED != 0
+    }
+
+    #[inline]
+    pub(crate) const fn both_interned(self, other: Self) -> bool {
+        (self.0 & other.0 & Self::INTERNED) != 0
     }
 
     #[inline]

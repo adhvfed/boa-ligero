@@ -1001,15 +1001,15 @@ pub(in super::super) fn compile(
     // Self calls share the current artifact and its full clobber set.
     // Allocation and writes do not require a VM frame. Only publish this
     // entry to other artifacts under a shape-preserving contract below.
-    // A mutually recursive edge can also use the register ABI. Restrict
-    // these extra entries to read-only targets with a stable shape contract.
-    let lean_cycle = selected.recursive
-        && selected.stable_shape_preservation
+    // Read-only shape-preserving callees (including mutually recursive cycles and
+    // hot leaf/loop helpers like `sc_assq` or vector math) can publish a register-ABI
+    // lean entry for direct calls from other optimizing artifacts.
+    let lean_direct = selected.stable_shape_preservation
         && selected.preserves_shapes
         && selected.written_globals.is_empty()
         && selected.written_properties.is_empty()
         && selected.written_captured.is_empty();
-    let lean_self_entry = (selected.has_self_recursion || lean_cycle)
+    let lean_self_entry = (selected.has_self_recursion || lean_direct)
         && !selected.materializes
         && function.key.arguments <= 2
         && !function.plan.has_virtual_arguments
@@ -1071,14 +1071,18 @@ pub(in super::super) fn compile(
     };
     let returns = builder.create_block();
     builder.append_block_param(returns, WORD);
-    let scratch_array_base = builder.declare_var(WORD);
-    let scratch_array_len = builder.declare_var(WORD);
-    let scratch_array_active = builder.declare_var(types::I8);
     let scratch_zero_word = builder.ins().iconst(WORD, 0);
     let scratch_zero_i8 = builder.ins().iconst(types::I8, 0);
-    builder.def_var(scratch_array_base, scratch_zero_word);
-    builder.def_var(scratch_array_len, scratch_zero_word);
-    builder.def_var(scratch_array_active, scratch_zero_i8);
+    let scratch_array_vars: [(Variable, Variable, Variable); runtime::SCRATCH_ARRAY_LANES] =
+        std::array::from_fn(|_| {
+            let base = builder.declare_var(WORD);
+            let len = builder.declare_var(WORD);
+            let active = builder.declare_var(types::I8);
+            builder.def_var(base, scratch_zero_word);
+            builder.def_var(len, scratch_zero_word);
+            builder.def_var(active, scratch_zero_i8);
+            (base, len, active)
+        });
     let dependencies = Dependencies::default();
     let initial_field_rep_gen = crate::object::shape::shared_shape::FIELD_REP_GEN
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -1184,8 +1188,8 @@ pub(in super::super) fn compile(
         pinned_const_objects: FxHashSet::default(),
         nonzero: Vec::new(),
         next_virtual_id: 0,
-        scratch_array_vars: (scratch_array_base, scratch_array_len, scratch_array_active),
-        scratch_array_claimed: false,
+        scratch_array_vars,
+        scratch_arrays_claimed: 0,
         next_alias: 1,
         saved_frame: ScratchSlot::default(),
         frame_state: ScratchSlot::default(),
@@ -1573,13 +1577,11 @@ pub(in super::super) fn compile(
         realm_clean_env_gen.filter(|_| root_poison_addr == realm_global_poison_addr);
     let passes_holder_in_second =
         selected.has_self_recursion && function.key.arguments <= 1 && has_primary_holder;
-    // A call from another artifact supplies a zero validity mask. With
-    // no primary holder this is a conservative cold entry: all cached facts
-    // must be proved in the callee. A holder can depend on the external
-    // wrapper having checked the cache generation, so keep its restriction.
-    let publish_direct_lean = lean_self_entry
-        && selected.preserves_shapes
-        && (!has_primary_holder || valid_mask_cacheables.first().copied().unwrap_or(0) == 0);
+    // Direct lean callers from other artifacts verify this artifact's
+    // `const_deps` (syncing `ConstMaskCache::generation` to `Tier::const_gen`)
+    // and pass zero for the incoming mask/holder, so `init_const_mask_cache_lean`
+    // safely reads generation-checked cached masks and primary holder data.
+    let publish_direct_lean = lean_self_entry && selected.preserves_shapes;
     let needs_field_rep_check = (check_field_reps && !dependencies.field_reps.deps.is_empty())
         || !dependencies.field_reps.lean_callees.is_empty();
     let needs_const_deps_check = !dependencies.const_deps.deps.is_empty()
@@ -2223,11 +2225,11 @@ struct Emitter<'a, 'b> {
     nonzero: Vec<Value>,
     /// Monotonic identity counter for scalar-replaced virtual objects.
     next_virtual_id: u32,
-    /// Pre-declared `(base, len, active)` SSA variables for the single LIFO
-    /// scratch-backed `VirtualArray` allowed per compiled function.
-    scratch_array_vars: (Variable, Variable, Variable),
-    /// Whether any frame in this compiled function has claimed `scratch_array_vars`.
-    scratch_array_claimed: bool,
+    /// Pre-declared `(base, len, active)` SSA variables per LIFO scratch-backed
+    /// `VirtualArray` lane allowed in a compiled function.
+    scratch_array_vars: [(Variable, Variable, Variable); runtime::SCRATCH_ARRAY_LANES],
+    /// Number of scratch lanes claimed by frames in this compiled function (`0..=SCRATCH_ARRAY_LANES`).
+    scratch_arrays_claimed: u8,
     /// Monotonic canonical alias ID counter shared across inlined frames for `slot_cache`.
     next_alias: u32,
     // Exit capture copies one inlined frame before spilling the next. Its
@@ -2342,6 +2344,24 @@ pub(super) enum FieldRepDirty {
 impl FieldRepDirty {
     pub(super) fn is_none(&self) -> bool {
         matches!(self, Self::None)
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Any, _) | (_, Self::None) => {}
+            (_, Self::Any) => *self = Self::Any,
+            (Self::None, other) => *self = other,
+            (Self::Shapes(dst), Self::Shapes(src)) => {
+                for shape in src {
+                    if !dst
+                        .iter()
+                        .any(|existing| existing.to_addr_usize() == shape.to_addr_usize())
+                    {
+                        dst.push(shape);
+                    }
+                }
+            }
+        }
     }
 }
 

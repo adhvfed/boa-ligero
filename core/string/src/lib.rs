@@ -536,6 +536,11 @@ impl JsString {
     #[doc(hidden)]
     pub const JIT_STATIC_FLAG: u64 = StringHeader::STATIC;
 
+    /// Bit in the `StringHeader` at offset 0 indicating a canonical interned string
+    /// whose inequality against any other interned string is decided by pointer identity alone.
+    #[doc(hidden)]
+    pub const JIT_INTERNED_FLAG: u64 = StringHeader::INTERNED;
+
     /// Exact tag for the growable one-byte string layout.
     #[doc(hidden)]
     pub const JIT_GROWABLE_LATIN1_TAG: u64 = StringHeader::GROWABLE;
@@ -552,6 +557,15 @@ impl JsString {
     /// Bit shift of the code unit length stored in `StringHeader`.
     #[doc(hidden)]
     pub const JIT_TAG_BITS: u32 = StringHeader::TAG_BITS;
+
+    /// Flag bit in `StringHeader` indicating UTF-16 code units.
+    #[doc(hidden)]
+    pub const JIT_UTF16_FLAG: u64 = StringHeader::UTF16;
+
+    /// Mask of `StringHeader` tag bits that must be zero for a sequence or static string
+    /// (either Latin1 or UTF-16).
+    #[doc(hidden)]
+    pub const JIT_NON_SIMPLE_MASK: u64 = StringHeader::NON_SIMPLE_MASK;
 
     /// Mask of `StringHeader` tag bits that must be zero for a Latin1 sequence or static string.
     #[doc(hidden)]
@@ -574,6 +588,13 @@ impl JsString {
     #[must_use]
     pub fn is_static(&self) -> bool {
         self.header().is_static()
+    }
+
+    /// Check if this is a canonical interned static string.
+    #[inline]
+    #[must_use]
+    pub fn is_interned(&self) -> bool {
+        self.header().is_interned()
     }
 
     #[inline]
@@ -624,10 +645,11 @@ impl JsString {
                 }
                 bytes
             };
-            let mut strings = [StaticString::new(JsStr::latin1(&[])); 256];
+            let mut strings = [StaticString::new_interned(JsStr::latin1(&[])); 256];
             let mut i = 0;
             while i < strings.len() {
-                strings[i] = StaticString::new(JsStr::latin1(std::slice::from_ref(&BYTES[i])));
+                strings[i] =
+                    StaticString::new_interned(JsStr::latin1(std::slice::from_ref(&BYTES[i])));
                 i += 1;
             }
             strings
@@ -1423,7 +1445,15 @@ impl Ord for JsString {
 impl PartialEq for JsString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Self::ptr_eq(self, other) || (self.len() == other.len() && self.as_str() == other.as_str())
+        if Self::ptr_eq(self, other) {
+            return true;
+        }
+        let lh = self.header();
+        let rh = other.header();
+        if lh.both_interned(rh) {
+            return false;
+        }
+        lh.len() == rh.len() && self.as_str() == other.as_str()
     }
 }
 

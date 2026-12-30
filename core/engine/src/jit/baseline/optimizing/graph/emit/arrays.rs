@@ -2209,22 +2209,59 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn init_virtual_array(&mut self, va: VirtualArray) {
-        let objects = self.object_roots_ptr();
-        let base = self.builder.ins().load(
-            WORD,
-            MemFlags::trusted(),
-            objects,
-            offset_of!(ObjectRoots, scratch_len) as i32,
-        );
-        let zero = self.word(0);
-        let one = self.builder.ins().iconst(types::I8, 1);
-        self.builder.def_var(va.base, base);
-        self.builder.def_var(va.len, zero);
-        self.builder.def_var(va.active, one);
+    #[inline]
+    fn scratch_len_offset(lane: u8) -> i32 {
+        (offset_of!(ObjectRoots, scratch_len) + usize::from(lane) * size_of::<usize>()) as i32
     }
 
-    pub(super) fn cleanup_virtual_array_vars(&mut self, base: Variable, active: Variable) {
+    #[inline]
+    fn scratch_slots_offset(lane: u8) -> i64 {
+        (offset_of!(ObjectRoots, scratch_slots)
+            + usize::from(lane) * runtime::SCRATCH_ARRAY_CAP * size_of::<JsValue>()) as i64
+    }
+
+    pub(super) fn init_virtual_array(&mut self, va: VirtualArray) {
+        let len_off = Self::scratch_len_offset(va.lane);
+        let is_active = self.builder.use_var(va.active);
+        let already_active = self.create_block();
+        let fresh = self.create_block();
+        let done = self.create_block();
+        self.builder
+            .ins()
+            .brif(is_active, already_active, &[], fresh, &[]);
+
+        // Re-entering a loop-local virtual array creation: rewind `scratch_len[lane]`
+        // back to `va.base` so the previous iteration's dead elements are reclaimed.
+        self.builder.switch_to_block(already_active);
+        let objects = self.object_roots_ptr();
+        let saved_base = self.builder.use_var(va.base);
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), saved_base, objects, len_off);
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(fresh);
+        let objects = self.object_roots_ptr();
+        let base = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), objects, len_off);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder.def_var(va.base, base);
+        self.builder.def_var(va.active, one);
+        self.builder.ins().jump(done, &[]);
+
+        self.builder.switch_to_block(done);
+        let zero = self.word(0);
+        self.builder.def_var(va.len, zero);
+    }
+
+    pub(super) fn cleanup_virtual_array_vars(
+        &mut self,
+        lane: u8,
+        base: Variable,
+        active: Variable,
+    ) {
         let is_active = self.builder.use_var(active);
         let reset = self.builder.create_block();
         let done = self.builder.create_block();
@@ -2236,7 +2273,7 @@ impl Emitter<'_, '_> {
             MemFlags::trusted(),
             saved_base,
             objects,
-            offset_of!(ObjectRoots, scratch_len) as i32,
+            Self::scratch_len_offset(lane),
         );
         let zero = self.builder.ins().iconst(types::I8, 0);
         self.builder.def_var(active, zero);
@@ -2244,13 +2281,13 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(done);
     }
 
-    fn scratch_array_slot(&mut self, index: Value) -> Value {
+    fn scratch_array_slot(&mut self, lane: u8, index: Value) -> Value {
         let off = self.builder.ins().ishl_imm(index, 3);
         let objects = self.object_roots_ptr();
         let slots = self
             .builder
             .ins()
-            .iadd_imm(objects, offset_of!(ObjectRoots, scratch_slots) as i64);
+            .iadd_imm(objects, Self::scratch_slots_offset(lane));
         self.builder.ins().iadd(slots, off)
     }
 
@@ -2282,7 +2319,7 @@ impl Emitter<'_, '_> {
             runtime::SCRATCH_ARRAY_CAP as i64,
         );
         self.check(full, miss);
-        let slot = self.scratch_array_slot(idx);
+        let slot = self.scratch_array_slot(va.lane, idx);
         self.builder
             .ins()
             .store(MemFlags::trusted(), argument.bits, slot, 0);
@@ -2294,7 +2331,7 @@ impl Emitter<'_, '_> {
             MemFlags::trusted(),
             new_scratch_len,
             objects,
-            offset_of!(ObjectRoots, scratch_len) as i32,
+            Self::scratch_len_offset(va.lane),
         );
         let new_len32 = self.builder.ins().ireduce(types::I32, new_len);
         self.integer_value(new_len32)
@@ -2324,7 +2361,7 @@ impl Emitter<'_, '_> {
         let base = self.builder.use_var(va.base);
         let new_len = self.builder.ins().iadd_imm(len, -1);
         let idx = self.builder.ins().iadd(base, new_len);
-        let slot = self.scratch_array_slot(idx);
+        let slot = self.scratch_array_slot(va.lane, idx);
         let elem_bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         if !self.no_gc && !no_gc_object {
             let owns = is_owning(self.builder, elem_bits);
@@ -2346,7 +2383,7 @@ impl Emitter<'_, '_> {
             MemFlags::trusted(),
             idx,
             objects,
-            offset_of!(ObjectRoots, scratch_len) as i32,
+            Self::scratch_len_offset(va.lane),
         );
         self.builder.ins().jump(done, &[elem_bits.into()]);
 
@@ -2372,7 +2409,7 @@ impl Emitter<'_, '_> {
         self.check(oob, miss);
         let base = self.builder.use_var(va.base);
         let idx = self.builder.ins().iadd(base, index);
-        let slot = self.scratch_array_slot(idx);
+        let slot = self.scratch_array_slot(va.lane, idx);
         let elem_bits = self.builder.ins().load(WORD, MemFlags::trusted(), slot, 0);
         if !self.no_gc && !no_gc_object {
             let owns = is_owning(self.builder, elem_bits);
@@ -2410,7 +2447,7 @@ impl Emitter<'_, '_> {
         }
         let base = self.builder.use_var(va.base);
         let idx = self.builder.ins().iadd(base, index);
-        let slot = self.scratch_array_slot(idx);
+        let slot = self.scratch_array_slot(va.lane, idx);
         self.builder
             .ins()
             .store(MemFlags::trusted(), src.bits, slot, 0);

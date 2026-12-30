@@ -155,8 +155,9 @@ impl Emitter<'_, '_> {
         } else {
             inputs[1]
         };
-        let vclosure_id = vclosure.map(|(id, _)| id);
-        let has_vclosure_tail = vclosure.is_some_and(|(_, has_tail)| has_tail);
+        let vclosure_id = vclosure.map(|(id, _, _)| id);
+        let has_vclosure_tail = vclosure.is_some_and(|(_, has_tail, _)| has_tail);
+        let has_vclosure_sloppy_tail = vclosure.is_some_and(|(_, _, has_sloppy)| has_sloppy);
         let ancestor_lazy_own_slots: usize = self
             .vclosure_frames
             .iter()
@@ -250,6 +251,7 @@ impl Emitter<'_, '_> {
             input_ptr,
             self_tail_call,
             vclosure_tail_input_slots,
+            vclosure_tail_depth_var,
             vclosure_tail_entry_bases,
             vclosure_tail_compact_buf,
             root_bases,
@@ -293,6 +295,7 @@ impl Emitter<'_, '_> {
                 None,
                 None,
                 None,
+                None,
                 root_bases,
             )
         } else if has_vclosure_tail {
@@ -300,6 +303,8 @@ impl Emitter<'_, '_> {
                 .iter()
                 .map(|&pair| Slot::new(self.builder, pair))
                 .collect();
+            let depth_var = self.builder.declare_var(WORD);
+            self.builder.def_var(depth_var, depth);
             let entry_root_bases = self.reclaims_roots.then(|| {
                 let obj_var = self.builder.declare_var(WORD);
                 let own_var = self.builder.declare_var(WORD);
@@ -323,6 +328,7 @@ impl Emitter<'_, '_> {
                 None,
                 None,
                 Some(input_slots),
+                Some(depth_var),
                 entry_root_bases,
                 Some(compact_buf),
                 root_bases,
@@ -330,7 +336,7 @@ impl Emitter<'_, '_> {
         } else {
             let root_bases = (self.reclaims_roots && function.plan.has_loop_count)
                 .then(|| RootBases::Static(self.root_count::<true>(), self.root_count::<false>()));
-            (input_ptr, None, None, None, None, root_bases)
+            (input_ptr, None, None, None, None, None, root_bases)
         };
         let blocks: FxHashMap<_, _> = function
             .plan
@@ -390,7 +396,7 @@ impl Emitter<'_, '_> {
             virtual_deferred_arrays,
             virtual_arrays,
             virtual_array_creations,
-            owned_virtual_array,
+            owned_virtual_arrays,
             virtual_op_states,
             virtual_edges,
         } = if staged_init.is_some() {
@@ -481,6 +487,7 @@ impl Emitter<'_, '_> {
                         id: vobj.id,
                         keys: Rc::clone(&vobj.keys),
                         growing: vobj.states.is_some(),
+                        state_keys: vobj.states.as_ref().map(|s| Rc::clone(&s.state_keys)),
                     },
                 );
                 unique_vobjs.entry(vobj.id).or_insert_with(|| vobj.clone());
@@ -508,8 +515,6 @@ impl Emitter<'_, '_> {
                         .iter()
                         .map(|&ty| (ty, ty.is_float()))
                         .collect()
-                } else if vobj.states.is_some() {
-                    vec![(KnownType::Any, false); vobj.keys.len()]
                 } else {
                     let mut vec = vec![(KnownType::Bottom, false); vobj.keys.len()];
                     if let Some(ref def) = vobj.deferred {
@@ -530,6 +535,7 @@ impl Emitter<'_, '_> {
                     virtual_constructs: &virtual_constructs,
                     virtual_deferred_constructs: &virtual_deferred_constructs,
                     copy_edges: &copy_edges,
+                    virtual_op_states: &virtual_op_states,
                     field_types: &mut field_types_map,
                     forced_f64: &forced_f64,
                 };
@@ -552,9 +558,10 @@ impl Emitter<'_, '_> {
                     Some(&mut fr),
                 );
                 final_field_types = field_types_map;
+                let allow_insert = pass < 3;
                 let mut need_rerun = false;
                 for (&id, vobj) in &unique_vobjs {
-                    if external_vobj_ids.contains(&id) || vobj.states.is_some() {
+                    if external_vobj_ids.contains(&id) {
                         continue;
                     }
                     let def_idx = vobj.deferred.as_ref().map(|d| d.field_idx);
@@ -565,7 +572,7 @@ impl Emitter<'_, '_> {
                             }
                             let key = (id, slot_idx);
                             if ty.is_number() && has_float {
-                                if forced_f64.insert(key) && !ty.is_float() {
+                                if allow_insert && forced_f64.insert(key) && !ty.is_float() {
                                     need_rerun = true;
                                 }
                             } else if forced_f64.remove(&key) {
@@ -575,13 +582,13 @@ impl Emitter<'_, '_> {
                     }
                 }
                 pass += 1;
-                if !need_rerun || pass >= 4 {
+                if !need_rerun {
                     break;
                 }
             }
             let zero_f64 = self.builder.ins().f64const(0.0);
             for (&id, vobj) in &unique_vobjs {
-                if external_vobj_ids.contains(&id) || vobj.states.is_some() {
+                if external_vobj_ids.contains(&id) {
                     continue;
                 }
                 if let Some(fields) = final_field_types.get(&id) {
@@ -845,7 +852,14 @@ impl Emitter<'_, '_> {
                         && (selected.boundary_calls.contains(&op.pc)
                             || selected.calls.get(&op.pc).is_some_and(|s| s.boundary)))
                     || (matches!(op.step, Step::Construct(_))
-                        && selected.boundary_calls.contains(&op.pc));
+                        && (selected.boundary_calls.contains(&op.pc)
+                            || selected.constructs.get(&op.pc).is_some_and(|site| {
+                                matches!(
+                                    site,
+                                    ConstructSite::Ordinary(ord)
+                                        if matches!(ord.target, Call::Native(_, _, true, ..))
+                                )
+                            })));
                 if is_loop_site {
                     mark_mat(idx, &mut may_be_materialized, &mut mat_pending);
                 }
@@ -1238,7 +1252,7 @@ impl Emitter<'_, '_> {
             virtual_arrays,
             virtual_array_creations,
             virtual_deferred_arrays,
-            owned_virtual_array,
+            owned_virtual_arrays,
             virtual_args,
             virtual_constructs,
             virtual_deferred_constructs,
@@ -1290,6 +1304,7 @@ impl Emitter<'_, '_> {
                 || vclosure.is_some()
                 || (!self.vclosure_frames.is_empty() && lazy_vm_env.is_some()),
             vclosure_tail_input_slots: vclosure_tail_input_slots.clone(),
+            vclosure_tail_depth_var,
         };
         let mut own_defined_vclosures: Vec<u32> = Vec::new();
         if !selected.virtual_closures.is_empty() {
@@ -1344,12 +1359,16 @@ impl Emitter<'_, '_> {
                 global_this_bits,
             });
         }
-        if let Some((vc_id, true)) = vclosure {
+        if let Some((vc_id, true, _)) = vclosure {
             self.vclosure_targets.insert(
                 vc_id,
                 VClosureTailTarget {
                     entry_block: frame.blocks[&0],
                     input_slots: vclosure_tail_input_slots.expect("has_vclosure_tail input slots"),
+                    depth_var: vclosure_tail_depth_var.expect("has_vclosure_tail depth var"),
+                    has_sloppy_tail: has_vclosure_sloppy_tail,
+                    frame_stack: function.frame_stack(),
+                    inline_stack: max_inline_stack(function, selected),
                     entry_root_bases: vclosure_tail_entry_bases,
                     compact_buf: vclosure_tail_compact_buf.expect("has_vclosure_tail compact buf"),
                     vclosure_frame_depth,
@@ -2590,7 +2609,7 @@ impl Emitter<'_, '_> {
                 self.emit_miss(&frame, op_index, operation, callers);
             }
         }
-        if let Some((vc_id, true)) = vclosure {
+        if let Some((vc_id, true, _)) = vclosure {
             self.vclosure_targets.remove(&vc_id);
         }
         if frame.vclosure_frame_pushed {

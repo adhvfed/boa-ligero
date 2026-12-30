@@ -641,11 +641,16 @@ impl Emitter<'_, '_> {
                 }
                 let fn_word = self.word(va.function_ptr);
                 let base = self.builder.use_var(va.base);
+                let base_and_lane = if va.lane == 0 {
+                    base
+                } else {
+                    self.builder.ins().bor_imm(base, i64::from(va.lane) << 32)
+                };
                 let len = self.builder.use_var(va.len);
                 let owner = self.helper(
                     self.signatures.read,
                     materialize_virtual_array as *const () as usize,
-                    &[self.activation, fn_word, base, len],
+                    &[self.activation, fn_word, base_and_lane, len],
                 );
                 let pair = self.root_value(owner);
                 materialized.insert(va.id, pair);

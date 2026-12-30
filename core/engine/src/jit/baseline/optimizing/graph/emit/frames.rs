@@ -83,12 +83,21 @@ pub(super) struct ActiveVClosureFrame {
 pub(super) struct VClosureTailTarget {
     pub(super) entry_block: Block,
     pub(super) input_slots: Vec<Slot>,
+    pub(super) depth_var: Variable,
+    pub(super) has_sloppy_tail: bool,
+    pub(super) frame_stack: usize,
+    pub(super) inline_stack: usize,
     pub(super) entry_root_bases: Option<(Variable, Variable)>,
     pub(super) compact_buf: StackSlot,
     pub(super) vclosure_frame_depth: usize,
 }
 
 impl Frame<'_> {
+    pub(super) fn current_depth(&self, builder: &mut FunctionBuilder<'_>) -> Value {
+        self.vclosure_tail_depth_var
+            .map_or(self.depth, |var| builder.use_var(var))
+    }
+
     pub(super) fn in_loop(&self, pc: u32) -> bool {
         self.loop_max_pc
             .iter()
@@ -203,8 +212,8 @@ pub(super) struct FrameEntry<'a> {
     pub(super) return_no_gc_object: bool,
     /// Whether this frame was entered as a `[[Construct]]` call.
     pub(super) is_construct: bool,
-    /// When `Some((vc_id, has_tail_calls))`, this frame is an inlined virtual closure.
-    pub(super) vclosure: Option<(u32, bool)>,
+    /// When `Some((vc_id, has_tail_calls, has_sloppy_tail_calls))`, this frame is an inlined virtual closure.
+    pub(super) vclosure: Option<(u32, bool, bool)>,
     /// Caller float-demand hints propagated into this frame's `value_types`.
     pub(super) float_demand: FloatDemandHint,
 }

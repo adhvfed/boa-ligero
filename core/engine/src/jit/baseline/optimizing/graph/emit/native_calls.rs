@@ -129,6 +129,92 @@ impl Emitter<'_, '_> {
         (prev, prev_env)
     }
 
+    pub(super) fn in_sloppy_vclosure(&self) -> bool {
+        self.vclosure_targets.values().any(|t| t.has_sloppy_tail)
+    }
+
+    pub(super) fn emit_sloppy_depth_check(&mut self, depth: Value, miss: Block) {
+        let max_depth = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, max_depth) as i32,
+        );
+        let overflow = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, depth, max_depth);
+        let ovf_blk = self.builder.create_block();
+        let ok_blk = self.builder.create_block();
+        self.builder.set_cold_block(ovf_blk);
+        self.builder.ins().brif(overflow, ovf_blk, &[], ok_blk, &[]);
+        self.builder.switch_to_block(ovf_blk);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            one,
+            self.activation,
+            offset_of!(Activation, stack_overflow) as i32,
+        );
+        self.builder.ins().jump(miss, &[]);
+        self.builder.switch_to_block(ok_blk);
+    }
+
+    pub(super) fn emit_sloppy_tail_overflow_check(
+        &mut self,
+        next_depth: Value,
+        frame_stack: usize,
+        inline_stack: usize,
+        miss: Block,
+    ) {
+        let max_depth = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, max_depth) as i32,
+        );
+        let depth_ovf = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, next_depth, max_depth);
+        let remaining = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            self.activation,
+            offset_of!(Activation, remaining_stack) as i32,
+        );
+        let needed = frame_stack.saturating_add(inline_stack);
+        let stack_ovf =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, remaining, needed as i64);
+        let overflow = self.builder.ins().bor(depth_ovf, stack_ovf);
+        let ovf_blk = self.builder.create_block();
+        let ok_blk = self.builder.create_block();
+        self.builder.set_cold_block(ovf_blk);
+        self.builder.ins().brif(overflow, ovf_blk, &[], ok_blk, &[]);
+        self.builder.switch_to_block(ovf_blk);
+        let one = self.builder.ins().iconst(types::I8, 1);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            one,
+            self.activation,
+            offset_of!(Activation, stack_overflow) as i32,
+        );
+        self.builder.ins().jump(miss, &[]);
+        self.builder.switch_to_block(ok_blk);
+        let reduced = self
+            .builder
+            .ins()
+            .iadd_imm(remaining, -(frame_stack as i64));
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            reduced,
+            self.activation,
+            offset_of!(Activation, remaining_stack) as i32,
+        );
+    }
+
     pub(super) fn emit_tail_call_depth_check(&mut self, depth: Value, miss: Block) {
         let tail_limit = self.builder.ins().load(
             WORD,
@@ -383,7 +469,7 @@ impl Emitter<'_, '_> {
         });
         let saved_remaining =
             saved_remaining.unwrap_or_else(|| self.subtract_remaining_stack(caller_stack));
-        if !callee_no_gc {
+        if !callee_no_gc || !return_ty.is_non_owning() {
             self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
         }
         self.owned_roots_emitted = self.owned_roots_emitted.wrapping_add(1);
@@ -505,79 +591,52 @@ impl Emitter<'_, '_> {
         const _: () = assert!(HIGH.is_power_of_two() && BATCH.is_power_of_two() && HIGH >= BATCH);
         let shift = i64::from((HIGH / BATCH).ilog2());
 
-        let Some(object_base) = object_base else {
-            // `callee_no_gc` never pushes to `ObjectRoots`; check only `OwnedRoots`.
-            let owned_count = self.root_count::<false>();
-            let owned = self.builder.ins().isub(owned_count, owned_base);
-            let scaled = self.builder.ins().ushr_imm(owned_count, shift);
-            let combined = self.builder.ins().bor(owned, scaled);
-            let any_high = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThanOrEqual,
-                combined,
-                BATCH as i64,
-            );
-            let done = self.builder.create_block();
-            let check_reclaim = self.builder.create_block();
-            self.builder.set_cold_block(check_reclaim);
-            self.builder
-                .ins()
-                .brif(any_high, check_reclaim, &[], done, &[]);
+        if let Some(object_base) = object_base {
+            if return_ty.is_non_owning() {
+                // Non-owning return values can never reference any object pushed by
+                // the callee, so resetting `objects.len = object_base` unconditionally
+                // reclaims all callee `ObjectRoots` in one store without a branch.
+                self.set_object_count(object_base);
+            } else {
+                // Reclaim all callee `ObjectRoots` inline in O(1): if `obj_count > object_base`,
+                // keep only `value` at `slots[object_base]` iff it is an Object, avoiding any
+                // C helper call and preventing dead callee subgraphs from accumulating.
+                let object_count = self.root_count::<true>();
+                let grew =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThan, object_count, object_base);
+                let reclaim_obj = self.create_block();
+                let after_obj = self.create_block();
+                self.builder
+                    .ins()
+                    .brif(grew, reclaim_obj, &[], after_obj, &[]);
 
-            self.builder.switch_to_block(check_reclaim);
-            let obj_cur = self.root_count::<true>();
-            self.invoke(
-                self.signatures.release_call_roots,
-                runtime::release_call_roots as *const () as usize,
-                &[self.activation, obj_cur, owned_base, value.bits],
-            );
-            self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(reclaim_obj);
+                let slot_addr = self.object_root_slot(object_base);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), value.bits, slot_addr, 0);
+                let tag = self.tag(value.bits);
+                let is_obj = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    tag,
+                    jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                );
+                let keep = self.builder.ins().uextend(WORD, is_obj);
+                let new_len = self.builder.ins().iadd(object_base, keep);
+                self.set_object_count(new_len);
+                self.builder.ins().jump(after_obj, &[]);
 
-            self.builder.switch_to_block(done);
-            return value;
-        };
-
-        if return_ty.is_non_owning() {
-            // Non-owning return values can never reference any object pushed by
-            // the callee, so resetting `objects.len = object_base` unconditionally
-            // reclaims all callee `ObjectRoots` in one store without a branch or
-            // helper call, leaving only the `OwnedRoots` check.
-            self.set_object_count(object_base);
-            let owned_count = self.root_count::<false>();
-            let owned = self.builder.ins().isub(owned_count, owned_base);
-            let scaled = self.builder.ins().ushr_imm(owned_count, shift);
-            let combined = self.builder.ins().bor(owned, scaled);
-            let any_high = self.builder.ins().icmp_imm(
-                IntCC::UnsignedGreaterThanOrEqual,
-                combined,
-                BATCH as i64,
-            );
-            let done = self.builder.create_block();
-            let slow_reclaim = self.builder.create_block();
-            self.builder.set_cold_block(slow_reclaim);
-            self.builder
-                .ins()
-                .brif(any_high, slow_reclaim, &[], done, &[]);
-
-            self.builder.switch_to_block(slow_reclaim);
-            self.invoke(
-                self.signatures.release_call_roots,
-                runtime::release_call_roots as *const () as usize,
-                &[self.activation, object_base, owned_base, value.bits],
-            );
-            self.builder.ins().jump(done, &[]);
-
-            self.builder.switch_to_block(done);
-            return value;
+                self.builder.switch_to_block(after_obj);
+            }
         }
 
-        let object_count = self.root_count::<true>();
+        // `ObjectRoots` is already reclaimed above; check only `OwnedRoots` in batches.
         let owned_count = self.root_count::<false>();
-        let objects = self.builder.ins().isub(object_count, object_base);
         let owned = self.builder.ins().isub(owned_count, owned_base);
-        let growth = self.builder.ins().bor(objects, owned);
-        let counts = self.builder.ins().bor(object_count, owned_count);
-        let scaled = self.builder.ins().ushr_imm(counts, shift);
-        let combined = self.builder.ins().bor(growth, scaled);
+        let scaled = self.builder.ins().ushr_imm(owned_count, shift);
+        let combined = self.builder.ins().bor(owned, scaled);
         let any_high =
             self.builder
                 .ins()
@@ -590,10 +649,11 @@ impl Emitter<'_, '_> {
             .brif(any_high, check_reclaim, &[], done, &[]);
 
         self.builder.switch_to_block(check_reclaim);
+        let obj_cur = self.root_count::<true>();
         self.invoke(
             self.signatures.release_call_roots,
             runtime::release_call_roots as *const () as usize,
-            &[self.activation, object_base, owned_base, value.bits],
+            &[self.activation, obj_cur, owned_base, value.bits],
         );
         self.builder.ins().jump(done, &[]);
 
@@ -602,9 +662,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn failed(&mut self) {
-        if self.scratch_array_claimed {
-            let (base, _, active) = self.scratch_array_vars;
-            self.cleanup_virtual_array_vars(base, active);
+        for lane in 0..self.scratch_arrays_claimed {
+            let (base, _, active) = self.scratch_array_vars[usize::from(lane)];
+            self.cleanup_virtual_array_vars(lane, base, active);
         }
         let sentinel = self.word(runtime::DEOPT_SENTINEL as usize);
         self.builder.ins().return_(&[sentinel]);

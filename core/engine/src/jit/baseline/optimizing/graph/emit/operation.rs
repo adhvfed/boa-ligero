@@ -191,10 +191,31 @@ impl Emitter<'_, '_> {
                 } else if let Some(vobj) = frame.virtual_of(src_class) {
                     let key: PropertyKey = frame.function.code().ic[index].name.clone().into();
                     if let Some(layout) = &vobj.states {
-                        let value = self.load_growing_virtual(
-                            frame, op_index, op.pc, index, src_class, vobj, layout, &key, miss,
-                        );
-                        reg(dst).set_pair(self.builder, value);
+                        let mask = frame
+                            .virtual_op_states
+                            .get(&(op_index, src_class))
+                            .copied()
+                            .expect("growing virtual load must have state mask");
+                        let own_guaranteed = mask != 0
+                            && (0..layout.state_keys.len()).all(|s| {
+                                (mask & (1u32 << s)) == 0 || layout.state_keys[s].contains(&key)
+                            });
+                        if own_guaranteed
+                            && let Some(slot_idx) = vobj.slot_of(&key)
+                            && let FieldSlot::F64(var) = vobj.fields.borrow()[slot_idx]
+                        {
+                            if let Some(method) = frame.methods.get(&op.pc) {
+                                let no_target = self.word(0);
+                                self.builder.def_var(method.selector, no_target);
+                            }
+                            let value = self.builder.use_var(var);
+                            reg(dst).set_f64(self.builder, value);
+                        } else {
+                            let value = self.load_growing_virtual(
+                                frame, op_index, op.pc, index, src_class, vobj, layout, &key, miss,
+                            );
+                            reg(dst).set_pair(self.builder, value);
+                        }
                     } else if let Some(slot_idx) = vobj.slot_of(&key) {
                         if vobj
                             .deferred_array
@@ -1437,7 +1458,7 @@ impl Emitter<'_, '_> {
                 let fixed_idx = match src_ty.kind() {
                     KnownType::Int32 | KnownType::Float | KnownType::Number => Some(3),
                     KnownType::Bool => Some(2),
-                    KnownType::String | KnownType::TypeName => Some(4),
+                    KnownType::String | KnownType::StaticString | KnownType::TypeName => Some(4),
                     _ => match src_ty.as_const_bits() {
                         Some(b) if b == JsValue::undefined().jit_bits() => Some(0),
                         Some(b) if b == JsValue::null().jit_bits() => Some(1),
@@ -1644,7 +1665,7 @@ impl Emitter<'_, '_> {
             S::Power(dst, left, right) => {
                 let base = self.read_f64(reg(left), reg_ty(left), miss);
                 let exponent = self.read_f64(reg(right), reg_ty(right), miss);
-                let value = self.power(base, exponent, reg_ty(right));
+                let value = self.power(base, reg_ty(left), exponent, reg_ty(right));
                 reg(dst).set_f64(self.builder, value);
             }
             S::Remainder(dst, left, right) => {
@@ -1830,6 +1851,7 @@ impl Emitter<'_, '_> {
                     self.release_loop_roots(
                         frame,
                         target,
+                        op_index,
                         op.depth,
                         obj_emitted.then_some(objects),
                         own_emitted.then_some(owned),
@@ -1840,8 +1862,7 @@ impl Emitter<'_, '_> {
             }
             S::Call(argc) => {
                 if let Some(&vc_id) = frame.selected.vclosure_tail_calls.get(&op.pc) {
-                    debug_assert!(op.is_tail_call);
-                    self.emit_vclosure_tail_call(frame, op, argc, vc_id);
+                    self.emit_vclosure_tail_call(frame, op, argc, vc_id, miss);
                     next = None;
                 } else if let Some(site) = frame.selected.virtual_closures.get(&op.pc) {
                     self.emit_vclosure_call(frame, op_index, op, argc, site, callers, miss);
@@ -1852,7 +1873,7 @@ impl Emitter<'_, '_> {
                     frame.accumulator.set(self.builder, undefined);
                 } else if frame.selected.boundary_calls.contains(&op.pc) && callers.is_empty() {
                     if op.is_tail_call {
-                        let cur_depth = frame.depth;
+                        let cur_depth = frame.current_depth(self.builder);
                         let depth = self.builder.ins().iadd_imm(cur_depth, 1);
                         self.emit_tail_call_depth_check(depth, miss);
                     }
@@ -1889,7 +1910,11 @@ impl Emitter<'_, '_> {
                 let value = if frame.return_virtual.is_some() {
                     self.immediate(JsValue::undefined().jit_bits())
                 } else if let Some(vobj) = frame.virtual_of(frame.classes.accumulator(op_index)) {
-                    self.emit_materialize_live_virtual(vobj, miss)
+                    let pair = self.emit_materialize_live_virtual(vobj, miss);
+                    if !callers.is_empty() && frame.construct_miss.is_none() {
+                        self.flush_field_rep_dirty(miss);
+                    }
+                    pair
                 } else {
                     frame.accumulator.get(self.builder)
                 };
@@ -1920,8 +1945,8 @@ impl Emitter<'_, '_> {
                 {
                     self.emit_drop_lazy_vm_env_if_active(frame, false);
                 }
-                if let Some(va) = frame.owned_virtual_array {
-                    self.cleanup_virtual_array_vars(va.base, va.active);
+                for &va in &frame.owned_virtual_arrays {
+                    self.cleanup_virtual_array_vars(va.lane, va.base, va.active);
                 }
                 self.record_return_slot_cache();
                 self.record_return_known_arrays();

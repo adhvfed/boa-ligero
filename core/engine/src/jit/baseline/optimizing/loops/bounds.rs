@@ -282,6 +282,19 @@ pub(super) struct GuardedIv {
     pub(super) count: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LsrPointer {
+    pub(super) array: usize,
+    pub(super) init: Affine,
+    pub(super) stride: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LsrAccess {
+    pub(super) pointer: usize,
+    pub(super) offset_elems: i32,
+}
+
 pub(super) struct Bounds {
     /// Trip count = upper - lower + inclusive (when positive).
     pub(super) upper: Affine,
@@ -300,6 +313,11 @@ pub(super) struct Bounds {
     pub(super) before_test_writes: u64,
     /// True when every operation before the exit test is pure, integer-typed, and non-trapping.
     pub(super) before_test_pure: bool,
+    /// Pointer-increment LSR pointers initialized in the guarded preheader and
+    /// stepped by `stride * elem_size` on the loop backedge.
+    pub(super) lsr_pointers: Vec<LsrPointer>,
+    /// Per-op LSR access mapping aligned with `proven`.
+    pub(super) lsr_accesses: Vec<Option<LsrAccess>>,
 }
 
 struct Candidate {
@@ -442,6 +460,7 @@ impl Bounds {
             exit_live,
         )?;
         bounds.proven.rotate_right(rotation);
+        bounds.lsr_accesses.rotate_right(rotation);
         Some(bounds)
     }
 
@@ -588,6 +607,8 @@ impl Bounds {
             bounds.proven = phys_proven;
             bounds.iv = None;
         }
+        bounds.lsr_pointers.clear();
+        bounds.lsr_accesses.clear();
         Some(bounds)
     }
 
@@ -1218,6 +1239,8 @@ impl Bounds {
 
         let mut spans: Vec<Span> = Vec::new();
         let mut proven = vec![false; candidates.len()];
+        let mut lsr_pointers: Vec<LsrPointer> = Vec::new();
+        let mut lsr_accesses: Vec<Option<LsrAccess>> = vec![None; candidates.len()];
         let mut access_count = 0;
         for (index, candidate) in candidates.into_iter().enumerate() {
             let Some(Candidate {
@@ -1259,7 +1282,41 @@ impl Bounds {
                 });
             }
             proven[index] = true;
-            access_count += usize::from(array.is_some());
+            if let Some(arr) = array {
+                access_count += 1;
+                if code == 0
+                    && stride != 0
+                    && !layout.arrays[arr].is_boxed()
+                    && !layout.arrays[arr].is_typed()
+                {
+                    if let Some((ptr_idx, existing)) =
+                        lsr_pointers.iter().enumerate().find(|(_, p)| {
+                            p.array == arr
+                                && p.stride == stride
+                                && p.init.base == base
+                                && p.init.shift == shift
+                                && p.init.shift_sign == shift_sign
+                                && (offset - p.init.offset).abs() <= 16
+                        })
+                    {
+                        lsr_accesses[index] = Some(LsrAccess {
+                            pointer: ptr_idx,
+                            offset_elems: (offset - existing.init.offset) as i32,
+                        });
+                    } else if lsr_pointers.len() < 8 {
+                        let ptr_idx = lsr_pointers.len();
+                        lsr_pointers.push(LsrPointer {
+                            array: arr,
+                            init: expression,
+                            stride,
+                        });
+                        lsr_accesses[index] = Some(LsrAccess {
+                            pointer: ptr_idx,
+                            offset_elems: 0,
+                        });
+                    }
+                }
+            }
         }
         let arrays: Vec<_> = spans
             .iter()
@@ -1386,6 +1443,8 @@ impl Bounds {
                 exit_target,
                 before_test_writes,
                 before_test_pure,
+                lsr_pointers,
+                lsr_accesses,
             },
         )
     }

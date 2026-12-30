@@ -15139,3 +15139,318 @@ fn live_materialization_checks_fields_in_insertion_order_after_widening() {
     );
     assert!(stats.entries > 0, "{stats:?}");
 }
+
+#[test]
+fn growing_virtual_load_never_speculates_heap_ic_slot_rep() {
+    // Regression test for RayTrace `testIntersection`:
+    // `best` starts as a growing virtual `Info` with `best.distance = 2097153`
+    // (an Int32 whose IEEE-754 f64 bit pattern has low 32 bits `0x8000_0000`,
+    // i.e. `-2147483648` if misread as Int32). When merged in a loop with an
+    // inlined callee returning a growing virtual `info` that writes float
+    // `distance` on one path and omits `distance` on an early return:
+    // 1. `distance` is promoted to `FieldSlot::F64` (`forced_f64`), so `best.distance`
+    //    stores `2097153.0_f64` (`0x4140_0000_8000_0000`).
+    // 2. At `best.distance`, `distance` is not guaranteed own across all states,
+    //    while the heap IC only ever observed `SlotRep::Int32` on `(color, distance)`.
+    // 3. `value_types` must NOT fall through to the heap IC `SlotRep::Int32` for a
+    //    virtual receiver, or downstream arithmetic/comparisons will `ireduce` the
+    //    f64 bits to `-2147483648`.
+    let stats = differential(
+        r#"
+        function Color(r) { this.r = r; }
+        function Info() { this.color = new Color(0); }
+        Info.prototype.isHit = false;
+        Info.prototype.distance = null;
+        Info.prototype.hitCount = 0;
+
+        function Plane(d) { this.d = d; }
+        Plane.prototype.intersect = function(v) {
+            var info = new Info();
+            if (v === 0) return info;
+            var t = this.d / v;
+            if (t <= 0) return info;
+            info.isHit = true;
+            info.distance = t;
+            return info;
+        };
+
+        function Sphere(r) { this.r = r; }
+        Sphere.prototype.intersect = function(v) {
+            var info = new Info();
+            if (v > this.r) {
+                info.isHit = true;
+                info.distance = v - this.r + 0.5;
+            }
+            return info;
+        };
+
+        function testIntersection(shapes, v) {
+            var hits = 0;
+            var best = new Info();
+            best.distance = 2097153;
+            for (var i = 0; i < shapes.length; i++) {
+                var info = shapes[i].intersect(v);
+                if (info.isHit && info.distance >= 0 && info.distance < best.distance) {
+                    best = info;
+                    hits++;
+                }
+            }
+            best.hitCount = hits;
+            return best;
+        }
+
+        // Also test a non-growing virtual object whose heap shape observed Int32,
+        // then reads a widened field without going through the heap IC.
+        function Box(x) { this.x = x; }
+        function readVirtualBox(flag) {
+            var b = new Box(2097153);
+            if (flag) {
+                b.x = 2097153.5;
+            }
+            return (b.x + 0) + ":" + (100 < b.x);
+        }
+
+        var shapes = [new Sphere(100), new Plane(43.42790938862906)];
+        var out = [];
+        for (var k = 0; k < 20; k++) {
+            var res = testIntersection(shapes, k === 10 ? 0 : 2);
+            out.push(res.isHit + ":" + res.hitCount + ":" + Math.round(res.distance * 100));
+        }
+        // Prime Box shape with Int32 before reading float/mixed on virtual Box.
+        var heapBox = new Box(7);
+        var primed = heapBox.x;
+        var boxResults = [];
+        for (var j = 0; j < 15; j++) {
+            boxResults.push(readVirtualBox(j >= 6));
+        }
+        primed + "|" + out[0] + "|" + out[5] + "|" + out[10] + "|" + out[19] + "|" + boxResults[0] + "|" + boxResults[14];
+        "#,
+        "7|true:1:2171|true:1:2171|false:0:209715300|true:1:2171|2097153:true|2097153.5:true",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn fused_regexp_loop_does_not_tier_up_to_optimizing() {
+    let source = r#"
+        var tokenRe = /[a-zA-Z_$][a-zA-Z0-9_$]*|[0-9]+|[+\-*/=<>!&|]+/g;
+        var chunk = "function alpha(x, y) { var total = x + y * 42; return total >= 100 ? total - 1 : total + 7; }\n";
+        var code = "";
+        for (var r = 0; r < 20; r++) code += chunk;
+
+        function scanTokens(input) {
+            tokenRe.lastIndex = 0;
+            var matches = 0;
+            var m;
+            while ((m = tokenRe.exec(input)) !== null) {
+                matches += m[0].length;
+            }
+            return matches;
+        }
+
+        var sum = 0;
+        for (var call = 0; call < 12; call++) {
+            sum += scanTokens(code);
+        }
+        sum;
+    "#;
+
+    let mut interp = Context::builder().jit(false).build().expect("interpreter");
+    let expected = interp
+        .eval(Source::from_bytes(source))
+        .expect("interpreter eval")
+        .to_string(&mut interp)
+        .expect("interpreter string")
+        .to_std_string_escaped();
+
+    // Even with aggressive optimizing thresholds (tier-up on entry #1), a function
+    // containing a baseline `FusedRegExpLoopMatch` must stay on the baseline JIT
+    // rather than tiering up to optimizing (which does not fuse the RegExp loop
+    // and would regress ~7x on call #3+).
+    let mut ctx = optimizing_context();
+    let actual = ctx
+        .eval(Source::from_bytes(source))
+        .expect("jit eval")
+        .to_string(&mut ctx)
+        .expect("jit string")
+        .to_std_string_escaped();
+    assert_eq!(actual, expected);
+
+    let jit_stats = ctx.jit_stats().expect("jit stats");
+    assert!(
+        jit_stats.native_entries >= 10,
+        "expected scanTokens calls 1..12 to run in baseline JIT, got {jit_stats:?}"
+    );
+    assert_eq!(
+        jit_stats.optimizing.compiled, 0,
+        "fused RegExp loop function must not be compiled by optimizing tier: {jit_stats:?}"
+    );
+}
+
+#[test]
+fn root_slots_only_objects_survive_call_release_and_loop_compaction_under_gc() {
+    let stats = differential_with_setup(
+        r#"
+        function fetchFromUnique(holder) {
+            // Reading from a unique-shape object hits `read` -> `RootSlots`, not `ObjectRoots`.
+            const t = holder.target;
+            holder.target = null;
+            // Push >= 32 entries into `RootSlots` without pushing any `ObjectRoots`,
+            // so `release_call_roots` invokes `runtime::release_call_roots` with `obj_count == object_base`.
+            let acc = 0;
+            for (let j = 0; j < 40; j++) {
+                const s = holder.pad;
+                acc += s.length;
+            }
+            if (acc === -1) return null;
+            return t;
+        }
+        function fetchNoGc(holder) {
+            const t = holder.target;
+            holder.target = null;
+            return t;
+        }
+        function callerRelease(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const holder = { a: 1, target: { k: 42 + i }, pad: "pad_" + i };
+                delete holder.a;
+                const obj = fetchFromUnique(holder);
+                // Force GC + overwrite nursery slots so any unrooted object is collected.
+                collect();
+                for (let g = 0; g < 32; g++) {
+                    const trash = { x: g, y: g + 1 };
+                    if (trash.x === -1) sum += trash.y;
+                }
+                sum += obj.k;
+
+                const holder2 = { a: 1, target: { k: 100 + i } };
+                delete holder2.a;
+                const obj2 = fetchNoGc(holder2);
+                collect();
+                sum += obj2.k;
+            }
+            return sum;
+        }
+        function callerReleasePure(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const holder = { a: 1, target: { k: 42 + i }, pad: "pad_" + i };
+                delete holder.a;
+                const obj = fetchFromUnique(holder);
+                for (let g = 0; g < 64; g++) {
+                    const trash = { x: g, y: g + 1 };
+                    if (trash.x === -1) sum += trash.y;
+                }
+                sum += obj.k;
+
+                const holder2 = { a: 1, target: { k: 100 + i } };
+                delete holder2.a;
+                const obj2 = fetchNoGc(holder2);
+                for (let g = 0; g < 32; g++) {
+                    const trash = { x: g, y: g + 3 };
+                    if (trash.x === -1) sum += trash.y;
+                }
+                sum += obj2.k;
+            }
+            return sum;
+        }
+        function loopCompaction(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const holder = { a: 1, target: { k: 7 + i }, pad: "loop_" + i };
+                delete holder.a;
+                const t = holder.target;
+                holder.target = null;
+                // Push > 1024 entries into `RootSlots` so `compact_loop_roots` runs while `t` is live.
+                for (let j = 0; j < 1100; j++) {
+                    const s = holder.pad;
+                    if (s.length === 999) sum += 1;
+                }
+                collect();
+                for (let g = 0; g < 32; g++) {
+                    const trash = { x: g, y: g + 2 };
+                    if (trash.x === -1) sum += trash.y;
+                }
+                sum += t.k;
+            }
+            return sum;
+        }
+        function loopCompactionPure(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                const holder = { a: 1, target: { k: 7 + i }, pad: "pure_" + i };
+                delete holder.a;
+                const t = holder.target;
+                holder.target = null;
+                for (let j = 0; j < 1100; j++) {
+                    const s = holder.pad;
+                    if (s.length === 999) sum += 1;
+                }
+                for (let g = 0; g < 64; g++) {
+                    const trash = { x: g, y: g + 2 };
+                    if (trash.x === -1) sum += trash.y;
+                }
+                sum += t.k;
+            }
+            return sum;
+        }
+        callerRelease(24) + "," + callerReleasePure(24) + "," + loopCompaction(8) + "," + loopCompactionPure(8);
+        "#,
+        "3960,3960,84,84",
+        install_collector,
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn growing_virtual_merge_loss_materialization_guards_widened_field_rep() {
+    let stats = differential(
+        r#"
+        function BoxFloat(a) {
+            this.a = a;
+        }
+        function BoxObj(a) {
+            this.a = a;
+        }
+        // Prime both `BoxFloat+{b}` and `BoxObj+{b}` shapes with `SlotRep::Int32` on `.b`.
+        const primedFloat = new BoxFloat(1);
+        primedFloat.b = 7;
+        const primedObj = new BoxObj(1);
+        primedObj.b = 7;
+
+        function widenToFloat(primed, useVirtual, val) {
+            let v = new BoxFloat(1);
+            if (useVirtual) {
+                v.b = val;
+            }
+            // Merge-loss materializes growing virtual `v` (`BoxFloat+{b}`) in this frame.
+            const target = useVirtual ? v : primed;
+            // Same-frame read on `BoxFloat+{b}.b` must see `FIELD_REP_GEN` bump when `val` is `1.5`.
+            return target.b + 1;
+        }
+
+        function widenToObj(primed, useVirtual, val) {
+            let v = new BoxObj(1);
+            if (useVirtual) {
+                v.b = val;
+            }
+            const target = useVirtual ? v : primed;
+            const field = target.b;
+            return typeof field === "object" ? field.k : field + 1;
+        }
+
+        const out = [];
+        for (let i = 0; i < 20; i++) {
+            out.push(widenToFloat(primedFloat, i % 2 === 1, 5));
+            out.push(widenToObj(primedObj, i % 2 === 1, 5));
+        }
+        // Now widen `BoxFloat+{b}.b` from Int32 to Float (1.5) and `BoxObj+{b}.b` to Object in-frame.
+        const rFloat = widenToFloat(primedFloat, true, 1.5);
+        const rObj = widenToObj(primedObj, true, { k: 99 });
+        [out[0], out[1], out[2], out[3], rFloat, rObj].join(",");
+        "#,
+        "8,8,6,6,2.5,99",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}

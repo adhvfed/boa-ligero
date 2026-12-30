@@ -1870,11 +1870,7 @@ impl Emitter<'_, '_> {
         }
         let lhs_ty = frame.reg_type(op_index, lhs);
         let rhs_ty = frame.reg_type(op_index, rhs);
-        if lhs_ty.is_float()
-            || rhs_ty.is_float()
-            || matches!(lhs_ty.kind(), KnownType::String | KnownType::TypeName)
-            || matches!(rhs_ty.kind(), KnownType::String | KnownType::TypeName)
-        {
+        if lhs_ty.is_float() || rhs_ty.is_float() || lhs_ty.is_string() || rhs_ty.is_string() {
             return None;
         }
         let idx_op_index = op_index + 1;

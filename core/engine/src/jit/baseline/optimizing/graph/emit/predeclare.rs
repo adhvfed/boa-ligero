@@ -1110,15 +1110,47 @@ impl Emitter<'_, '_> {
         self.known_valid_masks = KnownValidMasks::default();
         self.alloc_const_mask_cache_if_needed();
         let zero = self.word(0);
+        let cache_addr = (self.const_mask_cache_addr != 0 && self.self_preserves_shapes)
+            .then_some(self.const_mask_cache_addr);
         for (idx, slot) in self.valid_mask_slots.iter().copied().enumerate() {
-            let value = if idx == 0 { valid_mask_in } else { zero };
+            let value = if idx == 0 {
+                if let Some(addr) = cache_addr
+                    && slot.cacheable_mask != 0
+                {
+                    let cache = self.builder.ins().iconst(WORD, addr as i64);
+                    let cached_mask = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache,
+                        offset_of!(ConstMaskCache, masks) as i32,
+                    );
+                    let no_in = self.builder.ins().icmp_imm(IntCC::Equal, valid_mask_in, 0);
+                    self.builder.ins().select(no_in, cached_mask, valid_mask_in)
+                } else {
+                    valid_mask_in
+                }
+            } else {
+                zero
+            };
             self.builder.def_var(slot.var, value);
         }
         if let Some((_, holder_var)) = self.primary_holder {
             let value = if let Some(h) = holder_in {
-                h
-            } else if self.const_mask_cache_addr != 0 && self.self_preserves_shapes {
-                let cache = self.word(self.const_mask_cache_addr);
+                if let Some(addr) = cache_addr {
+                    let cache = self.word(addr);
+                    let cached = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache,
+                        offset_of!(ConstMaskCache, primary_holder_data) as i32,
+                    );
+                    let no_in = self.builder.ins().icmp_imm(IntCC::Equal, h, 0);
+                    self.builder.ins().select(no_in, cached, h)
+                } else {
+                    h
+                }
+            } else if let Some(addr) = cache_addr {
+                let cache = self.word(addr);
                 self.builder.ins().load(
                     WORD,
                     MemFlags::trusted(),

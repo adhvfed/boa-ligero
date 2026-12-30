@@ -40,6 +40,11 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm(IntCC::NotEqual, function.bits, callee as i64);
         self.check(other, miss);
+        if self.in_sloppy_vclosure() {
+            let cur_depth = frame.current_depth(self.builder);
+            let call_depth = self.builder.ins().iadd_imm(cur_depth, 1);
+            self.emit_sloppy_depth_check(call_depth, miss);
+        }
         self.dependencies
             .intrinsic_sites
             .push((frame.function.code().debug_id, op.pc));
@@ -74,7 +79,7 @@ impl Emitter<'_, '_> {
                 let exp_ty = frame.types.operand(op_index, first + 3);
                 let base = self.number_typed(base, base_ty, miss);
                 let exponent = self.number_typed(exponent, exp_ty, miss);
-                let value = self.power(base, exponent, exp_ty);
+                let value = self.power(base, base_ty, exponent, exp_ty);
                 Pair {
                     bits: self.float_bits(value),
                 }
@@ -359,6 +364,9 @@ impl Emitter<'_, '_> {
             _ => None,
         };
         let depth = self.builder.ins().iadd_imm(caller_depth, 1);
+        if self.in_sloppy_vclosure() {
+            self.emit_sloppy_depth_check(depth, miss);
+        }
         if !matches!(target, Call::Inline(..)) {
             let lean_inline_depth = if matches!(target, Call::SelfRecursive(_))
                 && self.lean_self_entry

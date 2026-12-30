@@ -93,6 +93,31 @@ pub mod jit {
     pub const BOX_ALIGNMENT: usize = arena::BOX_ALIGNMENT;
     /// Minimum box size class backed by per-page free bitmaps instead of free lists.
     pub const BITMAP_MIN_CLASS: usize = arena::BITMAP_MIN_CLASS;
+    /// Size (and alignment) of an arena `Page`, in bytes.
+    pub const PAGE_SIZE: usize = arena::PAGE_SIZE;
+    /// Byte offset of slot 0 inside an arena `Page`.
+    pub const PAGE_FIRST_SLOT: usize = arena::Page::FIRST_SLOT;
+    /// Byte offset of `Page::has_non_trivial_drop` (`bool`, 1 byte).
+    pub const PAGE_HAS_NON_TRIVIAL_DROP_OFFSET: usize = arena::Page::HAS_NON_TRIVIAL_DROP_OFFSET;
+    /// Byte offset of `Page::non_trivial_drop_bits` (`[u64; 4]`).
+    pub const PAGE_NON_TRIVIAL_DROP_BITS_OFFSET: usize = arena::Page::NON_TRIVIAL_DROP_BITS_OFFSET;
+    /// Shift applied after multiplying slot offset by `slot_recip(class)`.
+    pub const SLOT_RECIP_SHIFT: u32 = arena::SLOT_RECIP_SHIFT;
+    /// Byte offset of `GcHeader::ref_count` (`u32`) inside a `GcBox`.
+    pub const GC_HEADER_REF_COUNT_OFFSET: usize = crate::internals::GcHeader::REF_COUNT_OFFSET;
+    /// `GcHeader::ref_count` flag bit marking trivial drop.
+    pub const TRIVIAL_DROP_BIT: u32 = GcBox::<()>::TRIVIAL_DROP_BIT;
+    /// `GcHeader::ref_count` flag bit marking leaf single-edge trace.
+    pub const LEAF_TRACE_BIT: u32 = GcBox::<()>::LEAF_TRACE_BIT;
+    /// `GcHeader::ref_count` flag bit marking uncounted young/old arena boxes.
+    pub const IN_UNCOUNTED_LIST_BIT: u32 = GcBox::<()>::IN_UNCOUNTED_LIST_BIT;
+
+    /// Returns the fixed-point reciprocal multiplier for `class >= BITMAP_MIN_CLASS`.
+    #[inline]
+    #[must_use]
+    pub const fn slot_recip(class: usize) -> u32 {
+        arena::slot_recip(class)
+    }
     /// Byte offset of `Arena::nursery_alloc` from a `fast_gc_ptr()`.
     pub const NURSERY_ALLOC_OFFSET: usize =
         std::mem::offset_of!(BoaGc, arena) + std::mem::offset_of!(arena::Arena, nursery_alloc);

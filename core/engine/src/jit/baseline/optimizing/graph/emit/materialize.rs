@@ -258,9 +258,9 @@ impl Emitter<'_, '_> {
     /// `slot_shape` widening.
     #[cfg(not(feature = "trace"))]
     #[allow(clippy::too_many_arguments, clippy::similar_names)]
-    pub(super) fn emit_inline_nursery_alloc(
+    pub(super) fn emit_inline_nursery_alloc<T: crate::object::NativeObject>(
         &mut self,
-        tpl: &crate::object::JitInlineTemplate<crate::builtins::OrdinaryObject>,
+        tpl: &crate::object::JitInlineTemplate<T>,
         shape: Option<&SharedShape>,
         field_vals: &[Value],
         all_primitive: bool,
@@ -310,6 +310,7 @@ impl Emitter<'_, '_> {
                         let known_no_str = all_primitive
                             || ty.is_some_and(|t| {
                                 t.is_non_owning()
+                                    || t.is_static_string()
                                     || matches!(
                                         t,
                                         KnownType::Object
@@ -572,7 +573,7 @@ impl Emitter<'_, '_> {
         let wrong_head = self.builder.ins().icmp_imm(
             IntCC::NotEqual,
             head_size,
-            crate::object::JitInlineTemplate::<crate::builtins::OrdinaryObject>::head_size() as i64,
+            crate::object::JitInlineTemplate::<T>::head_size() as i64,
         );
         self.check(wrong_head, slow);
 
@@ -703,7 +704,6 @@ impl Emitter<'_, '_> {
             );
             let retain_blk = self.create_block();
             let after_retain = self.create_block();
-            self.builder.set_cold_block(retain_blk);
             self.builder
                 .ins()
                 .brif(has_str, retain_blk, &[], after_retain, &[]);
@@ -725,7 +725,6 @@ impl Emitter<'_, '_> {
                 );
                 let str_blk = self.create_block();
                 let next_blk = self.create_block();
-                self.builder.set_cold_block(str_blk);
                 self.builder.ins().brif(is_str, str_blk, &[], next_blk, &[]);
                 self.builder.seal_block(str_blk);
                 self.builder.switch_to_block(str_blk);
@@ -752,6 +751,8 @@ impl Emitter<'_, '_> {
                     JsString::JIT_REFCOUNT_OFFSET as i32,
                 );
                 let next_rc = self.builder.ins().iadd_imm(rc, 1);
+                let rc_overflow = self.builder.ins().icmp_imm(IntCC::Equal, next_rc, 0);
+                self.check(rc_overflow, slow);
                 self.builder.ins().store(
                     MemFlags::trusted(),
                     next_rc,
@@ -771,10 +772,84 @@ impl Emitter<'_, '_> {
                 .brif(any_heap, mark_blk, &[], after_retain, &[]);
             self.builder.seal_block(mark_blk);
             self.builder.switch_to_block(mark_blk);
-            self.invoke(
-                self.signatures.write_barrier,
-                mark_object_storage_non_gc_owned_jit as *const () as usize,
-                &[slot],
+            // Inline `mark_object_storage_non_gc_owned` + `Arena::mark_nursery_non_trivial`
+            // without a C call or register spills. `tpl` always sets `IN_UNCOUNTED_LIST_BIT`.
+            debug_assert_ne!(
+                (words[0] as u32) & boa_gc::jit::IN_UNCOUNTED_LIST_BIT,
+                0,
+                "JitInlineTemplate must set IN_UNCOUNTED_LIST_BIT"
+            );
+            let cap = self.builder.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                slot,
+                JsObject::JIT_STORAGE_CAPACITY_OFFSET as i32,
+            );
+            let cap_marked = self
+                .builder
+                .ins()
+                .bor_imm(cap, i64::from(ObjectStorage::JIT_HAS_NON_GC_OWNED_TAG));
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                cap_marked,
+                slot,
+                JsObject::JIT_STORAGE_CAPACITY_OFFSET as i32,
+            );
+            let hdr_rc = self.builder.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                slot,
+                boa_gc::jit::GC_HEADER_REF_COUNT_OFFSET as i32,
+            );
+            let clear_mask = !(boa_gc::jit::TRIVIAL_DROP_BIT | boa_gc::jit::LEAF_TRACE_BIT);
+            let hdr_cleared = self.builder.ins().band_imm(hdr_rc, i64::from(clear_mask));
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                hdr_cleared,
+                slot,
+                boa_gc::jit::GC_HEADER_REF_COUNT_OFFSET as i32,
+            );
+            let page_mask = !(boa_gc::jit::PAGE_SIZE - 1);
+            let page = self.builder.ins().band_imm(slot, page_mask as i64);
+            if class >= boa_gc::jit::BITMAP_MIN_CLASS {
+                let page_off = self
+                    .builder
+                    .ins()
+                    .band_imm(slot, (boa_gc::jit::PAGE_SIZE - 1) as i64);
+                let slot_off = self
+                    .builder
+                    .ins()
+                    .iadd_imm(page_off, -(boa_gc::jit::PAGE_FIRST_SLOT as i64));
+                let recip = i64::from(boa_gc::jit::slot_recip(class));
+                let prod = self.builder.ins().imul_imm(slot_off, recip);
+                let idx = self
+                    .builder
+                    .ins()
+                    .ushr_imm(prod, i64::from(boa_gc::jit::SLOT_RECIP_SHIFT));
+                let word_idx = self.builder.ins().ushr_imm(idx, 6);
+                let word_byte_off = self.builder.ins().ishl_imm(word_idx, 3);
+                let bits_base = self
+                    .builder
+                    .ins()
+                    .iadd_imm(page, boa_gc::jit::PAGE_NON_TRIVIAL_DROP_BITS_OFFSET as i64);
+                let word_addr = self.builder.ins().iadd(bits_base, word_byte_off);
+                let bit_idx = self.builder.ins().band_imm(idx, 63);
+                let one_word = self.word(1);
+                let bit_mask = self.builder.ins().ishl(one_word, bit_idx);
+                let old_bits = self
+                    .builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), word_addr, 0);
+                let new_bits = self.builder.ins().bor(old_bits, bit_mask);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), new_bits, word_addr, 0);
+            }
+            self.builder.ins().store(
+                MemFlags::trusted(),
+                one_i8,
+                page,
+                boa_gc::jit::PAGE_HAS_NON_TRIVIAL_DROP_OFFSET as i32,
             );
             self.builder.ins().jump(after_retain, &[]);
             self.builder.seal_block(after_retain);
@@ -800,6 +875,7 @@ impl Emitter<'_, '_> {
             self.objects,
             offset_of!(ObjectRoots, len) as i32,
         );
+        self.object_roots_emitted = self.object_roots_emitted.wrapping_add(1);
         if let Some(saved) = reusable {
             saved.set(self.builder, Pair { bits: obj_bits });
         }
@@ -1025,17 +1101,140 @@ impl Emitter<'_, '_> {
         self.ensure_deferred_materialized(vobj, miss);
         let vfields: Vec<FieldSlot> = vobj.fields.borrow().iter().copied().collect();
         let pair = if let Some(ref layout) = vobj.states {
-            let values_ptr = self.spill_borrowed_values(&vfields, FieldSlot::get_pair);
-            let table_word = self.word(layout.table_ptr);
             let state_val = self.builder.use_var(layout.state_var);
-            let state_word = self.builder.ins().uextend(WORD, state_val);
-            let bits = self.helper(
-                self.signatures.read,
-                materialize_live_virtual_object_state as *const () as usize,
-                &[self.activation, table_word, state_word, values_ptr],
-            );
-            self.require_nonzero(bits, miss);
-            Pair { bits }
+            #[cfg(not(feature = "trace"))]
+            let inline_bits = {
+                // SAFETY: `layout.table_ptr` points to a `VirtualStateTable` pinned inside
+                // `self.dependencies.virtual_state_tables` for the lifetime of this function.
+                let table = unsafe { &*(layout.table_ptr as *const VirtualStateTable) };
+                let eligible = table.entries.len() <= 6
+                    && table
+                        .entries
+                        .iter()
+                        .any(|e| e.inline_alloc.is_some() && !e.slot_order.is_empty());
+                if eligible {
+                    let field_tys: Vec<KnownType> = vobj.field_types.borrow().to_vec();
+                    let table_word = self.word(layout.table_ptr);
+                    let done = self.create_block();
+                    self.builder.append_block_param(done, WORD);
+                    let slow_state = self.builder.create_block();
+                    self.builder.set_cold_block(slow_state);
+                    let mut next_check = None;
+                    let mut any_inline = false;
+                    for (s_idx, entry) in table.entries.iter().enumerate() {
+                        let Some(tpl) = entry.inline_alloc.as_ref() else {
+                            continue;
+                        };
+                        let Some(shared) = entry.final_shape.to_shared() else {
+                            continue;
+                        };
+                        let n = entry.slot_order.len();
+                        if n == 0 || n > 8 || tpl.inline_capacity() < n {
+                            continue;
+                        }
+                        if (shared.owning_slots() | shared.non_object_slots()) & ((1u64 << n) - 1)
+                            != ((1u64 << n) - 1)
+                        {
+                            continue;
+                        }
+                        if let Some(prev_next) = next_check.take() {
+                            self.builder.switch_to_block(prev_next);
+                        }
+                        let hit = self.create_block();
+                        let miss_state = self.create_block();
+                        let matches =
+                            self.builder
+                                .ins()
+                                .icmp_imm(IntCC::Equal, state_val, s_idx as i64);
+                        self.builder.ins().brif(matches, hit, &[], miss_state, &[]);
+                        self.builder.switch_to_block(hit);
+                        let ordered_vals: Vec<Value> = entry
+                            .slot_order
+                            .iter()
+                            .map(|&src| vfields[src].get_pair(self.builder).bits)
+                            .collect();
+                        let ordered_tys: Vec<KnownType> = entry
+                            .slot_order
+                            .iter()
+                            .map(|&src| field_tys.get(src).copied().unwrap_or(KnownType::Any))
+                            .collect();
+                        let all_prim = entry
+                            .slot_order
+                            .iter()
+                            .all(|&src| matches!(vfields[src], FieldSlot::F64(_)));
+                        if let Some(bits) = self.emit_inline_nursery_alloc(
+                            tpl,
+                            Some(&shared),
+                            &ordered_vals,
+                            all_prim,
+                            Some(&ordered_tys),
+                            false,
+                            None,
+                            |this| {
+                                let values_ptr =
+                                    this.spill_borrowed_values(&vfields, FieldSlot::get_pair);
+                                let state_word = this.builder.ins().uextend(WORD, state_val);
+                                this.helper(
+                                    this.signatures.read,
+                                    materialize_live_virtual_object_state as *const () as usize,
+                                    &[this.activation, table_word, state_word, values_ptr],
+                                )
+                            },
+                        ) {
+                            any_inline = true;
+                            self.builder.ins().jump(done, &[bits.into()]);
+                        } else {
+                            self.builder.ins().jump(slow_state, &[]);
+                        }
+                        next_check = Some(miss_state);
+                    }
+                    if let Some(last_miss) = next_check {
+                        self.builder.switch_to_block(last_miss);
+                    }
+                    self.builder.ins().jump(slow_state, &[]);
+                    self.builder.switch_to_block(slow_state);
+                    let slow_bits = self.with_cold(|this| {
+                        let values_ptr = this.spill_borrowed_values(&vfields, FieldSlot::get_pair);
+                        let state_word = this.builder.ins().uextend(WORD, state_val);
+                        this.helper(
+                            this.signatures.read,
+                            materialize_live_virtual_object_state as *const () as usize,
+                            &[this.activation, table_word, state_word, values_ptr],
+                        )
+                    });
+                    self.builder.ins().jump(done, &[slow_bits.into()]);
+                    self.builder.switch_to_block(done);
+                    let bits = self.builder.block_params(done)[0];
+                    self.require_nonzero(bits, miss);
+                    let _ = any_inline;
+                    Some(Pair { bits })
+                } else {
+                    None
+                }
+            };
+            #[cfg(feature = "trace")]
+            let inline_bits: Option<Pair> = None;
+            let pair = if let Some(pair) = inline_bits {
+                pair
+            } else {
+                let values_ptr = self.spill_borrowed_values(&vfields, FieldSlot::get_pair);
+                let table_word = self.word(layout.table_ptr);
+                let state_word = self.builder.ins().uextend(WORD, state_val);
+                let bits = self.helper(
+                    self.signatures.read,
+                    materialize_live_virtual_object_state as *const () as usize,
+                    &[self.activation, table_word, state_word, values_ptr],
+                );
+                self.require_nonzero(bits, miss);
+                Pair { bits }
+            };
+            // SAFETY: `layout.table_ptr` points to a `VirtualStateTable` pinned inside
+            // `self.dependencies.virtual_state_tables` for the lifetime of this function.
+            let table = unsafe { &*(layout.table_ptr as *const VirtualStateTable) };
+            for entry in &table.entries {
+                self.mark_field_rep_dirty_shape(entry.final_shape.with_shared(Clone::clone));
+            }
+            pair
         } else {
             let all_primitive = vfields.iter().all(|f| matches!(f, FieldSlot::F64(_)));
             self.materialize_fields_inner(

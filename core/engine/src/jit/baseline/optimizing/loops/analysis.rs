@@ -1400,6 +1400,17 @@ impl Layout {
                 numeric(src)?;
                 (dst, Kind::Int)
             }
+            Step::Clamp(dst, lo, hi) => {
+                let dk = numeric(dst)?;
+                let lk = numeric(lo)?;
+                let hk = numeric(hi)?;
+                let out = if dk == Kind::Int && lk == Kind::Int && hk == Kind::Int {
+                    Kind::Int
+                } else {
+                    Kind::Double
+                };
+                (dst, out)
+            }
             Step::Not(value) => {
                 truthy(read(state, value, is_callee)?)?;
                 (value, Kind::Bool)

@@ -319,7 +319,7 @@ pub(crate) const fn slot_mask(count: usize) -> [u64; 4] {
 /// slots per page, eliminating both serial pointer-chasing on allocation and
 /// dead-slot writes during sweep.
 pub(crate) const BITMAP_MIN_CLASS: usize = 8;
-const SLOT_RECIP_SHIFT: u32 = 20;
+pub(crate) const SLOT_RECIP_SHIFT: u32 = 20;
 #[allow(clippy::cast_possible_truncation)]
 const SLOT_RECIP: [u32; CLASSES] = {
     let mut table = [0u32; CLASSES];
@@ -341,6 +341,13 @@ const SLOT_RECIP: [u32; CLASSES] = {
     }
     table
 };
+
+/// Returns the fixed-point reciprocal multiplier `(off * recip) >> SLOT_RECIP_SHIFT`
+/// mapping byte offset from `Page::FIRST_SLOT` to slot index for `class`.
+#[inline]
+pub(crate) const fn slot_recip(class: usize) -> u32 {
+    SLOT_RECIP[class]
+}
 
 #[derive(Debug)]
 #[repr(C)]
@@ -396,7 +403,11 @@ impl Page {
     #[cfg(not(target_vendor = "apple"))]
     const SLOT_START_ALIGN: usize = 64;
 
-    const FIRST_SLOT: usize = size_of::<Self>().next_multiple_of(Self::SLOT_START_ALIGN);
+    pub(crate) const FIRST_SLOT: usize = size_of::<Self>().next_multiple_of(Self::SLOT_START_ALIGN);
+    pub(crate) const HAS_NON_TRIVIAL_DROP_OFFSET: usize =
+        std::mem::offset_of!(Self, has_non_trivial_drop);
+    pub(crate) const NON_TRIVIAL_DROP_BITS_OFFSET: usize =
+        std::mem::offset_of!(Self, non_trivial_drop_bits);
 
     /// Writes the header of a page that was never used.
     ///

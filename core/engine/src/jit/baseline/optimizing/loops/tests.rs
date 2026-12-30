@@ -4135,3 +4135,185 @@ fn indexed_add_replays_the_sum_on_overflow_or_missing_elements() {
     );
     assert!(stats.loop_entries > 0, "{stats:?}");
 }
+
+#[test]
+fn fast_baseline_osr_loop_initializes_object_roots_and_activation_under_gc() {
+    #[inline(never)]
+    #[allow(
+        clippy::large_stack_arrays,
+        reason = "intentionally dirties stack memory before enter_fast_baseline"
+    )]
+    fn dirty_stack() -> u8 {
+        let mut buf = [0xAA_u8; 65536];
+        std::hint::black_box(&mut buf);
+        buf[0]
+    }
+
+    let _ = std::hint::black_box(dirty_stack());
+    let stats = differential_with(
+        r#"
+        function bump(arr, idx, add) {
+            return arr[idx] + add + 1;
+        }
+        // Single-entry outer function keeps the inner call-bearing loop on
+        // `enter_fast_baseline` OSR without compiling `runOnce` in the optimizing tier.
+        function runOnce(a) {
+            let total = 0;
+            for (let r = 0; r < 40; r++) {
+                // Allocate garbage so GC runs while `enter_fast_baseline` holds
+                // `with_roots(objects, ...)` active across deopt frame restoration.
+                const junk = [];
+                for (let j = 0; j < 512; j++) junk.push({ x: j, y: r });
+                const extra = r >= 10 ? 2147483647 : 0;
+                let sum = 0;
+                for (let i = 0; i < 64; i++) {
+                    sum += bump(a, i, i === 32 ? extra : 0);
+                }
+                total += sum;
+                if (junk.length === 0) total += 1;
+            }
+            return total;
+        }
+        const a = [];
+        for (let i = 0; i < 64; i++) a[i] = i;
+        String(runOnce(a));
+        "#,
+        "64424592610",
+        |_| {
+            let _ = std::hint::black_box(dirty_stack());
+        },
+    );
+    assert!(
+        stats.loop_entries >= 10 && stats.loop_exits > 0 && stats.compiled == 0,
+        "expected repeated fast baseline OSR loop execution with callee deopts: {stats:?}"
+    );
+}
+
+#[test]
+fn rotated_for_loop_lsr_handles_update_clause_array_writes_without_oob() {
+    let stats = differential(
+        r#"
+        function writeBeforeStep(a, b) {
+            for (let i = 0; i < b.length; b[i] = 123, i++) {
+                a[i] = 456;
+            }
+        }
+        function writeAfterStep(a, b) {
+            for (let i = 0; i < b.length - 1; i++, b[i] = 123) {
+                a[i] = 456;
+            }
+        }
+        const a = [];
+        const b = [];
+        const c = [];
+        const d = [];
+        for (let i = 0; i < 256; i++) {
+            a[i] = 0;
+            b[i] = 7;
+            c[i] = 0;
+            d[i] = 7;
+        }
+        for (let r = 0; r < 32; r++) {
+            writeBeforeStep(a, b);
+            writeAfterStep(c, d);
+        }
+        let sumA = 0, sumB = 0, sumC = 0, sumD = 0;
+        for (let i = 0; i < 256; i++) {
+            sumA += a[i];
+            sumB += b[i];
+            sumC += c[i];
+            sumD += d[i];
+        }
+        [b.length, b[0], b[255], sumA, sumB, d.length, d[0], d[1], d[255], sumC, sumD].join(",");
+        "#,
+        "256,123,123,116736,31488,256,7,123,123,116280,31372",
+    );
+    assert!(
+        stats.loop_compiled > 0 && stats.loop_entries > 0,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn clamp_diamond_collapse_does_not_cross_cfg_merge_point() {
+    let stats = differential(
+        r#"
+        function testLo(flag) {
+            let sum = 0;
+            for (let i = 0; i < 1000; i++) {
+                let lo = 20;
+                let x = flag ? 1 : 0;
+                if (flag) lo = 0;
+                if (x < lo) x = 0;
+                else if (x > 10) x = 10;
+                sum += x;
+            }
+            return sum;
+        }
+        function testHi(flag) {
+            let sum = 0;
+            for (let i = 0; i < 1000; i++) {
+                let hi = -5;
+                let x = 5;
+                if (flag) hi = 10;
+                if (x < 0) x = 0;
+                else if (x > hi) x = 10;
+                sum += x;
+            }
+            return sum;
+        }
+        const out = [];
+        for (let r = 0; r < 12; r++) {
+            out.push(testLo(r % 2 === 0));
+            out.push(testHi(r % 2 === 0));
+        }
+        [testLo(false), testLo(true), testHi(false), testHi(true), out[out.length - 2], out[out.length - 1]].join(",");
+        "#,
+        "0,1000,10000,5000,0,10000",
+    );
+    assert!(stats.loop_entries > 0, "{stats:?}");
+}
+
+#[test]
+fn callee_hoisted_iters_nested_deopt_does_not_underflow() {
+    let stats = differential_opt(
+        r#"
+        function leaf(a, idx, n) {
+            let s = 0;
+            for (let k = 0; k < n; k++) {
+                s = (s + a[idx + k]) | 0;
+            }
+            return s;
+        }
+        function mid(a, rows, cols) {
+            let total = 0;
+            for (let r = 0; r < rows; r++) {
+                total += leaf(a, r * cols, cols);
+            }
+            return total;
+        }
+        function driver(a, reps, rows, cols) {
+            let acc = 0;
+            for (let t = 0; t < reps; t++) {
+                acc += mid(a, rows, cols);
+            }
+            return acc;
+        }
+        const a = [];
+        for (let i = 0; i < 64; i++) a[i] = i + 1;
+        let warm = 0;
+        for (let w = 0; w < 24; w++) {
+            warm = driver(a, 4, 8, 8);
+        }
+        // Trigger a nested callee deopt mid-loop via non-numeric element.
+        a[35] = 0.5;
+        const afterDeopt = driver(a, 4, 8, 8);
+        warm + "," + afterDeopt;
+        "#,
+        "8320,8176",
+    );
+    assert!(
+        stats.loop_entries > 0 && stats.loop_iterations < 1_000_000_000,
+        "loop_iterations must not underflow on nested callee deopt: {stats:?}"
+    );
+}

@@ -31,6 +31,33 @@ impl StaticString {
             str,
         }
     }
+
+    /// Create a new canonical interned static string.
+    ///
+    /// Callers must guarantee that no two distinct `StaticString` instances
+    /// marked `INTERNED` ever hold equal code unit sequences.
+    #[must_use]
+    pub(crate) const fn new_interned(str: JsStr<'static>) -> Self {
+        let data = match str.variant() {
+            JsStrVariant::Latin1(bytes) => bytes.as_ptr(),
+            JsStrVariant::Utf16(units) => units.as_ptr().cast(),
+        };
+        Self {
+            header: StringHeader::new_interned(str.len(), str.is_latin1()),
+            data,
+            str,
+        }
+    }
+
+    /// Marks a canonical static string as `INTERNED`.
+    #[must_use]
+    pub(crate) const fn into_interned(self) -> Self {
+        Self {
+            header: StringHeader::new_interned(self.str.len(), self.str.is_latin1()),
+            data: self.data,
+            str: self.str,
+        }
+    }
 }
 
 impl Hash for StaticString {

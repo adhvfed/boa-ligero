@@ -67,7 +67,7 @@ const MAX_FRAMES: usize = 24;
 const MAX_ROOTS: usize = 2048;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_SITES: usize = 1024;
-const MAX_WORK: usize = 320_000;
+const MAX_WORK: usize = 512_000;
 const HOT_LOOP_ITERATIONS: u64 = 4_096;
 const CUMULATIVE_LOOP_ITERATIONS: u64 = 512;
 const WARM_LOOP_ITERATIONS: u64 = 256;
@@ -174,6 +174,7 @@ struct Activation {
     preempted: bool,
     preemption_checks: bool,
     tail_call_bounced: bool,
+    stack_overflow: bool,
     #[cfg(test)]
     collect: bool,
     exit_frames: Vec<Snapshot>,
@@ -279,18 +280,43 @@ struct ActiveFrame {
 /// traced by `ObjectRoots::trace` on every minor and major GC.
 const SCRATCH_ARRAY_CAP: usize = 512;
 
+/// Number of independent LIFO scratch array lanes stored inside [`ObjectRoots`].
+const SCRATCH_ARRAY_LANES: usize = 2;
+
 /// Snapshots of object-valued slots. Generated code copies the object word
 /// into this area and publishes the initialized prefix. The area is registered
 /// once per top-level activation in `OptimizingTier::run`.
 #[repr(C)]
 struct ObjectRoots {
     len: Cell<usize>,
-    scratch_len: Cell<usize>,
+    scratch_len: [Cell<usize>; SCRATCH_ARRAY_LANES],
     slots: [UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS],
-    scratch_slots: [UnsafeCell<MaybeUninit<JsValue>>; SCRATCH_ARRAY_CAP],
+    scratch_slots: [[UnsafeCell<MaybeUninit<JsValue>>; SCRATCH_ARRAY_CAP]; SCRATCH_ARRAY_LANES],
 }
 
 impl ObjectRoots {
+    /// Initializes every non-uninit field of `ObjectRoots` in place without
+    /// copying the backing root arrays.
+    fn init_in_place(slot: &mut MaybeUninit<Self>) -> &Self {
+        const _: fn(&ObjectRoots) = |r| {
+            let ObjectRoots {
+                len: _,
+                scratch_len: _,
+                slots: _,
+                scratch_slots: _,
+            } = r;
+        };
+        // SAFETY: `slots` and `scratch_slots` contain `UnsafeCell<MaybeUninit<JsValue>>`,
+        // which are valid uninitialized; initializing `len` and `scratch_len` completes
+        // `ObjectRoots`.
+        unsafe {
+            let ptr = slot.as_mut_ptr();
+            (&raw mut (*ptr).len).write(Cell::new(0));
+            (&raw mut (*ptr).scratch_len).write([const { Cell::new(0) }; SCRATCH_ARRAY_LANES]);
+            slot.assume_init_ref()
+        }
+    }
+
     #[inline]
     fn is_full(&self) -> bool {
         self.len.get() >= MAX_ROOTS
@@ -385,7 +411,128 @@ impl ObjectRoots {
     }
 }
 
+struct ActivationInit {
+    objects: *const ObjectRoots,
+    context: *mut Context,
+    tier: *mut Tier,
+    boundary: *mut Boundary,
+    max_depth: usize,
+    tail_call_depth_limit: usize,
+    recursion_budget: usize,
+    remaining_stack: usize,
+    frame_stack_cost: usize,
+    tier_max_frame_stack: *const Cell<usize>,
+    has_dynamic_target: bool,
+    stack_floor: usize,
+    profile: *const Profile,
+    preemption_checks: bool,
+    #[cfg(test)]
+    collect: bool,
+    const_gen: *mut u64,
+    const_watch: *const ConstWatch,
+    fast_gc: *mut u8,
+}
+
 impl Activation {
+    /// Initializes every non-uninit field of `Activation` in place without
+    /// copying the 16KB `RootSlots` array.
+    fn init_in_place<'a>(slot: &'a mut MaybeUninit<Self>, init: &ActivationInit) -> &'a mut Self {
+        const _: fn(&Activation) = |a| {
+            let Activation {
+                objects: _,
+                context: _,
+                tier: _,
+                boundary: _,
+                active_frame: _,
+                active_environments: _,
+                max_depth: _,
+                tail_call_depth_limit: _,
+                recursion_budget: _,
+                remaining_stack: _,
+                stack_base_depth: _,
+                frame_stack_cost: _,
+                tier_max_frame_stack: _,
+                has_dynamic_target: _,
+                stack_floor: _,
+                profile: _,
+                loop_entries: _,
+                loop_iterations: _,
+                loop_exits: _,
+                preempted: _,
+                preemption_checks: _,
+                tail_call_bounced: _,
+                stack_overflow: _,
+                #[cfg(test)]
+                    collect: _,
+                exit_frames: _,
+                construct_exit_indices: _,
+                exit_environments: _,
+                exit_virtuals: _,
+                call_exit: _,
+                loop_deopt: _,
+                mutated_global_object: _,
+                mutated_global_index: _,
+                deopted_ic_code: _,
+                deopted_ic_pc: _,
+                deopted_ic_allow_retry: _,
+                deopted_input_code: _,
+                deopted_input_argc: _,
+                const_gen: _,
+                const_watch: _,
+                fast_gc: _,
+                roots: _,
+            } = a;
+        };
+        // SAFETY: every non-uninit field of `Activation` (including `roots.len`) is
+        // initialized in-place here without copying the 16KB `RootSlots` array.
+        unsafe {
+            let ptr = slot.as_mut_ptr();
+            (&raw mut (*ptr).objects).write(init.objects);
+            (&raw mut (*ptr).context).write(init.context);
+            (&raw mut (*ptr).tier).write(init.tier);
+            (&raw mut (*ptr).boundary).write(init.boundary);
+            (&raw mut (*ptr).active_frame).write(ptr::null());
+            (&raw mut (*ptr).active_environments).write(ptr::null());
+            (&raw mut (*ptr).max_depth).write(init.max_depth);
+            (&raw mut (*ptr).tail_call_depth_limit).write(init.tail_call_depth_limit);
+            (&raw mut (*ptr).recursion_budget).write(init.recursion_budget);
+            (&raw mut (*ptr).remaining_stack).write(init.remaining_stack);
+            (&raw mut (*ptr).stack_base_depth).write(0);
+            (&raw mut (*ptr).frame_stack_cost).write(init.frame_stack_cost);
+            (&raw mut (*ptr).tier_max_frame_stack).write(init.tier_max_frame_stack);
+            (&raw mut (*ptr).has_dynamic_target).write(init.has_dynamic_target);
+            (&raw mut (*ptr).stack_floor).write(init.stack_floor);
+            (&raw mut (*ptr).profile).write(init.profile);
+            (&raw mut (*ptr).loop_entries).write(Cell::new(0));
+            (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
+            (&raw mut (*ptr).loop_exits).write(Cell::new(0));
+            (&raw mut (*ptr).preempted).write(false);
+            (&raw mut (*ptr).preemption_checks).write(init.preemption_checks);
+            (&raw mut (*ptr).tail_call_bounced).write(false);
+            (&raw mut (*ptr).stack_overflow).write(false);
+            #[cfg(test)]
+            (&raw mut (*ptr).collect).write(init.collect);
+            (&raw mut (*ptr).exit_frames).write(Vec::new());
+            (&raw mut (*ptr).construct_exit_indices).write(Vec::new());
+            (&raw mut (*ptr).exit_environments).write(Vec::new());
+            (&raw mut (*ptr).exit_virtuals).write(Vec::new());
+            (&raw mut (*ptr).call_exit).write(None);
+            (&raw mut (*ptr).loop_deopt).write(None);
+            (&raw mut (*ptr).mutated_global_object).write(0);
+            (&raw mut (*ptr).mutated_global_index).write(0);
+            (&raw mut (*ptr).deopted_ic_code).write(0);
+            (&raw mut (*ptr).deopted_ic_pc).write(0);
+            (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
+            (&raw mut (*ptr).deopted_input_code).write(0);
+            (&raw mut (*ptr).deopted_input_argc).write(0);
+            (&raw mut (*ptr).const_gen).write(init.const_gen);
+            (&raw mut (*ptr).const_watch).write(init.const_watch);
+            (&raw mut (*ptr).fast_gc).write(init.fast_gc);
+            (&raw mut (*ptr).roots.len).write(Cell::new(0));
+            slot.assume_init_mut()
+        }
+    }
+
     #[inline]
     pub(super) fn bump_const_gen(&self) {
         // SAFETY: `const_gen` points to `Tier::const_gen`'s heap-allocated `Cell<u64>`,
@@ -475,10 +622,12 @@ unsafe impl Trace for ObjectRoots {
             let object = value.as_object_borrowed().expect("borrowed object slot");
             unsafe { Trace::trace(&*object, tracer) };
         }
-        for slot in &self.scratch_slots[..self.scratch_len.get()] {
-            let value = unsafe { (&*slot.get()).assume_init_ref() };
-            if let Some(object) = value.as_object_borrowed() {
-                unsafe { Trace::trace(&*object, tracer) };
+        for lane in 0..SCRATCH_ARRAY_LANES {
+            for slot in &self.scratch_slots[lane][..self.scratch_len[lane].get()] {
+                let value = unsafe { (&*slot.get()).assume_init_ref() };
+                if let Some(object) = value.as_object_borrowed() {
+                    unsafe { Trace::trace(&*object, tracer) };
+                }
             }
         }
     }
@@ -620,7 +769,7 @@ extern "C" fn compact_loop_roots(
 
     let objects = unsafe { &*(*activation).objects };
     let obj_prev = objects.len.get();
-    if obj_prev >= threshold && obj_prev > object_base {
+    if (obj_prev >= 64 || obj_prev.saturating_sub(object_base) >= 16) && obj_prev > object_base {
         let mut live_objs: ArrayVec<u64, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
         for &bits in live_bits {
             if (bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_FIRST_POINTER_TAG
@@ -673,10 +822,33 @@ extern "C" fn compact_loop_roots(
     if owned_prev >= threshold && owned_prev > owned_base {
         let mut live_owned: ArrayVec<u64, { graph::MAX_LIVE_OWNERS }> = ArrayVec::new();
         for &bits in live_bits {
-            if (bits & JsValue::JIT_KIND_MASK) > JsValue::JIT_FIRST_POINTER_TAG
-                && !live_owned.contains(&bits)
-            {
-                live_owned.push(bits);
+            let kind = bits & JsValue::JIT_KIND_MASK;
+            if kind > JsValue::JIT_FIRST_POINTER_TAG {
+                if !live_owned.contains(&bits) {
+                    live_owned.push(bits);
+                }
+            } else if kind == JsValue::JIT_FIRST_POINTER_TAG {
+                // Migrate live `JsObject`s rooted in `RootSlots` into `ObjectRoots`
+                // so `RootSlots` only holds refcounted non-object owned values.
+                let obj_len = objects.len.get();
+                if obj_len < MAX_ROOTS {
+                    let already_rooted = (0..obj_len).rev().any(|i| unsafe {
+                        objects.slots.get_unchecked(i).get().cast::<u64>().read() == bits
+                    });
+                    if !already_rooted {
+                        unsafe {
+                            objects
+                                .slots
+                                .get_unchecked(obj_len)
+                                .get()
+                                .cast::<u64>()
+                                .write(bits);
+                        }
+                        objects.len.set(obj_len + 1);
+                    }
+                } else if !live_owned.contains(&bits) {
+                    live_owned.push(bits);
+                }
             }
         }
         let mut write_idx = owned_base;
@@ -759,10 +931,48 @@ extern "C" fn release_call_roots(
     let roots = &activation.roots;
     let owned_count = roots.len.get();
     if owned_count > owned_base {
-        let kept = if kind > JsValue::JIT_FIRST_POINTER_TAG {
-            unsafe { retain_returned_root_bits(&roots.slots[owned_base..owned_count], result_bits) }
-        } else {
-            0
+        let kept = match kind.cmp(&JsValue::JIT_FIRST_POINTER_TAG) {
+            std::cmp::Ordering::Equal => {
+                // Migrate returned `JsObject`s from `RootSlots` into `ObjectRoots` so
+                // `RootSlots` shrinks cleanly back to `owned_base` instead of leaking
+                // slots until `roots.len >= MAX_ROOTS / 2` triggers `release_call_roots`
+                // on every call in the call tree.
+                let obj_len = objects.len.get();
+                if obj_len < MAX_ROOTS {
+                    let already_at_top = obj_len > 0
+                        && unsafe {
+                            objects
+                                .slots
+                                .get_unchecked(obj_len - 1)
+                                .get()
+                                .cast::<u64>()
+                                .read()
+                        } == result_bits;
+                    if !already_at_top {
+                        unsafe {
+                            objects
+                                .slots
+                                .get_unchecked(obj_len)
+                                .get()
+                                .cast::<u64>()
+                                .write(result_bits);
+                        }
+                        objects.len.set(obj_len + 1);
+                    }
+                    0
+                } else {
+                    unsafe {
+                        retain_returned_root_bits(
+                            &roots.slots[owned_base..owned_count],
+                            result_bits,
+                        )
+                    }
+                }
+            }
+            std::cmp::Ordering::Greater => unsafe {
+                retain_returned_root_bits(&roots.slots[owned_base..owned_count], result_bits)
+            },
+            std::cmp::Ordering::Less => 0,
         };
         roots.truncate(owned_base + kept);
     }
@@ -1986,6 +2196,7 @@ enum Outcome {
     Return(JsValue),
     Exit,
     Preempted,
+    StackOverflow,
     Status(u64),
 }
 
@@ -2010,6 +2221,7 @@ enum Execution {
     Return(JsValue),
     GuardExit(Option<CallExit>),
     Preempted,
+    StackOverflow,
     Boundary(Outcome),
 }
 
@@ -2030,6 +2242,7 @@ impl Execution {
             Self::Return(value) => Outcome::Return(value),
             Self::GuardExit(_) => Outcome::Exit,
             Self::Preempted => Outcome::Preempted,
+            Self::StackOverflow => Outcome::StackOverflow,
             Self::Boundary(outcome) => outcome,
         }
     }
@@ -2505,6 +2718,7 @@ fn try_fast_construct(
     if returned_bits == DEOPT_SENTINEL {
         let tail_call_bounced =
             unsafe { std::mem::replace(&mut (*activation).tail_call_bounced, false) };
+        let stack_overflow = unsafe { std::mem::replace(&mut (*activation).stack_overflow, false) };
         unsafe {
             (*(*activation).objects).len.set(object_base);
             (*activation).roots.truncate(root_base);
@@ -2517,7 +2731,7 @@ fn try_fast_construct(
                 .retain(|(idx, _)| *idx < exit_base);
             (*activation).call_exit = saved_call_exit;
         }
-        if !tail_call_bounced {
+        if !tail_call_bounced && !stack_overflow {
             let exits = ctor_artifact.sampled_exits.get().saturating_add(1);
             ctor_artifact.sampled_exits.set(exits);
             let misses = ctor_artifact.misses.get().saturating_add(1);
@@ -2751,9 +2965,10 @@ extern "C" fn call_native_vm_frame(
     let unwound = unsafe { (*activation).boundary.as_ref() }
         .is_some_and(|boundary| boundary.outcome.is_some());
     let preempted = unsafe { (*activation).preempted };
+    let stack_overflow = unsafe { (*activation).stack_overflow };
     let tail_call_bounced = unsafe { (*activation).tail_call_bounced };
     let captured = unsafe { (*activation).exit_frames.len() > exit_before };
-    if captured || unwound || preempted || tail_call_bounced {
+    if captured || unwound || preempted || stack_overflow || tail_call_bounced {
         0
     } else {
         2
@@ -3046,6 +3261,15 @@ fn try_fast_call(
         let mut exit_environments = std::mem::take(unsafe { &mut (*activation).exit_environments });
         let tail_call_bounced =
             unsafe { std::mem::replace(&mut (*activation).tail_call_bounced, false) };
+        let stack_overflow = unsafe { std::mem::replace(&mut (*activation).stack_overflow, false) };
+        if stack_overflow {
+            unsafe {
+                (*(*activation).objects).len.set(object_base);
+                (*activation).roots.truncate(root_base);
+            }
+            boundary.outcome = Some(Outcome::StackOverflow);
+            return Some(BoundaryStatus::Unwound);
+        }
         if !tail_call_bounced {
             with_native_backend(ctx, |_, backend| {
                 if let Some(tier) = &mut backend.optimizing {
@@ -5874,7 +6098,11 @@ impl Tier {
             .loop_iterations
             .saturating_add(run.loop_iterations);
         self.stats.loop_exits = self.stats.loop_exits.saturating_add(run.loop_exits);
-        if matches!(run.execution, Execution::Preempted) || run.tail_call_bounced {
+        if matches!(
+            run.execution,
+            Execution::Preempted | Execution::StackOverflow
+        ) || run.tail_call_bounced
+        {
             return;
         }
         let artifact = &entry.artifact;
@@ -6340,73 +6568,45 @@ impl PreparedEntry {
             caller: None,
         });
         let mut objects_slot = MaybeUninit::<ObjectRoots>::uninit();
-        // SAFETY: `ObjectRoots::slots` is `[UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS]`,
-        // which is valid uninitialized; initializing `len` completes `ObjectRoots`.
-        let objects: &ObjectRoots = unsafe {
-            let ptr = objects_slot.as_mut_ptr();
-            (&raw mut (*ptr).len).write(Cell::new(0));
-            (&raw mut (*ptr).scratch_len).write(Cell::new(0));
-            objects_slot.assume_init_ref()
-        };
-        let mut activation_slot = ScopedActivation(MaybeUninit::<Activation>::uninit());
-        // SAFETY: every non-uninit field of `Activation` (including `roots.len`) is
-        // initialized in-place here without copying the 16KB `RootSlots` array.
-        let activation: &mut Activation = unsafe {
-            let ptr = activation_slot.0.as_mut_ptr();
-            (&raw mut (*ptr).objects).write(ptr::from_ref(objects));
-            (&raw mut (*ptr).context).write(ptr::from_mut(ctx));
-            (&raw mut (*ptr).tier).write(tier);
-            (&raw mut (*ptr).boundary)
-                .write(boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut));
-            (&raw mut (*ptr).active_frame).write(ptr::null());
-            (&raw mut (*ptr).active_environments).write(ptr::null());
-            (&raw mut (*ptr).max_depth).write(max_depth);
-            (&raw mut (*ptr).tail_call_depth_limit).write(tail_call_depth_limit);
-            (&raw mut (*ptr).recursion_budget).write(recursion_budget);
-            (&raw mut (*ptr).remaining_stack).write(remaining_stack);
-            (&raw mut (*ptr).stack_base_depth).write(0);
-            (&raw mut (*ptr).frame_stack_cost).write(entry_per_frame);
-            (&raw mut (*ptr).tier_max_frame_stack).write(Rc::as_ptr(&self.max_frame_stack));
-            (&raw mut (*ptr).has_dynamic_target).write(entry_has_dynamic);
-            (&raw mut (*ptr).stack_floor).write(stack_floor);
-            (&raw mut (*ptr).profile).write(self.profile);
-            (&raw mut (*ptr).loop_entries).write(Cell::new(0));
-            (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
-            (&raw mut (*ptr).loop_exits).write(Cell::new(0));
-            (&raw mut (*ptr).preempted).write(false);
-            debug_assert!(
-                !ctx.has_execution_deadline() || self.artifact.preemption_checks,
-                "cannot run non-preempting artifact while execution deadline/interrupt is active"
-            );
-            (&raw mut (*ptr).preemption_checks).write(self.artifact.preemption_checks);
-            (&raw mut (*ptr).tail_call_bounced).write(false);
-            #[cfg(test)]
-            (&raw mut (*ptr).collect).write(self.collect);
-            (&raw mut (*ptr).exit_frames).write(Vec::new());
-            (&raw mut (*ptr).construct_exit_indices).write(Vec::new());
-            (&raw mut (*ptr).exit_environments).write(Vec::new());
-            (&raw mut (*ptr).exit_virtuals).write(Vec::new());
-            (&raw mut (*ptr).call_exit).write(None);
-            (&raw mut (*ptr).loop_deopt).write(None);
-            (&raw mut (*ptr).mutated_global_object).write(0);
-            (&raw mut (*ptr).mutated_global_index).write(0);
-            (&raw mut (*ptr).deopted_ic_code).write(0);
-            (&raw mut (*ptr).deopted_ic_pc).write(0);
-            (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
-            (&raw mut (*ptr).deopted_input_code).write(0);
-            (&raw mut (*ptr).deopted_input_argc).write(0);
+        let objects: &ObjectRoots = ObjectRoots::init_in_place(&mut objects_slot);
+        debug_assert!(
+            !ctx.has_execution_deadline() || self.artifact.preemption_checks,
+            "cannot run non-preempting artifact while execution deadline/interrupt is active"
+        );
+        // SAFETY: `self.const_gen` and `self.last_obj_epoch` point to live `Tier` state.
+        unsafe {
             let cur_obj_epoch = JsObject::object_mutation_epoch();
             if cur_obj_epoch != *self.last_obj_epoch {
                 let next_gen = (*self.const_gen).wrapping_add(1);
                 *self.const_gen = if next_gen == 0 { 1 } else { next_gen };
                 *self.last_obj_epoch = cur_obj_epoch;
             }
-            (&raw mut (*ptr).const_gen).write(self.const_gen);
-            (&raw mut (*ptr).const_watch).write(self.const_watch);
-            (&raw mut (*ptr).fast_gc).write(boa_gc::jit::fast_gc_ptr());
-            (&raw mut (*ptr).roots.len).write(Cell::new(0));
-            activation_slot.0.assume_init_mut()
-        };
+        }
+        let mut activation_slot = ScopedActivation(MaybeUninit::<Activation>::uninit());
+        let activation: &mut Activation = Activation::init_in_place(
+            &mut activation_slot.0,
+            &ActivationInit {
+                objects: ptr::from_ref(objects),
+                context: ptr::from_mut(ctx),
+                tier,
+                boundary: boundary.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
+                max_depth,
+                tail_call_depth_limit,
+                recursion_budget,
+                remaining_stack,
+                frame_stack_cost: entry_per_frame,
+                tier_max_frame_stack: Rc::as_ptr(&self.max_frame_stack),
+                has_dynamic_target: entry_has_dynamic,
+                stack_floor,
+                profile: self.profile,
+                preemption_checks: self.artifact.preemption_checks,
+                #[cfg(test)]
+                collect: self.collect,
+                const_gen: self.const_gen,
+                const_watch: self.const_watch,
+                fast_gc: boa_gc::jit::fast_gc_ptr(),
+            },
+        );
         let stack = &ctx.vm.stack;
         let mut inputs = [Value::undefined(); MAX_ARGUMENTS + 2];
         let mut borrowed =
@@ -6543,6 +6743,9 @@ impl PreparedEntry {
                 }
             }
         });
+        if activation.stack_overflow {
+            return Some(finish(Execution::StackOverflow, activation, None));
+        }
         if activation.preempted {
             return Some(finish(Execution::Preempted, activation, None));
         }
@@ -6820,6 +7023,11 @@ pub(in crate::jit) fn try_prepared_call(
                 Err(error) => Some(ctx.jit_handle_preemption(error, pc)),
             }
         }
+        Outcome::StackOverflow => {
+            let error =
+                crate::JsNativeError::range().with_message("Maximum call stack size exceeded");
+            Some(ctx.jit_handle_error(error.into()))
+        }
         Outcome::Status(status) => Some(status),
     }
 }
@@ -7010,6 +7218,12 @@ fn try_function_prototype_call(
                 Some(ctx.jit_call_result(depth, code_id, pc, next, result))
             }
         },
+        Outcome::StackOverflow => {
+            let error =
+                crate::JsNativeError::range().with_message("Maximum call stack size exceeded");
+            let result = ctx.handle_error(error.into());
+            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+        }
         Outcome::Status(status) => Some(status),
     }
 }
@@ -7113,6 +7327,12 @@ fn try_ordinary_call(
                 Some(ctx.jit_call_result(depth, code_id, pc, next, result))
             }
         },
+        Outcome::StackOverflow => {
+            let error =
+                crate::JsNativeError::range().with_message("Maximum call stack size exceeded");
+            let result = ctx.handle_error(error.into());
+            Some(ctx.jit_call_result(depth, code_id, pc, next, result))
+        }
         Outcome::Status(status) => Some(status),
     }
 }

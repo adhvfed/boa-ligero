@@ -32,7 +32,17 @@ impl Emitter<'_, '_> {
     /// Shared by the guarded `Math.pow` intrinsic and numeric `**`. Repeated
     /// floating-point multiplication introduces extra rounding even for
     /// cubes. Only inline operations identical to `Number::exponentiate`.
-    pub(super) fn power(&mut self, base: Value, exponent: Value, exp_ty: KnownType) -> Value {
+    pub(super) fn power(
+        &mut self,
+        base: Value,
+        base_ty: KnownType,
+        exponent: Value,
+        exp_ty: KnownType,
+    ) -> Value {
+        static POW10: [f64; 23] = [
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+            1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+        ];
         let constant = exp_ty
             .as_const_f64()
             .or_else(|| exp_ty.as_const_i32().map(f64::from));
@@ -84,7 +94,74 @@ impl Emitter<'_, '_> {
                 let root = self.builder.ins().sqrt(unsigned_zero);
                 self.builder.ins().select(is_neg_inf, pos_inf, root)
             }
-            _ => self.call_math_pow(base, exponent),
+            _ => {
+                let base_const = base_ty
+                    .as_const_f64()
+                    .or_else(|| base_ty.as_const_i32().map(f64::from));
+                if base_const == Some(10.0) {
+                    // Exact IEEE-754 integer powers `10^k` for `0 <= k <= 22` (`5^22 < 2^53`).
+                    // `fcvt_to_sint_sat` + `fcmp Equal` rejects NaN, ±∞, and fractional exponents;
+                    // `-0.0` maps to `k = 0` (`10^(-0.0) === 1.0 === POW10[0]`).
+                    let k = self.builder.ins().fcvt_to_sint_sat(types::I32, exponent);
+                    let k_f64 = self.builder.ins().fcvt_from_sint(types::F64, k);
+                    let is_exact = self.builder.ins().fcmp(FloatCC::Equal, exponent, k_f64);
+                    let in_range =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::UnsignedLessThanOrEqual, k, 22);
+                    let use_table = self.builder.ins().band(is_exact, in_range);
+                    let fast = self.builder.create_block();
+                    let slow = self.builder.create_block();
+                    self.builder.set_cold_block(slow);
+                    let join = self.builder.create_block();
+                    self.builder.append_block_param(join, types::F64);
+                    self.builder.ins().brif(use_table, fast, &[], slow, &[]);
+
+                    self.builder.switch_to_block(fast);
+                    let table = self.word(POW10.as_ptr() as usize);
+                    let idx64 = self.builder.ins().uextend(WORD, k);
+                    let off = self.builder.ins().ishl_imm(idx64, 3);
+                    let ptr = self.builder.ins().iadd(table, off);
+                    let val = self
+                        .builder
+                        .ins()
+                        .load(types::F64, MemFlags::trusted(), ptr, 0);
+                    self.builder.ins().jump(join, &[val.into()]);
+
+                    self.builder.switch_to_block(slow);
+                    let result = self.call_math_pow(base, exponent);
+                    self.builder.ins().jump(join, &[result.into()]);
+
+                    self.builder.switch_to_block(join);
+                    return self.builder.block_params(join)[0];
+                }
+                // ES262 `Number::exponentiate(+0𝔽, y)` is `+0𝔽` for all `y > +0𝔽`
+                // (including `+∞`), while `-0𝔽`, `y <= 0`, and `NaN` take the helper.
+                let base_bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlags::new(), base);
+                let is_pos_zero = self.builder.ins().icmp_imm(IntCC::Equal, base_bits, 0);
+                let zero = self.builder.ins().f64const(0.0);
+                let exp_pos = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::GreaterThan, exponent, zero);
+                let is_zero_pow_pos = self.builder.ins().band(is_pos_zero, exp_pos);
+                let slow = self.builder.create_block();
+                let join = self.builder.create_block();
+                self.builder.append_block_param(join, types::F64);
+                self.builder
+                    .ins()
+                    .brif(is_zero_pow_pos, join, &[zero.into()], slow, &[]);
+
+                self.builder.switch_to_block(slow);
+                let result = self.call_math_pow(base, exponent);
+                self.builder.ins().jump(join, &[result.into()]);
+
+                self.builder.switch_to_block(join);
+                self.builder.block_params(join)[0]
+            }
         }
     }
 
@@ -375,9 +452,7 @@ impl Emitter<'_, '_> {
         force_f64: bool,
         miss: Block,
     ) {
-        if matches!(lhs_ty.kind(), KnownType::String | KnownType::TypeName)
-            || matches!(rhs_ty.kind(), KnownType::String | KnownType::TypeName)
-        {
+        if lhs_ty.is_string() || rhs_ty.is_string() {
             let value = self.concat_string_operands(lhs_slot, rhs_slot, miss);
             dst.set_pair(self.builder, value);
             return;

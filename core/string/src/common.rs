@@ -67,6 +67,11 @@ impl StaticJsStrings {
         if string.is_empty() {
             return Some(Self::EMPTY_STRING);
         }
+        if let crate::JsStrVariant::Latin1(bytes) = string.variant()
+            && bytes.len() == 1
+        {
+            return Some(JsString::from_code_unit(u16::from(bytes[0])));
+        }
         if !may_be_static_str(string) {
             return None;
         }
@@ -80,6 +85,11 @@ impl StaticJsStrings {
     #[inline]
     #[must_use]
     pub(crate) fn get_string_cached(string: &JsStr<'_>) -> Option<JsString> {
+        if let crate::JsStrVariant::Latin1(bytes) = string.variant()
+            && bytes.len() == 1
+        {
+            return Some(JsString::from_code_unit(u16::from(bytes[0])));
+        }
         let static_str = *RAW_STATICS_CACHE.get(string)?;
         Some(JsString::from_static(static_str))
     }
@@ -112,7 +122,7 @@ impl StaticJsStrings {
         static INTERNED_UTF16: LazyLock<RwLock<FxHashMap<&'static [u16], &'static StaticString>>> =
             LazyLock::new(|| RwLock::new(FxHashMap::default()));
 
-        if string.is_static() {
+        if string.is_interned() {
             return string.clone();
         }
         let view = string.as_str();
@@ -122,33 +132,53 @@ impl StaticJsStrings {
         if view.len() > MAX_INTERNED_LEN {
             return string.clone();
         }
+        let intern_latin1 = |bytes: &[u8]| -> Option<JsString> {
+            if bytes.len() == 1 {
+                return Some(JsString::from_code_unit(u16::from(bytes[0])));
+            }
+            if let Some(well_known) = Self::get_string(&JsStr::latin1(bytes)) {
+                return Some(well_known);
+            }
+            if let Ok(guard) = INTERNED_LATIN1.read()
+                && let Some(&existing) = guard.get(bytes)
+            {
+                return Some(JsString::from_static(existing));
+            }
+            if let Ok(mut guard) = INTERNED_LATIN1.write() {
+                if let Some(&existing) = guard.get(bytes) {
+                    return Some(JsString::from_static(existing));
+                }
+                if guard.len() < MAX_INTERNED_ENTRIES {
+                    let leaked: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
+                    let leaked_static: &'static StaticString =
+                        Box::leak(Box::new(StaticString::new_interned(JsStr::latin1(leaked))));
+                    guard.insert(leaked, leaked_static);
+                    return Some(JsString::from_static(leaked_static));
+                }
+            }
+            None
+        };
         match view.variant() {
             crate::JsStrVariant::Latin1(bytes) => {
-                if bytes.len() == 1 {
-                    return JsString::from_code_unit(u16::from(bytes[0]));
-                }
-                if let Some(well_known) = Self::get_string(&view) {
-                    return well_known;
-                }
-                if let Ok(guard) = INTERNED_LATIN1.read()
-                    && let Some(&existing) = guard.get(bytes)
-                {
-                    return JsString::from_static(existing);
-                }
-                if let Ok(mut guard) = INTERNED_LATIN1.write() {
-                    if let Some(&existing) = guard.get(bytes) {
-                        return JsString::from_static(existing);
-                    }
-                    if guard.len() < MAX_INTERNED_ENTRIES {
-                        let leaked: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
-                        let leaked_static: &'static StaticString =
-                            Box::leak(Box::new(StaticString::new(JsStr::latin1(leaked))));
-                        guard.insert(leaked, leaked_static);
-                        return JsString::from_static(leaked_static);
-                    }
+                if let Some(interned) = intern_latin1(bytes) {
+                    return interned;
                 }
             }
             crate::JsStrVariant::Utf16(units) => {
+                // Maintain canonical uniqueness across Latin1 and UTF-16: any UTF-16
+                // slice whose code units all fit in Latin1 must resolve through the
+                // Latin1 tables rather than creating a distinct `INTERNED` entry.
+                if units.iter().all(|&u| u <= 0xFF) {
+                    let mut buf = [0u8; MAX_INTERNED_LEN];
+                    #[allow(clippy::cast_possible_truncation)] // Checked `u <= 0xFF` above.
+                    for (dst, &u) in buf.iter_mut().zip(units.iter()) {
+                        *dst = u as u8;
+                    }
+                    if let Some(interned) = intern_latin1(&buf[..units.len()]) {
+                        return interned;
+                    }
+                    return string.clone();
+                }
                 if let Ok(guard) = INTERNED_UTF16.read()
                     && let Some(&existing) = guard.get(units)
                 {
@@ -161,7 +191,7 @@ impl StaticJsStrings {
                     if guard.len() < MAX_INTERNED_ENTRIES {
                         let leaked: &'static [u16] = Box::leak(units.to_vec().into_boxed_slice());
                         let leaked_static: &'static StaticString =
-                            Box::leak(Box::new(StaticString::new(JsStr::utf16(leaked))));
+                            Box::leak(Box::new(StaticString::new_interned(JsStr::utf16(leaked))));
                         guard.insert(leaked, leaked_static);
                         return JsString::from_static(leaked_static);
                     }
@@ -408,7 +438,19 @@ static RAW_STATICS_CACHE: LazyLock<FxHashMap<JsStr<'static>, &'static StaticStri
 // well-known constants and strings returned by the lookup table.
 macro_rules! static_strings {
     ($($entry:expr),* $(,)?) => {
-        static RAW_STATICS: [StaticString; [$($entry),*].len()] = [$($entry),*];
+        static RAW_STATICS: [StaticString; [$($entry),*].len()] = [
+            $({
+                let s: StaticString = $entry;
+                // Single-byte Latin1 strings are canonically interned in `LATIN1_UNITS`;
+                // keep len == 1 entries in `RAW_STATICS` un-marked so no two distinct
+                // `INTERNED` static addresses ever share equal content.
+                if s.str.len() == 1 {
+                    s
+                } else {
+                    s.into_interned()
+                }
+            }),*
+        ];
     };
 }
 

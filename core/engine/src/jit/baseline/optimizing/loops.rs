@@ -76,6 +76,9 @@ const MAX_OPERATIONS: usize = 256;
 /// per-operation jump table in `graph::emit`, so huge loops rarely pay back
 /// their compile-time CFG cost.
 const MAX_PLAN_OPERATIONS: usize = 80;
+/// Maximum loop bytecodes for a non-call numeric array loop site (e.g. stencil
+/// / advection kernels whose straight-line body pays back its compile cost).
+const MAX_NUMERIC_PLAN_OPERATIONS: usize = 160;
 /// Maximum loop bytecodes for a deopt-capable plan site (which uses a single
 /// resume slot at the header rather than a per-op jump table).
 const MAX_DEOPT_PLAN_OPERATIONS: usize = 104;
@@ -437,6 +440,10 @@ enum Step {
     Negate(u8),
     Not(u8),
     Int32(u8, u8),
+    /// Straight-line numeric clamp lowered from
+    /// `if (x < lo) x = lo; else if (x > hi) x = hi;`, preserving `NaN`, -0.0,
+    /// and `if`/`else if` precedence when `lo > hi`.
+    Clamp(u8, u8, u8),
     /// Branch when the numbers satisfy the inverted condition.
     Compare(u8, u8, IntCC),
     /// Branch when the value's truth equals the flag.
@@ -598,6 +605,7 @@ impl Step {
             | Self::LooseEqual(dst, lhs, rhs, _)
             | Self::Remainder(dst, lhs, rhs)
             | Self::Load(dst, lhs, rhs, _) => (bit(lhs) | bit(rhs), bit(dst)),
+            Self::Clamp(dst, lo, hi) => (bit(dst) | bit(lo) | bit(hi), bit(dst)),
             Self::Negate(value) | Self::Not(value) => (bit(value), bit(value)),
             Self::Compare(lhs, rhs, _) => (bit(lhs) | bit(rhs), 0),
             Self::Test(src, _) | Self::Push(src) | Self::StoreBinding(src, _) => (bit(src), 0),
@@ -2341,6 +2349,9 @@ impl Site {
                 return None;
             }
         }
+        if !has_calls && !has_cold_deopt {
+            Self::collapse_clamp_diamonds(&mut loop_operations);
+        }
         let mut resumable_ops = Vec::new();
         let mut op_to_resume_slot = vec![u16::MAX; loop_operations.len()];
         op_to_resume_slot[0] = 0;
@@ -2353,6 +2364,7 @@ impl Site {
                     | Step::Constant(..)
                     | Step::Move(..)
                     | Step::Not(..)
+                    | Step::Clamp(..)
                     | Step::Compare(..)
                     | Step::Test(..)
                     | Step::Named(..)
@@ -2402,6 +2414,245 @@ impl Site {
             compile_cooldown: Cell::new(0),
             compile_retry: Cell::new(32),
         })
+    }
+
+    /// Lowers `if (x < lo) x = lo; else if (x > hi) x = hi;` diamonds inside
+    /// non-call loops into a single straight-line `Step::Clamp(x, lo, hi)` so
+    /// counted-loop bounds analysis can prove the loop and emit branchless selects.
+    fn collapse_clamp_diamonds(ops: &mut Vec<LoopOperation>) {
+        let len = ops.len();
+        if len < 7 {
+            return;
+        }
+        let mut in_degree = vec![0_u16; len];
+        in_degree[0] = 1;
+        for op in ops.iter() {
+            for target in std::iter::once(op.next).chain(op.branch) {
+                if let Target::Inside(idx) = target {
+                    in_degree[idx] = in_degree[idx].saturating_add(1);
+                }
+            }
+        }
+        let find_preceding_const =
+            |ops: &[LoopOperation], before: usize, reg: u8| -> Option<(Kind, u64)> {
+                let mut cur = before;
+                while cur > 0 {
+                    // Never walk across a CFG merge point (including `before` itself):
+                    // `cur - 1` does not dominate `cur` when `in_degree[cur] != 1`.
+                    if in_degree[cur] != 1 {
+                        break;
+                    }
+                    cur -= 1;
+                    let op = &ops[cur];
+                    if op.branch.is_some() || op.next != Target::Inside(cur + 1) {
+                        break;
+                    }
+                    if let Step::Constant(dst, kind, bits) = op.step
+                        && dst == reg
+                        && matches!(kind, Kind::Int | Kind::Double)
+                    {
+                        return Some((kind, bits));
+                    }
+                    if (op.step.effects().1 & bit(reg)) != 0 {
+                        break;
+                    }
+                }
+                None
+            };
+        let match_assign = |ops: &[LoopOperation],
+                            start: usize,
+                            end: usize,
+                            dst: u8,
+                            src: u8,
+                            src_const: Option<(Kind, u64)>,
+                            join_live: u64|
+         -> bool {
+            if start >= end {
+                return false;
+            }
+            for idx in start..end {
+                if in_degree[idx] != 1 || ops[idx].branch.is_some() {
+                    return false;
+                }
+                if idx + 1 < end && ops[idx].next != Target::Inside(idx + 1) {
+                    return false;
+                }
+            }
+            match end - start {
+                1 => match ops[start].step {
+                    Step::Move(d, s) => d == dst && s == src,
+                    Step::Constant(d, k, bits) => d == dst && src_const == Some((k, bits)),
+                    _ => false,
+                },
+                2 => {
+                    matches!(
+                        (ops[start].step, ops[start + 1].step),
+                        (Step::Constant(tmp, k, bits), Step::Move(d, s))
+                            if tmp != dst
+                                && tmp != src
+                                && d == dst
+                                && s == tmp
+                                && src_const == Some((k, bits))
+                                && (join_live & bit(tmp)) == 0
+                    )
+                }
+                _ => false,
+            }
+        };
+
+        let mut removed = vec![false; len];
+        let mut any_changed = false;
+        let mut a = 1_usize;
+        while a + 4 < len {
+            let (x, lo_reg) = match ops[a].step {
+                Step::Compare(x, lo, IntCC::SignedGreaterThanOrEqual)
+                | Step::Compare(lo, x, IntCC::SignedLessThanOrEqual)
+                    if x != lo =>
+                {
+                    (x, lo)
+                }
+                _ => {
+                    a += 1;
+                    continue;
+                }
+            };
+            let (Target::Inside(next_a), Some(Target::Inside(b))) = (ops[a].next, ops[a].branch)
+            else {
+                a += 1;
+                continue;
+            };
+            if next_a != a + 1 || b <= a + 2 || b + 2 >= len || in_degree[b] != 1 {
+                a += 1;
+                continue;
+            }
+            let jmp_idx = b - 1;
+            if !matches!(ops[jmp_idx].step, Step::Jump) || in_degree[jmp_idx] != 1 {
+                a += 1;
+                continue;
+            }
+            let Target::Inside(join) = ops[jmp_idx].next else {
+                a += 1;
+                continue;
+            };
+            if join <= b + 1 || join >= len {
+                a += 1;
+                continue;
+            }
+            let join_live = ops[join].live;
+            let lo_const = find_preceding_const(ops, a, lo_reg);
+            if !match_assign(ops, a + 1, jmp_idx, x, lo_reg, lo_const, join_live)
+                || ops[jmp_idx - 1].next != Target::Inside(jmp_idx)
+            {
+                a += 1;
+                continue;
+            }
+
+            // Optional constant load for `hi` at `b` before the second compare.
+            let (hoist_hi, cmp_hi) = if let Step::Constant(hi_c, hk, hbits) = ops[b].step
+                && matches!(hk, Kind::Int | Kind::Double)
+                && hi_c != x
+                && hi_c != lo_reg
+                && (join_live & bit(hi_c)) == 0
+                && ops[b].branch.is_none()
+                && ops[b].next == Target::Inside(b + 1)
+                && b + 2 < join
+                && in_degree[b + 1] == 1
+            {
+                (Some((hi_c, hk, hbits)), b + 1)
+            } else {
+                (None, b)
+            };
+
+            let (x2, hi_reg) = match ops[cmp_hi].step {
+                Step::Compare(x2, hi, IntCC::SignedLessThanOrEqual)
+                | Step::Compare(hi, x2, IntCC::SignedGreaterThanOrEqual)
+                    if x2 == x && hi != x =>
+                {
+                    (x2, hi)
+                }
+                _ => {
+                    a += 1;
+                    continue;
+                }
+            };
+            debug_assert_eq!(x2, x);
+            if ops[cmp_hi].next != Target::Inside(cmp_hi + 1)
+                || ops[cmp_hi].branch != Some(Target::Inside(join))
+            {
+                a += 1;
+                continue;
+            }
+            if let Some((hi_c, _, _)) = hoist_hi
+                && hi_c != hi_reg
+            {
+                a += 1;
+                continue;
+            }
+            let hi_const = hoist_hi
+                .map(|(_, hk, hbits)| (hk, hbits))
+                .or_else(|| find_preceding_const(ops, a, hi_reg));
+            if !match_assign(ops, cmp_hi + 1, join, x, hi_reg, hi_const, join_live)
+                || ops[join - 1].next != Target::Inside(join)
+            {
+                a += 1;
+                continue;
+            }
+
+            let join_pc = ops[join].pc;
+            let live_a = ops[a].live;
+            if let Some((hi_c, hk, hbits)) = hoist_hi {
+                ops[a].step = Step::Constant(hi_c, hk, hbits);
+                ops[a].next = Target::Inside(a + 1);
+                ops[a].branch = None;
+                ops[a].next_pc = ops[a + 1].pc;
+
+                ops[a + 1].step = Step::Clamp(x, lo_reg, hi_reg);
+                ops[a + 1].next = Target::Inside(join);
+                ops[a + 1].branch = None;
+                ops[a + 1].next_pc = join_pc;
+                ops[a + 1].live = live_a | bit(hi_c);
+
+                for r in &mut removed[(a + 2)..join] {
+                    *r = true;
+                }
+            } else {
+                ops[a].step = Step::Clamp(x, lo_reg, hi_reg);
+                ops[a].next = Target::Inside(join);
+                ops[a].branch = None;
+                ops[a].next_pc = join_pc;
+
+                for r in &mut removed[(a + 1)..join] {
+                    *r = true;
+                }
+            }
+            any_changed = true;
+            a = join;
+        }
+        if !any_changed {
+            return;
+        }
+        let mut remap = vec![0_usize; len];
+        let mut new_len = 0_usize;
+        for (old_idx, &is_rem) in removed.iter().enumerate() {
+            if !is_rem {
+                remap[old_idx] = new_len;
+                new_len += 1;
+            }
+        }
+        let mut compacted = Vec::with_capacity(new_len);
+        for (old_idx, mut op) in ops.drain(..).enumerate() {
+            if removed[old_idx] {
+                continue;
+            }
+            if let Target::Inside(t) = op.next {
+                op.next = Target::Inside(remap[t]);
+            }
+            if let Some(Target::Inside(t)) = op.branch {
+                op.branch = Some(Target::Inside(remap[t]));
+            }
+            compacted.push(op);
+        }
+        *ops = compacted;
     }
 
     fn clear_kernels_and_fast(&self) {
@@ -2475,15 +2726,6 @@ impl Site {
             Other,
         }
 
-        let max_ops = if self.use_deopt {
-            MAX_DEOPT_PLAN_OPERATIONS
-        } else {
-            MAX_PLAN_OPERATIONS
-        };
-        if self.operations.len() > max_ops {
-            return false;
-        }
-
         let has_load = self
             .operations
             .iter()
@@ -2496,6 +2738,16 @@ impl Site {
             .operations
             .iter()
             .any(|op| matches!(op.step, Step::StoreNamed(..)));
+        let max_ops = if self.use_deopt {
+            MAX_DEOPT_PLAN_OPERATIONS
+        } else if !self.has_calls && (has_load || has_store) {
+            MAX_NUMERIC_PLAN_OPERATIONS
+        } else {
+            MAX_PLAN_OPERATIONS
+        };
+        if self.operations.len() > max_ops {
+            return false;
+        }
         if !self.has_calls && !has_load && !has_store && !has_store_named && operations.len() > 150
         {
             return false;
@@ -3378,62 +3630,40 @@ impl Site {
         }
 
         let mut objects_slot = MaybeUninit::<ObjectRoots>::uninit();
-        // SAFETY: `ObjectRoots::slots` is `[UnsafeCell<MaybeUninit<JsValue>>; MAX_ROOTS]`,
-        // which is valid uninitialized; initializing `len` completes `ObjectRoots`.
-        let objects: &ObjectRoots = unsafe {
-            let ptr = objects_slot.as_mut_ptr();
-            (&raw mut (*ptr).len).write(Cell::new(0));
-            objects_slot.assume_init_ref()
-        };
+        let objects: &ObjectRoots = ObjectRoots::init_in_place(&mut objects_slot);
         let const_gen = tier.const_gen_ptr();
-        let mut loop_iterations = context.vm.frame().loop_iteration_count;
-        let mut activation_slot = ScopedActivation(MaybeUninit::<super::Activation>::uninit());
-        // SAFETY: every non-uninit field of `Activation` (including `roots.len`) is
-        // initialized in-place here without copying the 16KB `RootSlots` array.
-        let activation: &mut super::Activation = unsafe {
-            let ptr = activation_slot.0.as_mut_ptr();
-            (&raw mut (*ptr).objects).write(ptr::from_ref(objects));
-            (&raw mut (*ptr).context).write(ptr::from_mut(context));
-            (&raw mut (*ptr).tier).write(ptr::from_mut(tier));
-            (&raw mut (*ptr).boundary).write(ptr::null_mut());
-            (&raw mut (*ptr).active_frame).write(ptr::null());
-            (&raw mut (*ptr).active_environments).write(ptr::null());
-            (&raw mut (*ptr).max_depth).write(0);
-            (&raw mut (*ptr).tail_call_depth_limit).write(0);
-            (&raw mut (*ptr).recursion_budget).write(0);
-            (&raw mut (*ptr).remaining_stack).write(0);
-            (&raw mut (*ptr).stack_base_depth).write(0);
-            (&raw mut (*ptr).frame_stack_cost).write(0);
-            (&raw mut (*ptr).tier_max_frame_stack).write(ptr::null());
-            (&raw mut (*ptr).has_dynamic_target).write(false);
-            (&raw mut (*ptr).stack_floor).write(0);
-            (&raw mut (*ptr).profile).write(ptr::null());
-            (&raw mut (*ptr).loop_entries).write(Cell::new(0));
-            (&raw mut (*ptr).loop_iterations).write(Cell::new(0));
-            (&raw mut (*ptr).loop_exits).write(Cell::new(0));
-            (&raw mut (*ptr).preempted).write(false);
-            (&raw mut (*ptr).tail_call_bounced).write(false);
-            #[cfg(test)]
-            (&raw mut (*ptr).collect).write(false);
-            (&raw mut (*ptr).exit_frames).write(Vec::new());
-            (&raw mut (*ptr).construct_exit_indices).write(Vec::new());
-            (&raw mut (*ptr).exit_environments).write(Vec::new());
-            (&raw mut (*ptr).exit_virtuals).write(Vec::new());
-            (&raw mut (*ptr).call_exit).write(None);
-            (&raw mut (*ptr).loop_deopt).write(None);
-            (&raw mut (*ptr).mutated_global_object).write(0);
-            (&raw mut (*ptr).mutated_global_index).write(0);
-            (&raw mut (*ptr).deopted_ic_code).write(0);
-            (&raw mut (*ptr).deopted_ic_pc).write(0);
-            (&raw mut (*ptr).deopted_ic_allow_retry).write(0);
-            (&raw mut (*ptr).deopted_input_code).write(0);
-            (&raw mut (*ptr).deopted_input_argc).write(0);
+        let const_watch = tier.const_watch_ptr();
+        // SAFETY: `const_gen` points to `Tier::const_gen`'s heap-allocated storage.
+        unsafe {
             let next_gen = (*const_gen).wrapping_add(1);
             *const_gen = if next_gen == 0 { 1 } else { next_gen };
-            (&raw mut (*ptr).const_gen).write(const_gen);
-            (&raw mut (*ptr).roots.len).write(Cell::new(0));
-            activation_slot.0.assume_init_mut()
-        };
+        }
+        let mut loop_iterations = context.vm.frame().loop_iteration_count;
+        let mut activation_slot = ScopedActivation(MaybeUninit::<super::Activation>::uninit());
+        let activation: &mut super::Activation = super::Activation::init_in_place(
+            &mut activation_slot.0,
+            &super::ActivationInit {
+                objects: ptr::from_ref(objects),
+                context: ptr::from_mut(context),
+                tier: ptr::from_mut(tier),
+                boundary: ptr::null_mut(),
+                max_depth: 0,
+                tail_call_depth_limit: 0,
+                recursion_budget: 0,
+                remaining_stack: 0,
+                frame_stack_cost: 0,
+                tier_max_frame_stack: ptr::null(),
+                has_dynamic_target: false,
+                stack_floor: 0,
+                profile: ptr::null(),
+                preemption_checks: false,
+                #[cfg(test)]
+                collect: false,
+                const_gen,
+                const_watch,
+                fast_gc: boa_gc::jit::fast_gc_ptr(),
+            },
+        );
 
         // Snapshot matching fast-entry pointers before invoking so cold
         // overflow handlers can clear `self.kernels` without borrow conflicts.

@@ -2,7 +2,90 @@
 
 use super::*;
 
+#[inline]
+fn is_interned_string_bits(bits: u64) -> bool {
+    if (bits & JsValue::JIT_KIND_MASK) != JsValue::JIT_STRING_TAG {
+        return false;
+    }
+    let ptr = (bits & JsValue::JIT_POINTER_MASK) as *const u64;
+    // SAFETY: `KnownType::Const` holds a live JIT-pinned `JsValue` word whose
+    // `JsString` allocation begins with `StringHeader`.
+    !ptr.is_null() && (unsafe { *ptr } & JsString::JIT_INTERNED_FLAG) != 0
+}
+
 impl Emitter<'_, '_> {
+    fn emit_interned_const_string_eq_branch(
+        &mut self,
+        other_bits: Value,
+        const_bits: u64,
+        mode: Equality,
+        eq_block: Block,
+        neq_block: Block,
+        miss: Block,
+    ) {
+        let same_word = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, other_bits, const_bits as i64);
+        let check_str = self.create_block();
+        self.builder
+            .ins()
+            .brif(same_word, eq_block, &[], check_str, &[]);
+
+        self.builder.switch_to_block(check_str);
+        let other_tag = self.tag(other_bits);
+        let is_str =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, other_tag, jit_tag(JsValue::JIT_STRING_TAG));
+        let check_hdr = self.create_block();
+        self.builder
+            .ins()
+            .brif(is_str, check_hdr, &[], neq_block, &[]);
+
+        self.builder.switch_to_block(check_hdr);
+        let other_ptr = self
+            .builder
+            .ins()
+            .band_imm(other_bits, JsValue::JIT_POINTER_MASK as i64);
+        let other_hdr = self
+            .builder
+            .ins()
+            .load(WORD, MemFlags::trusted(), other_ptr, 0);
+        let is_interned = self
+            .builder
+            .ins()
+            .band_imm(other_hdr, JsString::JIT_INTERNED_FLAG as i64);
+        let non_interned = self.builder.create_block();
+        self.builder.set_cold_block(non_interned);
+        self.builder
+            .ins()
+            .brif(is_interned, neq_block, &[], non_interned, &[]);
+
+        self.builder.switch_to_block(non_interned);
+        self.with_cold(|this| {
+            let const_val = this.builder.ins().iconst(WORD, const_bits as i64);
+            let joined = this.builder.create_block();
+            this.builder.append_block_param(joined, types::I8);
+            let slow = this.builder.create_block();
+            this.builder.set_cold_block(slow);
+            this.emit_distinct_string_eq(other_bits, const_val, joined, slow);
+
+            this.builder.switch_to_block(slow);
+            let helper_res = this.equality_helper(
+                Pair { bits: other_bits },
+                Pair { bits: const_val },
+                mode,
+                miss,
+            );
+            this.builder.ins().jump(joined, &[helper_res.into()]);
+
+            this.builder.switch_to_block(joined);
+            let res = this.builder.block_params(joined)[0];
+            this.builder.ins().brif(res, eq_block, &[], neq_block, &[]);
+        });
+    }
+
     fn resolve_eq_operand(
         &mut self,
         slot: RegSlot,
@@ -214,6 +297,36 @@ impl Emitter<'_, '_> {
             let right = right_slot.get_pair(self.builder);
             return self.builder.ins().icmp(int_cc, left.bits, right.bits);
         }
+        if matches!(mode, Equality::Strict | Equality::Value) {
+            let interned_const = left_ty
+                .as_const_bits()
+                .filter(|&b| is_interned_string_bits(b))
+                .map(|b| (b, right_slot))
+                .or_else(|| {
+                    right_ty
+                        .as_const_bits()
+                        .filter(|&b| is_interned_string_bits(b))
+                        .map(|b| (b, left_slot))
+                });
+            if let Some((const_bits, other_slot)) = interned_const {
+                let other = other_slot.get_pair(self.builder);
+                let eq_blk = self.create_block();
+                let neq_blk = self.create_block();
+                let done = self.create_block();
+                self.builder.append_block_param(done, types::I8);
+                self.emit_interned_const_string_eq_branch(
+                    other.bits, const_bits, mode, eq_blk, neq_blk, miss,
+                );
+                self.builder.switch_to_block(eq_blk);
+                let eq_val = self.builder.ins().iconst(types::I8, i64::from(!invert));
+                self.builder.ins().jump(done, &[eq_val.into()]);
+                self.builder.switch_to_block(neq_blk);
+                let neq_val = self.builder.ins().iconst(types::I8, i64::from(invert));
+                self.builder.ins().jump(done, &[neq_val.into()]);
+                self.builder.switch_to_block(done);
+                return self.builder.block_params(done)[0];
+            }
+        }
         if matches!(mode, Equality::Loose) {
             if left_ty.is_nullish() {
                 return self.loose_eq_nullish(right_slot, right_ty, invert);
@@ -291,6 +404,25 @@ impl Emitter<'_, '_> {
             let eq = self.builder.ins().icmp(IntCC::Equal, left.bits, right.bits);
             self.builder.ins().brif(eq, eq_block, &[], neq_block, &[]);
             return const_key;
+        }
+        if matches!(mode, Equality::Strict | Equality::Value) {
+            let interned_const = left_ty
+                .as_const_bits()
+                .filter(|&b| is_interned_string_bits(b))
+                .map(|b| (b, right_slot))
+                .or_else(|| {
+                    right_ty
+                        .as_const_bits()
+                        .filter(|&b| is_interned_string_bits(b))
+                        .map(|b| (b, left_slot))
+                });
+            if let Some((const_bits, other_slot)) = interned_const {
+                let other = other_slot.get_pair(self.builder);
+                self.emit_interned_const_string_eq_branch(
+                    other.bits, const_bits, mode, eq_block, neq_block, miss,
+                );
+                return const_key;
+            }
         }
         if !matches!(mode, Equality::Value) && left_ty.is_number() && right_ty.is_number() {
             if left_ty.is_int32() && right_ty.is_int32() {
@@ -518,6 +650,12 @@ impl Emitter<'_, '_> {
                     .ins()
                     .brif(helper_res, eq_block, &[], neq_block, &[]);
             });
+            return const_key;
+        }
+        if matches!(mode, Equality::Strict | Equality::Value) {
+            let left = left_slot.get_pair(self.builder);
+            let right = right_slot.get_pair(self.builder);
+            self.branch_non_coercing_equality(left, right, mode, eq_block, neq_block, miss);
             return const_key;
         }
         let equal = self.equality_typed(
@@ -1031,6 +1169,150 @@ impl Emitter<'_, '_> {
         self.builder.ins().fcmp(FloatCC::Equal, left, right)
     }
 
+    fn branch_non_coercing_equality(
+        &mut self,
+        left: Pair,
+        right: Pair,
+        mode: Equality,
+        eq_block: Block,
+        neq_block: Block,
+        miss: Block,
+    ) {
+        let min_lr = self.builder.ins().smin(left.bits, right.bits);
+        let any_float = self.builder.ins().icmp_imm(
+            IntCC::SignedLessThan,
+            min_lr,
+            JsValue::JIT_INT32_TAG as i64,
+        );
+        let non_float = self.create_block();
+        let float_block = self.builder.create_block();
+        self.builder.set_cold_block(float_block);
+        let slow = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        self.builder
+            .ins()
+            .brif(any_float, float_block, &[], non_float, &[]);
+
+        // Neither operand is a float: identical bits are always equal.
+        self.builder.switch_to_block(non_float);
+        let diff = self.builder.ins().bxor(left.bits, right.bits);
+        let check_distinct = self.create_block();
+        self.builder
+            .ins()
+            .brif(diff, check_distinct, &[], eq_block, &[]);
+
+        // Distinct non-float bits can only be equal if both have the same tag
+        // and that tag is String or BigInt (>= JIT_STRING_TAG).
+        self.builder.switch_to_block(check_distinct);
+        let tag_diff = self.builder.ins().ushr_imm(diff, i64::from(TAG_SHIFT));
+        let check_ref = self.create_block();
+        self.builder
+            .ins()
+            .brif(tag_diff, neq_block, &[], check_ref, &[]);
+
+        self.builder.switch_to_block(check_ref);
+        let is_ref = self.builder.ins().icmp_imm(
+            IntCC::SignedGreaterThanOrEqual,
+            left.bits,
+            JsValue::JIT_STRING_TAG as i64,
+        );
+        let check_str = self.create_block();
+        self.builder
+            .ins()
+            .brif(is_ref, check_str, &[], neq_block, &[]);
+
+        self.builder.switch_to_block(check_str);
+        let is_string = self.builder.ins().icmp_imm(
+            IntCC::SignedLessThan,
+            left.bits,
+            JsValue::JIT_SYMBOL_TAG as i64,
+        );
+        let str_fast = self.create_block();
+        let non_str = self.builder.create_block();
+        self.builder.set_cold_block(non_str);
+        self.builder
+            .ins()
+            .brif(is_string, str_fast, &[], non_str, &[]);
+
+        // Hot inline path for distinct strings: two canonical interned strings
+        // with distinct pointers are guaranteed unequal in 2 loads + 1 AND.
+        self.builder.switch_to_block(str_fast);
+        let lp = self
+            .builder
+            .ins()
+            .band_imm(left.bits, JsValue::JIT_POINTER_MASK as i64);
+        let rp = self
+            .builder
+            .ins()
+            .band_imm(right.bits, JsValue::JIT_POINTER_MASK as i64);
+        let lh = self.builder.ins().load(WORD, MemFlags::trusted(), lp, 0);
+        let rh = self.builder.ins().load(WORD, MemFlags::trusted(), rp, 0);
+        let both_interned = self.builder.ins().band(lh, rh);
+        let interned_bit = self
+            .builder
+            .ins()
+            .band_imm(both_interned, JsString::JIT_INTERNED_FLAG as i64);
+        let str_non_interned = self.builder.create_block();
+        self.builder.set_cold_block(str_non_interned);
+        self.builder
+            .ins()
+            .brif(interned_bit, neq_block, &[], str_non_interned, &[]);
+
+        self.builder.switch_to_block(str_non_interned);
+        self.with_cold(|this| {
+            let joined = this.builder.create_block();
+            this.builder.append_block_param(joined, types::I8);
+            this.emit_distinct_string_eq_after_headers(lp, rp, lh, rh, joined, slow);
+            this.builder.switch_to_block(joined);
+            let res = this.builder.block_params(joined)[0];
+            this.builder.ins().brif(res, eq_block, &[], neq_block, &[]);
+        });
+
+        self.builder.switch_to_block(non_str);
+        self.with_cold(|this| {
+            let ltag = this.tag(left.bits);
+            let is_symbol =
+                this.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, ltag, jit_tag(JsValue::JIT_SYMBOL_TAG));
+            this.builder
+                .ins()
+                .brif(is_symbol, neq_block, &[], slow, &[]);
+        });
+
+        self.builder.switch_to_block(float_block);
+        self.with_cold(|this| {
+            let max_lr = this.builder.ins().smax(left.bits, right.bits);
+            let both_num = this.builder.ins().icmp_imm(
+                IntCC::SignedLessThan,
+                max_lr,
+                JsValue::from(false).jit_bits() as i64,
+            );
+            if matches!(mode, Equality::Strict) {
+                let numeric = this.builder.create_block();
+                this.builder.set_cold_block(numeric);
+                this.builder
+                    .ins()
+                    .brif(both_num, numeric, &[], neq_block, &[]);
+                this.builder.switch_to_block(numeric);
+                let equal = this.numbers_equal(left, right);
+                this.builder
+                    .ins()
+                    .brif(equal, eq_block, &[], neq_block, &[]);
+            } else {
+                this.builder.ins().brif(both_num, slow, &[], neq_block, &[]);
+            }
+        });
+
+        self.builder.switch_to_block(slow);
+        self.with_cold(|this| {
+            let equal = this.equality_helper(left, right, mode, miss);
+            this.builder
+                .ins()
+                .brif(equal, eq_block, &[], neq_block, &[]);
+        });
+    }
+
     fn non_coercing_equality(
         &mut self,
         left: Pair,
@@ -1072,31 +1354,54 @@ impl Emitter<'_, '_> {
         let distinct = self.builder.ins().icmp_imm(IntCC::NotEqual, diff, 0);
         let same_ref = self.builder.ins().band(same_tag, is_ref);
         let need_ref = self.builder.ins().band(same_ref, distinct);
-        let distinct_ref = self.builder.create_block();
-        self.builder.set_cold_block(distinct_ref);
+        let distinct_ref = self.create_block();
         self.builder
             .ins()
             .brif(need_ref, distinct_ref, &[], joined, &[same_word.into()]);
 
         self.builder.switch_to_block(distinct_ref);
+        let is_string = self.builder.ins().icmp_imm(
+            IntCC::SignedLessThan,
+            left.bits,
+            JsValue::JIT_SYMBOL_TAG as i64,
+        );
+        let str_block = self.create_block();
+        let non_str = self.builder.create_block();
+        self.builder.set_cold_block(non_str);
+        self.builder
+            .ins()
+            .brif(is_string, str_block, &[], non_str, &[]);
+
+        self.builder.switch_to_block(str_block);
+        let lp = self
+            .builder
+            .ins()
+            .band_imm(left.bits, JsValue::JIT_POINTER_MASK as i64);
+        let rp = self
+            .builder
+            .ins()
+            .band_imm(right.bits, JsValue::JIT_POINTER_MASK as i64);
+        let lh = self.builder.ins().load(WORD, MemFlags::trusted(), lp, 0);
+        let rh = self.builder.ins().load(WORD, MemFlags::trusted(), rp, 0);
+        let both_interned = self.builder.ins().band(lh, rh);
+        let interned_bit = self
+            .builder
+            .ins()
+            .band_imm(both_interned, JsString::JIT_INTERNED_FLAG as i64);
+        let false_str = self.builder.ins().iconst(types::I8, 0);
+        let str_slow = self.builder.create_block();
+        self.builder.set_cold_block(str_slow);
+        self.builder
+            .ins()
+            .brif(interned_bit, joined, &[false_str.into()], str_slow, &[]);
+
+        self.builder.switch_to_block(str_slow);
         self.with_cold(|this| {
-            let is_string = this.builder.ins().icmp_imm(
-                IntCC::SignedLessThan,
-                left.bits,
-                JsValue::JIT_SYMBOL_TAG as i64,
-            );
-            let str_block = this.builder.create_block();
-            this.builder.set_cold_block(str_block);
-            let non_str = this.builder.create_block();
-            this.builder.set_cold_block(non_str);
-            this.builder
-                .ins()
-                .brif(is_string, str_block, &[], non_str, &[]);
+            this.emit_distinct_string_eq_after_headers(lp, rp, lh, rh, joined, slow);
+        });
 
-            this.builder.switch_to_block(str_block);
-            this.emit_distinct_string_eq(left.bits, right.bits, joined, slow);
-
-            this.builder.switch_to_block(non_str);
+        self.builder.switch_to_block(non_str);
+        self.with_cold(|this| {
             let ltag = this.tag(left.bits);
             let is_symbol =
                 this.builder
@@ -1145,8 +1450,9 @@ impl Emitter<'_, '_> {
     }
 
     /// Inline fast path for comparing two distinct `JsString` values (`left_bits != right_bits`).
-    /// Resolves length mismatches, empty strings, and short Latin1 sequence/static strings
-    /// without leaving JIT code; longer strings or Slice/Growable/UTF-16 fall through to `slow`.
+    /// Resolves length mismatches, empty strings, and short Latin1 or UTF-16 sequence/static
+    /// strings without leaving JIT code; longer strings, mixed Latin1/UTF-16, or Slice/Growable
+    /// fall through to `slow`.
     fn emit_distinct_string_eq(
         &mut self,
         left_bits: Value,
@@ -1171,6 +1477,35 @@ impl Emitter<'_, '_> {
             .band_imm(right_bits, JsValue::JIT_POINTER_MASK as i64);
         let lh = self.builder.ins().load(WORD, MemFlags::trusted(), lp, 0);
         let rh = self.builder.ins().load(WORD, MemFlags::trusted(), rp, 0);
+        let false_val = self.builder.ins().iconst(types::I8, 0);
+
+        // Two distinct canonical interned strings are guaranteed unequal.
+        let both_interned = self.builder.ins().band(lh, rh);
+        let interned_bit = self
+            .builder
+            .ins()
+            .band_imm(both_interned, JsString::JIT_INTERNED_FLAG as i64);
+        let check_len = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(interned_bit, joined, &[false_val.into()], check_len, &[]);
+
+        self.builder.switch_to_block(check_len);
+        self.emit_distinct_string_eq_after_headers(lp, rp, lh, rh, joined, slow);
+    }
+
+    #[allow(clippy::similar_names)]
+    fn emit_distinct_string_eq_after_headers(
+        &mut self,
+        lp: Value,
+        rp: Value,
+        lh: Value,
+        rh: Value,
+        joined: Block,
+        slow: Block,
+    ) {
+        let false_val = self.builder.ins().iconst(types::I8, 0);
+        let true_val = self.builder.ins().iconst(types::I8, 1);
         let llen = self
             .builder
             .ins()
@@ -1179,39 +1514,41 @@ impl Emitter<'_, '_> {
             .builder
             .ins()
             .ushr_imm(rh, i64::from(JsString::JIT_TAG_BITS));
-        let false_val = self.builder.ins().iconst(types::I8, 0);
-        let true_val = self.builder.ins().iconst(types::I8, 1);
 
         let same_len = self.builder.ins().icmp(IntCC::Equal, llen, rlen);
         let check_empty = self.builder.create_block();
-        self.builder.set_cold_block(check_empty);
         self.builder
             .ins()
             .brif(same_len, check_empty, &[], joined, &[false_val.into()]);
 
         self.builder.switch_to_block(check_empty);
         let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, llen, 0);
-        let check_latin1 = self.builder.create_block();
-        self.builder.set_cold_block(check_latin1);
+        let check_simple = self.builder.create_block();
         self.builder
             .ins()
-            .brif(is_empty, joined, &[true_val.into()], check_latin1, &[]);
+            .brif(is_empty, joined, &[true_val.into()], check_simple, &[]);
 
-        self.builder.switch_to_block(check_latin1);
+        self.builder.switch_to_block(check_simple);
         let combined = self.builder.ins().bor(lh, rh);
         let non_simple = self
             .builder
             .ins()
-            .band_imm(combined, JsString::JIT_NON_SIMPLE_LATIN1_MASK as i64);
-        let compare_bytes = self.builder.create_block();
-        self.builder.set_cold_block(compare_bytes);
+            .band_imm(combined, JsString::JIT_NON_SIMPLE_MASK as i64);
+        let xored = self.builder.ins().bxor(lh, rh);
+        let mixed_encoding = self
+            .builder
+            .ins()
+            .band_imm(xored, JsString::JIT_UTF16_FLAG as i64);
+        let need_slow = self.builder.ins().bor(non_simple, mixed_encoding);
+        let load_ptrs = self.builder.create_block();
         self.builder
             .ins()
-            .brif(non_simple, slow, &[], compare_bytes, &[]);
+            .brif(need_slow, slow, &[], load_ptrs, &[]);
 
-        self.builder.switch_to_block(compare_bytes);
-        // Both strings are either `Latin1Sequence` (bytes at `ptr + 16`, `ptr + 8` is a
-        // valid mapped `refcount` word) or Latin1 `StaticString` (byte pointer at `ptr + 8`).
+        self.builder.switch_to_block(load_ptrs);
+        // Both strings are either Sequence (code units at `ptr + 16`, `ptr + 8` is a
+        // valid mapped `refcount` word) or StaticString (data pointer at `ptr + 8`),
+        // with identical encoding (both Latin1 or both UTF-16).
         let lseq = self
             .builder
             .ins()
@@ -1244,7 +1581,18 @@ impl Emitter<'_, '_> {
             .band_imm(rh, JsString::JIT_STATIC_FLAG as i64);
         let rdata = self.builder.ins().select(r_is_static, rstatic, rseq);
 
-        // Compare first byte (always valid since `llen >= 1`).
+        let is_utf16 = self
+            .builder
+            .ins()
+            .band_imm(lh, JsString::JIT_UTF16_FLAG as i64);
+        let compare_utf16 = self.builder.create_block();
+        let compare_latin1 = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_utf16, compare_utf16, &[], compare_latin1, &[]);
+
+        // === Latin1 fast path ===
+        self.builder.switch_to_block(compare_latin1);
         let lb0 = self
             .builder
             .ins()
@@ -1255,7 +1603,6 @@ impl Emitter<'_, '_> {
             .load(types::I8, MemFlags::trusted(), rdata, 0);
         let eq0 = self.builder.ins().icmp(IntCC::Equal, lb0, rb0);
         let after_first = self.builder.create_block();
-        self.builder.set_cold_block(after_first);
         self.builder
             .ins()
             .brif(eq0, after_first, &[], joined, &[false_val.into()]);
@@ -1263,7 +1610,6 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(after_first);
         let is_len1 = self.builder.ins().icmp_imm(IntCC::Equal, llen, 1);
         let check_last = self.builder.create_block();
-        self.builder.set_cold_block(check_last);
         self.builder
             .ins()
             .brif(is_len1, joined, &[true_val.into()], check_last, &[]);
@@ -1283,7 +1629,6 @@ impl Emitter<'_, '_> {
             .load(types::I8, MemFlags::trusted(), rlast_ptr, 0);
         let eqlast = self.builder.ins().icmp(IntCC::Equal, lblast, rblast);
         let after_last = self.builder.create_block();
-        self.builder.set_cold_block(after_last);
         self.builder
             .ins()
             .brif(eqlast, after_last, &[], joined, &[false_val.into()]);
@@ -1291,19 +1636,17 @@ impl Emitter<'_, '_> {
         self.builder.switch_to_block(after_last);
         let is_len2 = self.builder.ins().icmp_imm(IntCC::Equal, llen, 2);
         let check_short = self.builder.create_block();
-        self.builder.set_cold_block(check_short);
         self.builder
             .ins()
             .brif(is_len2, joined, &[true_val.into()], check_short, &[]);
 
-        // Inline byte loop for short strings (`3 <= llen <= 32`); longer strings use `memcmp` in `slow`.
+        // Inline byte loop for short Latin1 strings (`3 <= llen <= 32`); longer strings use `memcmp` in `slow`.
         self.builder.switch_to_block(check_short);
         let too_long = self
             .builder
             .ins()
             .icmp_imm(IntCC::UnsignedGreaterThan, llen, 32);
         let loop_hdr = self.builder.create_block();
-        self.builder.set_cold_block(loop_hdr);
         self.builder.append_block_param(loop_hdr, WORD);
         let one = self.word(1);
         self.builder
@@ -1317,7 +1660,6 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, last_idx);
         let loop_body = self.builder.create_block();
-        self.builder.set_cold_block(loop_body);
         self.builder
             .ins()
             .brif(done_loop, joined, &[true_val.into()], loop_body, &[]);
@@ -1339,6 +1681,130 @@ impl Emitter<'_, '_> {
             eqi,
             loop_hdr,
             &[next_idx.into()],
+            joined,
+            &[false_val.into()],
+        );
+
+        // === UTF-16 fast path ===
+        // StaticString `&'static [u16]` only guarantees 2-byte alignment, so use
+        // `notrap` (without `aligned`) for 32-bit word loads.
+        self.builder.switch_to_block(compare_utf16);
+        let u16_len1 = self.builder.ins().icmp_imm(IntCC::Equal, llen, 1);
+        let u16_single = self.builder.create_block();
+        let u16_multi = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(u16_len1, u16_single, &[], u16_multi, &[]);
+
+        self.builder.switch_to_block(u16_single);
+        let lu0 = self
+            .builder
+            .ins()
+            .load(types::I16, MemFlags::trusted(), ldata, 0);
+        let ru0 = self
+            .builder
+            .ins()
+            .load(types::I16, MemFlags::trusted(), rdata, 0);
+        let equ0 = self.builder.ins().icmp(IntCC::Equal, lu0, ru0);
+        self.builder.ins().jump(joined, &[equ0.into()]);
+
+        // `llen >= 2`: compare the first two code units together as one `I32`,
+        // immediately resolving shared-prefix 2-unit symbols (e.g. `"\u1E9Cx"` vs `"\u1E9Cy"`).
+        self.builder.switch_to_block(u16_multi);
+        let unaligned_notrap = MemFlags::new().with_notrap();
+        let lw0 = self
+            .builder
+            .ins()
+            .load(types::I32, unaligned_notrap, ldata, 0);
+        let rw0 = self
+            .builder
+            .ins()
+            .load(types::I32, unaligned_notrap, rdata, 0);
+        let eqw0 = self.builder.ins().icmp(IntCC::Equal, lw0, rw0);
+        let u16_after_first = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(eqw0, u16_after_first, &[], joined, &[false_val.into()]);
+
+        self.builder.switch_to_block(u16_after_first);
+        let u16_len2 = self.builder.ins().icmp_imm(IntCC::Equal, llen, 2);
+        let u16_check_last = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(u16_len2, joined, &[true_val.into()], u16_check_last, &[]);
+
+        // `llen >= 3`: compare the last two code units (`last_off = (llen << 1) - 4`).
+        self.builder.switch_to_block(u16_check_last);
+        let byte_len = self.builder.ins().ishl_imm(llen, 1);
+        let last_off = self.builder.ins().iadd_imm(byte_len, -4);
+        let llast_u16 = self.builder.ins().iadd(ldata, last_off);
+        let rlast_u16 = self.builder.ins().iadd(rdata, last_off);
+        let lwlast = self
+            .builder
+            .ins()
+            .load(types::I32, unaligned_notrap, llast_u16, 0);
+        let rwlast = self
+            .builder
+            .ins()
+            .load(types::I32, unaligned_notrap, rlast_u16, 0);
+        let eqwlast = self.builder.ins().icmp(IntCC::Equal, lwlast, rwlast);
+        let u16_after_last = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(eqwlast, u16_after_last, &[], joined, &[false_val.into()]);
+
+        self.builder.switch_to_block(u16_after_last);
+        let u16_le4 = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThanOrEqual, llen, 4);
+        let u16_check_short = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(u16_le4, joined, &[true_val.into()], u16_check_short, &[]);
+
+        // `5 <= llen <= 32`: compare 2 code units (`I32`) per iteration for `off in 4..last_off`.
+        // Since `last_off = byte_len - 4` and `off < last_off` with even `off`, `off + 4 <= byte_len - 2 < byte_len`.
+        self.builder.switch_to_block(u16_check_short);
+        let u16_too_long = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThan, llen, 32);
+        let u16_loop_hdr = self.builder.create_block();
+        self.builder.append_block_param(u16_loop_hdr, WORD);
+        let four = self.word(4);
+        self.builder
+            .ins()
+            .brif(u16_too_long, slow, &[], u16_loop_hdr, &[four.into()]);
+
+        self.builder.switch_to_block(u16_loop_hdr);
+        let u16_off = self.builder.block_params(u16_loop_hdr)[0];
+        let u16_done =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, u16_off, last_off);
+        let u16_loop_body = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(u16_done, joined, &[true_val.into()], u16_loop_body, &[]);
+
+        self.builder.switch_to_block(u16_loop_body);
+        let lpu_i = self.builder.ins().iadd(ldata, u16_off);
+        let rpu_i = self.builder.ins().iadd(rdata, u16_off);
+        let lwi = self
+            .builder
+            .ins()
+            .load(types::I32, unaligned_notrap, lpu_i, 0);
+        let rwi = self
+            .builder
+            .ins()
+            .load(types::I32, unaligned_notrap, rpu_i, 0);
+        let eqwi = self.builder.ins().icmp(IntCC::Equal, lwi, rwi);
+        let next_off = self.builder.ins().iadd_imm(u16_off, 4);
+        self.builder.ins().brif(
+            eqwi,
+            u16_loop_hdr,
+            &[next_off.into()],
             joined,
             &[false_val.into()],
         );
@@ -1465,7 +1931,7 @@ impl Emitter<'_, '_> {
                     }
                     Binary::Add => {
                         let force_f64 = frame.types.is_float_demanded(op_index);
-                        if matches!(rhs_ty.kind(), KnownType::String | KnownType::TypeName)
+                        if rhs_ty.is_string()
                             && let Some(result) = self.concat_in_loop(
                                 frame,
                                 op_index,
@@ -1573,11 +2039,7 @@ impl Emitter<'_, '_> {
                             true,
                         ));
                     }
-                } else if ty.is_number()
-                    || ty.is_bool()
-                    || ty.is_object()
-                    || matches!(ty.kind(), KnownType::String | KnownType::TypeName)
-                {
+                } else if ty.is_number() || ty.is_bool() || ty.is_object() || ty.is_string() {
                     return Some((
                         self.builder
                             .ins()

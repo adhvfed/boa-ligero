@@ -48,25 +48,120 @@ impl Emitter<'_, '_> {
                     }
                 }
                 let function = self.word(std::ptr::from_ref(&**frame.function) as usize);
-                let owner = if argc == 0 {
-                    self.helper(
-                        self.signatures.clone,
-                        new_array as *const () as usize,
-                        &[self.activation, function],
-                    )
+                let value = if argc == 0 {
+                    #[cfg(not(feature = "trace"))]
+                    let inline_bits = frame.function.array_alloc.as_ref().and_then(|tpl| {
+                        let zero_len = self
+                            .builder
+                            .ins()
+                            .iconst(WORD, JsValue::from(0i32).jit_bits() as i64);
+                        self.emit_inline_nursery_alloc(
+                            tpl,
+                            None,
+                            &[zero_len],
+                            true,
+                            None,
+                            true,
+                            None,
+                            |this| {
+                                let owner = this.helper(
+                                    this.signatures.clone,
+                                    new_array as *const () as usize,
+                                    &[this.activation, function],
+                                );
+                                this.require_nonzero(owner, miss);
+                                this.root_value(owner).bits
+                            },
+                        )
+                    });
+                    #[cfg(feature = "trace")]
+                    let inline_bits: Option<Value> = None;
+                    if let Some(bits) = inline_bits {
+                        Pair { bits }
+                    } else {
+                        let owner = self.helper(
+                            self.signatures.clone,
+                            new_array as *const () as usize,
+                            &[self.activation, function],
+                        );
+                        self.require_nonzero(owner, miss);
+                        self.root_value(owner)
+                    }
                 } else {
                     debug_assert_eq!(argc, 1);
                     let first_arg = frame.operands[first + 2].get(self.builder);
-                    self.helper(
-                        self.signatures.construct_receiver,
-                        new_array_one as *const () as usize,
-                        &[self.activation, function, first_arg.bits],
-                    )
+                    #[cfg(not(feature = "trace"))]
+                    let inline_bits = frame.function.array_alloc.as_ref().map(|tpl| {
+                        let fast_blk = self.create_block();
+                        let slow_blk = self.builder.create_block();
+                        self.builder.set_cold_block(slow_blk);
+                        let done_blk = self.create_block();
+                        self.builder.append_block_param(done_blk, WORD);
+                        // Non-negative `Int32` values lie in `[JIT_INT32_TAG, JIT_INT32_TAG + i32::MAX]`.
+                        let shifted = self
+                            .builder
+                            .ins()
+                            .iadd_imm(first_arg.bits, -(JsValue::JIT_INT32_TAG as i64));
+                        let is_nonneg_i32 = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedLessThanOrEqual,
+                            shifted,
+                            i64::from(i32::MAX),
+                        );
+                        self.builder
+                            .ins()
+                            .brif(is_nonneg_i32, fast_blk, &[], slow_blk, &[]);
+                        self.builder.switch_to_block(fast_blk);
+                        let fast_bits = self
+                            .emit_inline_nursery_alloc(
+                                tpl,
+                                None,
+                                &[first_arg.bits],
+                                true,
+                                None,
+                                true,
+                                None,
+                                |this| {
+                                    let owner = this.helper(
+                                        this.signatures.construct_receiver,
+                                        new_array_one as *const () as usize,
+                                        &[this.activation, function, first_arg.bits],
+                                    );
+                                    this.require_nonzero(owner, miss);
+                                    this.root_value(owner).bits
+                                },
+                            )
+                            .expect("array inline template supports 1 length slot");
+                        self.builder.ins().jump(done_blk, &[fast_bits.into()]);
+                        self.builder.switch_to_block(slow_blk);
+                        let slow_bits = self.with_cold(|this| {
+                            let owner = this.helper(
+                                this.signatures.construct_receiver,
+                                new_array_one as *const () as usize,
+                                &[this.activation, function, first_arg.bits],
+                            );
+                            this.require_nonzero(owner, miss);
+                            this.root_value(owner).bits
+                        });
+                        self.builder.ins().jump(done_blk, &[slow_bits.into()]);
+                        self.builder.switch_to_block(done_blk);
+                        self.builder.block_params(done_blk)[0]
+                    });
+                    #[cfg(feature = "trace")]
+                    let inline_bits: Option<Value> = None;
+                    if let Some(bits) = inline_bits {
+                        Pair { bits }
+                    } else {
+                        let owner = self.helper(
+                            self.signatures.construct_receiver,
+                            new_array_one as *const () as usize,
+                            &[self.activation, function, first_arg.bits],
+                        );
+                        self.require_nonzero(owner, miss);
+                        self.root_value(owner)
+                    }
                 };
-                self.require_nonzero(owner, miss);
                 self.invalidate_slot_cache_gc();
                 self.event(12);
-                let value = self.root_value(owner);
                 frame.operands[first].set(self.builder, value);
                 let dst_alias = self.alias_for_class(frame, frame.classes.result(op_index, 0));
                 if dst_alias != 0 {
@@ -118,8 +213,11 @@ impl Emitter<'_, '_> {
                 }
             }
             self.emit_virtual_construct_guard(child_meta_idx, miss);
-            let cur_depth = frame.depth;
+            let cur_depth = frame.current_depth(self.builder);
             let depth = self.builder.ins().iadd_imm(cur_depth, 1);
+            if self.in_sloppy_vclosure() {
+                self.emit_sloppy_depth_check(depth, miss);
+            }
 
             let undefined = self.immediate(JsValue::undefined().jit_bits());
             for slot in def.fields.iter() {
@@ -232,8 +330,11 @@ impl Emitter<'_, '_> {
                 }
             }
             self.emit_virtual_construct_guard(meta_idx, miss);
-            let cur_depth = frame.depth;
+            let cur_depth = frame.current_depth(self.builder);
             let depth = self.builder.ins().iadd_imm(cur_depth, 1);
+            if self.in_sloppy_vclosure() {
+                self.emit_sloppy_depth_check(depth, miss);
+            }
 
             let undefined = self.immediate(JsValue::undefined().jit_bits());
             for slot in vobj.fields.borrow().iter() {
@@ -431,8 +532,11 @@ impl Emitter<'_, '_> {
             }
         }
 
-        let cur_depth = frame.depth;
+        let cur_depth = frame.current_depth(self.builder);
         let depth = self.builder.ins().iadd_imm(cur_depth, 1);
+        if self.in_sloppy_vclosure() {
+            self.emit_sloppy_depth_check(depth, miss);
+        }
         if !matches!(target, Call::Inline(..)) {
             let max_depth = self.builder.ins().load(
                 WORD,
@@ -817,7 +921,8 @@ impl Emitter<'_, '_> {
                     value.store(self.builder, input_ptr, index);
                 }
                 let prev_active = callee_materializes.then(|| {
-                    let cur_depth = frame.depth;
+                    self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+                    let cur_depth = frame.current_depth(self.builder);
                     self.push_active_frames(
                         callers,
                         saved.as_ref().expect("materializing construct snapshot"),

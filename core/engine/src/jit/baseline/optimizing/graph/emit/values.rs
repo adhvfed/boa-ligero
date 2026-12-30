@@ -583,10 +583,7 @@ impl Emitter<'_, '_> {
         if ty.is_nullish() {
             return self.builder.ins().iconst(types::I8, i64::from(!invert));
         }
-        if ty.is_number()
-            || ty.is_bool()
-            || matches!(ty.kind(), KnownType::String | KnownType::TypeName)
-        {
+        if ty.is_number() || ty.is_bool() || ty.is_string() {
             return self.builder.ins().iconst(types::I8, i64::from(invert));
         }
         let pair = slot.get_pair(self.builder);

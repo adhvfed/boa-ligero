@@ -362,6 +362,14 @@ struct Emitter<'a, 'b> {
     /// Loop-invariant register proven equal to `1` / `1.0` inside the active
     /// unit-multiplier specialized inner loop (`x * 1.0 === x` in IEEE-754).
     unit_mul_reg: Option<u8>,
+    /// Pointer-increment LSR variables `(ptr_var, step_bytes)` active in the current guarded loop.
+    lsr_vars: Vec<(Variable, i64)>,
+    /// Per-op LSR mapping `(var_idx, byte_offset)` indexed by `op_idx - proven_start`.
+    lsr_accesses: Vec<Option<(usize, i32)>>,
+    /// Backedge `(last_op, header_op)` where active `lsr_vars` are incremented.
+    lsr_backedge: Option<(usize, usize)>,
+    /// Per-block loaded elements via LSR pointers `(array, var_idx, byte_offset) -> val`.
+    lsr_loaded_elems: FxHashMap<(usize, usize, i32), Value>,
     /// Per-block mask of `Add`/`Sub`/`Mul` ops safe to emit as wrapping `i32` (bitwise-sink).
     truncate_ops: Vec<bool>,
     truncate_start: usize,
@@ -635,6 +643,7 @@ impl<'a> Emitter<'a, '_> {
         self.block_clean_ranges.clear();
         self.checked_addr.clear();
         self.loaded_elems.clear();
+        self.lsr_loaded_elems.clear();
         self.expr_cse.clear();
         self.last_store = None;
     }
@@ -868,8 +877,12 @@ impl<'a> Emitter<'a, '_> {
         let keep_mask = self.non_aliased_ro;
         if keep_mask == 0 {
             self.loaded_elems.clear();
+            self.lsr_loaded_elems.clear();
         } else {
             self.loaded_elems.retain(|&(arr, _), _| {
+                written_array != Some(arr) && (keep_mask & (1_u64 << arr)) != 0
+            });
+            self.lsr_loaded_elems.retain(|&(arr, _, _), _| {
                 written_array != Some(arr) && (keep_mask & (1_u64 << arr)) != 0
             });
         }
@@ -1320,6 +1333,11 @@ impl<'a> Emitter<'a, '_> {
                     live_in |= bit(lhs) | bit(rhs);
                 }
             }
+            Step::Clamp(dst, lo, hi) => {
+                if out & bit(dst) != 0 {
+                    live_in |= bit(dst) | bit(lo) | bit(hi);
+                }
+            }
             Step::Store(_, _, value)
             | Step::StoreNamed(_, value, _)
             | Step::StoreBinding(value, _) => {
@@ -1767,6 +1785,16 @@ impl<'a> Emitter<'a, '_> {
                     let rem = self.builder.use_var(self.remaining);
                     let rem = self.builder.ins().isub(rem, h.trips);
                     self.builder.def_var(self.remaining, rem);
+                    if self.callee_stack.is_empty()
+                        && let Mode::Fast {
+                            outer_iters: Some(outer_iters),
+                            ..
+                        } = self.mode
+                    {
+                        let iters = self.builder.use_var(outer_iters);
+                        let iters = self.builder.ins().iadd(iters, h.trips);
+                        self.builder.def_var(outer_iters, iters);
+                    }
                 }
                 self.flow(&next, &next_ops, peeled.exit_target);
             }
@@ -2966,7 +2994,14 @@ impl<'a> Emitter<'a, '_> {
         } else {
             let remaining = self.builder.use_var(self.remaining);
             let start_remaining = self.builder.use_var(callee_start_var);
-            self.builder.ins().isub(start_remaining, remaining)
+            let diff = self.builder.ins().isub(start_remaining, remaining);
+            let valid = self.builder.ins().icmp(
+                IntCC::UnsignedGreaterThanOrEqual,
+                start_remaining,
+                remaining,
+            );
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.builder.ins().select(valid, diff, zero)
         };
 
         let reg_count_val = self.builder.ins().iconst(types::I8, reg_count as i64);
@@ -3219,6 +3254,16 @@ impl<'a> Emitter<'a, '_> {
         let rem = self.builder.use_var(self.remaining);
         let rem = self.builder.ins().isub(rem, done);
         self.builder.def_var(self.remaining, rem);
+        if self.callee_stack.is_empty()
+            && let Mode::Fast {
+                outer_iters: Some(outer_iters),
+                ..
+            } = self.mode
+        {
+            let iters = self.builder.use_var(outer_iters);
+            let iters = self.builder.ins().iadd(iters, done);
+            self.builder.def_var(outer_iters, iters);
+        }
     }
 
     /// Resume before this bytecode if a check fails. The caller must not
@@ -3273,6 +3318,14 @@ impl<'a> Emitter<'a, '_> {
         index
             .checked_sub(self.proven_start)
             .is_some_and(|index| self.proven.get(index) == Some(&true))
+    }
+
+    fn lsr_access(&self, index: usize) -> Option<(usize, i32)> {
+        if !self.callee_stack.is_empty() {
+            return None;
+        }
+        let rel = index.checked_sub(self.proven_start)?;
+        self.lsr_accesses.get(rel).copied().flatten()
     }
 
     fn is_truncate_op(&self, index: usize) -> bool {
@@ -3812,6 +3865,9 @@ impl<'a> Emitter<'a, '_> {
             }
             return;
         }
+        if self.hoisted_remaining.is_some() {
+            return;
+        }
         if self.callee_stack.is_empty()
             && let Mode::Fast {
                 outer_iters: Some(outer_iters),
@@ -3821,10 +3877,6 @@ impl<'a> Emitter<'a, '_> {
             let iters = self.builder.use_var(outer_iters);
             let iters = self.builder.ins().iadd_imm(iters, 1);
             self.builder.def_var(outer_iters, iters);
-        }
-
-        if self.hoisted_remaining.is_some() {
-            return;
         }
         let remaining = self.builder.use_var(self.remaining);
         let next = self.builder.ins().iadd_imm(remaining, -1);
@@ -3967,6 +4019,31 @@ impl<'a> Emitter<'a, '_> {
                 let src = self.operand(state, src);
                 Some(self.int32(src, index, state, operands))
             }
+            Step::Clamp(dst, lo, hi) => {
+                let val = self.operand(state, dst);
+                let lo_op = self.operand(state, lo);
+                let hi_op = self.operand(state, hi);
+                if result == Kind::Int {
+                    let gt_hi = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedGreaterThan, val.1, hi_op.1);
+                    let mid = self.builder.ins().select(gt_hi, hi_op.1, val.1);
+                    let lt_lo = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedLessThan, val.1, lo_op.1);
+                    Some(self.builder.ins().select(lt_lo, lo_op.1, mid))
+                } else {
+                    let x = self.double(val);
+                    let lo_d = self.double(lo_op);
+                    let hi_d = self.double(hi_op);
+                    let gt_hi = self.builder.ins().fcmp(FloatCC::GreaterThan, x, hi_d);
+                    let mid = self.builder.ins().select(gt_hi, hi_d, x);
+                    let lt_lo = self.builder.ins().fcmp(FloatCC::LessThan, x, lo_d);
+                    Some(self.builder.ins().select(lt_lo, lo_d, mid))
+                }
+            }
             Step::Compare(lhs, rhs, condition) => {
                 let (lhs, rhs) = (self.operand(state, lhs), self.operand(state, rhs));
                 return Some(BranchCondition {
@@ -3983,93 +4060,111 @@ impl<'a> Emitter<'a, '_> {
             }
             Step::Load(_, object, key, _) => {
                 let (array, _) = self.layout.element_of(state, object);
-                let key_op = self.operand(state, key);
-                if key_op.0 == Kind::Int
-                    && let Some(&cached) = self.loaded_elems.get(&(array, key_op.1))
-                {
-                    Some(cached)
-                } else if self.layout.arrays[array].is_boxed() {
-                    let Operand(key_kind, mut key_val) = key_op;
-                    if key_kind == Kind::Double {
-                        let integer = self.builder.ins().fcvt_to_sint_sat(types::I32, key_val);
-                        let exact = self.builder.ins().fcvt_from_sint(types::F64, integer);
-                        let inexact = self.builder.ins().fcmp(FloatCC::NotEqual, exact, key_val);
-                        self.check(inexact, index, state, operands, Failure::Other);
-                        key_val = integer;
-                    }
-                    if self.range_of(key_val).min < 0 {
-                        let negative =
-                            self.builder
-                                .ins()
-                                .icmp_imm(IntCC::SignedLessThan, key_val, 0);
-                        self.check(negative, index, state, operands, Failure::Other);
-                    }
-                    let owner = self
-                        .load_array_owner(array)
-                        .expect("spilled owner for boxed integer array");
-                    let sig_read_holey = match self.mode {
-                        Mode::Fast { ref sigs, .. } => sigs.read_holey_i32,
-                        Mode::Standard { .. } => {
-                            unreachable!("boxed integer requires fast mode")
-                        }
-                    };
-                    let out_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        size_of::<i32>() as u32,
-                        2,
-                    ));
-                    let out_ptr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
-                    let helper = self
-                        .builder
-                        .ins()
-                        .iconst(types::I64, read_fast_holey_i32 as *const () as usize as i64);
-                    let call = self.builder.ins().call_indirect(
-                        sig_read_holey,
-                        helper,
-                        &[owner, key_val, out_ptr],
-                    );
-                    let ok = self.builder.inst_results(call)[0];
-                    let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
-                    self.check(failed, index, state, operands, Failure::Other);
-                    let val = self.builder.ins().stack_load(types::I32, out_slot, 0);
-                    self.loaded_elems.insert((array, key_val), val);
-                    Some(val)
-                } else {
-                    let (kind, address, key_i32) =
-                        self.element(index, state, operands, object, key, None);
-                    let val = self.load_element(array, address);
-                    if kind == Kind::Int
-                        && let Some(wm) = self.wide_mac_dirty
-                    {
-                        let full_mask = (1_i64 << (2 * i64::from(wm.shift))) - 1;
-                        let clean_range = IntRange {
-                            min: 0,
-                            max: full_mask,
+                if let Some((var_idx, byte_off)) = self.lsr_access(index) {
+                    if let Some(&cached) = self.lsr_loaded_elems.get(&(array, var_idx, byte_off)) {
+                        Some(cached)
+                    } else {
+                        let base = self.builder.use_var(self.lsr_vars[var_idx].0);
+                        let address = if byte_off == 0 {
+                            base
+                        } else {
+                            self.builder.ins().iadd_imm(base, i64::from(byte_off))
                         };
-                        if (self.clean_ro_arrays & (1_u64 << array)) != 0 {
-                            self.ssa_ranges.insert(val, clean_range);
-                        } else if (wm.arrays_mask & (1_u64 << array)) != 0 {
-                            if self.pending_dirty.is_some_and(|p| p.array == array) {
-                                self.commit_pending_dirty();
+                        let val = self.load_element(array, address);
+                        self.lsr_loaded_elems
+                            .insert((array, var_idx, byte_off), val);
+                        Some(val)
+                    }
+                } else {
+                    let key_op = self.operand(state, key);
+                    if key_op.0 == Kind::Int
+                        && let Some(&cached) = self.loaded_elems.get(&(array, key_op.1))
+                    {
+                        Some(cached)
+                    } else if self.layout.arrays[array].is_boxed() {
+                        let Operand(key_kind, mut key_val) = key_op;
+                        if key_kind == Kind::Double {
+                            let integer = self.builder.ins().fcvt_to_sint_sat(types::I32, key_val);
+                            let exact = self.builder.ins().fcvt_from_sint(types::F64, integer);
+                            let inexact =
+                                self.builder.ins().fcmp(FloatCC::NotEqual, exact, key_val);
+                            self.check(inexact, index, state, operands, Failure::Other);
+                            key_val = integer;
+                        }
+                        if self.range_of(key_val).min < 0 {
+                            let negative =
+                                self.builder
+                                    .ins()
+                                    .icmp_imm(IntCC::SignedLessThan, key_val, 0);
+                            self.check(negative, index, state, operands, Failure::Other);
+                        }
+                        let owner = self
+                            .load_array_owner(array)
+                            .expect("spilled owner for boxed integer array");
+                        let sig_read_holey = match self.mode {
+                            Mode::Fast { ref sigs, .. } => sigs.read_holey_i32,
+                            Mode::Standard { .. } => {
+                                unreachable!("boxed integer requires fast mode")
                             }
-                            let is_guarded_dirty = self.callee().is_some_and(|c| {
-                                c.guarded_dirty_loads.get(index).copied().unwrap_or(false)
-                            });
-                            if is_guarded_dirty {
-                                self.block_clean_ranges.insert(
-                                    val,
-                                    IntRange {
-                                        min: 0,
-                                        max: (2 * full_mask + 1).min(i64::from(i32::MAX)),
-                                    },
-                                );
-                            } else {
-                                self.block_clean_ranges.insert(val, clean_range);
+                        };
+                        let out_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            size_of::<i32>() as u32,
+                            2,
+                        ));
+                        let out_ptr = self.builder.ins().stack_addr(types::I64, out_slot, 0);
+                        let helper = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, read_fast_holey_i32 as *const () as usize as i64);
+                        let call = self.builder.ins().call_indirect(
+                            sig_read_holey,
+                            helper,
+                            &[owner, key_val, out_ptr],
+                        );
+                        let ok = self.builder.inst_results(call)[0];
+                        let failed = self.builder.ins().icmp_imm(IntCC::Equal, ok, 0);
+                        self.check(failed, index, state, operands, Failure::Other);
+                        let val = self.builder.ins().stack_load(types::I32, out_slot, 0);
+                        self.loaded_elems.insert((array, key_val), val);
+                        Some(val)
+                    } else {
+                        let (kind, address, key_i32) =
+                            self.element(index, state, operands, object, key, None);
+                        let val = self.load_element(array, address);
+                        if kind == Kind::Int
+                            && let Some(wm) = self.wide_mac_dirty
+                        {
+                            let full_mask = (1_i64 << (2 * i64::from(wm.shift))) - 1;
+                            let clean_range = IntRange {
+                                min: 0,
+                                max: full_mask,
+                            };
+                            if (self.clean_ro_arrays & (1_u64 << array)) != 0 {
+                                self.ssa_ranges.insert(val, clean_range);
+                            } else if (wm.arrays_mask & (1_u64 << array)) != 0 {
+                                if self.pending_dirty.is_some_and(|p| p.array == array) {
+                                    self.commit_pending_dirty();
+                                }
+                                let is_guarded_dirty = self.callee().is_some_and(|c| {
+                                    c.guarded_dirty_loads.get(index).copied().unwrap_or(false)
+                                });
+                                if is_guarded_dirty {
+                                    self.block_clean_ranges.insert(
+                                        val,
+                                        IntRange {
+                                            min: 0,
+                                            max: (2 * full_mask + 1).min(i64::from(i32::MAX)),
+                                        },
+                                    );
+                                } else {
+                                    self.block_clean_ranges.insert(val, clean_range);
+                                }
                             }
                         }
+                        self.loaded_elems.insert((array, key_i32), val);
+                        Some(val)
                     }
-                    self.loaded_elems.insert((array, key_i32), val);
-                    Some(val)
                 }
             }
             Step::Store(object, key, value) => {
@@ -4304,6 +4399,30 @@ impl<'a> Emitter<'a, '_> {
                     self.invalidate_loaded_elems_for_store(Some(array));
                     self.loaded_elems.insert((array, key_val), store_val);
                     self.last_store = Some((array, store_val, done_addr));
+                    return None;
+                }
+                if let Some((var_idx, byte_off)) = self.lsr_access(index)
+                    && self.wide_mac_dirty.is_none()
+                {
+                    let base = self.builder.use_var(self.lsr_vars[var_idx].0);
+                    let address = if byte_off == 0 {
+                        base
+                    } else {
+                        self.builder.ins().iadd_imm(base, i64::from(byte_off))
+                    };
+                    let value = self.operand(state, value);
+                    let value = if kind == Kind::Double {
+                        self.double(value)
+                    } else {
+                        self.exact_int(index, state, operands, value)
+                    };
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), value, address, 0);
+                    self.invalidate_loaded_elems_for_store(Some(array));
+                    self.lsr_loaded_elems
+                        .insert((array, var_idx, byte_off), value);
+                    self.last_store = Some((array, value, address));
                     return None;
                 }
                 let (kind, address, key_i32) =
@@ -4559,8 +4678,7 @@ impl<'a> Emitter<'a, '_> {
             self.builder.append_block_param(return_block, ty);
         }
         let callee_start_var = self.builder.declare_var(types::I64);
-        let start_val = if self.outer_hoisted_iters.is_some() || self.callee_hoisted_iters.is_some()
-        {
+        let start_val = if self.outer_hoisted_iters.is_some() {
             self.builder.ins().iconst(types::I64, 0)
         } else {
             self.builder.use_var(self.remaining)
@@ -5447,6 +5565,7 @@ impl<'a> Emitter<'a, '_> {
                     self.block_clean_ranges = clean_ranges;
                     self.checked_addr = addrs;
                     self.loaded_elems = elems;
+                    self.lsr_loaded_elems.clear();
                     self.expr_cse = exprs;
                     self.pending_dirty = pending;
                     self.last_store = None;
@@ -7977,7 +8096,7 @@ impl<'a> Emitter<'a, '_> {
 
         let mut pregrow_candidate = None;
         self.guard_outer_for_bounds(&state, miss, &mut pregrow_candidate);
-        if self.site.has_calls && self.layout.arrays.len() > 1 {
+        if self.layout.arrays.len() > 1 {
             let mut written_arrays = 0_u64;
             let ops_len = self.layout.ops_len();
             for (node, state) in self.layout.states.iter().enumerate() {
@@ -8007,6 +8126,23 @@ impl<'a> Emitter<'a, '_> {
                     // Distinct typed views can share bytes, even with different
                     // widths or offsets. Object inequality proves nothing here.
                     if self.layout.arrays[ro].is_typed() && self.layout.writes_typed_array() {
+                        continue;
+                    }
+                    // Skip read-only arrays that were observed aliasing a written
+                    // array on specialization so we never emit a failing guard.
+                    let ro_input_bits = self
+                        .layout
+                        .input_value(usize::from(self.layout.arrays[ro].input))
+                        .jit_bits();
+                    let observed_alias = (0..self.layout.arrays.len()).any(|w| {
+                        (written_arrays & (1_u64 << w)) != 0
+                            && self
+                                .layout
+                                .input_value(usize::from(self.layout.arrays[w].input))
+                                .jit_bits()
+                                == ro_input_bits
+                    });
+                    if observed_alias {
                         continue;
                     }
                     let ro_bits = pairs[usize::from(self.layout.arrays[ro].input)].0;
@@ -13358,29 +13494,85 @@ impl<'a> Emitter<'a, '_> {
             self.builder.ins().jump(fill_done, &[]);
         } else {
             let fill_val = self.builder.ins().f64const(f64::from(fill.value));
-            let fill_loop = self.builder.create_block();
-            self.builder.append_block_param(fill_loop, types::I64);
-            self.builder.append_block_param(fill_loop, types::I64);
-            self.builder
-                .ins()
-                .jump(fill_loop, &[ptr0.into(), trips.into()]);
-            self.builder.switch_to_block(fill_loop);
-            let &[cur_ptr, rem] = self.builder.block_params(fill_loop) else {
+            let quads = self.builder.ins().ushr_imm(trips, 2);
+            let quad_loop = self.builder.create_block();
+            self.builder.append_block_param(quad_loop, types::I64);
+            self.builder.append_block_param(quad_loop, types::I64);
+            let tail2_check = self.builder.create_block();
+            self.builder.append_block_param(tail2_check, types::I64);
+            let tail2_block = self.builder.create_block();
+            let tail1_check = self.builder.create_block();
+            self.builder.append_block_param(tail1_check, types::I64);
+            let tail1_block = self.builder.create_block();
+
+            self.builder.ins().brif(
+                quads,
+                quad_loop,
+                &[ptr0.into(), quads.into()],
+                tail2_check,
+                &[ptr0.into()],
+            );
+
+            self.builder.switch_to_block(quad_loop);
+            let &[cur_ptr, rem_quads] = self.builder.block_params(quad_loop) else {
                 unreachable!();
             };
             self.builder
                 .ins()
                 .store(MemFlags::trusted(), fill_val, cur_ptr, 0);
-            let next_ptr = self.builder.ins().iadd_imm(cur_ptr, i64::from(elem_size));
-            let next_rem = self.builder.ins().iadd_imm(rem, -1);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, cur_ptr, 8);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, cur_ptr, 16);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, cur_ptr, 24);
+            let next_ptr = self.builder.ins().iadd_imm(cur_ptr, 32);
+            let next_rem = self.builder.ins().iadd_imm(rem_quads, -1);
             self.builder.ins().brif(
                 next_rem,
-                fill_loop,
+                quad_loop,
                 &[next_ptr.into(), next_rem.into()],
-                fill_done,
-                &[],
+                tail2_check,
+                &[next_ptr.into()],
             );
-            self.builder.seal_block(fill_loop);
+            self.builder.seal_block(quad_loop);
+
+            self.builder.seal_block(tail2_check);
+            self.builder.switch_to_block(tail2_check);
+            let t2_ptr = self.builder.block_params(tail2_check)[0];
+            let has_2 = self.builder.ins().band_imm(trips, 2);
+            self.builder
+                .ins()
+                .brif(has_2, tail2_block, &[], tail1_check, &[t2_ptr.into()]);
+
+            self.builder.seal_block(tail2_block);
+            self.builder.switch_to_block(tail2_block);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, t2_ptr, 0);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, t2_ptr, 8);
+            let t2_next = self.builder.ins().iadd_imm(t2_ptr, 16);
+            self.builder.ins().jump(tail1_check, &[t2_next.into()]);
+
+            self.builder.seal_block(tail1_check);
+            self.builder.switch_to_block(tail1_check);
+            let t1_ptr = self.builder.block_params(tail1_check)[0];
+            let has_1 = self.builder.ins().band_imm(trips, 1);
+            self.builder
+                .ins()
+                .brif(has_1, tail1_block, &[], fill_done, &[]);
+
+            self.builder.seal_block(tail1_block);
+            self.builder.switch_to_block(tail1_block);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, t1_ptr, 0);
+            self.builder.ins().jump(fill_done, &[]);
         }
 
         self.builder.seal_block(cold_helper);
@@ -13531,29 +13723,85 @@ impl<'a> Emitter<'a, '_> {
             self.builder.ins().jump(fill_done, &[]);
         } else {
             let fill_val = self.builder.ins().f64const(f64::from(fill.value));
-            let fill_loop = self.builder.create_block();
-            self.builder.append_block_param(fill_loop, types::I64);
-            self.builder.append_block_param(fill_loop, types::I64);
-            self.builder
-                .ins()
-                .jump(fill_loop, &[ptr0.into(), trips.into()]);
-            self.builder.switch_to_block(fill_loop);
-            let &[cur_ptr, rem] = self.builder.block_params(fill_loop) else {
+            let quads = self.builder.ins().ushr_imm(trips, 2);
+            let quad_loop = self.builder.create_block();
+            self.builder.append_block_param(quad_loop, types::I64);
+            self.builder.append_block_param(quad_loop, types::I64);
+            let tail2_check = self.builder.create_block();
+            self.builder.append_block_param(tail2_check, types::I64);
+            let tail2_block = self.builder.create_block();
+            let tail1_check = self.builder.create_block();
+            self.builder.append_block_param(tail1_check, types::I64);
+            let tail1_block = self.builder.create_block();
+
+            self.builder.ins().brif(
+                quads,
+                quad_loop,
+                &[ptr0.into(), quads.into()],
+                tail2_check,
+                &[ptr0.into()],
+            );
+
+            self.builder.switch_to_block(quad_loop);
+            let &[cur_ptr, rem_quads] = self.builder.block_params(quad_loop) else {
                 unreachable!();
             };
             self.builder
                 .ins()
                 .store(MemFlags::trusted(), fill_val, cur_ptr, 0);
-            let next_ptr = self.builder.ins().iadd_imm(cur_ptr, i64::from(elem_size));
-            let next_rem = self.builder.ins().iadd_imm(rem, -1);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, cur_ptr, 8);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, cur_ptr, 16);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, cur_ptr, 24);
+            let next_ptr = self.builder.ins().iadd_imm(cur_ptr, 32);
+            let next_rem = self.builder.ins().iadd_imm(rem_quads, -1);
             self.builder.ins().brif(
                 next_rem,
-                fill_loop,
+                quad_loop,
                 &[next_ptr.into(), next_rem.into()],
-                fill_done,
-                &[],
+                tail2_check,
+                &[next_ptr.into()],
             );
-            self.builder.seal_block(fill_loop);
+            self.builder.seal_block(quad_loop);
+
+            self.builder.seal_block(tail2_check);
+            self.builder.switch_to_block(tail2_check);
+            let t2_ptr = self.builder.block_params(tail2_check)[0];
+            let has_2 = self.builder.ins().band_imm(trips, 2);
+            self.builder
+                .ins()
+                .brif(has_2, tail2_block, &[], tail1_check, &[t2_ptr.into()]);
+
+            self.builder.seal_block(tail2_block);
+            self.builder.switch_to_block(tail2_block);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, t2_ptr, 0);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, t2_ptr, 8);
+            let t2_next = self.builder.ins().iadd_imm(t2_ptr, 16);
+            self.builder.ins().jump(tail1_check, &[t2_next.into()]);
+
+            self.builder.seal_block(tail1_check);
+            self.builder.switch_to_block(tail1_check);
+            let t1_ptr = self.builder.block_params(tail1_check)[0];
+            let has_1 = self.builder.ins().band_imm(trips, 1);
+            self.builder
+                .ins()
+                .brif(has_1, tail1_block, &[], fill_done, &[]);
+
+            self.builder.seal_block(tail1_block);
+            self.builder.switch_to_block(tail1_block);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), fill_val, t1_ptr, 0);
+            self.builder.ins().jump(fill_done, &[]);
         }
 
         self.builder.seal_block(cold_helper);
@@ -14152,6 +14400,161 @@ impl<'a> Emitter<'a, '_> {
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), val, t1_dst, 0);
+                self.builder.ins().jump(copy_done, &[]);
+
+                self.builder.seal_block(scalar_entry);
+                self.builder.switch_to_block(scalar_entry);
+            } else if src_kind == Kind::Double {
+                // Loading 4 doubles before storing them is identical to 1-by-1
+                // except when an earlier store would overwrite a later load in
+                // the same 4-element chunk: `0 < dst - src < 32` ascending or
+                // `0 < src - dst < 32` descending.
+                let diff = if copy.stride > 0 {
+                    self.builder.ins().isub(dst_ptr0, src_ptr0)
+                } else {
+                    self.builder.ins().isub(src_ptr0, dst_ptr0)
+                };
+                let diff_minus_1 = self.builder.ins().iadd_imm(diff, -1);
+                let bad_overlap =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThan, diff_minus_1, 31);
+                let scalar_entry = self.builder.create_block();
+                let quad_entry = self.builder.create_block();
+                self.builder.set_cold_block(scalar_entry);
+                self.builder
+                    .ins()
+                    .brif(bad_overlap, scalar_entry, &[], quad_entry, &[]);
+
+                self.builder.seal_block(quad_entry);
+                self.builder.switch_to_block(quad_entry);
+                let quads = self.builder.ins().ushr_imm(trips, 2);
+                let quad_loop = self.builder.create_block();
+                self.builder.append_block_param(quad_loop, types::I64);
+                self.builder.append_block_param(quad_loop, types::I64);
+                self.builder.append_block_param(quad_loop, types::I64);
+                let tail2_check = self.builder.create_block();
+                self.builder.append_block_param(tail2_check, types::I64);
+                self.builder.append_block_param(tail2_check, types::I64);
+                let tail2_block = self.builder.create_block();
+                let tail1_check = self.builder.create_block();
+                self.builder.append_block_param(tail1_check, types::I64);
+                self.builder.append_block_param(tail1_check, types::I64);
+                let tail1_block = self.builder.create_block();
+
+                let elem_step = if copy.stride > 0 { 8_i32 } else { -8_i32 };
+                let quad_step = if copy.stride > 0 { 32_i64 } else { -32_i64 };
+                let duo_step = if copy.stride > 0 { 16_i64 } else { -16_i64 };
+
+                self.builder.ins().brif(
+                    quads,
+                    quad_loop,
+                    &[src_ptr0.into(), dst_ptr0.into(), quads.into()],
+                    tail2_check,
+                    &[src_ptr0.into(), dst_ptr0.into()],
+                );
+
+                self.builder.switch_to_block(quad_loop);
+                let &[src_ptr, dst_ptr, rem_quads] = self.builder.block_params(quad_loop) else {
+                    unreachable!();
+                };
+                let v0 = self
+                    .builder
+                    .ins()
+                    .load(types::F64, MemFlags::trusted(), src_ptr, 0);
+                let v1 =
+                    self.builder
+                        .ins()
+                        .load(types::F64, MemFlags::trusted(), src_ptr, elem_step);
+                let v2 = self.builder.ins().load(
+                    types::F64,
+                    MemFlags::trusted(),
+                    src_ptr,
+                    elem_step * 2,
+                );
+                let v3 = self.builder.ins().load(
+                    types::F64,
+                    MemFlags::trusted(),
+                    src_ptr,
+                    elem_step * 3,
+                );
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), v0, dst_ptr, 0);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), v1, dst_ptr, elem_step);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), v2, dst_ptr, elem_step * 2);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), v3, dst_ptr, elem_step * 3);
+                let next_src = self.builder.ins().iadd_imm(src_ptr, quad_step);
+                let next_dst = self.builder.ins().iadd_imm(dst_ptr, quad_step);
+                let next_rem = self.builder.ins().iadd_imm(rem_quads, -1);
+                self.builder.ins().brif(
+                    next_rem,
+                    quad_loop,
+                    &[next_src.into(), next_dst.into(), next_rem.into()],
+                    tail2_check,
+                    &[next_src.into(), next_dst.into()],
+                );
+                self.builder.seal_block(quad_loop);
+
+                self.builder.seal_block(tail2_check);
+                self.builder.switch_to_block(tail2_check);
+                let &[t2_src, t2_dst] = self.builder.block_params(tail2_check) else {
+                    unreachable!();
+                };
+                let has_2 = self.builder.ins().band_imm(trips, 2);
+                self.builder.ins().brif(
+                    has_2,
+                    tail2_block,
+                    &[],
+                    tail1_check,
+                    &[t2_src.into(), t2_dst.into()],
+                );
+
+                self.builder.seal_block(tail2_block);
+                self.builder.switch_to_block(tail2_block);
+                let tv0 = self
+                    .builder
+                    .ins()
+                    .load(types::F64, MemFlags::trusted(), t2_src, 0);
+                let tv1 =
+                    self.builder
+                        .ins()
+                        .load(types::F64, MemFlags::trusted(), t2_src, elem_step);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), tv0, t2_dst, 0);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), tv1, t2_dst, elem_step);
+                let t2_next_src = self.builder.ins().iadd_imm(t2_src, duo_step);
+                let t2_next_dst = self.builder.ins().iadd_imm(t2_dst, duo_step);
+                self.builder
+                    .ins()
+                    .jump(tail1_check, &[t2_next_src.into(), t2_next_dst.into()]);
+
+                self.builder.seal_block(tail1_check);
+                self.builder.switch_to_block(tail1_check);
+                let &[t1_src, t1_dst] = self.builder.block_params(tail1_check) else {
+                    unreachable!();
+                };
+                let has_1 = self.builder.ins().band_imm(trips, 1);
+                self.builder
+                    .ins()
+                    .brif(has_1, tail1_block, &[], copy_done, &[]);
+
+                self.builder.seal_block(tail1_block);
+                self.builder.switch_to_block(tail1_block);
+                let tv = self
+                    .builder
+                    .ins()
+                    .load(types::F64, MemFlags::trusted(), t1_src, 0);
+                self.builder.ins().store(MemFlags::trusted(), tv, t1_dst, 0);
                 self.builder.ins().jump(copy_done, &[]);
 
                 self.builder.seal_block(scalar_entry);
@@ -15078,7 +15481,10 @@ impl<'a> Emitter<'a, '_> {
                 self.body(header..count);
                 return;
             }
-            let hoisted = (!self.site.has_calls)
+            let inner_has_calls = self.site.operations[header..=last]
+                .iter()
+                .any(|op| matches!(op.step, Step::Call(_)));
+            let hoisted = (!inner_has_calls && self.outer_hoisted_iters.is_none())
                 .then_some(bounds.iv)
                 .flatten()
                 .map(|iv| {
@@ -15094,6 +15500,68 @@ impl<'a> Emitter<'a, '_> {
                         last,
                     }
                 });
+
+            let mut lsr_vars = Vec::new();
+            let mut lsr_accesses = Vec::new();
+            let mut lsr_backedge = None;
+            // For rotated `for` loops (`header < entry <= last`), `header..entry` is the
+            // update block executed at the end of each iteration; stepping LSR pointers on
+            // `(entry - 1, entry)` ensures accesses in `header..entry` still see the current
+            // iteration's base pointer (matching `Bounds::for_site`'s rotated analysis).
+            let lsr_edge = if header < entry {
+                (entry - 1, entry)
+            } else {
+                (last, header)
+            };
+            let has_lsr_backedge = (self.site.operations[lsr_edge.0].next
+                == Target::Inside(lsr_edge.1)
+                || self.site.operations[lsr_edge.0].branch == Some(Target::Inside(lsr_edge.1)))
+                && self.blocks[lsr_edge.1].is_some();
+            if !inner_has_calls
+                && self.wide_mac_dirty.is_none()
+                && !bounds.lsr_pointers.is_empty()
+                && has_lsr_backedge
+            {
+                let mut ptr_map: Vec<Option<(usize, i32)>> =
+                    Vec::with_capacity(bounds.lsr_pointers.len());
+                for ptr in &bounds.lsr_pointers {
+                    if (self.appendable_arrays & (1_u64 << ptr.array)) != 0
+                        || self.layout.arrays[ptr.array].is_typed()
+                        || self.layout.arrays[ptr.array].is_boxed()
+                    {
+                        ptr_map.push(None);
+                        continue;
+                    }
+                    let elem_size = i64::from(
+                        self.layout.arrays[ptr.array]
+                            .element()
+                            .lane()
+                            .expect("numeric element")
+                            .1
+                            .bytes(),
+                    );
+                    let init_idx = self.affine_value(ptr.init);
+                    let data = self.view(ptr.array).0;
+                    let ptr0 = self.element_address(ptr.array, data, init_idx);
+                    let var = self.builder.declare_var(types::I64);
+                    self.builder.def_var(var, ptr0);
+                    let var_idx = lsr_vars.len();
+                    lsr_vars.push((var, ptr.stride * elem_size));
+                    ptr_map.push(Some((var_idx, elem_size as i32)));
+                }
+                if !lsr_vars.is_empty() {
+                    lsr_accesses = bounds
+                        .lsr_accesses
+                        .iter()
+                        .map(|opt| {
+                            let acc = (*opt)?;
+                            let (var_idx, elem_size) = ptr_map[acc.pointer]?;
+                            Some((var_idx, acc.offset_elems * elem_size))
+                        })
+                        .collect();
+                    lsr_backedge = Some(lsr_edge);
+                }
+            }
 
             let unit_mul_cand = self.find_unit_mul_candidate(header, last);
             if let Some((m_reg, m_kind)) = unit_mul_cand
@@ -15125,6 +15593,9 @@ impl<'a> Emitter<'a, '_> {
                 let original = std::mem::replace(&mut self.blocks, unit_guarded);
                 self.proven = bounds.proven;
                 self.proven_start = header;
+                self.lsr_vars = lsr_vars;
+                self.lsr_accesses = lsr_accesses;
+                self.lsr_backedge = lsr_backedge;
                 self.preemption_guarded = true;
                 self.hoisted_remaining = hoisted;
                 self.unit_mul_reg = Some(m_reg);
@@ -15134,6 +15605,10 @@ impl<'a> Emitter<'a, '_> {
                 self.body(header..last + 1);
                 self.proven.clear();
                 self.proven_start = 0;
+                self.lsr_vars.clear();
+                self.lsr_accesses.clear();
+                self.lsr_backedge = None;
+                self.lsr_loaded_elems.clear();
                 self.preemption_guarded = false;
                 self.hoisted_remaining = None;
                 self.blocks = original;
@@ -15148,11 +15623,18 @@ impl<'a> Emitter<'a, '_> {
                 let original = std::mem::replace(&mut self.blocks, guarded);
                 self.proven = bounds.proven;
                 self.proven_start = header;
+                self.lsr_vars = lsr_vars;
+                self.lsr_accesses = lsr_accesses;
+                self.lsr_backedge = lsr_backedge;
                 self.preemption_guarded = true;
                 self.hoisted_remaining = hoisted;
                 self.body(header..last + 1);
                 self.proven.clear();
                 self.proven_start = 0;
+                self.lsr_vars.clear();
+                self.lsr_accesses.clear();
+                self.lsr_backedge = None;
+                self.lsr_loaded_elems.clear();
                 self.preemption_guarded = false;
                 self.hoisted_remaining = None;
                 self.blocks = original;
@@ -15165,10 +15647,16 @@ impl<'a> Emitter<'a, '_> {
     }
 
     fn find_unit_mul_candidate(&self, header: usize, last: usize) -> Option<(u8, Kind)> {
-        if self.site.has_calls || last.saturating_sub(header) > 64 {
+        if last.saturating_sub(header) > 64 {
             return None;
         }
         let ops = &self.site.operations;
+        if ops[header..=last]
+            .iter()
+            .any(|op| matches!(op.step, Step::Call(_)))
+        {
+            return None;
+        }
         let written: u64 = ops[header..=last]
             .iter()
             .fold(0, |mask, op| mask | op.step.effects().1);
@@ -15980,6 +16468,7 @@ impl<'a> Emitter<'a, '_> {
                     self.block_clean_ranges = clean_ranges;
                     self.checked_addr = addrs;
                     self.loaded_elems = elems;
+                    self.lsr_loaded_elems.clear();
                     self.expr_cse = exprs;
                     self.pending_dirty = pending;
                     self.last_store = None;
@@ -16088,6 +16577,7 @@ impl<'a> Emitter<'a, '_> {
                         && pred_count[next] == 1
                         && self.blocks[next].is_some()
                         && !self.peeled_headers.contains_key(&next)
+                        && self.lsr_backedge != Some((node, next))
                         && !self.converts(&state, &operands, next_target)
                     {
                         saved_caches.insert(
@@ -16101,6 +16591,15 @@ impl<'a> Emitter<'a, '_> {
                                 self.pending_dirty.take(),
                             ),
                         );
+                    }
+                    if let Target::Inside(next) = next_target
+                        && self.lsr_backedge == Some((node, next))
+                    {
+                        for &(var, step_bytes) in &self.lsr_vars {
+                            let cur = self.builder.use_var(var);
+                            let updated = self.builder.ins().iadd_imm(cur, step_bytes);
+                            self.builder.def_var(var, updated);
+                        }
                     }
                     self.flow(&state, &operands, next_target);
                 }
@@ -16152,7 +16651,12 @@ impl<'a> Emitter<'a, '_> {
                     let leaving_hoisted = hoisted.is_some_and(|h| {
                         !matches!(target, Target::Inside(next) if (h.header..=h.last).contains(&next))
                     });
+                    let is_lsr_backedge = matches!(
+                        target,
+                        Target::Inside(next) if self.lsr_backedge == Some((node, next))
+                    );
                     if !leaving_hoisted
+                        && !is_lsr_backedge
                         && let Target::Inside(next) = target
                         && !self.peeled_headers.contains_key(&next)
                         && !self.converts(&state, &operands, target)
@@ -16192,6 +16696,7 @@ impl<'a> Emitter<'a, '_> {
                         edge,
                         target,
                         leaving_hoisted,
+                        is_lsr_backedge,
                         edge_pending,
                         edge_ranges,
                         edge_clean_ranges,
@@ -16201,8 +16706,15 @@ impl<'a> Emitter<'a, '_> {
             self.builder
                 .ins()
                 .brif(condition.value, if_true, &[], if_false, &[]);
-            for (edge, target, leaving_hoisted, edge_pending, edge_ranges, edge_clean_ranges) in
-                edges
+            for (
+                edge,
+                target,
+                leaving_hoisted,
+                is_lsr_backedge,
+                edge_pending,
+                edge_ranges,
+                edge_clean_ranges,
+            ) in edges
             {
                 self.builder.seal_block(edge);
                 self.builder.switch_to_block(edge);
@@ -16214,6 +16726,23 @@ impl<'a> Emitter<'a, '_> {
                     let rem = self.builder.use_var(self.remaining);
                     let rem = self.builder.ins().isub(rem, h.trips);
                     self.builder.def_var(self.remaining, rem);
+                    if self.callee_stack.is_empty()
+                        && let Mode::Fast {
+                            outer_iters: Some(outer_iters),
+                            ..
+                        } = self.mode
+                    {
+                        let iters = self.builder.use_var(outer_iters);
+                        let iters = self.builder.ins().iadd(iters, h.trips);
+                        self.builder.def_var(outer_iters, iters);
+                    }
+                }
+                if is_lsr_backedge {
+                    for &(var, step_bytes) in &self.lsr_vars {
+                        let cur = self.builder.use_var(var);
+                        let updated = self.builder.ins().iadd_imm(cur, step_bytes);
+                        self.builder.def_var(var, updated);
+                    }
                 }
                 self.flow(&state, &operands, target);
             }
@@ -16592,6 +17121,10 @@ fn compile_fast(
         preemption_guarded: false,
         hoisted_remaining: None,
         unit_mul_reg: None,
+        lsr_vars: Vec::new(),
+        lsr_accesses: Vec::new(),
+        lsr_backedge: None,
+        lsr_loaded_elems: FxHashMap::default(),
         truncate_ops: Vec::new(),
         truncate_start: 0,
         ir_budget_exceeded: false,
@@ -16632,7 +17165,6 @@ fn compile_fast(
         .declare_function(&name, Linkage::Local, &context.func.signature)
         .ok()?;
     tier.module.define_function(id, &mut context).ok()?;
-
     tier.code_bytes += context.compiled_code()?.code_buffer().len();
     tier.module.finalize_definitions().ok()?;
     let code = tier.module.get_finalized_function(id);
@@ -16762,6 +17294,10 @@ pub(super) fn compile(
         preemption_guarded: false,
         hoisted_remaining: None,
         unit_mul_reg: None,
+        lsr_vars: Vec::new(),
+        lsr_accesses: Vec::new(),
+        lsr_backedge: None,
+        lsr_loaded_elems: FxHashMap::default(),
         truncate_ops: Vec::new(),
         truncate_start: 0,
         ir_budget_exceeded: false,

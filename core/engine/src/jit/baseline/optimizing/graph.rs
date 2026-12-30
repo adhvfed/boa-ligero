@@ -482,14 +482,15 @@ pub(super) const MAX_FRAME_STACK: usize = MAX_ARGUMENTS + 2 + MAX_REGISTERS + MA
 const MAX_INLINE_BYTECODES: usize = 24;
 const MAX_MONO_INLINE_BYTECODES: usize = 50;
 const MAX_MONO_LOOP_INLINE_BYTECODES: usize = 36;
-const MAX_LOOP_ROOT_MONO_LOOP_INLINE_BYTECODES: usize = 64;
+const MAX_LOOP_ROOT_MONO_LOOP_INLINE_BYTECODES: usize = 80;
 const MAX_MONO_CTOR_INLINE_BYTECODES: usize = 96;
 const MAX_POLY_INLINE_BYTECODES: usize = 64;
+const MAX_SHAPE_PRESERVING_POLY_INLINE_BYTECODES: usize = 96;
 const MAX_SELF_INLINE_BYTECODES: usize = 72;
 const MAX_LOOP_ROOT_POLY_INLINE_BYTECODES: usize = 128;
 const MAX_INLINE_DEPTH: usize = 3;
-const MAX_EXPANDED_BYTECODES: usize = 320;
-const LOOP_ROOT_INLINE_BUDGET: usize = 1280;
+const MAX_EXPANDED_BYTECODES: usize = 384;
+const LOOP_ROOT_INLINE_BUDGET: usize = 1536;
 const LARGE_FUNCTION_INLINE_BUDGET: usize = 640;
 const APPLY_FORWARD_INLINE_BUDGET: usize = 1600;
 
@@ -1216,24 +1217,18 @@ impl Plan {
         }
     }
 
-    // Only specialize Function.prototype.call for small, read-only leaves.
-    // In particular, constructor chains must stay on native dispatch.
+    // Specialize Function.prototype.call for non-materializing, loop-free leaf
+    // callees (including leaf super-constructors like `Constraint.call(this, ...)`
+    // and leaf super-methods like `markInputs.call(this, mark)`). Avoiding
+    // call-containing constructors prevents recursive solver chains from blowing
+    // inline depth and I-cache budgets.
     fn fn_call_inlineable(&self) -> bool {
-        self.is_tiny_leaf()
-            && self.operations.iter().all(|op| {
-                matches!(
-                    op.step,
-                    Step::This(..)
-                        | Step::Argument(..)
-                        | Step::Primitive(..)
-                        | Step::Literal(..)
-                        | Step::Load(..)
-                        | Step::Length(..)
-                        | Step::Accumulator(..)
-                        | Step::CheckReturn
-                        | Step::Return
-                )
-            })
+        !self.needs_vm_frame
+            && !self.has_nested_calls
+            && !self.has_loop_count
+            && !self.materializes
+            && self.loops.is_empty()
+            && self.bytecodes <= MAX_MONO_INLINE_BYTECODES
     }
 
     pub(super) fn has_tail_call(&self) -> bool {
@@ -1298,6 +1293,13 @@ impl Plan {
             && !self.materializes
             && self.loops.is_empty()
             && self.bytecodes <= MAX_POLY_INLINE_BYTECODES
+    }
+
+    pub(super) fn shape_preserving_poly_inlineable(&self) -> bool {
+        !self.needs_vm_frame
+            && !self.materializes
+            && self.loops.is_empty()
+            && self.bytecodes <= MAX_SHAPE_PRESERVING_POLY_INLINE_BYTECODES
     }
 
     pub(super) fn loop_root_poly_inlineable(&self) -> bool {
@@ -1365,6 +1367,10 @@ impl Plan {
         }
 
         let baseline = super::super::Plan::new(code).ok()?;
+        #[cfg(not(feature = "trace"))]
+        if baseline.has_fused_regexp_loop(code) {
+            return None;
+        }
         if baseline.operations.len() > MAX_BYTECODES {
             return None;
         }
@@ -1587,7 +1593,7 @@ impl Plan {
                                 continue;
                             }
                         }
-                        Step::Construct(_) | Step::Interpret => continue,
+                        Step::Interpret => continue,
                         _ => {}
                     }
                     if let Some(target_pc) = op.target
@@ -2103,7 +2109,7 @@ impl Plan {
                 continue;
             }
             let (call_idx, entry_call_pc, entry_argc) = call_sites[cid][0];
-            let entry_is_tail = is_proper_tail_return(&self.operations, call_idx);
+            let entry_is_tail = is_tail_return_after_call(&self.operations, call_idx);
             self.local_closures.push(LocalClosureCandidate {
                 get_pc,
                 fn_index,
@@ -2721,6 +2727,39 @@ impl Plan {
         self.exit_layout(pc).0
     }
 
+    /// Returns `true` if `accumulator` can be read (`Return`, `FromAccumulator`,
+    /// or `Interpret`) along any path starting at `start_idx` before being
+    /// overwritten by `Step::Accumulator`.
+    pub(super) fn is_accumulator_live(&self, start_idx: usize) -> bool {
+        let len = self.operations.len();
+        let mut visited = vec![false; len];
+        let mut stack = vec![start_idx];
+        visited[start_idx] = true;
+        while let Some(idx) = stack.pop() {
+            let op = &self.operations[idx];
+            match op.step {
+                Step::Return | Step::FromAccumulator(_) | Step::Interpret => return true,
+                Step::Accumulator(_) => continue,
+                _ => {}
+            }
+            if let Some(target_pc) = op.target
+                && let Ok(t_idx) = self.operations.binary_search_by_key(&target_pc, |o| o.pc)
+                && !visited[t_idx]
+            {
+                visited[t_idx] = true;
+                stack.push(t_idx);
+            }
+            if op.step.falls_through()
+                && let Ok(n_idx) = self.operations.binary_search_by_key(&op.next, |o| o.pc)
+                && !visited[n_idx]
+            {
+                visited[n_idx] = true;
+                stack.push(n_idx);
+            }
+        }
+        false
+    }
+
     fn compute_liveness(&mut self, register_count: usize) {
         let register_mask = if register_count >= u64::BITS as usize {
             u64::MAX
@@ -3298,6 +3337,8 @@ pub(super) enum KnownType {
     ObjectShapeOrNull(usize),
     /// Guaranteed `JsValue::JIT_STRING_TAG`.
     String,
+    /// Guaranteed static (non-refcounted) `JsValue::JIT_STRING_TAG`.
+    StaticString,
     /// Guaranteed canonical `TYPE_NAMES[0..8]` string from `Tier::type_names`.
     TypeName,
     /// Unconstrained value.
@@ -3365,7 +3406,13 @@ impl KnownType {
                     | Self::ObjectShapeOrNull(_),
                 ) => Self::ObjectOrNull,
                 (Self::TypeName, Self::TypeName) => Self::TypeName,
-                (Self::String | Self::TypeName, Self::String | Self::TypeName) => Self::String,
+                (Self::StaticString | Self::TypeName, Self::StaticString | Self::TypeName) => {
+                    Self::StaticString
+                }
+                (
+                    Self::String | Self::StaticString | Self::TypeName,
+                    Self::String | Self::StaticString | Self::TypeName,
+                ) => Self::String,
                 (
                     Self::Int32 | Self::Float | Self::Number,
                     Self::Int32 | Self::Float | Self::Number,
@@ -3409,6 +3456,17 @@ impl KnownType {
         matches!(self.kind(), Self::Nullish)
     }
 
+    pub(super) fn is_string(self) -> bool {
+        matches!(
+            self.kind(),
+            Self::String | Self::StaticString | Self::TypeName
+        )
+    }
+
+    pub(super) fn is_static_string(self) -> bool {
+        matches!(self.kind(), Self::StaticString | Self::TypeName)
+    }
+
     pub(super) fn inherited_value_known_type(value: &JsValue) -> Self {
         if value.is_null() {
             Self::Const(JsValue::JIT_NULL_BITS)
@@ -3422,6 +3480,12 @@ impl KnownType {
             Self::Float
         } else if value.is_object() {
             Self::Object
+        } else if let Some(s) = value.as_string_borrowed() {
+            if s.is_static() {
+                Self::StaticString
+            } else {
+                Self::String
+            }
         } else {
             Self::Any
         }
@@ -3549,6 +3613,7 @@ pub(super) struct VirtualTypeTarget {
     pub(super) id: u32,
     pub(super) keys: Rc<[PropertyKey]>,
     pub(super) growing: bool,
+    pub(super) state_keys: Option<Rc<[Rc<[PropertyKey]>]>>,
 }
 
 /// Virtual-object type context threaded through [`Plan::value_types`].
@@ -3558,6 +3623,7 @@ pub(super) struct VirtualTypeContext<'a> {
     pub(super) virtual_constructs: &'a FxHashMap<u32, usize>,
     pub(super) virtual_deferred_constructs: &'a FxHashMap<u32, (u32, usize, usize)>,
     pub(super) copy_edges: &'a FxHashMap<(usize, u32), Vec<(u32, u32)>>,
+    pub(super) virtual_op_states: &'a FxHashMap<(usize, u32), u32>,
     /// Per `vobj.id` field states: `(joined_type, has_float_write)`.
     pub(super) field_types: &'a mut FxHashMap<u32, Vec<(KnownType, bool)>>,
     /// `(vobj.id, slot_idx)` pairs promoted to unboxed `F64` field storage.
@@ -3636,8 +3702,16 @@ impl ValueTypes {
         self.entries[operation][u32::from(register) as usize]
     }
 
+    pub(super) fn register_index(&self, operation: usize, index: usize) -> KnownType {
+        self.entries[operation][index]
+    }
+
     pub(super) fn operand(&self, operation: usize, slot: usize) -> KnownType {
         self.entries[operation][MAX_REGISTERS + slot]
+    }
+
+    pub(super) fn accumulator(&self, operation: usize) -> KnownType {
+        self.entries[operation][ACCUMULATOR_LOCATION]
     }
 
     pub(super) fn return_type(&self) -> KnownType {
@@ -3931,9 +4005,7 @@ impl Plan {
                 match op.step {
                     Step::Load(_, src, _) => {
                         let class = vc.classes.register(op_idx, src);
-                        if let Some(vt) = vc.class_to_vobj.get(&class)
-                            && !vt.growing
-                        {
+                        if let Some(vt) = vc.class_to_vobj.get(&class) {
                             vdependents.entry(vt.id).or_default().push(op_idx);
                         }
                     }
@@ -3941,9 +4013,7 @@ impl Plan {
                         let first = op.depth - call_argc - 2;
                         for slot in first..op.depth {
                             let class = vc.classes.operand(op_idx, slot);
-                            if let Some(vt) = vc.class_to_vobj.get(&class)
-                                && !vt.growing
-                            {
+                            if let Some(vt) = vc.class_to_vobj.get(&class) {
                                 let list = vdependents.entry(vt.id).or_default();
                                 if list.last() != Some(&op_idx) {
                                     list.push(op_idx);
@@ -4104,26 +4174,49 @@ impl Plan {
                 }
                 Step::Load(dst, src, ic_index) => {
                     let mut loaded = KnownType::Any;
+                    let mut is_virtual_receiver = false;
                     if let Some(ref vc) = vctx {
                         let src_class = vc.classes.register(index, src);
-                        if let Some(vt) = vc.class_to_vobj.get(&src_class)
-                            && !vt.growing
-                            && let Some(ic) = function.code().ic.get(ic_index)
-                        {
-                            let key = PropertyKey::from(ic.name.clone());
-                            if let Some(slot_idx) = vt.keys.iter().position(|k| k == &key) {
-                                loaded = if vc.forced_f64.contains(&(vt.id, slot_idx)) {
-                                    KnownType::Float
+                        if let Some(vt) = vc.class_to_vobj.get(&src_class) {
+                            // Loads on scalar-replaced virtual objects bypass the heap IC
+                            // shape and `SlotRep` guards (and virtual stores never observe
+                            // or widen heap `SharedShape` slot reps), so never speculate a
+                            // narrow `FieldRep` from the heap IC when the virtual field type
+                            // is unknown or the property is not guaranteed own.
+                            is_virtual_receiver = true;
+                            if let Some(ic) = function.code().ic.get(ic_index) {
+                                let key = PropertyKey::from(ic.name.clone());
+                                let own_guaranteed = if !vt.growing {
+                                    true
+                                } else if let Some(ref state_keys) = vt.state_keys
+                                    && let Some(&mask) =
+                                        vc.virtual_op_states.get(&(index, src_class))
+                                {
+                                    mask != 0
+                                        && (0..state_keys.len()).all(|s| {
+                                            (mask & (1u32 << s)) == 0
+                                                || state_keys[s].contains(&key)
+                                        })
                                 } else {
-                                    vc.field_types
-                                        .get(&vt.id)
-                                        .and_then(|fs| fs.get(slot_idx))
-                                        .map_or(KnownType::Any, |&(ty, _)| ty)
+                                    false
                                 };
+                                if own_guaranteed
+                                    && let Some(slot_idx) = vt.keys.iter().position(|k| k == &key)
+                                {
+                                    loaded = if vc.forced_f64.contains(&(vt.id, slot_idx)) {
+                                        KnownType::Float
+                                    } else {
+                                        vc.field_types
+                                            .get(&vt.id)
+                                            .and_then(|fs| fs.get(slot_idx))
+                                            .map_or(KnownType::Any, |&(ty, _)| ty)
+                                    };
+                                }
                             }
                         }
                     }
-                    if loaded == KnownType::Any
+                    if !is_virtual_receiver
+                        && loaded == KnownType::Any
                         && let Some(ref mut fr) = field_reps
                         && fr.allow_speculate_ic
                         && let Some(ic) = function.code().ic.get(ic_index)
@@ -4338,7 +4431,6 @@ impl Plan {
                     if let Some(ref mut vc) = vctx {
                         let target_class = vc.classes.register(index, target);
                         if let Some(vt) = vc.class_to_vobj.get(&target_class)
-                            && !vt.growing
                             && let Some(ic) = function.code().ic.get(ic_index)
                         {
                             let key = PropertyKey::from(ic.name.clone());
@@ -4368,8 +4460,15 @@ impl Plan {
                     if let ConcatThird::Literal(c, index) = third
                         && u32::from(c) != u32::from(dst)
                     {
-                        state[reg(c)] = if type_name_index(&function.literals[&index]).is_some() {
+                        let lit = &function.literals[&index];
+                        state[reg(c)] = if type_name_index(lit).is_some() {
                             KnownType::TypeName
+                        } else if lit
+                            .as_string_borrowed()
+                            .as_deref()
+                            .is_some_and(JsString::is_static)
+                        {
+                            KnownType::StaticString
                         } else {
                             KnownType::String
                         };
@@ -4377,8 +4476,15 @@ impl Plan {
                     state[reg(dst)] = KnownType::String;
                 }
                 Step::Literal(dst, index) => {
-                    state[reg(dst)] = if type_name_index(&function.literals[&index]).is_some() {
+                    let lit = &function.literals[&index];
+                    state[reg(dst)] = if type_name_index(lit).is_some() {
                         KnownType::TypeName
+                    } else if lit
+                        .as_string_borrowed()
+                        .as_deref()
+                        .is_some_and(JsString::is_static)
+                    {
+                        KnownType::StaticString
                     } else {
                         KnownType::String
                     };
@@ -4745,13 +4851,11 @@ impl Plan {
                                         for (in_idx, vt) in &call_virtual_inputs {
                                             callee_class_to_vobj
                                                 .insert(ValueClasses::input(*in_idx), vt.clone());
-                                            if !vt.growing && !touched_ids.contains(&vt.id) {
+                                            if !touched_ids.contains(&vt.id) {
                                                 touched_ids.push(vt.id);
                                             }
                                         }
-                                        if let Some(ref rvt) = ret_vtarget
-                                            && !rvt.growing
-                                        {
+                                        if let Some(ref rvt) = ret_vtarget {
                                             if !touched_ids.contains(&rvt.id) {
                                                 touched_ids.push(rvt.id);
                                             }
@@ -4830,12 +4934,14 @@ impl Plan {
                                                         .map(|fs| (id, fs.clone()))
                                                 })
                                                 .collect();
+                                        let empty_op_states = FxHashMap::default();
                                         let mut callee_vctx = VirtualTypeContext {
                                             classes: &callee_classes,
                                             class_to_vobj: &callee_class_to_vobj,
                                             virtual_constructs: &callee_vconstructs,
                                             virtual_deferred_constructs: &empty_deferred,
                                             copy_edges: &empty_copies,
+                                            virtual_op_states: &empty_op_states,
                                             field_types: vc.field_types,
                                             forced_f64: vc.forced_f64,
                                         };
@@ -4950,9 +5056,7 @@ impl Plan {
                                 Call::Native(_, _, _, Some(st), _) => {
                                     if has_call_virtuals && let Some(ref mut vc) = vctx {
                                         for (_, vt) in &call_virtual_inputs {
-                                            if !vt.growing
-                                                && let Some(fields) = vc.field_types.get_mut(&vt.id)
-                                            {
+                                            if let Some(fields) = vc.field_types.get_mut(&vt.id) {
                                                 let mut changed = false;
                                                 for slot in fields.iter_mut() {
                                                     changed |=
@@ -4970,7 +5074,6 @@ impl Plan {
                                             }
                                         }
                                         if let Some(ref rvt) = ret_vtarget
-                                            && !rvt.growing
                                             && let Some(fields) = vc.field_types.get_mut(&rvt.id)
                                         {
                                             let mut changed = false;
@@ -4994,9 +5097,7 @@ impl Plan {
                                 Call::Native(_, _, _, None, _) | Call::NativeVmFrame(..) => {
                                     if has_call_virtuals && let Some(ref mut vc) = vctx {
                                         for (_, vt) in &call_virtual_inputs {
-                                            if !vt.growing
-                                                && let Some(fields) = vc.field_types.get_mut(&vt.id)
-                                            {
+                                            if let Some(fields) = vc.field_types.get_mut(&vt.id) {
                                                 let mut changed = false;
                                                 for slot in fields.iter_mut() {
                                                     changed |=
@@ -5014,7 +5115,6 @@ impl Plan {
                                             }
                                         }
                                         if let Some(ref rvt) = ret_vtarget
-                                            && !rvt.growing
                                             && let Some(fields) = vc.field_types.get_mut(&rvt.id)
                                         {
                                             let mut changed = false;
@@ -5069,7 +5169,6 @@ impl Plan {
                     {
                         let dst_class = vc.classes.result(index, 0);
                         if let Some(vt) = vc.class_to_vobj.get(&dst_class)
-                            && !vt.growing
                             && let Some(ConstructSite::Ordinary(site)) =
                                 selected.constructs.get(&op.pc)
                             && let Call::Inline(ref ctor_fn, ref ctor_selected) = site.target
@@ -5836,13 +5935,7 @@ impl Plan {
                                     }
                                 }
                                 Binary::Add => {
-                                    let neither_string = !matches!(
-                                        lt.kind(),
-                                        KnownType::String | KnownType::TypeName
-                                    ) && !matches!(
-                                        rt.kind(),
-                                        KnownType::String | KnownType::TypeName
-                                    );
+                                    let neither_string = !lt.is_string() && !rt.is_string();
                                     if neither_string
                                         && (dst_dem == FloatDemand::Float
                                             || (lt.is_number()
@@ -6034,12 +6127,14 @@ impl Plan {
                                             }
                                         }
                                     }
+                                    let empty_op_states = FxHashMap::default();
                                     let callee_vctx = VirtualTypeContext {
                                         classes: &callee_classes,
                                         class_to_vobj: &callee_class_to_vobj,
                                         virtual_constructs: &callee_vconstructs,
                                         virtual_deferred_constructs: &empty_deferred,
                                         copy_edges: &empty_copies,
+                                        virtual_op_states: &empty_op_states,
                                         field_types: &mut dummy_fields,
                                         forced_f64: &empty_forced,
                                     };
@@ -6578,6 +6673,7 @@ pub(super) struct VirtualClosureSite {
     pub(super) fn_index: usize,
     pub(super) own_binding_index: Option<u32>,
     pub(super) has_tail_calls: bool,
+    pub(super) has_sloppy_tail_calls: bool,
     pub(super) callee: Gc<Function>,
     pub(super) selected: Box<Selected>,
 }
@@ -7020,15 +7116,18 @@ fn collect_dependencies(
                                         || callee_targets.iter().any(|t| visited.contains(t))
                             ))
                     });
-                    let extended = !is_fn_call
-                        && extended_inline_candidate(
+                    let extended = if is_fn_call {
+                        callee.plan.fn_call_inlineable() && targets.len() == 1
+                    } else {
+                        extended_inline_candidate(
                             tier,
                             function,
                             callee,
                             targets.len(),
                             loop_root,
                             depth,
-                        );
+                        )
+                    };
                     let inlineable = (!is_fn_call || callee.plan.fn_call_inlineable())
                         && tier.can_inline_callee(candidate);
                     let extra_inlineable = !inlineable
@@ -7296,7 +7395,7 @@ fn loop_root_poly_ctor_inlineable(tier: &Tier, function: &Function) -> bool {
 /// the receiver and arguments before entering the ordinary inline body.
 fn extended_inline_candidate(
     tier: &Tier,
-    parent: &Function,
+    _parent: &Function,
     callee: &Function,
     targets: usize,
     loop_root: bool,
@@ -7304,7 +7403,7 @@ fn extended_inline_candidate(
 ) -> bool {
     match targets {
         1 => {
-            (if loop_root && parent.plan.has_loop_count {
+            (if loop_root {
                 callee.plan.loop_root_mono_inlineable()
             } else {
                 callee.plan.mono_inlineable()
@@ -7316,6 +7415,13 @@ fn extended_inline_candidate(
                     || (targets == 2 && loop_root_poly_ctor_inlineable(tier, callee))
             } else {
                 callee.plan.poly_inlineable()
+                    || (callee.plan.shape_preserving_poly_inlineable()
+                        && tier
+                            .functions
+                            .get(&callee.key)
+                            .and_then(|e| e.as_ref())
+                            .and_then(|e| e.artifact.as_ref())
+                            .is_some_and(|a| a.preserves_shapes))
             }
         }
         _ => false,
@@ -7700,6 +7806,7 @@ struct VClosureFrameAnalysis {
     binding_stores: FxHashMap<u32, u32>,
     ref_loads: FxHashMap<u32, u32>,
     tail_calls: FxHashMap<u32, u32>,
+    sloppy_tail_targets: FxHashSet<u32>,
 }
 
 /// Verifies all references to active ancestor virtual closures and own local
@@ -7751,6 +7858,7 @@ fn compute_vclosure_frame_analysis(
     let mut binding_stores = FxHashMap::default();
     let mut ref_loads = FxHashMap::default();
     let mut tail_calls = FxHashMap::default();
+    let mut sloppy_tail_targets = FxHashSet::default();
     let index_of = |pc: u32| ops.binary_search_by_key(&pc, |op| op.pc).ok();
 
     while let Some(op_index) = work.pop() {
@@ -7862,11 +7970,14 @@ fn compute_vclosure_frame_analysis(
                         let avc = active_vclosures.iter().find(|a| a.id == vc_id)?;
                         if argc != avc.argc
                             || !avc.tail_reachable
-                            || !is_proper_tail_return(ops, op_index)
+                            || !is_tail_return_after_call(ops, op_index)
                         {
                             return None;
                         }
                         tail_calls.insert(op.pc, vc_id);
+                        if !op.is_tail_call {
+                            sloppy_tail_targets.insert(vc_id);
+                        }
                     }
                 }
                 next.ops[first..op.depth].fill(VClosureAbs::Other);
@@ -7959,6 +8070,7 @@ fn compute_vclosure_frame_analysis(
         binding_stores,
         ref_loads,
         tail_calls,
+        sloppy_tail_targets,
     })
 }
 
@@ -7967,7 +8079,7 @@ pub(super) fn select(tier: &Tier, function: &Gc<Function>, compiling: &[Key]) ->
     let loop_root = is_poly_pure_loop_root(tier, function);
     let mut budget = inline_budget(tier, function, loop_root);
     let mut next_vc_id = 0_u32;
-    let mut used_tail_targets = FxHashSet::default();
+    let mut used_tail_targets = FxHashMap::default();
     if let Some(selected) = choose(
         tier,
         function.key,
@@ -8017,7 +8129,7 @@ fn choose(
     allow_vclosures: bool,
     active_vclosures: &[ActiveVirtualClosure],
     next_vc_id: &mut u32,
-    used_tail_targets: &mut FxHashSet<u32>,
+    used_tail_targets: &mut FxHashMap<u32, bool>,
     ancestors: &mut Vec<Key>,
     budget: &mut usize,
 ) -> Option<Selected> {
@@ -8062,7 +8174,12 @@ fn choose(
     };
     let (vclosure_binding_stores, vclosure_ref_loads, vclosure_tail_calls, vclosure_abs_states) =
         if let Some(analysis) = vclosure_analysis {
-            used_tail_targets.extend(analysis.tail_calls.values().copied());
+            for &vc_id in analysis.tail_calls.values() {
+                let entry = used_tail_targets.entry(vc_id).or_insert(false);
+                if analysis.sloppy_tail_targets.contains(&vc_id) {
+                    *entry = true;
+                }
+            }
             (
                 analysis.binding_stores,
                 analysis.ref_loads,
@@ -8539,7 +8656,9 @@ fn choose(
                     {
                         return None;
                     }
-                    let has_tail_calls = used_tail_targets.contains(&vc_id);
+                    let has_tail_calls = used_tail_targets.contains_key(&vc_id);
+                    let has_sloppy_tail_calls =
+                        used_tail_targets.get(&vc_id).copied().unwrap_or(false);
                     selected.depth = selected.depth.max(1 + child_sel.depth);
                     selected.stack = selected.stack.max(registers + op.depth + child_sel.stack);
                     selected.frame_stack = selected.frame_stack.max(child_sel.frame_stack);
@@ -8562,6 +8681,7 @@ fn choose(
                             fn_index: cand.fn_index,
                             own_binding_index: cand.own_binding_index,
                             has_tail_calls,
+                            has_sloppy_tail_calls,
                             callee: Gc::clone(child),
                             selected: Box::new(child_sel),
                         },
@@ -15625,15 +15745,18 @@ pub(super) extern "C" fn materialize_virtual_arguments(
 pub(super) extern "C" fn materialize_virtual_array(
     activation: *mut Activation,
     function: *const Function,
-    base: usize,
+    base_and_lane: usize,
     len: usize,
 ) -> *const JsValue {
     boa_gc::with_gc_deferred(|| {
         // SAFETY: called only on cold deopt exit; activation, function, and
-        // `objects.scratch_slots[base..base + len]` stay live and initialized.
+        // `objects.scratch_slots[lane][base..base + len]` stay live and initialized.
         let activation_ref = unsafe { &*activation };
         let function = unsafe { &*function };
         let objects = unsafe { &*activation_ref.objects };
+        let lane = base_and_lane >> 32;
+        let base = base_and_lane & 0xFFFF_FFFF;
+        debug_assert!(lane < super::SCRATCH_ARRAY_LANES);
         debug_assert!(base + len <= super::SCRATCH_ARRAY_CAP);
         let obj = if len == 0 {
             function
@@ -15644,7 +15767,7 @@ pub(super) extern "C" fn materialize_virtual_array(
                 .create(Array, [JsValue::new(0)])
         } else {
             let mut dense = crate::object::DenseElementVec::with_capacity(len);
-            for slot in &objects.scratch_slots[base..base + len] {
+            for slot in &objects.scratch_slots[lane][base..base + len] {
                 let value = unsafe { (&*slot.get()).assume_init_ref() };
                 dense.push(value.clone());
             }

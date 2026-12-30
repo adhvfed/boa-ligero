@@ -163,6 +163,53 @@ impl Plan {
         })
     }
 
+    /// Returns whether this baseline plan contains a fused `RegExp` loop that
+    /// the baseline JIT lowers via `emit_fused_regexp_loop` (which the
+    /// optimizing tier does not fuse).
+    #[cfg(all(
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum"),
+        not(feature = "trace")
+    ))]
+    pub(super) fn has_fused_regexp_loop(&self, code: &CodeBlock) -> bool {
+        use crate::js_str;
+
+        if !code.ic.iter().any(|ic| {
+            let name = &ic.name;
+            name == &js_str!("exec")
+                || name == &js_str!("test")
+                || name == &js_str!("replace")
+                || name == &js_str!("split")
+                || name == &js_str!("match")
+        }) {
+            return false;
+        }
+        let backward_targets: FxHashSet<u32> = self
+            .operations
+            .iter()
+            .flat_map(|op| {
+                op.targets
+                    .iter()
+                    .copied()
+                    .filter(move |&target| target <= op.pc)
+            })
+            .collect();
+        if backward_targets.is_empty() {
+            return false;
+        }
+        let transfer_at = |pc| code.bytecode.register_transfer_at(pc);
+        self.operations.iter().enumerate().any(|(index, op)| {
+            FusedRegExpLoopMatch::match_at(
+                &self.operations,
+                index,
+                code,
+                &transfer_at,
+                backward_targets.contains(&op.pc),
+            )
+            .is_some()
+        })
+    }
+
     /// Translate the function to Cranelift IR and declare it in the module of
     /// the backend.
     pub(super) fn lower(

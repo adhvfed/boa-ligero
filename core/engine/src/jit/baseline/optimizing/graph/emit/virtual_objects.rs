@@ -159,10 +159,12 @@ pub(super) struct DeferredArraySpec {
 #[derive(Clone, Copy)]
 pub(super) struct VirtualArray {
     pub(super) id: u32,
-    /// Saved `ObjectRoots::scratch_len` when this virtual array was initialized (`WORD`).
+    /// Scratch lane index (`0..SCRATCH_ARRAY_LANES`) in `ObjectRoots`.
+    pub(super) lane: u8,
+    /// Saved `ObjectRoots::scratch_len[lane]` when this virtual array was initialized (`WORD`).
     pub(super) base: Variable,
     /// Current length of this virtual array (`WORD`). While `active == 1`,
-    /// `ObjectRoots::scratch_len == base + len`.
+    /// `ObjectRoots::scratch_len[lane] == base + len`.
     pub(super) len: Variable,
     /// `I8` flag: `1` while this scratch slice is active, `0` before creation or after cleanup.
     pub(super) active: Variable,
@@ -314,7 +316,7 @@ pub(super) struct FrameVirtualPlan {
     pub(super) virtual_deferred_arrays: FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)>,
     pub(super) virtual_arrays: FxHashMap<u32, VirtualArray>,
     pub(super) virtual_array_creations: FxHashMap<u32, (VirtualArray, Option<u64>)>,
-    pub(super) owned_virtual_array: Option<VirtualArray>,
+    pub(super) owned_virtual_arrays: Vec<VirtualArray>,
     pub(super) virtual_op_states: FxHashMap<(usize, u32), u32>,
     pub(super) virtual_edges: FxHashMap<(usize, u32), Vec<VirtualEdgeAction>>,
 }
@@ -369,7 +371,7 @@ pub(super) struct Frame<'a> {
     /// Deferred nested empty `Array` metadata for a virtualized `Step::Construct` PC.
     pub(super) virtual_deferred_arrays: FxHashMap<u32, (u32, usize, Option<u64>, VirtualArray)>,
     /// The `VirtualArray` owned by this frame (whose scratch slice must be cleaned up on return).
-    pub(super) owned_virtual_array: Option<VirtualArray>,
+    pub(super) owned_virtual_arrays: Vec<VirtualArray>,
     /// Non-escaping virtual `arguments` objects mapped by `ValueClasses` id.
     pub(super) virtual_args: FxHashMap<u32, VirtualArguments>,
     /// Index into `Dependencies::virtual_construct_metas` for each virtualized
@@ -450,4 +452,6 @@ pub(super) struct Frame<'a> {
     pub(super) vclosure_frame_pushed: bool,
     /// Mutable input slots when this virtual closure frame has tail-call back-edges.
     pub(super) vclosure_tail_input_slots: Option<Vec<Slot>>,
+    /// Dynamic call depth when this virtual closure frame has tail-call back-edges.
+    pub(super) vclosure_tail_depth_var: Option<Variable>,
 }
