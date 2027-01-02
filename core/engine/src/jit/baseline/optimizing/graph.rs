@@ -4793,7 +4793,12 @@ impl Plan {
                 Step::LoadIndexed(dst, obj, key, _) => {
                     let (d, o, k) = (reg(dst), reg(obj), reg(key));
                     if o != d {
-                        state[o] = state[o].refine_object();
+                        // `LoadIndexed` succeeds on both objects and strings (never null/undefined).
+                        state[o] = match state[o] {
+                            KnownType::ObjectOrNull => KnownType::Object,
+                            KnownType::ObjectShapeOrNull(raw) => KnownType::ObjectShape(raw),
+                            other => other,
+                        };
                     }
                     if k != d {
                         state[k] = state[k].refine_number();
@@ -4911,6 +4916,7 @@ impl Plan {
                             | Intrinsic::Abs
                             | Intrinsic::Min
                             | Intrinsic::Max
+                            | Intrinsic::Number
                             | Intrinsic::StringCharCodeAt
                             | Intrinsic::DataViewGet(
                                 DataViewKind::Uint32
@@ -6651,6 +6657,7 @@ pub(super) enum Intrinsic {
     StringSlice(usize),
     StringSplit(usize),
     String,
+    Number,
     MapGet(usize),
     MapHas(usize),
     MapSet(usize),
@@ -6669,8 +6676,8 @@ impl Intrinsic {
     /// The built-in that a callee is, when it takes `arguments` arguments.
     pub(super) fn of(callee: &JsValue, arguments: usize) -> Option<Self> {
         use crate::builtins::{
-            array::Array, dataview::DataView, map::Map, math::Math, object::OrdinaryObject,
-            set::Set, string::String as JsStringBuiltin, weak_map::WeakMap,
+            array::Array, dataview::DataView, map::Map, math::Math, number::Number,
+            object::OrdinaryObject, set::Set, string::String as JsStringBuiltin, weak_map::WeakMap,
         };
         let object = callee.as_object_borrowed()?;
         let native = object.downcast_ref::<NativeFunctionObject>()?;
@@ -6699,6 +6706,7 @@ impl Intrinsic {
                 <JsStringBuiltin as BuiltInConstructor>::constructor,
                 Self::String,
             ),
+            (<Number as BuiltInConstructor>::constructor, Self::Number),
             (Map::get, Self::MapGet(arguments)),
             (Map::has, Self::MapHas(arguments)),
             (Map::set, Self::MapSet(arguments)),
@@ -7139,6 +7147,7 @@ pub(super) struct VirtualClosureSite {
 pub(super) struct Selected {
     calls: FxHashMap<u32, CallSite>,
     boundary_calls: FxHashSet<u32>,
+    pub(super) accessor_boundaries: FxHashSet<u32>,
     constructs: FxHashMap<u32, ConstructSite>,
     /// Calls that optimized code replaces by the built-in function that the
     /// site called, with the word of that function for the identity guard.
@@ -7177,29 +7186,36 @@ pub(super) struct Selected {
 
 impl Selected {
     fn retains_frame(&self, plan: &Plan) -> bool {
-        self.materializes
-            && plan
-                .operations
-                .iter()
-                .enumerate()
-                .filter(|(i, op)| {
-                    plan.can_return[*i]
-                        && match op.step {
-                            Step::Construct(_) => !self.constructs.contains_key(&op.pc),
-                            Step::Call(_) => {
-                                self.boundary_calls.contains(&op.pc)
-                                    || self.calls.get(&op.pc).is_some_and(|site| site.boundary)
-                            }
-                            _ => false,
-                        }
-                })
-                .nth(1)
-                .is_some()
+        if !self.materializes {
+            return false;
+        }
+        let has_loop = plan
+            .operations
+            .iter()
+            .any(|op| op.target.is_some_and(|t| t <= op.pc));
+        let mut boundary_ops = plan.operations.iter().enumerate().filter(|(i, op)| {
+            plan.can_return[*i]
+                && match op.step {
+                    Step::Construct(_) => !self.constructs.contains_key(&op.pc),
+                    Step::Call(_) => {
+                        self.boundary_calls.contains(&op.pc)
+                            || self.calls.get(&op.pc).is_some_and(|site| site.boundary)
+                    }
+                    Step::Load(..) | Step::Store(..) => self.accessor_boundaries.contains(&op.pc),
+                    _ => false,
+                }
+        });
+        if has_loop {
+            boundary_ops.next().is_some()
+        } else {
+            boundary_ops.nth(1).is_some()
+        }
     }
 
     fn stays_lazy(&self, function: &Function) -> bool {
         if self.materializes
             || !self.boundary_calls.is_empty()
+            || !self.accessor_boundaries.is_empty()
             || self.calls.values().any(|site| {
                 site.boundary
                     || site
@@ -8020,6 +8036,13 @@ pub(super) fn is_speculative_store_ic(
 }
 
 pub(super) fn site_skipped_for_calls(site: &super::loops::Site, selected: &Selected) -> bool {
+    if !selected.accessor_boundaries.is_empty()
+        && site
+            .operation_pcs()
+            .any(|pc| selected.accessor_boundaries.contains(&pc))
+    {
+        return true;
+    }
     site.has_js_calls()
         && site.call_pcs().any(|pc| {
             if let Some(c) = selected.calls.get(&pc) {
@@ -8665,6 +8688,7 @@ fn choose(
     let mut selected = Selected {
         calls: FxHashMap::default(),
         boundary_calls: FxHashSet::default(),
+        accessor_boundaries: FxHashSet::default(),
         constructs: FxHashMap::default(),
         intrinsics: FxHashMap::default(),
         virtual_closures: FxHashMap::default(),
@@ -9689,6 +9713,24 @@ fn choose(
                     );
                 }
             }
+            Step::Load(_, _, index) => {
+                if ancestors.len() == 1
+                    && op.iter_depth == 0
+                    && function.code().ic[index].has_accessor_getter()
+                {
+                    may_allocate_gc = true;
+                    selected.materializes = true;
+                    preserves_shapes = false;
+                    preserves_shapes_as_staged_ctor = false;
+                    stable_shape_preservation = false;
+                    stable_shape_preservation_as_staged_ctor = false;
+                    written_globals = WrittenGlobals::All;
+                    written_properties = WrittenProperties::All;
+                    written_properties_as_staged_ctor = WrittenProperties::All;
+                    written_captured = WrittenProperties::All;
+                    selected.accessor_boundaries.insert(op.pc);
+                }
+            }
             Step::Store(_, _, index) => {
                 let is_staged_init = function
                     .plan
@@ -9699,7 +9741,21 @@ fn choose(
                 if !is_staged_init {
                     stable_shape_preservation_as_staged_ctor = false;
                 }
-                if !tier.no_speculate_ic_hosts.contains(&root)
+                if !is_staged_init
+                    && ancestors.len() == 1
+                    && op.iter_depth == 0
+                    && function.code().ic[index].has_accessor_setter()
+                {
+                    may_allocate_gc = true;
+                    selected.materializes = true;
+                    preserves_shapes = false;
+                    preserves_shapes_as_staged_ctor = false;
+                    written_globals = WrittenGlobals::All;
+                    written_properties = WrittenProperties::All;
+                    written_properties_as_staged_ctor = WrittenProperties::All;
+                    written_captured = WrittenProperties::All;
+                    selected.accessor_boundaries.insert(op.pc);
+                } else if !tier.no_speculate_ic_hosts.contains(&root)
                     && is_speculative_store_ic(&tier.ic_fallback_sites, function, op.pc, index)
                     && function.code().ic[index]
                         .native_write_transitions()
@@ -11597,11 +11653,66 @@ extern "C" fn to_string_primitive<const ROOT_STRING: bool>(
     let Ok(string) = value.variant().into_primitive_string() else {
         return 0;
     };
+    let is_static = string.is_static();
     let result = JsValue::from(string);
     let result_bits = result.jit_bits();
+    if is_static {
+        // Static strings have no heap refcount and live forever, so they need no root slot.
+        return result_bits;
+    }
     // SAFETY: The activation is live, and push returns null if full.
     let owner = unsafe { (*activation).roots.push(result) };
     if owner.is_null() { 0 } else { result_bits }
+}
+
+/// Convert a non-object, non-symbol, non-bigint JS primitive to a `Number`.
+/// Returns `JsValue::null().jit_bits()` on failure (a valid Number is never `null`).
+extern "C" fn to_number_primitive(bits: u64) -> u64 {
+    let kind = bits & JsValue::JIT_KIND_MASK;
+    if kind == JsValue::JIT_INT32_TAG {
+        return bits;
+    }
+    // SAFETY: `bits` is a live `JsValue` word.
+    let value = unsafe { value_from_bits(&bits) };
+    if value.is_number() {
+        return bits;
+    }
+    if kind == JsValue::JIT_STRING_TAG {
+        let Some(string) = value.as_string_borrowed() else {
+            return JsValue::null().jit_bits();
+        };
+        if let Some(bytes) = string.as_str().as_latin1()
+            && !bytes.is_empty()
+            && bytes.len() <= 9
+            && bytes[0].is_ascii_digit()
+            && (bytes.len() == 1 || bytes[0] != b'0')
+        {
+            let mut val: u32 = 0;
+            let mut all_digits = true;
+            for &b in bytes {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    all_digits = false;
+                    break;
+                }
+                val = val * 10 + u32::from(d);
+            }
+            if all_digits {
+                return JsValue::new(val as i32).jit_bits();
+            }
+        }
+        return JsValue::new(string.to_number()).jit_bits();
+    }
+    if bits == JsValue::undefined().jit_bits() {
+        return JsValue::nan().jit_bits();
+    }
+    if bits == JsValue::null().jit_bits() || bits == JsValue::new(false).jit_bits() {
+        return JsValue::new(0_i32).jit_bits();
+    }
+    if bits == JsValue::new(true).jit_bits() {
+        return JsValue::new(1_i32).jit_bits();
+    }
+    JsValue::null().jit_bits()
 }
 
 extern "C" fn write_slot(slot: *mut JsValue, bits: u64) {
@@ -13326,6 +13437,34 @@ extern "C" fn read_indexed(
     index: i32,
     out: *mut Value,
 ) -> u8 {
+    if receiver_bits & JsValue::JIT_KIND_MASK == JsValue::JIT_STRING_TAG {
+        if index < 0 {
+            return 0;
+        }
+        // SAFETY: live receiver bits remain valid for the activation.
+        let Some(string) = (unsafe { value_from_bits(&receiver_bits) }).as_string_borrowed() else {
+            return 0;
+        };
+        let Some(unit) = string.code_unit_at(index as usize) else {
+            return 0;
+        };
+        let ch = JsString::from_code_unit(unit);
+        let is_static = ch.is_static();
+        let value = JsValue::from(ch);
+        let bits = value.jit_bits();
+        if !is_static {
+            // SAFETY: the activation is live and owns the next uninitialized slot.
+            let owner = unsafe { (&*activation).roots.push(value) };
+            if owner.is_null() {
+                return 0;
+            }
+        }
+        // SAFETY: caller provides a valid writable Value slot.
+        unsafe {
+            out.write(Value::from_bits(bits));
+        }
+        return 1;
+    }
     // SAFETY: live receiver bits remain valid for the activation.
     let Some(object) =
         (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
@@ -13861,11 +14000,21 @@ extern "C" fn map_get_jit(activation: *mut Activation, receiver_bits: u64, key_b
     else {
         return DEOPT_SENTINEL;
     };
+    #[cfg(not(feature = "trace"))]
+    let Some(map) = (unsafe { object.downcast_ref_unguarded::<OrderedMap<JsValue>>() }) else {
+        return DEOPT_SENTINEL;
+    };
+    #[cfg(feature = "trace")]
     let Some(map) = object.downcast_ref::<OrderedMap<JsValue>>() else {
         return DEOPT_SENTINEL;
     };
     let zero = JsValue::integer_zero();
-    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    let raw_key = unsafe { value_from_bits(&key_bits) };
+    let key = if key_bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG {
+        raw_key
+    } else {
+        canonicalize_keyed_collection_key_ref(raw_key, &zero)
+    };
     let Some(val) = map.get(key) else {
         return JsValue::undefined().jit_bits();
     };
@@ -13874,6 +14023,7 @@ extern "C" fn map_get_jit(activation: *mut Activation, receiver_bits: u64, key_b
         return bits;
     }
     let cloned = val.clone();
+    #[cfg(feature = "trace")]
     drop(map);
     unsafe { (*activation).push_value_bits(cloned) }
 }
@@ -13886,11 +14036,21 @@ extern "C" fn map_has_jit(receiver_bits: u64, key_bits: u64) -> u8 {
     else {
         return 2;
     };
+    #[cfg(not(feature = "trace"))]
+    let Some(map) = (unsafe { object.downcast_ref_unguarded::<OrderedMap<JsValue>>() }) else {
+        return 2;
+    };
+    #[cfg(feature = "trace")]
     let Some(map) = object.downcast_ref::<OrderedMap<JsValue>>() else {
         return 2;
     };
     let zero = JsValue::integer_zero();
-    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    let raw_key = unsafe { value_from_bits(&key_bits) };
+    let key = if key_bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG {
+        raw_key
+    } else {
+        canonicalize_keyed_collection_key_ref(raw_key, &zero)
+    };
     u8::from(map.contains_key(key))
 }
 
@@ -13915,7 +14075,12 @@ extern "C" fn map_set_jit(
         return 0;
     }
     let zero = JsValue::integer_zero();
-    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    let raw_key = unsafe { value_from_bits(&key_bits) };
+    let key = if key_bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG {
+        raw_key
+    } else {
+        canonicalize_keyed_collection_key_ref(raw_key, &zero)
+    };
     let val = unsafe { Value::from_bits(val_bits).clone_value() };
     map.insert_or_update(key, val);
     1
@@ -13929,11 +14094,21 @@ extern "C" fn set_has_jit(receiver_bits: u64, key_bits: u64) -> u8 {
     else {
         return 2;
     };
+    #[cfg(not(feature = "trace"))]
+    let Some(set) = (unsafe { object.downcast_ref_unguarded::<OrderedSet>() }) else {
+        return 2;
+    };
+    #[cfg(feature = "trace")]
     let Some(set) = object.downcast_ref::<OrderedSet>() else {
         return 2;
     };
     let zero = JsValue::integer_zero();
-    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    let raw_key = unsafe { value_from_bits(&key_bits) };
+    let key = if key_bits & JsValue::JIT_KIND_MASK == JsValue::JIT_INT32_TAG {
+        raw_key
+    } else {
+        canonicalize_keyed_collection_key_ref(raw_key, &zero)
+    };
     u8::from(set.contains(key))
 }
 
@@ -14654,9 +14829,11 @@ extern "C" fn string_char_at(
         return ptr::null();
     };
     let result: JsValue = match position {
-        IntegerOrInfinity::Integer(index) if index >= 0 && (index as usize) < string.len() => {
-            let index = index as usize;
-            crate::js_string!(string.get_expect(index..=index)).into()
+        IntegerOrInfinity::Integer(index) if index >= 0 => {
+            string.code_unit_at(index as usize).map_or_else(
+                || crate::js_string!().into(),
+                |u| JsString::from_code_unit(u).into(),
+            )
         }
         _ => crate::js_string!().into(),
     };

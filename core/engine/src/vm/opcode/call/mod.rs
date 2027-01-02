@@ -1229,6 +1229,10 @@ fn execute_tail_call(
     let base_depth = context.vm.frames.len();
     let switched_realm = *context.vm.frames[base_depth - 1].realm != caller_realm;
     if switched_realm {
+        context
+            .vm
+            .shadow_stack
+            .materialize_realm_at(base_depth, &context.vm.frames[base_depth - 1].realm);
         context.vm.frames[base_depth - 1].swap_realm(&mut caller_realm);
     }
     let prev_chain_floor = context.vm.shadow_stack.push_tail_call_barrier();

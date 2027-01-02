@@ -78,9 +78,10 @@ pub(crate) use inline_cache::read_data_through_chain;
     not(feature = "jsvalue-enum")
 ))]
 pub(crate) use inline_cache::{
-    InlineCache, NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
-    NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
-    NativeWriteTransition,
+    CachedRead, InlineCache, NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache,
+    NativeInheritedCachedSlot, NativeInheritedSlot, NativeMissingSlot, NativeNamedSlot,
+    NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot, NativeWriteTransition,
+    read_cached_through_chain, write_cached_through_chain,
 };
 mod native_work;
 pub(crate) use native_work::NATIVE_WORK_CHUNK;

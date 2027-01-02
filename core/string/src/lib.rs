@@ -631,30 +631,32 @@ impl JsString {
         }
     }
 
+    /// Base address and element stride of the static single-code-unit Latin1 table,
+    /// for JIT-inlined string indexing (`s[i]`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn jit_latin1_units_table() -> (usize, usize) {
+        (LATIN1_UNITS.as_ptr() as usize, size_of::<StaticString>())
+    }
+
+    /// Returns a static, non-refcounted [`JsString`] for small non-negative integers
+    /// (`0..4096`) without formatting or heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn from_small_uint(n: usize) -> Option<Self> {
+        if n < 10 {
+            return Some(Self::from_static(&LATIN1_UNITS[usize::from(b'0') + n]));
+        }
+        if n < SMALL_INT_LIMIT {
+            return Some(Self::from_static(&SMALL_INT_STRINGS[n - 10]));
+        }
+        None
+    }
+
     /// Creates a string containing one UTF-16 code unit, including an unpaired surrogate.
     #[inline]
     #[must_use]
     pub fn from_code_unit(unit: u16) -> Self {
-        static LATIN1_UNITS: [StaticString; 256] = {
-            static BYTES: [u8; 256] = {
-                let mut bytes = [0; 256];
-                let mut i = 1;
-                while i < bytes.len() {
-                    bytes[i] = bytes[i - 1] + 1;
-                    i += 1;
-                }
-                bytes
-            };
-            let mut strings = [StaticString::new_interned(JsStr::latin1(&[])); 256];
-            let mut i = 0;
-            while i < strings.len() {
-                strings[i] =
-                    StaticString::new_interned(JsStr::latin1(std::slice::from_ref(&BYTES[i])));
-                i += 1;
-            }
-            strings
-        };
-
         if let Ok(byte) = u8::try_from(unit) {
             Self::from_static(&LATIN1_UNITS[usize::from(byte)])
         } else {
@@ -673,6 +675,16 @@ impl JsString {
     #[inline]
     #[must_use]
     pub unsafe fn slice_unchecked(data: &JsString, start: usize, end: usize) -> Self {
+        let len = end - start;
+        if len == 0 {
+            return StaticJsStrings::EMPTY_STRING;
+        }
+        if len == 1
+            && let Some(unit) = data.code_unit_at(start)
+            && let Ok(byte) = u8::try_from(unit)
+        {
+            return Self::from_static(&LATIN1_UNITS[usize::from(byte)]);
+        }
         // Safety: invariant stated by this whole function.
         let slice = Box::new(unsafe { SliceString::new(data, start, end) });
 
@@ -1331,6 +1343,26 @@ impl std::fmt::Debug for JsString {
 
 impl Eq for JsString {}
 
+macro_rules! impl_from_signed_int_for_js_string {
+    ($($ty:ty),+) => {
+        $(
+            impl From<$ty> for JsString {
+                #[inline]
+                fn from(value: $ty) -> Self {
+                    if let Ok(n) = usize::try_from(value)
+                        && let Some(s) = Self::from_small_uint(n)
+                    {
+                        return s;
+                    }
+                    JsString::from_slice_skip_interning(JsStr::latin1(
+                        itoa::Buffer::new().format(value).as_bytes(),
+                    ))
+                }
+            }
+        )+
+    };
+}
+
 macro_rules! impl_from_number_for_js_string {
     ($($module: ident => $($ty:ty),+)+) => {
         $(
@@ -1348,10 +1380,10 @@ macro_rules! impl_from_number_for_js_string {
     };
 }
 
-impl_from_number_for_js_string!(
-    itoa => i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, isize, usize
-    ryu_js => f32, f64
+impl_from_signed_int_for_js_string!(
+    i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, isize, usize
 );
+impl_from_number_for_js_string!(ryu_js => f32, f64);
 
 impl From<&[u16]> for JsString {
     #[inline]
@@ -1588,3 +1620,84 @@ impl_js_string_slice_index!(
     std::ops::RangeFrom<usize>,
     std::ops::RangeFull,
 );
+
+static LATIN1_UNITS: [StaticString; 256] = {
+    static BYTES: [u8; 256] = {
+        let mut bytes = [0; 256];
+        let mut i = 1;
+        while i < bytes.len() {
+            bytes[i] = bytes[i - 1] + 1;
+            i += 1;
+        }
+        bytes
+    };
+    let mut strings = [StaticString::new_interned(JsStr::latin1(&[])); 256];
+    let mut i = 0;
+    while i < strings.len() {
+        strings[i] = StaticString::new_interned(JsStr::latin1(std::slice::from_ref(&BYTES[i])));
+        i += 1;
+    }
+    strings
+};
+
+const SMALL_INT_LIMIT: usize = 4096;
+
+#[allow(clippy::cast_possible_truncation)]
+static SMALL_INT_STRINGS: [StaticString; SMALL_INT_LIMIT - 10] = {
+    static D2: [[u8; 2]; 90] = {
+        let mut arr = [[0; 2]; 90];
+        let mut i = 0;
+        while i < 90 {
+            let n = i + 10;
+            arr[i] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+            i += 1;
+        }
+        arr
+    };
+    static D3: [[u8; 3]; 900] = {
+        let mut arr = [[0; 3]; 900];
+        let mut i = 0;
+        while i < 900 {
+            let n = i + 100;
+            arr[i] = [
+                b'0' + (n / 100) as u8,
+                b'0' + ((n / 10) % 10) as u8,
+                b'0' + (n % 10) as u8,
+            ];
+            i += 1;
+        }
+        arr
+    };
+    static D4: [[u8; 4]; SMALL_INT_LIMIT - 1000] = {
+        let mut arr = [[0; 4]; SMALL_INT_LIMIT - 1000];
+        let mut i = 0;
+        while i < SMALL_INT_LIMIT - 1000 {
+            let n = i + 1000;
+            arr[i] = [
+                b'0' + (n / 1000) as u8,
+                b'0' + ((n / 100) % 10) as u8,
+                b'0' + ((n / 10) % 10) as u8,
+                b'0' + (n % 10) as u8,
+            ];
+            i += 1;
+        }
+        arr
+    };
+    let mut strings = [StaticString::new(JsStr::latin1(&[])); SMALL_INT_LIMIT - 10];
+    let mut i = 0;
+    while i < 90 {
+        strings[i] = StaticString::new(JsStr::latin1(&D2[i]));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 900 {
+        strings[90 + i] = StaticString::new(JsStr::latin1(&D3[i]));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < SMALL_INT_LIMIT - 1000 {
+        strings[990 + i] = StaticString::new(JsStr::latin1(&D4[i]));
+        i += 1;
+    }
+    strings
+};

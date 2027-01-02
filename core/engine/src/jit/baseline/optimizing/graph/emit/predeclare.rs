@@ -24,6 +24,9 @@ impl Emitter<'_, '_> {
             has_array_push_pop: &mut bool,
         ) {
             for op in &function.plan.operations {
+                if selected.accessor_boundaries.contains(&op.pc) {
+                    continue;
+                }
                 match op.step {
                     Step::Load(_, _, index) => {
                         let ic = &function.code().ic[index];
@@ -157,6 +160,9 @@ impl Emitter<'_, '_> {
             stored_names: &mut FxHashSet<JsString>,
         ) {
             for op in &function.plan.operations {
+                if selected.accessor_boundaries.contains(&op.pc) {
+                    continue;
+                }
                 match op.step {
                     Step::Store(_, _, index) => {
                         stored_names.insert(function.code().ic[index].name.clone());
@@ -1722,6 +1728,9 @@ impl Emitter<'_, '_> {
             const_global_epoch_keys: &FxHashSet<GlobalValueKey>,
         ) -> Option<HolderKey> {
             for op in &function.plan.operations {
+                if selected.accessor_boundaries.contains(&op.pc) {
+                    continue;
+                }
                 match op.step {
                     Step::Global(_, _, Some(cache))
                     | Step::CaptureGlobalLocator(Some(_), _, Some(cache)) => {

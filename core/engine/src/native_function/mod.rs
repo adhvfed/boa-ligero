@@ -358,6 +358,21 @@ impl NativeFunction {
             Inner::Closure(_) => false,
         }
     }
+
+    /// Raw code address if this native function wraps a static function pointer, or `None`
+    /// for closures.
+    #[inline]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn pointer_addr(&self) -> Option<usize> {
+        match self.inner {
+            Inner::PointerFn(candidate, _) => Some(candidate as usize),
+            Inner::Closure(_) => None,
+        }
+    }
 }
 
 /// Whether `object` is a native function object without a leaf. A call of such a function
@@ -568,16 +583,13 @@ fn invoke_native(
     }
     let callee = NativeCallee::of(&function, context);
 
-    // The caller's realm moves to the shadow stack while the function runs in its own
-    // realm. A function of the caller's realm runs in it, and the entry gets a copy.
+    // The caller's realm moves to the shadow stack only when the function runs in a
+    // different realm, avoiding an `Rc` clone/drop on same-realm calls.
     let switched = callee.other_realm.is_some();
-    let caller_realm = match callee.other_realm {
-        Some(mut realm) => {
-            context.swap_realm(&mut realm);
-            realm
-        }
-        None => context.realm().clone(),
-    };
+    let caller_realm = callee.other_realm.map(|mut realm| {
+        context.swap_realm(&mut realm);
+        realm
+    });
     let depth = context.vm.frames.len();
     context
         .vm
@@ -599,8 +611,8 @@ fn invoke_native(
             .map_err(|err| context.native_function_threw(err))
     };
 
-    let mut caller_realm = context.vm.shadow_stack.pop_native();
-    if switched {
+    let popped_realm = context.vm.shadow_stack.pop_native();
+    if switched && let Some(mut caller_realm) = popped_realm {
         context.swap_realm(&mut caller_realm);
     }
 
@@ -634,15 +646,19 @@ fn native_function_construct(
         .expect("the object should be a native function object")
         .clone();
 
-    let mut realm = realm.unwrap_or_else(|| context.realm().clone());
-    context.swap_realm(&mut realm);
+    let other_realm = realm.filter(|r| r != context.realm());
+    let switched = other_realm.is_some();
+    let caller_realm = other_realm.map(|mut r| {
+        context.swap_realm(&mut r);
+        r
+    });
 
     let depth = context.vm.frames.len();
     let native_source_info = context.native_source_info();
     context
         .vm
         .shadow_stack
-        .push_native(depth, obj.clone(), realm, native_source_info);
+        .push_native(depth, obj.clone(), caller_realm, native_source_info);
 
     let new_target = context.vm.stack.pop();
     let args = context
@@ -682,8 +698,10 @@ fn native_function_construct(
             err
         });
 
-    let mut realm = context.vm.shadow_stack.pop_native();
-    context.swap_realm(&mut realm);
+    let popped_realm = context.vm.shadow_stack.pop_native();
+    if switched && let Some(mut realm) = popped_realm {
+        context.swap_realm(&mut realm);
+    }
 
     context.vm.stack.push(result?);
 

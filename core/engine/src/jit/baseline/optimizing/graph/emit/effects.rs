@@ -97,7 +97,7 @@ impl Emitter<'_, '_> {
         op: &Operation,
         loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
     ) -> KnownValidMasks {
-        if loop_sites.contains_key(&op.pc) {
+        if loop_sites.contains_key(&op.pc) || selected.accessor_boundaries.contains(&op.pc) {
             return KnownValidMasks::ALL;
         }
         match op.step {
@@ -438,7 +438,7 @@ impl Emitter<'_, '_> {
             *clobbers_shapes = true;
             return;
         }
-        if loop_sites.contains_key(&op.pc) {
+        if loop_sites.contains_key(&op.pc) || selected.accessor_boundaries.contains(&op.pc) {
             mutated.record_all();
             *clobbers_shapes = true;
             return;
@@ -629,7 +629,7 @@ impl Emitter<'_, '_> {
         op: &Operation,
         loop_sites: &FxHashMap<u32, &super::super::super::loops::Site>,
     ) -> bool {
-        if loop_sites.contains_key(&op.pc) {
+        if loop_sites.contains_key(&op.pc) || selected.accessor_boundaries.contains(&op.pc) {
             return true;
         }
         match op.step {
@@ -875,7 +875,9 @@ impl Emitter<'_, '_> {
                     Primitive::Constant(..) | Primitive::Move(..) | Primitive::Binary(..),
                 ) => {}
                 Step::Load(_, _, ic_index) => {
-                    if slot_mutated.mutates_key(&function.code().ic[ic_index].name) {
+                    if selected.accessor_boundaries.contains(&op.pc)
+                        || slot_mutated.mutates_key(&function.code().ic[ic_index].name)
+                    {
                         return None;
                     }
                 }

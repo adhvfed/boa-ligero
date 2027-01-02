@@ -190,8 +190,9 @@ struct NativeEntry {
     chain_start: usize,
     /// The native function object. The entry keeps it alive while it runs.
     function: JsObject,
-    /// The realm that was current when the call started.
-    caller_realm: Realm,
+    /// The realm that was current when the call started, if the call switched realms.
+    /// `None` means the call ran in its caller's realm without switching.
+    caller_realm: Option<Realm>,
     source_info: NativeSourceInfo,
 }
 
@@ -225,12 +226,14 @@ pub(crate) struct ShadowStack {
 
 impl ShadowStack {
     /// Record a native function that a caller with `depth` frames started.
+    /// Pass `Some(realm)` when the call switched realms, or `None` when it ran in the
+    /// caller's current realm without switching.
     #[inline]
     pub(crate) fn push_native(
         &mut self,
         depth: usize,
         function: JsObject,
-        caller_realm: Realm,
+        caller_realm: Option<Realm>,
         native_source_info: NativeSourceInfo,
     ) {
         let index = self.natives.len();
@@ -254,6 +257,42 @@ impl ShadowStack {
         });
     }
 
+    /// Resolve the realm that was current when `self.natives[idx]` was invoked.
+    #[inline]
+    fn resolve_caller_realm<'a>(&'a self, idx: usize, frames: &'a [CallFrame]) -> &'a Realm {
+        let entry = &self.natives[idx];
+        if let Some(ref realm) = entry.caller_realm {
+            return realm;
+        }
+        // If a later native call at the same frame depth switched realms, its saved
+        // `caller_realm` is the realm that was active before the swap (i.e. ours).
+        let depth = entry.depth;
+        for later in &self.natives[idx + 1..] {
+            if later.depth == depth
+                && let Some(ref realm) = later.caller_realm
+            {
+                return realm;
+            }
+        }
+        &frames[depth - 1].realm
+    }
+
+    /// Materialize `caller_realm` for any unswapped native entries sitting at `depth`
+    /// before a cross-realm proper tail call temporarily replaces `frames[depth - 1].realm`.
+    #[cold]
+    pub(crate) fn materialize_realm_at(&mut self, depth: usize, current_realm: &Realm) {
+        for entry in self.natives.iter_mut().rev() {
+            if entry.depth == depth {
+                if entry.caller_realm.is_some() {
+                    break;
+                }
+                entry.caller_realm = Some(current_realm.clone());
+            } else if entry.depth < depth {
+                break;
+            }
+        }
+    }
+
     /// The native function that runs, or that called the bytecode that runs, if any.
     #[inline]
     pub(crate) fn active_native_function(&self) -> Option<&JsObject> {
@@ -263,8 +302,9 @@ impl ShadowStack {
     /// The realm that was current when the native function in
     /// [`ShadowStack::active_native_function`] was called.
     #[inline]
-    pub(crate) fn native_caller_realm(&self) -> Option<&Realm> {
-        self.natives.last().map(|entry| &entry.caller_realm)
+    pub(crate) fn native_caller_realm<'a>(&'a self, frames: &'a [CallFrame]) -> Option<&'a Realm> {
+        let idx = self.natives.len().checked_sub(1)?;
+        Some(self.resolve_caller_realm(idx, frames))
     }
 
     /// The realm that entered the current uninterrupted chain of native calls above
@@ -275,17 +315,19 @@ impl ShadowStack {
     /// (including an `eval` frame, callback, or proper tail call) sits above the most
     /// recent native entry.
     #[inline]
-    pub(crate) fn native_entry_caller_realm(&self, frame_depth: usize) -> Option<&Realm> {
+    pub(crate) fn native_entry_caller_realm<'a>(
+        &'a self,
+        frames: &'a [CallFrame],
+    ) -> Option<&'a Realm> {
         if self.natives.len() <= self.chain_floor {
             return None;
         }
         let top = self.natives.last()?;
-        if top.depth != frame_depth {
+        if top.depth != frames.len() {
             return None;
         }
-        self.natives
-            .get(top.chain_start)
-            .map(|entry| &entry.caller_realm)
+        let idx = top.chain_start;
+        (idx < self.natives.len()).then(|| self.resolve_caller_realm(idx, frames))
     }
 
     /// Record a JavaScript frame boundary across a proper tail call whose frame
@@ -309,14 +351,14 @@ impl ShadowStack {
         !self.natives.is_empty()
     }
 
-    /// Remove the native function that ran last, and return the realm that was current
-    /// when it was called.
+    /// Remove the native function that ran last, and return the realm that was swapped out
+    /// if the call switched realms.
     ///
     /// # Panics
     ///
     /// Panics if no native function runs.
     #[inline]
-    pub(crate) fn pop_native(&mut self) -> Realm {
+    pub(crate) fn pop_native(&mut self) -> Option<Realm> {
         self.natives
             .pop()
             .expect("a native function must be running")

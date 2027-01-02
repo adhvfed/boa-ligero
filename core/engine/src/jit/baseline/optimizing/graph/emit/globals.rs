@@ -309,7 +309,8 @@ impl Emitter<'_, '_> {
         let function = frame.function;
         let callee = frame.captured_callee;
         let poison_flag = frame.poison_flag;
-        let transient = function.plan.transient_loads.contains(&pc)
+        let transient = (frame.selected.accessor_boundaries.is_empty()
+            && function.plan.transient_loads.contains(&pc))
             || frame.transient_shared_loads.contains(&pc);
         let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&pc);
         let Some(cache) = cache else {

@@ -46,19 +46,41 @@ pub(crate) fn try_write_by_name(
 }
 
 #[cold]
-fn set_by_name<const SAME_RECEIVER: bool>(
+pub(crate) fn set_by_name_index<const SAME_RECEIVER: bool>(
     value: JsValue,
     target: &JsValue,
     receiver: &JsValue,
-    index: IndexOperand,
+    index: usize,
     context: &mut Context,
 ) -> JsResult<()> {
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    if SAME_RECEIVER
+        && let Some(object) = target.as_object_borrowed()
+        && let Some(setter) = crate::vm::inline_cache::write_cached_through_chain(
+            &object,
+            &context.vm.frame().code_block().ic[index],
+        )
+    {
+        if setter.is_undefined() {
+            if context.vm.frame().is_strict() {
+                let name = &context.vm.frame().code_block().ic[index].name;
+                return Err(JsNativeError::typ()
+                    .with_message(format!(
+                        "cannot set non-writable property: {}",
+                        name.to_std_string_escaped()
+                    ))
+                    .into());
+            }
+            return Ok(());
+        }
+        setter.call(receiver, &[value], context)?;
+        return Ok(());
+    }
+    let ic = &context.vm.frame().code_block().ic[index];
     if let Some(error) = target.nullish_access_error(PropertyAccess::Set, &ic.name.clone().into()) {
         return Err(error);
     }
     let object = target.to_object(context)?;
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    let ic = &context.vm.frame().code_block().ic[index];
     let name: PropertyKey = ic.name.clone().into();
 
     let cacheable = SAME_RECEIVER
@@ -83,7 +105,7 @@ fn set_by_name<const SAME_RECEIVER: bool>(
 
     if succeeded && cacheable {
         let slot = *context.slot();
-        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+        let ic = &context.vm.frame().code_block().ic[index];
         let object = object.borrow();
         if slot.is_cacheable()
             && !slot.attributes.contains(SlotAttributes::PROTOTYPE)
@@ -98,6 +120,17 @@ fn set_by_name<const SAME_RECEIVER: bool>(
     }
 
     Ok(())
+}
+
+#[cold]
+fn set_by_name<const SAME_RECEIVER: bool>(
+    value: JsValue,
+    target: &JsValue,
+    receiver: &JsValue,
+    index: IndexOperand,
+    context: &mut Context,
+) -> JsResult<()> {
+    set_by_name_index::<SAME_RECEIVER>(value, target, receiver, usize::from(index), context)
 }
 
 /// `SetPropertyByName` implements the Opcode Operation for `Opcode::SetPropertyByName`

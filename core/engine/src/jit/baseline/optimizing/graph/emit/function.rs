@@ -198,13 +198,14 @@ impl Emitter<'_, '_> {
             .map(|_| Slot::new(self.builder, undefined))
             .collect();
         let accumulator = Slot::new(self.builder, undefined);
-        let loop_iterations = (function.plan.has_loop_count && !selected.boundary_calls.is_empty())
-            .then(|| {
-                let count = self.builder.declare_var(WORD);
-                let zero = self.word(0);
-                self.builder.def_var(count, zero);
-                count
-            });
+        let loop_iterations = (function.plan.has_loop_count
+            && (!selected.boundary_calls.is_empty() || !selected.accessor_boundaries.is_empty()))
+        .then(|| {
+            let count = self.builder.declare_var(WORD);
+            let zero = self.word(0);
+            self.builder.def_var(count, zero);
+            count
+        });
         let self_tail_call_pcs: FxHashSet<u32> = if callers.is_empty()
             && construct_miss.is_none()
             && !is_construct
@@ -847,6 +848,7 @@ impl Emitter<'_, '_> {
             for (idx, op) in ops.iter().enumerate() {
                 let is_loop_site = loop_sites.contains_key(&op.pc);
                 let materializes_here = is_loop_site
+                    || selected.accessor_boundaries.contains(&op.pc)
                     || (matches!(op.step, Step::GetFunction(..))
                         && !selected.elided_get_functions.contains_key(&op.pc))
                     || (matches!(op.step, Step::Call(_))
@@ -1927,6 +1929,7 @@ impl Emitter<'_, '_> {
                 && literal_slot_fusion.is_none()
                 && frame.can_return[op_index]
                 && operation.target.is_none()
+                && !selected.accessor_boundaries.contains(&operation.pc)
                 && let Step::Load(dst, src, index) = operation.step
                 && let Some(method) = frame.methods.get(&operation.pc)
                 && self.can_direct_dispatch_method(

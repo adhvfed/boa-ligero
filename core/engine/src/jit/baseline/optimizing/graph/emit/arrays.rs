@@ -16,6 +16,82 @@ pub(super) struct TypedRead {
 }
 
 impl Emitter<'_, '_> {
+    /// Inline Latin1 single-character load for `string[i]` without C calls or allocation.
+    /// Jumps to `joined` with the static interned 1-char `JsString` bits on hit, or
+    /// falls through to `non_string` for non-strings, non-simple/UTF-16 strings, or OOB.
+    fn emit_string_index_load(
+        &mut self,
+        bits: Value,
+        index: Value,
+        joined: Block,
+        non_string: Block,
+    ) {
+        let tag = self.tag(bits);
+        let is_str =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_STRING_TAG));
+        let str_blk = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_str, str_blk, &[], non_string, &[]);
+        self.builder.switch_to_block(str_blk);
+
+        let ptr = self
+            .builder
+            .ins()
+            .band_imm(bits, JsValue::JIT_POINTER_MASK as i64);
+        let hdr = self.builder.ins().load(WORD, MemFlags::trusted(), ptr, 0);
+        let non_simple = self
+            .builder
+            .ins()
+            .band_imm(hdr, JsString::JIT_NON_SIMPLE_LATIN1_MASK as i64);
+        self.check(non_simple, non_string);
+
+        let len = self
+            .builder
+            .ins()
+            .ushr_imm(hdr, i64::from(JsString::JIT_TAG_BITS));
+        let idx64 = self.builder.ins().sextend(WORD, index);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len);
+        self.check(oob, non_string);
+
+        let seq_data = self
+            .builder
+            .ins()
+            .iadd_imm(ptr, JsString::JIT_SEQUENCE_DATA_OFFSET as i64);
+        let static_data = self.builder.ins().load(
+            WORD,
+            MemFlags::trusted(),
+            ptr,
+            JsString::JIT_STATIC_DATA_OFFSET as i32,
+        );
+        let is_static = self
+            .builder
+            .ins()
+            .band_imm(hdr, JsString::JIT_STATIC_FLAG as i64);
+        let data = self.builder.ins().select(is_static, static_data, seq_data);
+        let addr = self.builder.ins().iadd(data, idx64);
+        let byte = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), addr, 0);
+        let byte_w = self.builder.ins().uextend(WORD, byte);
+
+        let (table_base, stride) = JsString::jit_latin1_units_table();
+        let unit_offset = self.builder.ins().imul_imm(byte_w, stride as i64);
+        let base = self.word(table_base);
+        let unit_ptr = self.builder.ins().iadd(base, unit_offset);
+        let str_bits = self
+            .builder
+            .ins()
+            .bor_imm(unit_ptr, JsValue::JIT_STRING_TAG as i64);
+        self.builder.ins().jump(joined, &[str_bits.into()]);
+    }
+
     /// Only an indexed data read may accept an ordinary non-array.
     /// Length, mutation, and array intrinsics require an actual array.
     fn guard_array_access<const INDEXED_READ: bool>(
@@ -172,6 +248,40 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(slow);
+        if !known_object {
+            let tag = self.tag(receiver.bits);
+            let is_str =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, tag, jit_tag(JsValue::JIT_STRING_TAG));
+            let str_block = self.builder.create_block();
+            let not_str = self.builder.create_block();
+            self.builder.set_cold_block(not_str);
+            self.builder
+                .ins()
+                .brif(is_str, str_block, &[], not_str, &[]);
+            self.builder.switch_to_block(str_block);
+            let ptr = self
+                .builder
+                .ins()
+                .band_imm(receiver.bits, JsValue::JIT_POINTER_MASK as i64);
+            let header = self.builder.ins().load(WORD, MemFlags::trusted(), ptr, 0);
+            let len = self
+                .builder
+                .ins()
+                .ushr_imm(header, i64::from(JsString::JIT_TAG_BITS));
+            let too_big =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedGreaterThan, len, i64::from(i32::MAX));
+            self.check(too_big, not_str);
+            let boxed_len = self
+                .builder
+                .ins()
+                .bor_imm(len, JsValue::JIT_INT32_TAG as i64);
+            self.builder.ins().jump(joined, &[boxed_len.into()]);
+            self.builder.switch_to_block(not_str);
+        }
         let bits = self.helper(
             self.signatures.length,
             length as *const () as usize,
@@ -1583,6 +1693,12 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(joined, &[bits.into()]);
 
         self.builder.switch_to_block(fallback);
+        if !known_object {
+            let not_str = self.builder.create_block();
+            self.builder.set_cold_block(not_str);
+            self.emit_string_index_load(object.bits, index, joined, not_str);
+            self.builder.switch_to_block(not_str);
+        }
         if try_typed_array {
             let slow_read = self.builder.create_block();
             self.builder.set_cold_block(slow_read);

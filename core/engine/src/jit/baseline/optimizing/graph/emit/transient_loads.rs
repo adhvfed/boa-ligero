@@ -196,6 +196,10 @@ pub(super) fn compute_frame_return_transient_calls(
                     }
                 }
                 Step::Store(obj, val, store_index) => {
+                    if selected.accessor_boundaries.contains(&op.pc) {
+                        ok = false;
+                        break;
+                    }
                     if virtuals.contains_key(&classes.register(idx, obj)) {
                         if (reg_mask & (1_u64 << u32::from(val))) != 0 {
                             ok = false;
@@ -254,6 +258,10 @@ pub(super) fn compute_frame_return_transient_calls(
                         break;
                     }
                     reg_mask &= !op.writes;
+                }
+                Step::Load(_, _, _) if selected.accessor_boundaries.contains(&op.pc) => {
+                    ok = false;
+                    break;
                 }
                 Step::StoreGlobal(..)
                 | Step::StoreCaptured(..)
@@ -761,6 +769,10 @@ pub(super) fn compute_frame_transient_shared_loads(
                     acc = false;
                 }
                 Step::Store(obj, val, store_index) => {
+                    if selected.accessor_boundaries.contains(&op.pc) {
+                        transient = false;
+                        break;
+                    }
                     if let Some(vobj) = virtuals.get(&classes.register(idx, obj)) {
                         if (reg_mask & (1_u64 << u32::from(val))) != 0
                             && (!stable_across_frame || virtual_read_ids.contains(&vobj.id))
@@ -959,6 +971,10 @@ pub(super) fn compute_frame_transient_shared_loads(
                         break;
                     }
                     reg_mask &= !op.writes;
+                }
+                Step::Load(_, _, _) if selected.accessor_boundaries.contains(&op.pc) => {
+                    transient = false;
+                    break;
                 }
                 Step::CaptureGlobalLocator(..)
                 | Step::CaptureCapturedLocator(..)
@@ -1588,6 +1604,9 @@ fn op_is_gc_free_base(
     ic_fallback_sites: &FxHashSet<(u64, u32)>,
     allow_speculate_ic: bool,
 ) -> bool {
+    if selected.accessor_boundaries.contains(&op.pc) {
+        return false;
+    }
     match op.step {
         Step::Construct(_) => {
             !selected.constructs.contains_key(&op.pc) && !selected.boundary_calls.contains(&op.pc)
@@ -1814,6 +1833,9 @@ pub(super) fn frame_has_no_gc_allocations(
         return false;
     }
     for (idx, op) in function.plan.operations.iter().enumerate() {
+        if selected.accessor_boundaries.contains(&op.pc) {
+            return false;
+        }
         match op.step {
             Step::Return => {
                 if virtuals.contains_key(&classes.accumulator(idx)) {
@@ -1959,7 +1981,8 @@ pub(super) fn compute_frame_no_gc_object_loads(
         };
         let (is_call, initial_reg, initial_stack) = match start_op.step {
             Step::Load(dst, recv, _) => {
-                if function.plan.transient_loads.contains(&pc)
+                if selected.accessor_boundaries.contains(&pc)
+                    || function.plan.transient_loads.contains(&pc)
                     || virtuals.contains_key(&classes.register(start_idx, recv))
                     || types.register(next_idx, dst).is_non_owning()
                 {
@@ -2215,6 +2238,10 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     reg_mask &= !op.writes;
                 }
                 Step::Store(store_obj, store_val, store_index) => {
+                    if selected.accessor_boundaries.contains(&op.pc) {
+                        ok = false;
+                        break;
+                    }
                     if virtuals.contains_key(&classes.register(idx, store_obj)) {
                         if (reg_mask & (1_u64 << u32::from(store_val))) != 0 {
                             ok = false;
@@ -2231,6 +2258,10 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     }
                 }
                 Step::Load(_, recv, _) => {
+                    if selected.accessor_boundaries.contains(&op.pc) {
+                        ok = false;
+                        break;
+                    }
                     if virtuals
                         .get(&classes.register(idx, recv))
                         .is_some_and(|v| v.deferred.is_some())

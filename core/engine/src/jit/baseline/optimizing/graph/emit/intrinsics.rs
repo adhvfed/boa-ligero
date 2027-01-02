@@ -285,6 +285,21 @@ impl Emitter<'_, '_> {
                 let arg = frame.operands[first + 2].get(self.builder);
                 self.primitive_string::<false>(arg, miss)
             }
+            Intrinsic::Number => {
+                let arg = frame.operands[first + 2].get(self.builder);
+                let bits = self.helper(
+                    self.signatures.length,
+                    to_number_primitive as *const () as usize,
+                    &[arg.bits],
+                );
+                let failed = self.builder.ins().icmp_imm(
+                    IntCC::Equal,
+                    bits,
+                    JsValue::null().jit_bits() as i64,
+                );
+                self.check(failed, miss);
+                Pair { bits }
+            }
             Intrinsic::MapGet(a) => {
                 let receiver = frame.operands[first].get(self.builder);
                 let key = if a >= 1 {

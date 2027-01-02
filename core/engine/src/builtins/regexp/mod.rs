@@ -2498,7 +2498,12 @@ impl RegExp {
             })?;
 
         // 3. Let S be ? ToString(string).
-        let arg_str = args.get_or_undefined(0).to_string(context)?;
+        let arg = args.get_or_undefined(0);
+        if let Some(arg_str) = arg.as_string_borrowed() {
+            return (Self::abstract_builtin_exec(obj, &arg_str, context)?)
+                .map_or_else(|| Ok(JsValue::null()), |v| Ok(v.into()));
+        }
+        let arg_str = arg.to_string(context)?;
 
         // 4. Return ? RegExpBuiltinExec(R, S).
         (Self::abstract_builtin_exec(obj, &arg_str, context)?)
@@ -2881,12 +2886,18 @@ impl RegExp {
         debug_assert!(n < (1u64 << 32) - 1);
 
         if !has_indices && match_value.named_groups().next().is_none() {
-            let whole_match = input.get_expect(match_value.range()).into();
-            let captures = match_value.captures.into_iter().map(|capture| {
-                capture.map_or_else(JsValue::undefined, |range| input.get_expect(range).into())
-            });
-            let elements: crate::object::DenseElementVec =
-                std::iter::once(whole_match).chain(captures).collect();
+            let mut elements =
+                crate::object::DenseElementVec::with_capacity(1 + match_value.captures.len());
+            let whole = match_value.range();
+            // SAFETY: `regress` guarantees match ranges lie within `0..=input.len()`.
+            elements
+                .push(unsafe { JsString::slice_unchecked(input, whole.start, whole.end) }.into());
+            for capture in match_value.captures {
+                elements.push(capture.map_or_else(JsValue::undefined, |range| {
+                    // SAFETY: `regress` guarantees capture ranges lie within `0..=input.len()`.
+                    unsafe { JsString::slice_unchecked(input, range.start, range.end) }.into()
+                }));
+            }
             let result = context
                 .intrinsics()
                 .templates()

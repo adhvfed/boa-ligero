@@ -113,6 +113,43 @@ impl NativeInheritedSlot {
     }
 }
 
+/// A snapshot of a missing-property read on a shared receiver shape whose
+/// prototype chain is complete and uses ordinary property reads for every key.
+#[derive(Trace, Finalize)]
+pub(crate) struct NativeMissingSlot {
+    receiver: SharedShape,
+    #[unsafe_ignore_trace]
+    pub(crate) chain_cell: Rc<ChainCell>,
+    #[unsafe_ignore_trace]
+    pub(crate) inline_mode: InlineStorageMode,
+}
+
+impl NativeMissingSlot {
+    pub(crate) fn receiver_shape(&self) -> usize {
+        self.receiver.to_addr_usize() - SharedShape::JIT_VALUE_OFFSET
+    }
+
+    pub(crate) fn exact_receiver_shape(&self) -> Option<usize> {
+        self.inline_mode.exact_shape(self.receiver_shape())
+    }
+
+    pub(crate) fn is_ordinary_vtable(&self) -> bool {
+        self.receiver.is_ordinary_vtable()
+    }
+
+    pub(crate) fn is_ordinary_named_reads(&self) -> bool {
+        self.receiver.is_ordinary_named_reads()
+    }
+
+    pub(crate) fn is_inline_storage(&self) -> bool {
+        self.inline_mode.is_inline_only()
+    }
+
+    pub(crate) fn is_exact_shape(&self) -> bool {
+        self.inline_mode.is_exact()
+    }
+}
+
 /// A snapshot of an own data slot at one receiver layout. The shape owner
 /// protects the numeric identity from reuse.
 #[derive(Trace, Finalize)]
@@ -638,6 +675,53 @@ impl InlineCache {
             }
         }
 
+        if ranked.len() > 1 {
+            ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        ranked.into_iter().map(|(_, slot)| slot).collect()
+    }
+
+    /// Snapshots valid missing-property chain entries observed at this site so
+    /// generated code can return `undefined` after a shape + `ChainCell` guard.
+    pub(crate) fn native_missing_slots(&self) -> ArrayVec<NativeMissingSlot, NATIVE_PIC_CAPACITY> {
+        let mut ranked: ArrayVec<(u32, NativeMissingSlot), NATIVE_PIC_CAPACITY> = ArrayVec::new();
+        if !self.has_chain.get() {
+            return ArrayVec::new();
+        }
+        let chain = self.chain.borrow();
+        let Some(entries) = chain.as_ref() else {
+            return ArrayVec::new();
+        };
+        for entry in entries.iter() {
+            if ranked.is_full() {
+                break;
+            }
+            if !matches!(entry.read, ChainRead::Missing)
+                || !entry.cell.is_complete()
+                || !entry.cell.is_valid()
+            {
+                continue;
+            }
+            let Some(receiver) = entry.shape.upgrade().and_then(|s| s.to_shared()) else {
+                continue;
+            };
+            // Missing-property reads require ordinary reads for every key.
+            if !receiver.is_ordinary_vtable() {
+                continue;
+            }
+            let slot = NativeMissingSlot {
+                receiver,
+                chain_cell: Rc::clone(&entry.cell),
+                inline_mode: entry.inline_mode(),
+            };
+            let shape = slot.receiver_shape();
+            if !ranked
+                .iter()
+                .any(|(_, existing)| existing.receiver_shape() == shape)
+            {
+                ranked.push((entry.hits.get(), slot));
+            }
+        }
         if ranked.len() > 1 {
             ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
         }

@@ -539,6 +539,37 @@ impl Emitter<'_, '_> {
                     }
                 }
             }
+            if method.is_none() {
+                let missing = ic.native_missing_slots();
+                if let Some(entry) = missing
+                    .into_iter()
+                    .find(|e| e.receiver_shape() == known_clean && e.is_ordinary_vtable())
+                {
+                    if needs_null_check && !self.value_knowledge.non_null.contains(&receiver.bits) {
+                        let is_null = self.builder.ins().icmp_imm(
+                            IntCC::Equal,
+                            receiver.bits,
+                            JsValue::JIT_NULL_BITS.cast_signed(),
+                        );
+                        self.check(is_null, miss);
+                        self.value_knowledge.non_null.insert(receiver.bits);
+                    }
+                    let valid_addr = self.word(entry.chain_cell.valid_ptr() as usize);
+                    let valid =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), valid_addr, 0);
+                    self.require_nonzero(valid, miss);
+                    self.dependencies.missing_slots.push(entry);
+                    return (
+                        Pair {
+                            bits: self.word(JsValue::undefined().jit_bits() as usize),
+                        },
+                        true,
+                        false,
+                    );
+                }
+            }
         }
         let fallback = self.builder.create_block();
         self.builder.set_cold_block(fallback);
@@ -550,17 +581,25 @@ impl Emitter<'_, '_> {
             own.clear();
         }
         let inherited = ic.native_inherited_slots();
+        let missing = if method.is_none() {
+            ic.native_missing_slots()
+        } else {
+            arrayvec::ArrayVec::new()
+        };
         let mut slots: Option<Block> = None;
         let mut own_slots: Option<Block> = None;
-        let has_ic_snapshot = !own.is_empty() || !inherited.is_empty();
-        let inherited_ready = !inherited.is_empty() || !ic.has_observed_inherited();
+        let has_ic_snapshot = !own.is_empty() || !inherited.is_empty() || !missing.is_empty();
+        let inherited_ready =
+            !inherited.is_empty() || !missing.is_empty() || !ic.has_observed_inherited();
         let allow_ic_retry = method.is_some()
-            || (!ic.megamorphic.get() && own.len() + inherited.len() < own.capacity());
+            || (!ic.megamorphic.get()
+                && own.len() + inherited.len() + missing.len() < own.capacity());
         let speculate_ic = (method.is_some()
             || (self.allow_speculate_ic
                 && !own.is_full()
                 && !inherited.is_full()
-                && own.len() + inherited.len() < own.capacity()))
+                && !missing.is_full()
+                && own.len() + inherited.len() + missing.len() < own.capacity()))
             && pc.is_some_and(|pc| {
                 has_ic_snapshot
                     && !ic.megamorphic.get()
@@ -648,18 +687,22 @@ impl Emitter<'_, '_> {
                 })
         });
         let all_inline = !has_string_proto
-            && (!own.is_empty() || !inherited.is_empty())
+            && (!own.is_empty() || !inherited.is_empty() || !missing.is_empty())
             && own.iter().all(NativeOwnSnapshot::is_inline_storage)
-            && inherited.iter().all(NativeInheritedSlot::is_inline_storage);
+            && inherited.iter().all(NativeInheritedSlot::is_inline_storage)
+            && missing.iter().all(NativeMissingSlot::is_inline_storage);
         let all_exact = !has_string_proto
-            && (!own.is_empty() || !inherited.is_empty())
+            && (!own.is_empty() || !inherited.is_empty() || !missing.is_empty())
             && own.iter().all(NativeOwnSnapshot::is_exact_shape)
-            && inherited.iter().all(NativeInheritedSlot::is_exact_shape);
+            && inherited.iter().all(NativeInheritedSlot::is_exact_shape)
+            && missing.iter().all(NativeMissingSlot::is_exact_shape);
         let mono_shape = if speculate_ic && !has_string_proto {
-            if own.len() == 1 && inherited.is_empty() {
+            if own.len() == 1 && inherited.is_empty() && missing.is_empty() {
                 own[0].exact_shape()
-            } else if inherited.len() == 1 && own.is_empty() {
+            } else if inherited.len() == 1 && own.is_empty() && missing.is_empty() {
                 inherited[0].exact_receiver_shape()
+            } else if missing.len() == 1 && own.is_empty() && inherited.is_empty() {
+                missing[0].exact_receiver_shape()
             } else {
                 None
             }
@@ -668,25 +711,29 @@ impl Emitter<'_, '_> {
         };
         let proven_ordinary_by_shape = speculate_ic
             && !has_string_proto
-            && (!own.is_empty() || !inherited.is_empty())
+            && (!own.is_empty() || !inherited.is_empty() || !missing.is_empty())
             && own.iter().all(NativeOwnSnapshot::is_ordinary_vtable)
             && inherited
                 .iter()
-                .all(NativeInheritedSlot::is_ordinary_vtable);
+                .all(NativeInheritedSlot::is_ordinary_vtable)
+            && missing.iter().all(NativeMissingSlot::is_ordinary_vtable);
         let proven_reads_by_shape = !proven_ordinary_by_shape
             && speculate_ic
             && !has_string_proto
-            && (!own.is_empty() || !inherited.is_empty())
+            && (!own.is_empty() || !inherited.is_empty() || !missing.is_empty())
             && own.iter().all(NativeOwnSnapshot::is_ordinary_named_reads)
             && inherited
                 .iter()
-                .all(NativeInheritedSlot::is_ordinary_named_reads);
+                .all(NativeInheritedSlot::is_ordinary_named_reads)
+            && missing
+                .iter()
+                .all(NativeMissingSlot::is_ordinary_named_reads);
         let ordinary_writes = proven_ordinary_by_shape
             || (speculate_ic
                 && !has_string_proto
                 && (facts.is_some_and(|f| f.require_ordinary_writes)
                     || (!ic.observed_non_ordinary()
-                        && (!own.is_empty() || !inherited.is_empty()))));
+                        && (!own.is_empty() || !inherited.is_empty() || !missing.is_empty()))));
         let receiver_vtable = if proven_ordinary_by_shape {
             ReceiverVtable::ProvenByShape
         } else if proven_reads_by_shape && !facts.is_some_and(|f| f.require_ordinary_writes) {
@@ -704,20 +751,23 @@ impl Emitter<'_, '_> {
             block
         });
         let inherited_miss = try_inherited_cache.unwrap_or(fallback);
-        let unique_cache = (!cache.is_megamorphic() && own.is_empty() && inherited.is_empty())
-            .then(|| {
-                let cache = Box::new(UniqueOwnCache::default());
-                let cache_ptr = std::ptr::from_ref(&*cache) as usize;
-                let slot_ptr = cache.slot_ptr() as usize;
-                self.dependencies.unique_own_caches.push(cache);
-                let block = self.create_block();
-                self.builder.append_block_param(block, WORD);
-                self.builder.append_block_param(block, WORD);
-                (cache_ptr, slot_ptr, block)
-            });
+        let unique_cache = (!cache.is_megamorphic()
+            && own.is_empty()
+            && inherited.is_empty()
+            && missing.is_empty())
+        .then(|| {
+            let cache = Box::new(UniqueOwnCache::default());
+            let cache_ptr = std::ptr::from_ref(&*cache) as usize;
+            let slot_ptr = cache.slot_ptr() as usize;
+            self.dependencies.unique_own_caches.push(cache);
+            let block = self.create_block();
+            self.builder.append_block_param(block, WORD);
+            self.builder.append_block_param(block, WORD);
+            (cache_ptr, slot_ptr, block)
+        });
         let check_tag = unique_cache.is_some();
         let unique_miss = unique_cache.map(|(_, _, block)| block);
-        let inherited_only = own.is_empty() && !inherited.is_empty();
+        let inherited_only = own.is_empty() && (!inherited.is_empty() || !missing.is_empty());
         let needs_data = facts.is_some()
             && (facts.is_some_and(|f| f.require_ordinary_writes || f.write_shape.is_some())
                 || method.is_some_and(|m| {
@@ -913,6 +963,32 @@ impl Emitter<'_, '_> {
             }
             self.builder.switch_to_block(other);
         }
+        for entry in &missing {
+            let hit = self.create_block();
+            let other = self.create_block();
+            let expected_shape = if all_exact {
+                entry
+                    .exact_receiver_shape()
+                    .expect("all_exact implies non-mixed receiver shape")
+            } else {
+                entry.receiver_shape()
+            };
+            let matches =
+                self.builder
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cmp_shape, expected_shape as i64);
+            self.builder.ins().brif(matches, hit, &[], other, &[]);
+            self.builder.switch_to_block(hit);
+            let valid_addr = self.word(entry.chain_cell.valid_ptr() as usize);
+            let valid = self
+                .builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), valid_addr, 0);
+            self.require_nonzero(valid, fallback);
+            let undef = self.word(JsValue::undefined().jit_bits() as usize);
+            self.builder.ins().jump(joined, &[undef.into()]);
+            self.builder.switch_to_block(other);
+        }
         let mut inline_retain = None;
         let own_entries_non_owning = speculate_ic
             && !own.is_empty()
@@ -944,16 +1020,19 @@ impl Emitter<'_, '_> {
                 && inherited
                     .iter()
                     .all(|e| e.value.is_object() || e.value.is_null()));
-        let all_own_non_owning = own_entries_non_owning && inherited.is_empty();
-        let all_own_object = own_entries_object && inherited.is_empty();
-        let all_own_object_or_null = own_entries_object_or_null && inherited.is_empty();
+        let all_own_non_owning =
+            own_entries_non_owning && inherited.is_empty() && missing.is_empty();
+        let all_own_object = own_entries_object && inherited.is_empty() && missing.is_empty();
+        let all_own_object_or_null =
+            own_entries_object_or_null && inherited.is_empty() && missing.is_empty();
         let all_load_non_owning = speculate_ic
             && !has_string_proto
             && (own.is_empty() || own_entries_non_owning)
             && inherited_all_non_owning
-            && (!own.is_empty() || !inherited.is_empty());
+            && (!own.is_empty() || !inherited.is_empty() || !missing.is_empty());
         let all_load_object_or_null = speculate_ic
             && !has_string_proto
+            && missing.is_empty()
             && (own.is_empty() || own_entries_object_or_null)
             && inherited_all_object_or_null
             && (!own.is_empty() || !inherited.is_empty());
@@ -1153,6 +1232,7 @@ impl Emitter<'_, '_> {
         }
         self.dependencies.own_snapshots.extend(own);
         self.dependencies.inherited_slots.extend(inherited);
+        self.dependencies.missing_slots.extend(missing);
         if let Some(slots) = slots {
             self.builder.switch_to_block(slots);
             let slot = self.builder.block_params(slots)[0];

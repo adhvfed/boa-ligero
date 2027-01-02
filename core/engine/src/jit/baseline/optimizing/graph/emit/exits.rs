@@ -184,6 +184,142 @@ impl Emitter<'_, '_> {
         frame.accumulator.set(self.builder, undefined);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn runtime_property_get(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        op: &Operation,
+        dst: crate::vm::opcode::RegisterOperand,
+        receiver: Pair,
+        ic_index: usize,
+        miss: Block,
+    ) -> Pair {
+        self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+        let snapshot = frame.snapshot(self.builder, op_index, op.pc, op.depth);
+        let mut materialized = FxHashMap::default();
+        let record = self.spill_frame(&snapshot, false, &mut materialized, 0);
+        let next_pc = self.word(op.next as usize);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            next_pc,
+            record,
+            offset_of!(SavedFrame, next_pc) as i32,
+        );
+        let ic_and_dst = self.word((usize::from(dst) << 32) | (ic_index & 0xFFFF_FFFF));
+        let result = self.call_result.values(self.builder, 1);
+        let saved_remaining = self.subtract_remaining_stack(frame.function.frame_stack());
+        let status = self.helper(
+            self.signatures.runtime_call,
+            runtime::property_get_boundary as *const () as usize,
+            &[self.activation, record, receiver.bits, ic_and_dst, result],
+        );
+        self.restore_remaining_stack(saved_remaining);
+        self.require_nonzero(status, miss);
+        let returned = self.builder.create_block();
+        let finished = self.builder.create_block();
+        self.builder.set_cold_block(finished);
+        let success = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::Returned as i64,
+        );
+        self.builder
+            .ins()
+            .brif(success, returned, &[], finished, &[]);
+        self.builder.switch_to_block(finished);
+        let restore = self.builder.create_block();
+        let stop = self.builder.create_block();
+        let should_restore = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::Resume as i64,
+        );
+        self.builder
+            .ins()
+            .brif(should_restore, restore, &[], stop, &[]);
+        self.builder.switch_to_block(restore);
+        let record = self.spill_frame(&snapshot, true, &mut materialized, 0);
+        self.invoke(
+            self.signatures.restore_boundary,
+            runtime::restore_boundary_registers as *const () as usize,
+            &[self.activation, record],
+        );
+        self.builder.ins().jump(stop, &[]);
+        self.builder.switch_to_block(stop);
+        self.emit_drop_lazy_vm_env_if_active(frame, true);
+        self.failed();
+        self.builder.switch_to_block(returned);
+        Pair::load(self.builder, result, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn runtime_property_set(
+        &mut self,
+        frame: &Frame<'_>,
+        op_index: usize,
+        op: &Operation,
+        target: Pair,
+        value: Pair,
+        ic_index: usize,
+        miss: Block,
+    ) {
+        self.emit_ensure_lazy_vm_env_materialized(frame, true, true);
+        let snapshot = frame.snapshot(self.builder, op_index, op.pc, op.depth);
+        let mut materialized = FxHashMap::default();
+        let record = self.spill_frame(&snapshot, false, &mut materialized, 0);
+        let next_pc = self.word(op.next as usize);
+        self.builder.ins().store(
+            MemFlags::trusted(),
+            next_pc,
+            record,
+            offset_of!(SavedFrame, next_pc) as i32,
+        );
+        let ic_word = self.word(ic_index);
+        let saved_remaining = self.subtract_remaining_stack(frame.function.frame_stack());
+        let status = self.helper(
+            self.signatures.runtime_call,
+            runtime::property_set_boundary as *const () as usize,
+            &[self.activation, record, target.bits, value.bits, ic_word],
+        );
+        self.restore_remaining_stack(saved_remaining);
+        self.require_nonzero(status, miss);
+        let returned = self.builder.create_block();
+        let finished = self.builder.create_block();
+        self.builder.set_cold_block(finished);
+        let success = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::Returned as i64,
+        );
+        self.builder
+            .ins()
+            .brif(success, returned, &[], finished, &[]);
+        self.builder.switch_to_block(finished);
+        let restore = self.builder.create_block();
+        let stop = self.builder.create_block();
+        let should_restore = self.builder.ins().icmp_imm(
+            IntCC::Equal,
+            status,
+            runtime::BoundaryStatus::Resume as i64,
+        );
+        self.builder
+            .ins()
+            .brif(should_restore, restore, &[], stop, &[]);
+        self.builder.switch_to_block(restore);
+        let record = self.spill_frame(&snapshot, true, &mut materialized, 0);
+        self.invoke(
+            self.signatures.restore_boundary,
+            runtime::restore_boundary_registers as *const () as usize,
+            &[self.activation, record],
+        );
+        self.builder.ins().jump(stop, &[]);
+        self.builder.switch_to_block(stop);
+        self.emit_drop_lazy_vm_env_if_active(frame, true);
+        self.failed();
+        self.builder.switch_to_block(returned);
+    }
+
     pub(super) fn emit_materialize_vclosure_chain(&mut self, skip_last_lazy_env: bool) {
         if self.vclosure_frames.is_empty() {
             return;

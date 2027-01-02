@@ -1,6 +1,7 @@
 use std::{cell::OnceCell, fmt, str::FromStr};
 
 use boa_gc::{Finalize, Trace};
+use boa_string::JsStr;
 use fixed_decimal::{Decimal, FloatPrecision, Sign};
 use icu_decimal::{DecimalFormatter, preferences::NumberingSystem};
 use icu_experimental::relativetime::{
@@ -141,21 +142,40 @@ impl RelativeTimeUnit {
         }
     }
 
-    fn from_value(value: &JsValue, context: &mut Context) -> JsResult<Self> {
-        let value = value.to_string(context)?.to_std_string_escaped();
-        match value.as_str() {
-            "year" | "years" => Ok(Self::Year),
-            "quarter" | "quarters" => Ok(Self::Quarter),
-            "month" | "months" => Ok(Self::Month),
-            "week" | "weeks" => Ok(Self::Week),
-            "day" | "days" => Ok(Self::Day),
-            "hour" | "hours" => Ok(Self::Hour),
-            "minute" | "minutes" => Ok(Self::Minute),
-            "second" | "seconds" => Ok(Self::Second),
-            _ => Err(JsNativeError::range()
-                .with_message(format!("provided relative time unit `{value}` is invalid"))
-                .into()),
+    #[inline]
+    fn from_ascii_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"year" | b"years" => Some(Self::Year),
+            b"quarter" | b"quarters" => Some(Self::Quarter),
+            b"month" | b"months" => Some(Self::Month),
+            b"week" | b"weeks" => Some(Self::Week),
+            b"day" | b"days" => Some(Self::Day),
+            b"hour" | b"hours" => Some(Self::Hour),
+            b"minute" | b"minutes" => Some(Self::Minute),
+            b"second" | b"seconds" => Some(Self::Second),
+            _ => None,
         }
+    }
+
+    fn from_value(value: &JsValue, context: &mut Context) -> JsResult<Self> {
+        if let Some(s) = value.as_string_borrowed()
+            && let Some(bytes) = s.as_str().as_latin1()
+            && let Some(unit) = Self::from_ascii_bytes(bytes)
+        {
+            return Ok(unit);
+        }
+        let value = value.to_string(context)?;
+        if let Some(bytes) = value.as_str().as_latin1()
+            && let Some(unit) = Self::from_ascii_bytes(bytes)
+        {
+            return Ok(unit);
+        }
+        Err(JsNativeError::range()
+            .with_message(format!(
+                "provided relative time unit `{}` is invalid",
+                value.to_std_string_escaped()
+            ))
+            .into())
     }
 }
 
@@ -304,7 +324,16 @@ impl RelativeTimeFormat {
     }
 
     fn format(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let object = require_relative_time_format(this, "format")?;
+        let Some(object) = this.as_object_borrowed() else {
+            return Err(JsNativeError::typ()
+                .with_message("`format` can only be called on an `Intl.RelativeTimeFormat` object")
+                .into());
+        };
+        if !object.is::<Self>() {
+            return Err(JsNativeError::typ()
+                .with_message("`format` can only be called on an `Intl.RelativeTimeFormat` object")
+                .into());
+        }
         let mut value = finite_decimal(args.get_or_undefined(0), context)?;
         let unit = RelativeTimeUnit::from_value(args.get_or_undefined(1), context)?;
         let relative_time = object
@@ -314,7 +343,12 @@ impl RelativeTimeFormat {
             value.set_sign(Sign::None);
         }
         let formatter = relative_time.formatter(unit, context)?;
-        Ok(js_string!(formatter.format(value).write_to_string()).into())
+        let display = formatter.format(value);
+        let mut stack = StackAsciiWriter::new();
+        if display.write_to(&mut stack).is_ok() {
+            return Ok(JsString::from(JsStr::latin1(stack.as_bytes())).into());
+        }
+        Ok(js_string!(display.write_to_string()).into())
     }
 
     fn format_to_parts(
@@ -447,7 +481,41 @@ fn require_relative_time_format(this: &JsValue, method: &str) -> JsResult<JsObje
     Ok(object)
 }
 
+struct StackAsciiWriter {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackAsciiWriter {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl fmt::Write for StackAsciiWriter {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if !s.is_ascii() || self.len + bytes.len() > self.buf.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 fn finite_decimal(value: &JsValue, context: &mut Context) -> JsResult<Decimal> {
+    if let Some(n) = value.as_i32() {
+        return Ok(Decimal::from(n));
+    }
     let value = value.to_number(context)?;
     if !value.is_finite() {
         return Err(JsNativeError::range()

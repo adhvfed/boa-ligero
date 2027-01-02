@@ -674,12 +674,16 @@ struct FastCallCacheEntry {
 
 pub(crate) struct FastCallCache {
     entry: UnsafeCell<Option<FastCallCacheEntry>>,
+    /// Code pointer of a verified non-intrinsic `NativeFunction::PointerFn` observed at this site,
+    /// avoiding repeated `Intrinsic::of` scans on hot native/DOM calls.
+    non_intrinsic_fn_ptr: Cell<usize>,
 }
 
 impl Default for FastCallCache {
     fn default() -> Self {
         Self {
             entry: UnsafeCell::new(None),
+            non_intrinsic_fn_ptr: Cell::new(0),
         }
     }
 }
@@ -2365,6 +2369,7 @@ struct Boundary {
     prepared: bool,
     resumed_nested: bool,
     caller: Option<BoundaryCaller>,
+    pending_register: Option<(usize, JsValue)>,
 }
 
 struct BoundaryCaller {
@@ -3638,6 +3643,202 @@ fn install_boundary_caller(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_fast_native_call(
+    activation_ptr: *mut Activation,
+    activation: &Activation,
+    boundary: &mut Boundary,
+    ctx: &mut Context,
+    frame: &SavedFrame,
+    callee_val: &JsValue,
+    argc: usize,
+    result: *mut Value,
+) -> Option<BoundaryStatus> {
+    use crate::native_function::{
+        INLINE_ARGUMENTS, is_native_function_object, run_native_function,
+    };
+    use crate::vm::source_info::NativeSourceInfo;
+
+    if argc > INLINE_ARGUMENTS
+        || !activation.active_frame.is_null()
+        || ctx.active_jit_observes_interpreted_sites
+        || boa_gc::jit::has_active_borrows()
+        || boundary
+            .caller
+            .as_ref()
+            .is_none_or(|caller| caller.extra_frames != 0)
+    {
+        return None;
+    }
+    let callee_obj = callee_val.as_object_borrowed()?;
+    if !is_native_function_object(&callee_obj) {
+        return None;
+    }
+    // Check that this native function is not an un-inlined JIT intrinsic (which needs
+    // `try_call` to record intrinsic feedback). Closures are never intrinsics, and
+    // non-intrinsic function pointers are cached per call site in `FastCallCache`.
+    let fn_ptr = {
+        #[cfg(not(feature = "trace"))]
+        let native = unsafe { callee_obj.downcast_ref_unguarded::<NativeFunctionObject>() }?;
+        #[cfg(feature = "trace")]
+        let native = callee_obj.downcast_ref::<NativeFunctionObject>()?;
+        native.f.pointer_addr()
+    };
+    if let Some(addr) = fn_ptr {
+        let cached_hit = unsafe { frame.fast_cache.as_ref() }
+            .is_some_and(|cache| cache.non_intrinsic_fn_ptr.get() == addr);
+        if !cached_hit {
+            if graph::Intrinsic::of(callee_val, argc).is_some() {
+                return None;
+            }
+            if let Some(cache) = unsafe { frame.fast_cache.as_ref() } {
+                cache.non_intrinsic_fn_ptr.set(addr);
+            }
+        }
+    }
+
+    let caller_fn = unsafe { &*frame.function };
+    let pc = frame.pc as u32;
+    let (_, bindings) = caller_fn.plan.exit_layout(pc);
+    if !bindings.is_empty() {
+        return None;
+    }
+
+    let caller_registers = caller_fn.code().register_count as usize;
+    let first = caller_registers + frame.operands - argc - 2;
+    // Clone `this` and `args` onto the Rust stack (bypassing `ctx.vm.stack` push/pop) so
+    // any transient unrooted operands stay strongly referenced if the native call triggers GC.
+    // SAFETY: the caller spilled all live operands up to `frame.operands`.
+    let this = unsafe { (*frame.state.add(first)).assume_init().clone_value() };
+    let mut call_args = ArrayVec::<JsValue, INLINE_ARGUMENTS>::new();
+    for index in 0..argc {
+        call_args.push(unsafe {
+            (*frame.state.add(first + 2 + index))
+                .assume_init()
+                .clone_value()
+        });
+    }
+    let next = if frame.next_pc != 0 {
+        frame.next_pc
+    } else {
+        caller_fn.code().bytecode.next_instruction(frame.pc).1
+    } as u32;
+    let vm_frame = ctx.vm.frame_mut();
+    vm_frame.pc = next;
+    if caller_fn.plan.has_loop_count {
+        vm_frame.loop_iteration_count = unsafe { frame.loop_iterations.assume_init() };
+    }
+    let limits = ctx.runtime_limits();
+    let call_result = {
+        let _suspend = boa_gc::jit::suspend_borrow_scope();
+        run_native_function(
+            &callee_obj,
+            &this,
+            &call_args,
+            NativeSourceInfo::caller(),
+            ctx,
+        )
+    };
+    this.release();
+    while let Some(arg) = call_args.pop() {
+        arg.release();
+    }
+    match call_result {
+        Ok(value) => {
+            let current = ctx.runtime_limits();
+            if ctx.active_jit_backend_id == 0
+                || ctx.requires_exact_instruction_budget()
+                || current.loop_iteration_limit() != u64::MAX
+                || current.stack_size_limit() != limits.stack_size_limit()
+                || current.recursion_limit() != limits.recursion_limit()
+                || current.host_frame_cost() != limits.host_frame_cost()
+                || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+                || (!activation.preemption_checks && ctx.has_execution_deadline())
+                || boa_gc::jit::has_active_borrows()
+            {
+                let extra_operands = frame.operands - argc - 2;
+                for idx in 0..extra_operands {
+                    let val = unsafe {
+                        (*frame.state.add(caller_registers + idx))
+                            .assume_init()
+                            .clone_value()
+                    };
+                    ctx.vm.stack.push(val);
+                }
+                ctx.vm.stack.push(value);
+                let end = caller_registers + frame.operands;
+                let acc = unsafe { (*frame.state.add(end)).assume_init().clone_value() };
+                ctx.vm.set_return_value(acc);
+                boundary.outcome = Some(Outcome::Exit);
+                return Some(BoundaryStatus::Resume);
+            }
+            let bits = value.jit_bits();
+            if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+                let owner = activation.push_root(value);
+                debug_assert!(!owner.is_null());
+                // SAFETY: the caller reserved the result slot and the activation keeps it live.
+                unsafe { result.write(Value::borrowed(&*owner)) };
+            } else {
+                // SAFETY: non-owning primitive requires no root slot.
+                unsafe {
+                    result.write(Value::from_bits(bits));
+                }
+            }
+            if let Some(profile) = unsafe { activation.profile.as_ref() } {
+                profile
+                    .materialized_calls
+                    .set(profile.materialized_calls.get() + 1);
+            }
+            unsafe { refresh_dynamic_budget(activation_ptr) };
+            Some(BoundaryStatus::Returned)
+        }
+        Err(error) => {
+            let end = caller_registers + frame.operands;
+            let acc = unsafe { (*frame.state.add(end)).assume_init().clone_value() };
+            ctx.vm.set_return_value(acc);
+            let depth = ctx.vm.frames.len();
+            let code_id = ctx.vm.frame().code_block.debug_id;
+            let flow = {
+                let _suspend = boa_gc::jit::suspend_borrow_scope();
+                ctx.handle_error(error)
+            };
+            match flow {
+                std::ops::ControlFlow::Break(record) => {
+                    ctx.vm.jit_exit_pending = Some(crate::jit::JitExit {
+                        kind: crate::jit::JitExitKind::Completion,
+                        reason: if record.is_throw_completion() {
+                            crate::jit::JitExitReason::Exception
+                        } else {
+                            crate::jit::JitExitReason::Return
+                        },
+                        pc,
+                    });
+                    ctx.vm.jit_pending = Some(record);
+                    boundary.outcome = Some(Outcome::Status(crate::jit::JIT_BREAK_BIT));
+                    Some(BoundaryStatus::Unwound)
+                }
+                std::ops::ControlFlow::Continue(()) => {
+                    if ctx.vm.frames.len() == depth
+                        && ctx.vm.frame().code_block.debug_id == code_id
+                        && ctx.vm.pending_exception.is_none()
+                    {
+                        boundary.outcome = Some(Outcome::Exit);
+                        Some(BoundaryStatus::Resume)
+                    } else {
+                        let status = crate::jit::JitExit::encode_with_reason(
+                            crate::jit::JitExitKind::Call,
+                            crate::jit::JitExitReason::Exception,
+                            pc,
+                        );
+                        boundary.outcome = Some(Outcome::Status(status));
+                        Some(BoundaryStatus::Unwound)
+                    }
+                }
+            }
+        }
+    }
+}
+
 extern "C" fn call_boundary<const CONSTRUCT: bool>(
     activation: *mut Activation,
     frame: *const SavedFrame,
@@ -3671,7 +3872,18 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     let fast = if CONSTRUCT {
         try_fast_construct(activation_ptr, ctx, frame, callee_val, argc, result)
     } else {
-        try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result)
+        try_fast_call(activation_ptr, ctx, frame, callee_val, argc, result).or_else(|| {
+            try_fast_native_call(
+                activation_ptr,
+                activation,
+                boundary,
+                ctx,
+                frame,
+                callee_val,
+                argc,
+                result,
+            )
+        })
     };
     if let Some(status) = fast {
         return status;
@@ -3756,6 +3968,425 @@ extern "C" fn call_boundary<const CONSTRUCT: bool>(
     BoundaryStatus::Returned
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_property_boundary(
+    activation_ptr: *mut Activation,
+    activation: &Activation,
+    boundary: &mut Boundary,
+    ctx: &mut Context,
+    frame: &SavedFrame,
+    caller_fn: &Function,
+    pc: u32,
+    limits: crate::vm::RuntimeLimits,
+    installed_fresh: bool,
+    dst: Option<usize>,
+    result_slot: *mut Value,
+    outcome: crate::JsResult<Option<JsValue>>,
+) -> BoundaryStatus {
+    let caller_registers = caller_fn.code().register_count as usize;
+    match outcome {
+        Ok(maybe_val) => {
+            let current = ctx.runtime_limits();
+            if ctx.active_jit_backend_id == 0
+                || ctx.requires_exact_instruction_budget()
+                || current.loop_iteration_limit() != u64::MAX
+                || current.stack_size_limit() != limits.stack_size_limit()
+                || current.recursion_limit() != limits.recursion_limit()
+                || current.host_frame_cost() != limits.host_frame_cost()
+                || (ctx.preemption_countdown <= 0 && ctx.check_jit_preemption().is_err())
+                || (!activation.preemption_checks && ctx.has_execution_deadline())
+                || boa_gc::jit::has_active_borrows()
+            {
+                if !installed_fresh {
+                    for idx in 0..frame.operands {
+                        let val = unsafe {
+                            (*frame.state.add(caller_registers + idx))
+                                .assume_init()
+                                .clone_value()
+                        };
+                        ctx.vm.stack.push(val);
+                    }
+                    let end = caller_registers + frame.operands;
+                    let acc = unsafe { (*frame.state.add(end)).assume_init().clone_value() };
+                    ctx.vm.set_return_value(acc);
+                }
+                if let (Some(dst_reg), Some(val)) = (dst, maybe_val) {
+                    boundary.pending_register = Some((dst_reg, val));
+                }
+                boundary.outcome = Some(Outcome::Exit);
+                return BoundaryStatus::Resume;
+            }
+            if installed_fresh {
+                if boundary.retain_frame
+                    && boundary
+                        .caller
+                        .as_ref()
+                        .is_none_or(|caller| caller.extra_frames == 0)
+                {
+                    let vm_frame = ctx.vm.frames.last_mut().expect("materialized caller");
+                    vm_frame.clear_binding_stack();
+                    let vm_frame = ctx.vm.frames.last().expect("materialized caller");
+                    ctx.vm.stack.truncate_to_operands(vm_frame);
+                } else {
+                    boundary.remove_frame(ctx);
+                }
+            }
+            if let Some(value) = maybe_val {
+                let bits = value.jit_bits();
+                if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+                    let owner = activation.push_root(value);
+                    debug_assert!(!owner.is_null());
+                    // SAFETY: the caller reserved the result slot and the activation keeps it live.
+                    unsafe { result_slot.write(Value::borrowed(&*owner)) };
+                } else {
+                    // SAFETY: non-owning primitive requires no root slot.
+                    unsafe {
+                        result_slot.write(Value::from_bits(bits));
+                    }
+                }
+            }
+            unsafe { refresh_dynamic_budget(activation_ptr) };
+            BoundaryStatus::Returned
+        }
+        Err(error) => {
+            if !installed_fresh {
+                let end = caller_registers + frame.operands;
+                let acc = unsafe { (*frame.state.add(end)).assume_init().clone_value() };
+                ctx.vm.set_return_value(acc);
+            }
+            let depth = ctx.vm.frames.len();
+            let code_id = ctx.vm.frame().code_block.debug_id;
+            let flow = {
+                let _suspend = boa_gc::jit::suspend_borrow_scope();
+                ctx.handle_error(error)
+            };
+            match flow {
+                std::ops::ControlFlow::Break(record) => {
+                    ctx.vm.jit_exit_pending = Some(crate::jit::JitExit {
+                        kind: crate::jit::JitExitKind::Completion,
+                        reason: if record.is_throw_completion() {
+                            crate::jit::JitExitReason::Exception
+                        } else {
+                            crate::jit::JitExitReason::Return
+                        },
+                        pc,
+                    });
+                    ctx.vm.jit_pending = Some(record);
+                    boundary.outcome = Some(Outcome::Status(crate::jit::JIT_BREAK_BIT));
+                    BoundaryStatus::Unwound
+                }
+                std::ops::ControlFlow::Continue(()) => {
+                    if ctx.vm.frames.len() == depth
+                        && ctx.vm.frame().code_block.debug_id == code_id
+                        && ctx.vm.pending_exception.is_none()
+                    {
+                        boundary.outcome = Some(Outcome::Exit);
+                        BoundaryStatus::Resume
+                    } else {
+                        let status = crate::jit::JitExit::encode_with_reason(
+                            crate::jit::JitExitKind::Call,
+                            crate::jit::JitExitReason::Exception,
+                            pc,
+                        );
+                        boundary.outcome = Some(Outcome::Status(status));
+                        BoundaryStatus::Unwound
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn property_get_boundary(
+    activation: *mut Activation,
+    frame: *const SavedFrame,
+    receiver_bits: u64,
+    ic_and_dst: usize,
+    result: *mut Value,
+) -> BoundaryStatus {
+    use crate::native_function::{is_native_function_object, run_native_function};
+    use crate::vm::{
+        CachedRead, opcode::get_by_name_value, read_cached_through_chain,
+        source_info::NativeSourceInfo,
+    };
+
+    let activation_ptr = activation;
+    let activation = unsafe { &*activation_ptr };
+    if activation.roots.len.get() == MAX_ROOTS {
+        return BoundaryStatus::Miss;
+    }
+    let ic_index = ic_and_dst & 0xFFFF_FFFF;
+    let dst = ic_and_dst >> 32;
+    let boundary = unsafe { activation.boundary.as_mut() }.expect("materializing entry");
+    let ctx = unsafe { &mut *boundary.context };
+    let frame = unsafe { &*frame };
+    let caller_fn = unsafe { &*frame.function };
+    let pc = frame.pc as u32;
+    let next = if frame.next_pc != 0 {
+        frame.next_pc
+    } else {
+        caller_fn.code().bytecode.next_instruction(frame.pc).1
+    } as u32;
+
+    let can_fast = activation.active_frame.is_null()
+        && !ctx.active_jit_observes_interpreted_sites
+        && !boa_gc::jit::has_active_borrows()
+        && boundary
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.extra_frames == 0)
+        && caller_fn.plan.exit_layout(pc).1.is_empty();
+
+    if can_fast {
+        let receiver_slot = Value::from_bits(receiver_bits);
+        let receiver_val = unsafe { receiver_slot.as_js_value_ref() };
+        if let Some(obj) = receiver_val.as_object_borrowed() {
+            let ic = &caller_fn.code().ic[ic_index];
+            let cached = ic
+                .read_named_data::<false>(&obj)
+                .map(CachedRead::Value)
+                .or_else(|| read_cached_through_chain(&obj, ic));
+            if let Some(read) = cached {
+                match read {
+                    CachedRead::Value(value) => {
+                        let bits = value.jit_bits();
+                        if bits & JsValue::JIT_KIND_MASK >= JsValue::JIT_FIRST_POINTER_TAG {
+                            let owner = activation.push_root(value);
+                            debug_assert!(!owner.is_null());
+                            unsafe { result.write(Value::borrowed(&*owner)) };
+                        } else {
+                            unsafe { result.write(Value::from_bits(bits)) };
+                        }
+                        return BoundaryStatus::Returned;
+                    }
+                    CachedRead::Getter(getter) if getter.is_undefined() => {
+                        unsafe { result.write(Value::from_bits(JsValue::undefined().jit_bits())) };
+                        return BoundaryStatus::Returned;
+                    }
+                    CachedRead::Getter(getter) => {
+                        let receiver = unsafe { receiver_slot.clone_value() };
+                        let vm_frame = ctx.vm.frame_mut();
+                        vm_frame.pc = next;
+                        if caller_fn.plan.has_loop_count {
+                            vm_frame.loop_iteration_count =
+                                unsafe { frame.loop_iterations.assume_init() };
+                        }
+                        let limits = ctx.runtime_limits();
+                        let call_result = {
+                            let _suspend = boa_gc::jit::suspend_borrow_scope();
+                            if let Some(getter_obj) = getter.as_object_borrowed()
+                                && is_native_function_object(&getter_obj)
+                            {
+                                run_native_function(
+                                    &getter_obj,
+                                    &receiver,
+                                    &[],
+                                    NativeSourceInfo::caller(),
+                                    ctx,
+                                )
+                            } else {
+                                getter.call(&receiver, &[], ctx)
+                            }
+                        };
+                        receiver.release();
+                        getter.release();
+                        return finish_property_boundary(
+                            activation_ptr,
+                            activation,
+                            boundary,
+                            ctx,
+                            frame,
+                            caller_fn,
+                            pc,
+                            limits,
+                            false,
+                            Some(dst),
+                            result,
+                            call_result.map(Some),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    install_boundary_caller(ctx, activation, boundary, frame);
+    let receiver = unsafe { Value::from_bits(receiver_bits).clone_value() };
+    let vm_frame = ctx.vm.frame_mut();
+    vm_frame.pc = next;
+    if caller_fn.plan.has_loop_count {
+        vm_frame.loop_iteration_count = unsafe { frame.loop_iterations.assume_init() };
+    }
+    let limits = ctx.runtime_limits();
+    let call_result = {
+        let _suspend = boa_gc::jit::suspend_borrow_scope();
+        get_by_name_value::<false>(&receiver, &receiver, ic_index, ctx)
+    };
+    receiver.release();
+    finish_property_boundary(
+        activation_ptr,
+        activation,
+        boundary,
+        ctx,
+        frame,
+        caller_fn,
+        pc,
+        limits,
+        true,
+        Some(dst),
+        result,
+        call_result.map(Some),
+    )
+}
+
+extern "C" fn property_set_boundary(
+    activation: *mut Activation,
+    frame: *const SavedFrame,
+    target_bits: u64,
+    value_bits: u64,
+    ic_index: usize,
+) -> BoundaryStatus {
+    use crate::native_function::{is_native_function_object, run_native_function};
+    use crate::vm::{
+        opcode::set_by_name_index, source_info::NativeSourceInfo, write_cached_through_chain,
+    };
+
+    let activation_ptr = activation;
+    let activation = unsafe { &*activation_ptr };
+    if activation.roots.len.get() == MAX_ROOTS {
+        return BoundaryStatus::Miss;
+    }
+    let boundary = unsafe { activation.boundary.as_mut() }.expect("materializing entry");
+    let ctx = unsafe { &mut *boundary.context };
+    let frame = unsafe { &*frame };
+    let caller_fn = unsafe { &*frame.function };
+    let pc = frame.pc as u32;
+    let next = if frame.next_pc != 0 {
+        frame.next_pc
+    } else {
+        caller_fn.code().bytecode.next_instruction(frame.pc).1
+    } as u32;
+
+    let can_fast = activation.active_frame.is_null()
+        && !ctx.active_jit_observes_interpreted_sites
+        && !boa_gc::jit::has_active_borrows()
+        && boundary
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.extra_frames == 0)
+        && caller_fn.plan.exit_layout(pc).1.is_empty();
+
+    if can_fast {
+        let target_slot = Value::from_bits(target_bits);
+        let target_val = unsafe { target_slot.as_js_value_ref() };
+        if let Some(obj) = target_val.as_object_borrowed() {
+            let ic = &caller_fn.code().ic[ic_index];
+            if let Some(setter) = write_cached_through_chain(&obj, ic) {
+                if setter.is_undefined() {
+                    if caller_fn.code().strict() {
+                        let name = ic.name.to_std_string_escaped();
+                        let vm_frame = ctx.vm.frame_mut();
+                        vm_frame.pc = next;
+                        let limits = ctx.runtime_limits();
+                        let err: crate::JsResult<Option<JsValue>> =
+                            Err(crate::JsNativeError::typ()
+                                .with_message(format!("cannot set non-writable property: {name}"))
+                                .into());
+                        return finish_property_boundary(
+                            activation_ptr,
+                            activation,
+                            boundary,
+                            ctx,
+                            frame,
+                            caller_fn,
+                            pc,
+                            limits,
+                            false,
+                            None,
+                            ptr::null_mut(),
+                            err,
+                        );
+                    }
+                    return BoundaryStatus::Returned;
+                }
+                let target = unsafe { target_slot.clone_value() };
+                let value = unsafe { Value::from_bits(value_bits).clone_value() };
+                let vm_frame = ctx.vm.frame_mut();
+                vm_frame.pc = next;
+                if caller_fn.plan.has_loop_count {
+                    vm_frame.loop_iteration_count = unsafe { frame.loop_iterations.assume_init() };
+                }
+                let limits = ctx.runtime_limits();
+                let call_result = {
+                    let _suspend = boa_gc::jit::suspend_borrow_scope();
+                    if let Some(setter_obj) = setter.as_object_borrowed()
+                        && is_native_function_object(&setter_obj)
+                    {
+                        run_native_function(
+                            &setter_obj,
+                            &target,
+                            std::slice::from_ref(&value),
+                            NativeSourceInfo::caller(),
+                            ctx,
+                        )
+                        .map(|_| None)
+                    } else {
+                        setter
+                            .call(&target, std::slice::from_ref(&value), ctx)
+                            .map(|_| None)
+                    }
+                };
+                target.release();
+                value.release();
+                setter.release();
+                return finish_property_boundary(
+                    activation_ptr,
+                    activation,
+                    boundary,
+                    ctx,
+                    frame,
+                    caller_fn,
+                    pc,
+                    limits,
+                    false,
+                    None,
+                    ptr::null_mut(),
+                    call_result,
+                );
+            }
+        }
+    }
+
+    install_boundary_caller(ctx, activation, boundary, frame);
+    let target = unsafe { Value::from_bits(target_bits).clone_value() };
+    let value = unsafe { Value::from_bits(value_bits).clone_value() };
+    let vm_frame = ctx.vm.frame_mut();
+    vm_frame.pc = next;
+    if caller_fn.plan.has_loop_count {
+        vm_frame.loop_iteration_count = unsafe { frame.loop_iterations.assume_init() };
+    }
+    let limits = ctx.runtime_limits();
+    let call_result = {
+        let _suspend = boa_gc::jit::suspend_borrow_scope();
+        set_by_name_index::<true>(value, &target, &target, ic_index, ctx).map(|()| None)
+    };
+    target.release();
+    finish_property_boundary(
+        activation_ptr,
+        activation,
+        boundary,
+        ctx,
+        frame,
+        caller_fn,
+        pc,
+        limits,
+        true,
+        None,
+        ptr::null_mut(),
+        call_result,
+    )
+}
+
 extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *const SavedFrame) {
     // SAFETY: the Resume status leaves the frame at the continuation of
     // the committed call. The emitted snapshot supplies its live registers.
@@ -3785,7 +4416,7 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
                     .push((idx, (*vm_frame.environments).clone()));
             }
             let accumulator = ctx.vm.take_return_value();
-            let snapshot = Snapshot {
+            let mut snapshot = Snapshot {
                 inputs: inputs.iter().map(|value| value.clone_value()).collect(),
                 registers: (0..registers).map(|index| frame.register(index)).collect(),
                 operands,
@@ -3794,6 +4425,11 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
                 loop_iterations,
                 pc,
             };
+            if let Some((reg_idx, val)) = boundary.pending_register.take()
+                && let Some(slot) = snapshot.registers.get_mut(reg_idx)
+            {
+                *slot = val;
+            }
             activation.exit_frames.push(snapshot);
             boundary.remove_frame(ctx);
             boundary.outcome = None;
@@ -3808,6 +4444,9 @@ extern "C" fn restore_boundary_registers(activation: *mut Activation, frame: *co
             let index = live.trailing_zeros() as usize;
             ctx.vm.set_register(index, frame.register(index));
             live &= live - 1;
+        }
+        if let Some((reg_idx, val)) = boundary.pending_register.take() {
+            ctx.vm.set_register(reg_idx, val);
         }
     }
 }
@@ -6686,6 +7325,7 @@ impl PreparedEntry {
             prepared: PREPARED,
             resumed_nested: false,
             caller: None,
+            pending_register: None,
         });
         let mut objects_slot = MaybeUninit::<ObjectRoots>::uninit();
         let objects: &ObjectRoots = ObjectRoots::init_in_place(&mut objects_slot);

@@ -61,11 +61,7 @@ pub(crate) fn try_read_by_name_or_chain<const LENGTH: bool>(
 /// Load a named data property of a primitive receiver, such as a method of `String.prototype`
 /// read from a string.
 #[inline(never)]
-fn try_read_of_primitive(
-    source: &JsValue,
-    context: &Context,
-    index: IndexOperand,
-) -> Option<JsValue> {
+fn try_read_of_primitive(source: &JsValue, context: &Context, index: usize) -> Option<JsValue> {
     let constructors = context.intrinsics().constructors();
     let prototype = if source.is_string() {
         constructors.string().prototype_ref()
@@ -76,10 +72,7 @@ fn try_read_of_primitive(
     } else {
         return None;
     };
-    let value = read_data_of_primitive(
-        prototype,
-        &context.vm.frame().code_block().ic[usize::from(index)],
-    );
+    let value = read_data_of_primitive(prototype, &context.vm.frame().code_block().ic[index]);
     #[cfg(test)]
     if value.is_some() {
         context
@@ -91,31 +84,27 @@ fn try_read_of_primitive(
 }
 
 #[cold]
-fn get_by_name<const LENGTH: bool>(
-    (dst, source, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
+pub(crate) fn get_by_name_value<const LENGTH: bool>(
+    source: &JsValue,
+    receiver: &JsValue,
+    index: usize,
     context: &mut Context,
-) -> JsResult<()> {
+) -> JsResult<JsValue> {
     if LENGTH && let Some(string) = source.as_string() {
-        context
-            .vm
-            .set_register(dst.into(), (string.len() as u32).into());
-        return Ok(());
+        return Ok((string.len() as u32).into());
     }
 
     if !source.is_object()
         && let Some(value) = try_read_of_primitive(source, context, index)
     {
-        context.vm.set_register(dst.into(), value);
-        return Ok(());
+        return Ok(value);
     }
 
     // Methods on a shared prototype, read through many receiver shapes, miss
     // the cache every time. Ordinary data properties need no descriptor.
     if let Some(object) = source.as_object_borrowed()
-        && let Some(read) = read_cached_through_chain(
-            &object,
-            &context.vm.frame().code_block().ic[usize::from(index)],
-        )
+        && let Some(read) =
+            read_cached_through_chain(&object, &context.vm.frame().code_block().ic[index])
     {
         let value = match read {
             CachedRead::Value(value) => value,
@@ -131,14 +120,13 @@ fn get_by_name<const LENGTH: bool>(
                 getter.call(receiver, &[], context)?
             }
         };
-        context.vm.set_register(dst.into(), value);
-        return Ok(());
+        return Ok(value);
     }
 
     // Slow path: primitives need `base_class()` to find their prototype
     // (Number.prototype, String.prototype, etc.) without wrapping; object
     // values reach this when the IC missed.
-    let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+    let ic = &context.vm.frame().code_block().ic[index];
     if let Some(error) = source.nullish_access_error(PropertyAccess::Read, &ic.name.clone().into())
     {
         return Err(error);
@@ -160,7 +148,7 @@ fn get_by_name<const LENGTH: bool>(
 
     let slot = *context.slot();
     if slot.is_cacheable() {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
+        let ic = &context.vm.frame().code_block.ic[index];
         if slot.attributes.is_accessor_descriptor() {
             if let Some(snapshot) = &snapshot {
                 ic.set_getter(snapshot, &object.borrow(), slot);
@@ -170,6 +158,15 @@ fn get_by_name<const LENGTH: bool>(
         }
     }
 
+    Ok(result)
+}
+
+#[cold]
+fn get_by_name<const LENGTH: bool>(
+    (dst, source, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
+    context: &mut Context,
+) -> JsResult<()> {
+    let result = get_by_name_value::<LENGTH>(source, receiver, usize::from(index), context)?;
     context.vm.set_register(dst.into(), result);
     Ok(())
 }

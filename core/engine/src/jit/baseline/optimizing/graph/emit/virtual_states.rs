@@ -694,6 +694,15 @@ pub(super) fn find_escaped_classes(
                 | Primitive::NullishBranch(_, _),
             ) => {}
             Step::Load(_, src, ic_index) => {
+                if selected.accessor_boundaries.contains(&op.pc) {
+                    escape_live_state(
+                        &mut escaped,
+                        state,
+                        function.plan.live_registers(op.pc),
+                        op.depth,
+                    );
+                    continue;
+                }
                 let class = classes.register(op_index, src);
                 if let Some(spec) = candidates.get(&class) {
                     let ic = &function.code().ic[ic_index];
@@ -736,6 +745,15 @@ pub(super) fn find_escaped_classes(
                 }
             }
             Step::Store(target, src, ic_index) => {
+                if selected.accessor_boundaries.contains(&op.pc) {
+                    escape_live_state(
+                        &mut escaped,
+                        state,
+                        function.plan.live_registers(op.pc),
+                        op.depth,
+                    );
+                    continue;
+                }
                 // Virtuals cannot be stored into another object's property (no nested virtuals).
                 escape(&mut escaped, classes.register(op_index, src));
                 let target_class = classes.register(op_index, target);
@@ -1509,6 +1527,12 @@ pub(super) fn virtual_array_escapes(
             | Step::Length(_, _, _)
             | Step::Primitive(Primitive::Move(_, _) | Primitive::Constant(_, _)) => {}
             Step::Load(_, src, ic_index) => {
+                if selected.accessor_boundaries.contains(&op.pc) {
+                    if live_contains_array(state, function.plan.live_registers(op.pc), op.depth) {
+                        return true;
+                    }
+                    continue;
+                }
                 let cls = classes.register(op_index, src);
                 if array_classes.contains(&cls) {
                     let ic = &function.code().ic[ic_index];

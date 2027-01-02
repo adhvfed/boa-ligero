@@ -154,333 +154,359 @@ impl Emitter<'_, '_> {
             }
             S::Pop(None) | S::PopBinding | S::CheckReturn => {}
             S::Load(dst, src, index) => {
-                let src_class = frame.classes.register(op_index, src);
-                if frame.virtual_args_of(src_class).is_some() {
-                    debug_assert_eq!(
-                        frame.function.code().ic[index].name,
-                        StaticJsStrings::LENGTH
-                    );
-                    let argc = frame.inputs.len().saturating_sub(2) as i32;
-                    reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
-                } else if let Some(va) = frame.virtual_array_of(src_class) {
-                    let name = &frame.function.code().ic[index].name;
-                    if *name == StaticJsStrings::LENGTH {
-                        let len = self.builder.use_var(va.len);
-                        let len32 = self.builder.ins().ireduce(types::I32, len);
-                        let pair = self.integer_value(len32);
-                        reg(dst).set_pair(self.builder, pair);
-                    } else {
-                        let array_shape_addr = frame
-                            .function
-                            .realm
-                            .intrinsics()
-                            .templates()
-                            .array()
-                            .shape()
-                            .jit_raw_shape(false);
-                        let method = frame.methods.get(&op.pc);
-                        let value = self.load_virtual_inherited_for_shape(
-                            frame.function,
-                            index,
-                            array_shape_addr,
-                            method,
-                            miss,
-                        );
-                        reg(dst).set_pair(self.builder, value);
+                if frame.selected.accessor_boundaries.contains(&op.pc) && callers.is_empty() {
+                    let receiver = reg(src).get_pair(self.builder);
+                    if let Some(method) = frame.methods.get(&op.pc) {
+                        let no_target = self.word(0);
+                        self.builder.def_var(method.selector, no_target);
+                        method.all_paths_selected.set(false);
+                        method.verified_ordinary_writes.set(false);
                     }
-                } else if let Some(vobj) = frame.virtual_of(src_class) {
-                    let key: PropertyKey = frame.function.code().ic[index].name.clone().into();
-                    if let Some(layout) = &vobj.states {
-                        let mask = frame
-                            .virtual_op_states
-                            .get(&(op_index, src_class))
-                            .copied()
-                            .expect("growing virtual load must have state mask");
-                        let own_guaranteed = mask != 0
-                            && (0..layout.state_keys.len()).all(|s| {
-                                (mask & (1u32 << s)) == 0 || layout.state_keys[s].contains(&key)
-                            });
-                        if own_guaranteed
-                            && let Some(slot_idx) = vobj.slot_of(&key)
-                            && let FieldSlot::F64(var) = vobj.fields.borrow()[slot_idx]
-                        {
-                            if let Some(method) = frame.methods.get(&op.pc) {
-                                let no_target = self.word(0);
-                                self.builder.def_var(method.selector, no_target);
-                            }
-                            let value = self.builder.use_var(var);
-                            reg(dst).set_f64(self.builder, value);
+                    let value =
+                        self.runtime_property_get(frame, op_index, op, dst, receiver, index, miss);
+                    self.known_arrays.clear();
+                    self.private_slot_cache.clear();
+                    reg(dst).set_pair(self.builder, value);
+                } else {
+                    let src_class = frame.classes.register(op_index, src);
+                    if frame.virtual_args_of(src_class).is_some() {
+                        debug_assert_eq!(
+                            frame.function.code().ic[index].name,
+                            StaticJsStrings::LENGTH
+                        );
+                        let argc = frame.inputs.len().saturating_sub(2) as i32;
+                        reg(dst).set_const(self.builder, JsValue::new(argc).jit_bits());
+                    } else if let Some(va) = frame.virtual_array_of(src_class) {
+                        let name = &frame.function.code().ic[index].name;
+                        if *name == StaticJsStrings::LENGTH {
+                            let len = self.builder.use_var(va.len);
+                            let len32 = self.builder.ins().ireduce(types::I32, len);
+                            let pair = self.integer_value(len32);
+                            reg(dst).set_pair(self.builder, pair);
                         } else {
-                            let value = self.load_growing_virtual(
-                                frame, op_index, op.pc, index, src_class, vobj, layout, &key, miss,
+                            let array_shape_addr = frame
+                                .function
+                                .realm
+                                .intrinsics()
+                                .templates()
+                                .array()
+                                .shape()
+                                .jit_raw_shape(false);
+                            let method = frame.methods.get(&op.pc);
+                            let value = self.load_virtual_inherited_for_shape(
+                                frame.function,
+                                index,
+                                array_shape_addr,
+                                method,
+                                miss,
                             );
                             reg(dst).set_pair(self.builder, value);
                         }
-                    } else if let Some(slot_idx) = vobj.slot_of(&key) {
-                        if vobj
-                            .deferred_array
-                            .as_ref()
-                            .is_some_and(|da| da.field_idx == slot_idx)
-                        {
-                            let undefined = self.immediate(JsValue::undefined().jit_bits());
-                            reg(dst).set_pair(self.builder, undefined);
-                        } else {
-                            if vobj
-                                .deferred
-                                .as_ref()
-                                .is_some_and(|d| d.field_idx == slot_idx)
+                    } else if let Some(vobj) = frame.virtual_of(src_class) {
+                        let key: PropertyKey = frame.function.code().ic[index].name.clone().into();
+                        if let Some(layout) = &vobj.states {
+                            let mask = frame
+                                .virtual_op_states
+                                .get(&(op_index, src_class))
+                                .copied()
+                                .expect("growing virtual load must have state mask");
+                            let own_guaranteed = mask != 0
+                                && (0..layout.state_keys.len()).all(|s| {
+                                    (mask & (1u32 << s)) == 0 || layout.state_keys[s].contains(&key)
+                                });
+                            if own_guaranteed
+                                && let Some(slot_idx) = vobj.slot_of(&key)
+                                && let FieldSlot::F64(var) = vobj.fields.borrow()[slot_idx]
                             {
-                                self.ensure_deferred_materialized(vobj, miss);
+                                if let Some(method) = frame.methods.get(&op.pc) {
+                                    let no_target = self.word(0);
+                                    self.builder.def_var(method.selector, no_target);
+                                }
+                                let value = self.builder.use_var(var);
+                                reg(dst).set_f64(self.builder, value);
+                            } else {
+                                let value = self.load_growing_virtual(
+                                    frame, op_index, op.pc, index, src_class, vobj, layout, &key,
+                                    miss,
+                                );
+                                reg(dst).set_pair(self.builder, value);
                             }
-                            let field = vobj.fields.borrow()[slot_idx];
-                            match field {
-                                FieldSlot::Boxed(slot) => {
-                                    let value = slot.get(self.builder);
-                                    reg(dst).set_pair(self.builder, value);
+                        } else if let Some(slot_idx) = vobj.slot_of(&key) {
+                            if vobj
+                                .deferred_array
+                                .as_ref()
+                                .is_some_and(|da| da.field_idx == slot_idx)
+                            {
+                                let undefined = self.immediate(JsValue::undefined().jit_bits());
+                                reg(dst).set_pair(self.builder, undefined);
+                            } else {
+                                if vobj
+                                    .deferred
+                                    .as_ref()
+                                    .is_some_and(|d| d.field_idx == slot_idx)
+                                {
+                                    self.ensure_deferred_materialized(vobj, miss);
                                 }
-                                FieldSlot::F64(var) => {
-                                    let value = self.builder.use_var(var);
-                                    reg(dst).set_f64(self.builder, value);
+                                let field = vobj.fields.borrow()[slot_idx];
+                                match field {
+                                    FieldSlot::Boxed(slot) => {
+                                        let value = slot.get(self.builder);
+                                        reg(dst).set_pair(self.builder, value);
+                                    }
+                                    FieldSlot::F64(var) => {
+                                        let value = self.builder.use_var(var);
+                                        reg(dst).set_f64(self.builder, value);
+                                    }
                                 }
+                            }
+                        } else {
+                            let method = frame.methods.get(&op.pc);
+                            let value = self.load_virtual_inherited_for_shape(
+                                frame.function,
+                                index,
+                                vobj.final_shape_addr,
+                                method,
+                                miss,
+                            );
+                            reg(dst).set_pair(self.builder, value);
+                        }
+                    } else if let Some((const_obj, access, const_val)) = {
+                        let const_obj = (src_class != 0)
+                            .then(|| frame.const_objects.borrow().get(&src_class).cloned())
+                            .flatten();
+                        const_obj.and_then(|obj| {
+                            let name = &frame.function.code().ic[index].name;
+                            if self.self_stored_names.contains(name) {
+                                return None;
+                            }
+                            let key: PropertyKey = name.clone().into();
+                            let (access, const_val) =
+                                frame.function.const_object_slot(&obj, &key)?;
+                            if self
+                                .skip_const_globals
+                                .contains(&(access.object, access.field.index))
+                                || matches!(
+                                    &self.self_written_globals,
+                                    WrittenGlobals::Slots(slots)
+                                        if slots.contains(&(access.object, access.field.index))
+                                )
+                            {
+                                return None;
+                            }
+                            Some((obj, access, const_val))
+                        })
+                    } {
+                        let receiver = reg(src).get_pair(self.builder);
+                        let method = frame.methods.get(&op.pc);
+                        let const_ty = match &const_val {
+                            ConstSlotValue::Primitive(bits) => Some(KnownType::Const(*bits)),
+                            ConstSlotValue::Snapshot(val) => {
+                                if val.is_object() {
+                                    Some(KnownType::Object)
+                                } else if val.is_string() {
+                                    Some(KnownType::String)
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let (value, next_const_obj) = self.load_const_property(
+                            frame.function,
+                            op.pc,
+                            index,
+                            receiver,
+                            &const_obj,
+                            access,
+                            const_val,
+                            method,
+                            miss,
+                        );
+                        reg(dst).set_pair(self.builder, value);
+                        let dst_class = frame.classes.result(op_index, 0);
+                        if dst_class != 0 {
+                            if let Some(next_obj) = next_const_obj {
+                                frame.const_objects.borrow_mut().insert(dst_class, next_obj);
+                            }
+                            if let Some(const_ty) = const_ty {
+                                frame.const_types.borrow_mut().insert(dst_class, const_ty);
                             }
                         }
                     } else {
                         let method = frame.methods.get(&op.pc);
-                        let value = self.load_virtual_inherited_for_shape(
-                            frame.function,
-                            index,
-                            vobj.final_shape_addr,
-                            method,
-                            miss,
-                        );
-                        reg(dst).set_pair(self.builder, value);
-                    }
-                } else if let Some((const_obj, access, const_val)) = {
-                    let const_obj = (src_class != 0)
-                        .then(|| frame.const_objects.borrow().get(&src_class).cloned())
-                        .flatten();
-                    const_obj.and_then(|obj| {
+                        let no_acc_boundary = frame.selected.accessor_boundaries.is_empty();
+                        let transient = no_acc_boundary
+                            && (frame.function.plan.transient_loads.contains(&op.pc)
+                                || (frame.staged_init.is_none()
+                                    && frame.virtuals.is_empty()
+                                    && frame.function.plan.store_transient_loads.contains(&op.pc)));
+                        let transient_shared =
+                            transient || frame.transient_shared_loads.contains(&op.pc);
+                        let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
                         let name = &frame.function.code().ic[index].name;
-                        if self.self_stored_names.contains(name) {
-                            return None;
-                        }
-                        let key: PropertyKey = name.clone().into();
-                        let (access, const_val) = frame.function.const_object_slot(&obj, &key)?;
-                        if self
-                            .skip_const_globals
-                            .contains(&(access.object, access.field.index))
-                            || matches!(
-                                &self.self_written_globals,
-                                WrittenGlobals::Slots(slots)
-                                    if slots.contains(&(access.object, access.field.index))
-                            )
-                        {
-                            return None;
-                        }
-                        Some((obj, access, const_val))
-                    })
-                } {
-                    let receiver = reg(src).get_pair(self.builder);
-                    let method = frame.methods.get(&op.pc);
-                    let const_ty = match &const_val {
-                        ConstSlotValue::Primitive(bits) => Some(KnownType::Const(*bits)),
-                        ConstSlotValue::Snapshot(val) => {
-                            if val.is_object() {
-                                Some(KnownType::Object)
-                            } else if val.is_string() {
-                                Some(KnownType::String)
+                        let src_alias = self.alias_for_class(frame, src_class);
+                        let cached_hit =
+                            if method.is_none() && src_alias != 0 && !self.slot_cache.is_empty() {
+                                self.slot_cache.get(&(src_alias, name.clone())).copied()
                             } else {
                                 None
-                            }
-                        }
-                    };
-                    let (value, next_const_obj) = self.load_const_property(
-                        frame.function,
-                        op.pc,
-                        index,
-                        receiver,
-                        &const_obj,
-                        access,
-                        const_val,
-                        method,
-                        miss,
-                    );
-                    reg(dst).set_pair(self.builder, value);
-                    let dst_class = frame.classes.result(op_index, 0);
-                    if dst_class != 0 {
-                        if let Some(next_obj) = next_const_obj {
-                            frame.const_objects.borrow_mut().insert(dst_class, next_obj);
-                        }
-                        if let Some(const_ty) = const_ty {
-                            frame.const_types.borrow_mut().insert(dst_class, const_ty);
-                        }
-                    }
-                } else {
-                    let method = frame.methods.get(&op.pc);
-                    let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                        || (frame.staged_init.is_none()
-                            && frame.virtuals.is_empty()
-                            && frame.function.plan.store_transient_loads.contains(&op.pc));
-                    let transient_shared =
-                        transient || frame.transient_shared_loads.contains(&op.pc);
-                    let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
-                    let name = &frame.function.code().ic[index].name;
-                    let src_alias = self.alias_for_class(frame, src_class);
-                    let cached_hit =
-                        if method.is_none() && src_alias != 0 && !self.slot_cache.is_empty() {
-                            self.slot_cache.get(&(src_alias, name.clone())).copied()
-                        } else {
-                            None
-                        };
-                    let is_unboxed_primitive = matches!(
-                        reg(dst),
-                        RegSlot::I32(_) | RegSlot::F64(_) | RegSlot::Bool(_)
-                    );
-                    let dst_class = frame.classes.result(op_index, 0);
-                    let dst_facts = frame.class_facts.get(&dst_class).copied();
-                    if let Some(cached) = cached_hit {
-                        let direct_ok = is_unboxed_primitive
-                            || cached.non_owning
-                            || (cached.object_or_null && (self.no_gc || no_gc_object))
-                            || match cached.kind {
-                                SlotCacheKind::Rooted => true,
-                                SlotCacheKind::NoGcObject => no_gc_object,
-                                SlotCacheKind::TransientShared => transient || transient_shared,
-                                SlotCacheKind::Transient => transient,
                             };
-                        let dst_alias = if cached.dst_alias != 0 {
-                            if dst_class != 0 {
-                                frame
-                                    .class_aliases
-                                    .borrow_mut()
-                                    .insert(dst_class, cached.dst_alias);
-                            }
-                            cached.dst_alias
-                        } else {
-                            self.alias_for_class(frame, dst_class)
-                        };
-                        let next_source_facts = match (cached.source_facts, dst_facts) {
-                            (Some(src_f), Some(dst_f)) => {
-                                self.copy_receiver_facts(src_f, dst_f);
-                                debug_assert!(
-                                    frame.result_resets.get(&op.pc).is_none_or(|v| v.len() <= 1)
-                                );
-                                skip_result_reset = true;
-                                if src_f.write_shape.is_none() && dst_f.write_shape.is_some() {
-                                    Some(dst_f)
-                                } else {
-                                    Some(src_f)
-                                }
-                            }
-                            (None, Some(dst_f)) => Some(dst_f),
-                            (existing, None) => existing,
-                        };
-                        if direct_ok {
-                            reg(dst).set_pair(self.builder, cached.value);
-                            let upgrade_facts = match (cached.source_facts, next_source_facts) {
-                                (None, Some(_)) => true,
-                                (Some(old_f), Some(new_f)) => {
-                                    old_f.write_shape.is_none() && new_f.write_shape.is_some()
-                                }
-                                _ => false,
-                            };
-                            if (upgrade_facts || (cached.dst_alias == 0 && dst_alias != 0))
-                                && let Some(entry) =
-                                    self.slot_cache.get_mut(&(src_alias, name.clone()))
-                            {
-                                if upgrade_facts {
-                                    entry.source_facts = next_source_facts;
-                                }
-                                if entry.dst_alias == 0 {
-                                    entry.dst_alias = dst_alias;
-                                }
-                            }
-                        } else {
-                            let upgrade_no_gc = no_gc_object && !self.no_gc;
-                            let upgraded =
-                                self.retain_cached_pair(cached.value, upgrade_no_gc, miss);
-                            reg(dst).set_pair(self.builder, upgraded);
-                            let upgraded_kind =
-                                if upgrade_no_gc && !cached.non_owning && !is_unboxed_primitive {
-                                    SlotCacheKind::NoGcObject
-                                } else {
-                                    SlotCacheKind::Rooted
-                                };
-                            let upgraded_entry = CachedSlot {
-                                value: upgraded,
-                                kind: upgraded_kind,
-                                is_index_or_length: cached.is_index_or_length,
-                                source_facts: next_source_facts,
-                                non_owning: cached.non_owning || is_unboxed_primitive,
-                                object_or_null: cached.object_or_null,
-                                dst_alias,
-                            };
-                            self.slot_cache
-                                .insert((src_alias, name.clone()), upgraded_entry);
-                        }
-                    } else {
-                        let receiver = reg(src).get_pair(self.builder);
-                        let facts = frame.receivers.get(&op.pc).copied();
-                        let (value, load_non_owning, load_object_or_null) = self.load(
-                            frame.function,
-                            Some(op.pc),
-                            index,
-                            receiver,
-                            reg_ty(src),
-                            method,
-                            facts,
-                            transient || is_unboxed_primitive,
-                            transient_shared,
-                            no_gc_object,
-                            miss,
+                        let is_unboxed_primitive = matches!(
+                            reg(dst),
+                            RegSlot::I32(_) | RegSlot::F64(_) | RegSlot::Bool(_)
                         );
-                        let dst_non_owning = is_unboxed_primitive || load_non_owning;
-                        reg(dst).set_pair(self.builder, value);
-                        if src_alias != 0 && method.is_none_or(|m| !m.has_elided()) {
-                            let (cached_value, kind) = if dst_non_owning {
-                                (value, SlotCacheKind::Rooted)
-                            } else if !transient && !transient_shared {
-                                (
-                                    value,
-                                    if no_gc_object && !self.no_gc {
+                        let dst_class = frame.classes.result(op_index, 0);
+                        let dst_facts = frame.class_facts.get(&dst_class).copied();
+                        if let Some(cached) = cached_hit {
+                            let direct_ok = is_unboxed_primitive
+                                || cached.non_owning
+                                || (cached.object_or_null && (self.no_gc || no_gc_object))
+                                || match cached.kind {
+                                    SlotCacheKind::Rooted => true,
+                                    SlotCacheKind::NoGcObject => no_gc_object,
+                                    SlotCacheKind::TransientShared => transient || transient_shared,
+                                    SlotCacheKind::Transient => transient,
+                                };
+                            let dst_alias = if cached.dst_alias != 0 {
+                                if dst_class != 0 {
+                                    frame
+                                        .class_aliases
+                                        .borrow_mut()
+                                        .insert(dst_class, cached.dst_alias);
+                                }
+                                cached.dst_alias
+                            } else {
+                                self.alias_for_class(frame, dst_class)
+                            };
+                            let next_source_facts = match (cached.source_facts, dst_facts) {
+                                (Some(src_f), Some(dst_f)) => {
+                                    self.copy_receiver_facts(src_f, dst_f);
+                                    debug_assert!(
+                                        frame
+                                            .result_resets
+                                            .get(&op.pc)
+                                            .is_none_or(|v| v.len() <= 1)
+                                    );
+                                    skip_result_reset = true;
+                                    if src_f.write_shape.is_none() && dst_f.write_shape.is_some() {
+                                        Some(dst_f)
+                                    } else {
+                                        Some(src_f)
+                                    }
+                                }
+                                (None, Some(dst_f)) => Some(dst_f),
+                                (existing, None) => existing,
+                            };
+                            if direct_ok {
+                                reg(dst).set_pair(self.builder, cached.value);
+                                let upgrade_facts = match (cached.source_facts, next_source_facts) {
+                                    (None, Some(_)) => true,
+                                    (Some(old_f), Some(new_f)) => {
+                                        old_f.write_shape.is_none() && new_f.write_shape.is_some()
+                                    }
+                                    _ => false,
+                                };
+                                if (upgrade_facts || (cached.dst_alias == 0 && dst_alias != 0))
+                                    && let Some(entry) =
+                                        self.slot_cache.get_mut(&(src_alias, name.clone()))
+                                {
+                                    if upgrade_facts {
+                                        entry.source_facts = next_source_facts;
+                                    }
+                                    if entry.dst_alias == 0 {
+                                        entry.dst_alias = dst_alias;
+                                    }
+                                }
+                            } else {
+                                let upgrade_no_gc = no_gc_object && !self.no_gc;
+                                let upgraded =
+                                    self.retain_cached_pair(cached.value, upgrade_no_gc, miss);
+                                reg(dst).set_pair(self.builder, upgraded);
+                                let upgraded_kind =
+                                    if upgrade_no_gc && !cached.non_owning && !is_unboxed_primitive
+                                    {
                                         SlotCacheKind::NoGcObject
                                     } else {
                                         SlotCacheKind::Rooted
-                                    },
-                                )
-                            } else if !transient && transient_shared {
-                                (value, SlotCacheKind::TransientShared)
-                            } else {
-                                let ic = &frame.function.code().ic[index];
-                                let own_only_shared = method.is_none()
-                                    && frame.function.string_prototype_slot(index).is_none()
-                                    && !ic.has_observed_inherited()
-                                    && ic.native_inherited_slots().is_empty()
-                                    && !ic.native_own_snapshots().is_empty();
-                                (
-                                    value,
-                                    if own_only_shared {
-                                        SlotCacheKind::TransientShared
-                                    } else {
-                                        SlotCacheKind::Transient
-                                    },
-                                )
-                            };
-                            let is_index_or_length = *name == StaticJsStrings::LENGTH
-                                || matches!(PropertyKey::from(name.clone()), PropertyKey::Index(_));
-                            let dst_alias = self.alias_for_class(frame, dst_class);
-                            self.slot_cache.insert(
-                                (src_alias, name.clone()),
-                                CachedSlot {
-                                    value: cached_value,
-                                    kind,
-                                    is_index_or_length,
-                                    source_facts: dst_facts,
-                                    non_owning: dst_non_owning,
-                                    object_or_null: load_object_or_null,
+                                    };
+                                let upgraded_entry = CachedSlot {
+                                    value: upgraded,
+                                    kind: upgraded_kind,
+                                    is_index_or_length: cached.is_index_or_length,
+                                    source_facts: next_source_facts,
+                                    non_owning: cached.non_owning || is_unboxed_primitive,
+                                    object_or_null: cached.object_or_null,
                                     dst_alias,
-                                },
+                                };
+                                self.slot_cache
+                                    .insert((src_alias, name.clone()), upgraded_entry);
+                            }
+                        } else {
+                            let receiver = reg(src).get_pair(self.builder);
+                            let facts = frame.receivers.get(&op.pc).copied();
+                            let (value, load_non_owning, load_object_or_null) = self.load(
+                                frame.function,
+                                Some(op.pc),
+                                index,
+                                receiver,
+                                reg_ty(src),
+                                method,
+                                facts,
+                                transient || is_unboxed_primitive,
+                                transient_shared,
+                                no_gc_object,
+                                miss,
                             );
+                            let dst_non_owning = is_unboxed_primitive || load_non_owning;
+                            reg(dst).set_pair(self.builder, value);
+                            if src_alias != 0 && method.is_none_or(|m| !m.has_elided()) {
+                                let (cached_value, kind) = if dst_non_owning {
+                                    (value, SlotCacheKind::Rooted)
+                                } else if !transient && !transient_shared {
+                                    (
+                                        value,
+                                        if no_gc_object && !self.no_gc {
+                                            SlotCacheKind::NoGcObject
+                                        } else {
+                                            SlotCacheKind::Rooted
+                                        },
+                                    )
+                                } else if !transient && transient_shared {
+                                    (value, SlotCacheKind::TransientShared)
+                                } else {
+                                    let ic = &frame.function.code().ic[index];
+                                    let own_only_shared = method.is_none()
+                                        && frame.function.string_prototype_slot(index).is_none()
+                                        && !ic.has_observed_inherited()
+                                        && ic.native_inherited_slots().is_empty()
+                                        && !ic.native_own_snapshots().is_empty();
+                                    (
+                                        value,
+                                        if own_only_shared {
+                                            SlotCacheKind::TransientShared
+                                        } else {
+                                            SlotCacheKind::Transient
+                                        },
+                                    )
+                                };
+                                let is_index_or_length = *name == StaticJsStrings::LENGTH
+                                    || matches!(
+                                        PropertyKey::from(name.clone()),
+                                        PropertyKey::Index(_)
+                                    );
+                                let dst_alias = self.alias_for_class(frame, dst_class);
+                                self.slot_cache.insert(
+                                    (src_alias, name.clone()),
+                                    CachedSlot {
+                                        value: cached_value,
+                                        kind,
+                                        is_index_or_length,
+                                        source_facts: dst_facts,
+                                        non_owning: dst_non_owning,
+                                        object_or_null: load_object_or_null,
+                                        dst_alias,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -586,7 +612,21 @@ impl Emitter<'_, '_> {
                 }
             }
             S::Store(target, src, index) => {
-                if let Some((pc_to_slot, slots)) = frame.staged_init {
+                if frame.selected.accessor_boundaries.contains(&op.pc) && callers.is_empty() {
+                    let target_pair = reg(target).get_pair(self.builder);
+                    let src_pair = reg(src).get_pair(self.builder);
+                    self.runtime_property_set(
+                        frame,
+                        op_index,
+                        op,
+                        target_pair,
+                        src_pair,
+                        index,
+                        miss,
+                    );
+                    self.known_arrays.clear();
+                    self.private_slot_cache.clear();
+                } else if let Some((pc_to_slot, slots)) = frame.staged_init {
                     let ctor_slot = pc_to_slot[&op.pc];
                     if frame
                         .staged_deferred
@@ -1106,11 +1146,17 @@ impl Emitter<'_, '_> {
 
                         self.builder.switch_to_block(num_block);
                         let index_val = self.read_exact_index(reg(index), idx_ty, miss);
-                        let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                            || frame.transient_shared_loads.contains(&op.pc)
-                            || (frame.staged_init.is_none()
-                                && frame.virtuals.is_empty()
-                                && frame.function.plan.store_transient_loads.contains(&op.pc));
+                        let no_acc_boundary = frame.selected.accessor_boundaries.is_empty();
+                        let transient = (no_acc_boundary
+                            && (frame.function.plan.transient_loads.contains(&op.pc)
+                                || (frame.staged_init.is_none()
+                                    && frame.virtuals.is_empty()
+                                    && frame
+                                        .function
+                                        .plan
+                                        .store_transient_loads
+                                        .contains(&op.pc))))
+                            || frame.transient_shared_loads.contains(&op.pc);
                         let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
                         let observed_kind = frame
                             .function
@@ -1139,11 +1185,17 @@ impl Emitter<'_, '_> {
                         Pair::block_params(self.builder, joined)
                     } else {
                         let index = self.read_exact_index(reg(index), idx_ty, miss);
-                        let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                            || frame.transient_shared_loads.contains(&op.pc)
-                            || (frame.staged_init.is_none()
-                                && frame.virtuals.is_empty()
-                                && frame.function.plan.store_transient_loads.contains(&op.pc));
+                        let no_acc_boundary = frame.selected.accessor_boundaries.is_empty();
+                        let transient = (no_acc_boundary
+                            && (frame.function.plan.transient_loads.contains(&op.pc)
+                                || (frame.staged_init.is_none()
+                                    && frame.virtuals.is_empty()
+                                    && frame
+                                        .function
+                                        .plan
+                                        .store_transient_loads
+                                        .contains(&op.pc))))
+                            || frame.transient_shared_loads.contains(&op.pc);
                         let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
                         let observed_kind = frame
                             .function
@@ -1401,11 +1453,13 @@ impl Emitter<'_, '_> {
                     let placeholder = self.immediate(JsValue::undefined().jit_bits());
                     reg(dst).set_pair(self.builder, placeholder);
                 } else {
-                    let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                        || frame.transient_shared_loads.contains(&op.pc)
-                        || (frame.staged_init.is_none()
-                            && frame.virtuals.is_empty()
-                            && frame.function.plan.store_transient_loads.contains(&op.pc));
+                    let no_acc_boundary = frame.selected.accessor_boundaries.is_empty();
+                    let transient = (no_acc_boundary
+                        && (frame.function.plan.transient_loads.contains(&op.pc)
+                            || (frame.staged_init.is_none()
+                                && frame.virtuals.is_empty()
+                                && frame.function.plan.store_transient_loads.contains(&op.pc))))
+                        || frame.transient_shared_loads.contains(&op.pc);
                     let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
                     let value = self.load_captured_at(
                         frame,

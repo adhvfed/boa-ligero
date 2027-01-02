@@ -342,6 +342,9 @@ impl Emitter<'_, '_> {
             if ((cur.reads | cur.writes) & obj_bit) != 0 {
                 return None;
             }
+            if frame.selected.accessor_boundaries.contains(&cur.pc) {
+                return None;
+            }
             match cur.step {
                 Step::Return
                 | Step::Jump
@@ -1290,6 +1293,13 @@ impl Emitter<'_, '_> {
         let Step::Load(res_reg, a_obj, a_ic) = ops[a_load_idx].step else {
             return None;
         };
+        if frame
+            .selected
+            .accessor_boundaries
+            .contains(&ops[a_load_idx].pc)
+        {
+            return None;
+        }
         if ops[a_load_idx].target.is_some()
             || !matches!(frame.registers[usize::from(res_reg)], RegSlot::Boxed(_))
         {
@@ -1338,6 +1348,13 @@ impl Emitter<'_, '_> {
         let Step::Load(res_reg_b, b_obj, b_ic) = ops[b_load_idx].step else {
             return None;
         };
+        if frame
+            .selected
+            .accessor_boundaries
+            .contains(&ops[b_load_idx].pc)
+        {
+            return None;
+        }
         if u32::from(res_reg_b) != u32::from(res_reg)
             || ops[b_load_idx].target.is_some()
             || ops[b_load_idx].next != join_pc
@@ -1623,10 +1640,11 @@ impl Emitter<'_, '_> {
         let a_pc = ops[fusion.a_load_idx].pc;
         let b_pc = ops[fusion.b_load_idx].pc;
         let is_transient = |pc: u32| {
-            frame.function.plan.transient_loads.contains(&pc)
-                || (frame.staged_init.is_none()
-                    && frame.virtuals.is_empty()
-                    && frame.function.plan.store_transient_loads.contains(&pc))
+            frame.selected.accessor_boundaries.is_empty()
+                && (frame.function.plan.transient_loads.contains(&pc)
+                    || (frame.staged_init.is_none()
+                        && frame.virtuals.is_empty()
+                        && frame.function.plan.store_transient_loads.contains(&pc)))
         };
         let is_transient_shared =
             |pc: u32| is_transient(pc) || frame.transient_shared_loads.contains(&pc);
@@ -1999,15 +2017,16 @@ impl Emitter<'_, '_> {
                 let record_var = (obj_alias != 0 && known_array.is_none())
                     .then(|| self.builder.declare_var(types::I8));
                 let obj_pair = frame.registers[usize::from(object)].get_pair(self.builder);
-                let transient = frame.function.plan.transient_loads.contains(&idx_op.pc)
-                    || frame.transient_shared_loads.contains(&idx_op.pc)
-                    || (frame.staged_init.is_none()
-                        && frame.virtuals.is_empty()
-                        && frame
-                            .function
-                            .plan
-                            .store_transient_loads
-                            .contains(&idx_op.pc));
+                let transient = (frame.selected.accessor_boundaries.is_empty()
+                    && (frame.function.plan.transient_loads.contains(&idx_op.pc)
+                        || (frame.staged_init.is_none()
+                            && frame.virtuals.is_empty()
+                            && frame
+                                .function
+                                .plan
+                                .store_transient_loads
+                                .contains(&idx_op.pc))))
+                    || frame.transient_shared_loads.contains(&idx_op.pc);
                 let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&idx_op.pc);
                 let observed_kind = frame
                     .function

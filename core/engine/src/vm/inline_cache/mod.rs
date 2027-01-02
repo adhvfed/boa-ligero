@@ -40,8 +40,8 @@ mod native;
 ))]
 pub(crate) use native::{
     NATIVE_INHERITED_CACHE_WAYS, NativeInheritedCache, NativeInheritedCachedSlot,
-    NativeInheritedSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot, NativeOwnSnapshot,
-    NativeWriteTransition,
+    NativeInheritedSlot, NativeMissingSlot, NativeNamedSlot, NativeOwnCache, NativeOwnSlot,
+    NativeOwnSnapshot, NativeWriteTransition,
 };
 
 #[cfg(test)]
@@ -367,6 +367,8 @@ enum ChainRead {
     Data { depth: u32, index: u32 },
     /// An accessor property with a getter of the prototype at `depth`.
     Getter { depth: u32, index: u32 },
+    /// An accessor property with a setter on the receiver (`depth == 0`) or prototype at `depth`.
+    Setter { depth: u32, index: u32 },
     /// No object on the chain has the property.
     Missing,
 }
@@ -874,19 +876,24 @@ impl InlineCache {
         if chain_full && !wants_native {
             return;
         }
-        let cell = match shape.prototype() {
-            Some(first) => {
-                let Some(cell) = ChainCell::of_chain(&first) else {
-                    return;
-                };
-                cell
-            }
-            None => ChainCell::empty(),
+        let cell = match read {
+            ChainRead::Setter { depth: 0, .. } => ChainCell::empty(),
+            _ => match shape.prototype() {
+                Some(first) => {
+                    let Some(cell) = ChainCell::of_chain(&first) else {
+                        return;
+                    };
+                    cell
+                }
+                None => ChainCell::empty(),
+            },
         };
         let covered = match read {
             ChainRead::Data { depth, .. } | ChainRead::Getter { depth, .. } => {
                 depth as usize <= cell.len()
             }
+            ChainRead::Setter { depth: 0, .. } => true,
+            ChainRead::Setter { depth, .. } => depth as usize <= cell.len(),
             ChainRead::Missing => cell.is_complete(),
         };
         if !covered {
@@ -1491,7 +1498,9 @@ impl InlineCache {
                 count_chain_read(2);
                 return Some(CachedRead::Value(JsValue::undefined()));
             }
-            ChainRead::Getter { .. } | ChainRead::Missing => return None,
+            ChainRead::Getter { .. } | ChainRead::Setter { .. } | ChainRead::Missing => {
+                return None;
+            }
         };
         let holder = entry.holder.as_ref()?.upgrade()?;
         let holder = holder.try_borrow().ok()?;
@@ -1502,6 +1511,75 @@ impl InlineCache {
             CachedRead::Getter(value)
         } else {
             CachedRead::Value(value)
+        })
+    }
+
+    /// Read the cached setter of an own or prototype-chain accessor property.
+    #[inline]
+    fn read_chain_setter(&self, object: &ErasedObject) -> Option<JsValue> {
+        if !self.has_chain.get() {
+            return None;
+        }
+        let entries = self.chain.borrow();
+        let shape = object.shape();
+        let version = shape.layout_version();
+        let entry = entries
+            .as_ref()?
+            .iter()
+            .find(|entry| entry.shape.points_to(shape) && entry.version == version)?;
+        let ChainRead::Setter { depth, index } = entry.read else {
+            return None;
+        };
+        if depth == 0 {
+            return object.properties().storage.get(index as usize).cloned();
+        }
+        if !entry.cell.is_valid() {
+            return None;
+        }
+        let holder = entry.holder.as_ref()?.upgrade()?;
+        let holder = holder.try_borrow().ok()?;
+        holder.properties().storage.get(index as usize).cloned()
+    }
+
+    /// Whether this cache has observed an own or inherited accessor getter.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn has_accessor_getter(&self) -> bool {
+        if self
+            .getters
+            .borrow()
+            .as_ref()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            return true;
+        }
+        if !self.has_chain.get() {
+            return false;
+        }
+        self.chain.borrow().as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry.read, ChainRead::Getter { .. }))
+        })
+    }
+
+    /// Whether this cache has observed an own or inherited accessor setter.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn has_accessor_setter(&self) -> bool {
+        if !self.has_chain.get() {
+            return false;
+        }
+        self.chain.borrow().as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry.read, ChainRead::Setter { .. }))
         })
     }
 
@@ -1745,4 +1823,59 @@ fn read_uncached(
     }
     cache.set_chain(object, None, ChainRead::Missing);
     Some(CachedRead::Value(JsValue::undefined()))
+}
+
+/// Resolve a cached (or newly walked) own or inherited accessor setter for an ordinary
+/// named write without building a `PropertyDescriptor` or re-walking the prototype chain.
+pub(crate) fn write_cached_through_chain(
+    object: &JsObject,
+    cache: &InlineCache,
+) -> Option<JsValue> {
+    if !object.uses_ordinary_named_writes() {
+        return None;
+    }
+    let borrowed = object.try_borrow().ok()?;
+    if let Some(setter) = cache.read_chain_setter(&borrowed) {
+        return Some(setter);
+    }
+    write_setter_uncached(&borrowed, cache)
+}
+
+#[cold]
+fn write_setter_uncached(object: &ErasedObject, cache: &InlineCache) -> Option<JsValue> {
+    let key = PropertyKey::from(cache.name.clone());
+    if matches!(key, PropertyKey::Index(_)) {
+        return None;
+    }
+    let shape = object.shape();
+    if let Some(slot) = shape.lookup(&key) {
+        if !slot.attributes.is_accessor_descriptor() || !slot.attributes.has_set() {
+            return None;
+        }
+        let index = slot.index + 1;
+        let setter = object.properties().storage.get(index as usize)?.clone();
+        cache.set_chain(object, None, ChainRead::Setter { depth: 0, index });
+        return Some(setter);
+    }
+    let mut next = shape.prototype();
+    let mut depth = 1u32;
+    while let Some(holder) = next {
+        if !holder.uses_ordinary_set_lookup() {
+            return None;
+        }
+        let borrowed = holder.try_borrow().ok()?;
+        if let Some(slot) = borrowed.shape().lookup(&key) {
+            if !slot.attributes.is_accessor_descriptor() || !slot.attributes.has_set() {
+                return None;
+            }
+            let index = slot.index + 1;
+            let setter = borrowed.properties().storage.get(index as usize)?.clone();
+            drop(borrowed);
+            cache.set_chain(object, Some(&holder), ChainRead::Setter { depth, index });
+            return Some(setter);
+        }
+        next = borrowed.shape().prototype();
+        depth += 1;
+    }
+    None
 }

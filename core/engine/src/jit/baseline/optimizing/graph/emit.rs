@@ -37,8 +37,8 @@ use crate::{
     property::PropertyKey,
     string::StaticJsStrings,
     vm::{
-        CodeBlock, NativeInheritedCache, NativeInheritedSlot, NativeNamedSlot, NativeOwnCache,
-        NativeOwnSnapshot, NativeWriteTransition,
+        CodeBlock, NativeInheritedCache, NativeInheritedSlot, NativeMissingSlot, NativeNamedSlot,
+        NativeOwnCache, NativeOwnSnapshot, NativeWriteTransition,
     },
 };
 
@@ -88,7 +88,7 @@ use super::{
     object_keys_jit, push_array, read, read_indexed, read_property_by_string, read_unique,
     set_add_jit, set_has_jit, set_private_field, set_private_field_cached, string_char_at,
     string_char_code_at, string_index_of_jit, string_slice_jit, string_split_jit,
-    to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
+    to_number_primitive, to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
     verify_const_deps_inner, verify_field_reps, verify_field_reps_inner, weakmap_get_jit,
     weakmap_has_jit, weakmap_set_jit, write, write_captured, write_dense_element_slot,
     write_global, write_global_declarative, write_indexed, write_new_object_slot,
@@ -682,6 +682,7 @@ pub(in super::super) struct Dependencies {
     caches: Vec<Gc<NativeOwnCache>>,
     inherited_caches: Vec<Gc<NativeInheritedCache>>,
     inherited_slots: Vec<NativeInheritedSlot>,
+    missing_slots: Vec<NativeMissingSlot>,
     own_snapshots: Vec<NativeOwnSnapshot>,
     write_transitions: Vec<NativeWriteTransition>,
     global_slots: Vec<NativeNamedSlot>,

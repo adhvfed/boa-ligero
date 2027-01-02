@@ -1116,7 +1116,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn native_caller_realm(&self) -> Option<&Realm> {
-        self.vm.shadow_stack.native_caller_realm()
+        self.vm.shadow_stack.native_caller_realm(&self.vm.frames)
     }
 
     /// Returns the realm that entered the current uninterrupted chain of native
@@ -1140,7 +1140,7 @@ impl Context {
     pub fn native_entry_caller_realm(&self) -> Option<&Realm> {
         self.vm
             .shadow_stack
-            .native_entry_caller_realm(self.vm.frames.len())
+            .native_entry_caller_realm(&self.vm.frames)
     }
 
     /// Set the value of trace on the context
