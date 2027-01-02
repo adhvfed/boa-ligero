@@ -628,6 +628,22 @@ impl Shape {
         }
     }
 
+    /// Zero-clone string-key property lookup.
+    #[inline]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn lookup_str(&self, key: &crate::JsString) -> Option<Slot> {
+        if let Some(res) = self.with_shared(|shape| shape.lookup_str(key)) {
+            res
+        } else {
+            self.with_unique(|shape| shape.lookup(&PropertyKey::String(key.clone())))
+                .unwrap_or_else(|| unreachable!())
+        }
+    }
+
     /// Returns the keys of the [`Shape`], in insertion order.
     #[inline]
     #[must_use]

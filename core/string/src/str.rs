@@ -251,7 +251,28 @@ impl<'a> JsStr<'a> {
                 memchr::memchr(u8::try_from(*unit).ok()?, &text[from_index..])
             }
             (JsStrVariant::Latin1(text), JsStrVariant::Latin1(search)) => {
-                memchr::memmem::find(&text[from_index..], search)
+                let hay = &text[from_index..];
+                if search.len() <= 8 && hay.len() >= search.len() {
+                    let first = search[0];
+                    let rest = &search[1..];
+                    let end = hay.len() - rest.len();
+                    let mut pos = 0;
+                    let mut matched = None;
+                    while pos < end {
+                        let Some(rel) = memchr::memchr(first, &hay[pos..end]) else {
+                            break;
+                        };
+                        let idx = pos + rel;
+                        if &hay[idx + 1..idx + search.len()] == rest {
+                            matched = Some(idx);
+                            break;
+                        }
+                        pos = idx + 1;
+                    }
+                    matched
+                } else {
+                    memchr::memmem::find(hay, search)
+                }
             }
             (JsStrVariant::Latin1(text), JsStrVariant::Utf16(search)) => {
                 // A code unit above 0xFF does not occur in Latin-1 text.

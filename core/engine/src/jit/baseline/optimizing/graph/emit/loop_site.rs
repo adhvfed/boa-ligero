@@ -303,6 +303,7 @@ impl Emitter<'_, '_> {
                 live_registers: u64::MAX,
                 state,
                 is_construct: frame.is_construct,
+                iter_slots: Vec::new(),
             };
             let mut materialized = FxHashMap::default();
             self.emit_capture::<true>(&snapshot, &mut materialized);

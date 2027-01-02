@@ -1060,34 +1060,113 @@ impl Emitter<'_, '_> {
                     let idx_alias =
                         self.alias_for_class(frame, frame.classes.register(op_index, index));
                     let object = reg(object).get_pair(self.builder);
-                    let index = self.read_exact_index(reg(index), idx_ty, miss);
-                    let transient = frame.function.plan.transient_loads.contains(&op.pc)
-                        || frame.transient_shared_loads.contains(&op.pc)
-                        || (frame.staged_init.is_none()
-                            && frame.virtuals.is_empty()
-                            && frame.function.plan.store_transient_loads.contains(&op.pc));
-                    let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
-                    let observed_kind = frame
-                        .function
-                        .code()
-                        .element_ic
-                        .get(ic_index)
-                        .and_then(crate::vm::ElementIC::indexed_kind);
-                    let value = self.load_indexed(
-                        frame,
-                        obj_class,
-                        op.pc,
-                        object,
-                        obj_ty.is_object(),
-                        known_array,
-                        record_var,
-                        index,
-                        idx_alias,
-                        transient,
-                        no_gc_object,
-                        observed_kind,
-                        miss,
-                    );
+                    let value = if idx_ty.is_string() {
+                        let key_pair = reg(index).get_pair(self.builder);
+                        let out = self.call_result.values(self.builder, 1);
+                        let ok = self.helper(
+                            self.signatures.array_pop,
+                            read_property_by_string as *const () as usize,
+                            &[self.activation, object.bits, key_pair.bits, out],
+                        );
+                        self.require_nonzero(ok, miss);
+                        Pair::load(self.builder, out, 0)
+                    } else if !idx_ty.is_int32()
+                        && !idx_ty.is_number()
+                        && !matches!(reg(index), RegSlot::I32(_) | RegSlot::F64(_))
+                    {
+                        let key_pair = reg(index).get_pair(self.builder);
+                        let key_tag = self.tag(key_pair.bits);
+                        let is_str = self.builder.ins().icmp_imm(
+                            IntCC::Equal,
+                            key_tag,
+                            jit_tag(JsValue::JIT_STRING_TAG),
+                        );
+                        let str_block = self.builder.create_block();
+                        let num_block = self.builder.create_block();
+                        let joined = self.builder.create_block();
+                        self.builder.append_block_param(joined, WORD);
+                        self.builder
+                            .ins()
+                            .brif(is_str, str_block, &[], num_block, &[]);
+
+                        self.builder.switch_to_block(str_block);
+                        if let Some(var) = record_var {
+                            let zero = self.builder.ins().iconst(types::I8, 0);
+                            self.builder.def_var(var, zero);
+                        }
+                        let out = self.call_result.values(self.builder, 1);
+                        let ok = self.helper(
+                            self.signatures.array_pop,
+                            read_property_by_string as *const () as usize,
+                            &[self.activation, object.bits, key_pair.bits, out],
+                        );
+                        self.require_nonzero(ok, miss);
+                        let str_val = Pair::load(self.builder, out, 0);
+                        self.builder.ins().jump(joined, &[str_val.bits.into()]);
+
+                        self.builder.switch_to_block(num_block);
+                        let index_val = self.read_exact_index(reg(index), idx_ty, miss);
+                        let transient = frame.function.plan.transient_loads.contains(&op.pc)
+                            || frame.transient_shared_loads.contains(&op.pc)
+                            || (frame.staged_init.is_none()
+                                && frame.virtuals.is_empty()
+                                && frame.function.plan.store_transient_loads.contains(&op.pc));
+                        let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
+                        let observed_kind = frame
+                            .function
+                            .code()
+                            .element_ic
+                            .get(ic_index)
+                            .and_then(crate::vm::ElementIC::indexed_kind);
+                        let num_val = self.load_indexed(
+                            frame,
+                            obj_class,
+                            op.pc,
+                            object,
+                            obj_ty.is_object(),
+                            known_array,
+                            record_var,
+                            index_val,
+                            idx_alias,
+                            transient,
+                            no_gc_object,
+                            observed_kind,
+                            miss,
+                        );
+                        self.builder.ins().jump(joined, &[num_val.bits.into()]);
+
+                        self.builder.switch_to_block(joined);
+                        Pair::block_params(self.builder, joined)
+                    } else {
+                        let index = self.read_exact_index(reg(index), idx_ty, miss);
+                        let transient = frame.function.plan.transient_loads.contains(&op.pc)
+                            || frame.transient_shared_loads.contains(&op.pc)
+                            || (frame.staged_init.is_none()
+                                && frame.virtuals.is_empty()
+                                && frame.function.plan.store_transient_loads.contains(&op.pc));
+                        let no_gc_object = self.no_gc || frame.no_gc_object_loads.contains(&op.pc);
+                        let observed_kind = frame
+                            .function
+                            .code()
+                            .element_ic
+                            .get(ic_index)
+                            .and_then(crate::vm::ElementIC::indexed_kind);
+                        self.load_indexed(
+                            frame,
+                            obj_class,
+                            op.pc,
+                            object,
+                            obj_ty.is_object(),
+                            known_array,
+                            record_var,
+                            index,
+                            idx_alias,
+                            transient,
+                            no_gc_object,
+                            observed_kind,
+                            miss,
+                        )
+                    };
                     if let Some(var) = record_var {
                         self.known_arrays
                             .insert(obj_alias, KnownArray::Guarded(var));
@@ -1575,41 +1654,148 @@ impl Emitter<'_, '_> {
                 reg(dst).set_bool(self.builder, result);
             }
             S::GetPrivate(dst, object, index) => {
-                let obj_known = reg_ty(object).is_object();
-                let obj = reg(object).get_pair(self.builder);
-                if !obj_known {
-                    let tag = self.tag(obj.bits);
-                    let invalid = self.builder.ins().icmp_imm(
-                        IntCC::NotEqual,
-                        tag,
-                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                let obj_class = frame.classes.register(op_index, object);
+                let obj_alias = self.alias_for_class(frame, obj_class);
+                let code_addr = std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize;
+                if obj_alias != 0
+                    && let Some(&(_, cached_val)) =
+                        self.private_slot_cache.get(&(code_addr, obj_alias, index))
+                {
+                    reg(dst).set_pair(self.builder, cached_val);
+                } else {
+                    let obj_known = reg_ty(object).is_object();
+                    let obj = reg(object).get_pair(self.builder);
+                    if !obj_known {
+                        let tag = self.tag(obj.bits);
+                        let invalid = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            tag,
+                            jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                        );
+                        self.check(invalid, miss);
+                    }
+                    let cache = Box::new(PrivateFieldSiteCache::new());
+                    let cache_addr = std::ptr::from_ref(&*cache) as usize;
+                    self.dependencies.private_field_caches.push(cache);
+
+                    let epoch_ptr = self.word(crate::object::private_elements_epoch_ptr() as usize);
+                    let cache_ptr = self.word(cache_addr);
+                    let cur_epoch =
+                        self.builder
+                            .ins()
+                            .load(WORD, MemFlags::trusted(), epoch_ptr, 0);
+                    let cached_epoch = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, epoch) as i32,
                     );
-                    self.check(invalid, miss);
+                    let cached_callee = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, callee_bits) as i32,
+                    );
+                    let cached_obj = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, obj_bits) as i32,
+                    );
+                    let diff_epoch = self.builder.ins().bxor(cur_epoch, cached_epoch);
+                    let diff_callee = self
+                        .builder
+                        .ins()
+                        .bxor(frame.captured_callee.bits, cached_callee);
+                    let diff_obj = self.builder.ins().bxor(obj.bits, cached_obj);
+                    let diff0 = self.builder.ins().bor(diff_epoch, diff_callee);
+                    let any_diff = self.builder.ins().bor(diff0, diff_obj);
+                    let fast = self.builder.create_block();
+                    let slow = self.builder.create_block();
+                    self.builder.set_cold_block(slow);
+                    let loaded = self.builder.create_block();
+                    self.builder.append_block_param(loaded, WORD);
+                    self.builder.append_block_param(loaded, WORD);
+                    self.builder.ins().brif(any_diff, slow, &[], fast, &[]);
+
+                    self.builder.switch_to_block(fast);
+                    let fast_slot_ptr = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, slot_ptr) as i32,
+                    );
+                    let fast_bits = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        fast_slot_ptr,
+                        offset_of!(crate::object::PrivateSlot, value) as i32,
+                    );
+                    self.builder
+                        .ins()
+                        .jump(loaded, &[fast_bits.into(), fast_slot_ptr.into()]);
+
+                    self.builder.switch_to_block(slow);
+                    self.with_cold(|this| {
+                        let out = this.call_result.values(this.builder, 2);
+                        let code_ptr = this.word(code_addr);
+                        let idx_val = this.word(index);
+                        let ok = this.helper(
+                            this.signatures.write,
+                            get_private_field_cached as *const () as usize,
+                            &[
+                                code_ptr,
+                                idx_val,
+                                frame.captured_callee.bits,
+                                obj.bits,
+                                cache_ptr,
+                                out,
+                            ],
+                        );
+                        this.require_nonzero(ok, miss);
+                        let slow_bits = this.builder.ins().load(WORD, MemFlags::trusted(), out, 0);
+                        let slow_slot = this.builder.ins().load(
+                            WORD,
+                            MemFlags::trusted(),
+                            out,
+                            size_of::<u64>() as i32,
+                        );
+                        this.builder
+                            .ins()
+                            .jump(loaded, &[slow_bits.into(), slow_slot.into()]);
+                    });
+
+                    self.builder.switch_to_block(loaded);
+                    let bits = self.builder.block_params(loaded)[0];
+                    let loaded_slot_ptr = self.builder.block_params(loaded)[1];
+                    let joined = self.builder.create_block();
+                    self.builder.append_block_param(joined, WORD);
+                    self.retain_loaded_bits_no_gc(bits, false, joined, miss);
+                    self.builder.switch_to_block(joined);
+                    let value = Pair {
+                        bits: self.builder.block_params(joined)[0],
+                    };
+                    if obj_alias != 0 {
+                        self.private_slot_cache
+                            .insert((code_addr, obj_alias, index), (loaded_slot_ptr, value));
+                    }
+                    reg(dst).set_pair(self.builder, value);
                 }
-                let out = self.call_result.values(self.builder, 1);
-                let code_ptr =
-                    self.word(std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize);
-                let idx_val = self.word(index);
-                let ok = self.helper(
-                    self.signatures.get_private_field,
-                    get_private_field as *const () as usize,
-                    &[code_ptr, idx_val, frame.captured_callee.bits, obj.bits, out],
-                );
-                self.require_nonzero(ok, miss);
-                let bits = self.builder.ins().load(WORD, MemFlags::trusted(), out, 0);
-                let joined = self.builder.create_block();
-                self.builder.append_block_param(joined, WORD);
-                self.retain_loaded_bits_no_gc(bits, false, joined, miss);
-                self.builder.switch_to_block(joined);
-                let value = Pair {
-                    bits: self.builder.block_params(joined)[0],
-                };
-                reg(dst).set_pair(self.builder, value);
             }
             S::SetPrivate(object, value, index) => {
+                let obj_class = frame.classes.register(op_index, object);
+                let obj_alias = self.alias_for_class(frame, obj_class);
+                let code_addr = std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize;
+                let cached_slot = (obj_alias != 0)
+                    .then(|| {
+                        self.private_slot_cache
+                            .get(&(code_addr, obj_alias, index))
+                            .copied()
+                    })
+                    .flatten();
                 let obj_known = reg_ty(object).is_object();
                 let obj = reg(object).get_pair(self.builder);
-                if !obj_known {
+                if !obj_known && cached_slot.is_none() {
                     let tag = self.tag(obj.bits);
                     let invalid = self.builder.ins().icmp_imm(
                         IntCC::NotEqual,
@@ -1618,22 +1804,155 @@ impl Emitter<'_, '_> {
                     );
                     self.check(invalid, miss);
                 }
+                let src_non_owning = reg_ty(value).is_non_owning();
                 let val = reg(value).get_pair(self.builder);
-                let code_ptr =
-                    self.word(std::ptr::from_ref::<CodeBlock>(frame.function.code()) as usize);
-                let idx_val = self.word(index);
-                let ok = self.helper(
-                    self.signatures.set_private_field,
-                    set_private_field as *const () as usize,
-                    &[
-                        code_ptr,
-                        idx_val,
-                        frame.captured_callee.bits,
-                        obj.bits,
+                let cache = Box::new(PrivateFieldSiteCache::new());
+                let cache_addr = std::ptr::from_ref(&*cache) as usize;
+                self.dependencies.private_field_caches.push(cache);
+                let cache_ptr = self.word(cache_addr);
+
+                let slow = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                let done = self.builder.create_block();
+
+                let reusable_slot_ptr = if let Some((slot_ptr, prev_val)) = cached_slot {
+                    // Already validated `(epoch, callee, obj)` in this straight-line block;
+                    // just check `slot_ptr != 0` (non-method) and both values are primitive.
+                    let is_method = self.builder.ins().icmp_imm(IntCC::Equal, slot_ptr, 0);
+                    self.check(is_method, slow);
+                    if !src_non_owning {
+                        let val_tag = self.tag(val.bits);
+                        let val_owning = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            val_tag,
+                            jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                        );
+                        self.check(val_owning, slow);
+                    }
+                    let old_tag = self.tag(prev_val.bits);
+                    let old_owning = self.builder.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        old_tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(old_owning, slow);
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
                         val.bits,
-                    ],
-                );
-                self.require_nonzero(ok, miss);
+                        slot_ptr,
+                        offset_of!(crate::object::PrivateSlot, value) as i32,
+                    );
+                    self.builder.ins().jump(done, &[]);
+                    Some(slot_ptr)
+                } else {
+                    let epoch_ptr = self.word(crate::object::private_elements_epoch_ptr() as usize);
+                    let cur_epoch =
+                        self.builder
+                            .ins()
+                            .load(WORD, MemFlags::trusted(), epoch_ptr, 0);
+                    let cached_epoch = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, epoch) as i32,
+                    );
+                    let cached_callee = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, callee_bits) as i32,
+                    );
+                    let cached_obj = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, obj_bits) as i32,
+                    );
+                    let diff_epoch = self.builder.ins().bxor(cur_epoch, cached_epoch);
+                    let diff_callee = self
+                        .builder
+                        .ins()
+                        .bxor(frame.captured_callee.bits, cached_callee);
+                    let diff_obj = self.builder.ins().bxor(obj.bits, cached_obj);
+                    let diff0 = self.builder.ins().bor(diff_epoch, diff_callee);
+                    let any_diff = self.builder.ins().bor(diff0, diff_obj);
+                    let fast = self.builder.create_block();
+                    self.builder.ins().brif(any_diff, slow, &[], fast, &[]);
+
+                    self.builder.switch_to_block(fast);
+                    if !src_non_owning {
+                        let val_tag = self.tag(val.bits);
+                        let val_owning = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            val_tag,
+                            jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                        );
+                        self.check(val_owning, slow);
+                    }
+                    let slot_ptr = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        cache_ptr,
+                        offset_of!(PrivateFieldSiteCache, slot_ptr) as i32,
+                    );
+                    let old_bits = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        slot_ptr,
+                        offset_of!(crate::object::PrivateSlot, value) as i32,
+                    );
+                    let old_tag = self.tag(old_bits);
+                    let old_owning = self.builder.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        old_tag,
+                        jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                    );
+                    self.check(old_owning, slow);
+                    self.builder.ins().store(
+                        MemFlags::trusted(),
+                        val.bits,
+                        slot_ptr,
+                        offset_of!(crate::object::PrivateSlot, value) as i32,
+                    );
+                    self.builder.ins().jump(done, &[]);
+                    None
+                };
+
+                self.builder.switch_to_block(slow);
+                self.with_cold(|this| {
+                    let code_ptr = this.word(code_addr);
+                    let idx_val = this.word(index);
+                    let ok = this.helper(
+                        this.signatures.write,
+                        set_private_field_cached as *const () as usize,
+                        &[
+                            code_ptr,
+                            idx_val,
+                            frame.captured_callee.bits,
+                            obj.bits,
+                            val.bits,
+                            cache_ptr,
+                        ],
+                    );
+                    this.require_nonzero(ok, miss);
+                    this.builder.ins().jump(done, &[]);
+                });
+
+                self.builder.switch_to_block(done);
+                if obj_alias != 0 {
+                    // Evict any possibly-aliasing receiver's cached private values.
+                    self.private_slot_cache
+                        .retain(|&(c, a, _), _| c == code_addr && a == obj_alias);
+                    if let Some(slot_ptr) = reusable_slot_ptr {
+                        self.private_slot_cache
+                            .insert((code_addr, obj_alias, index), (slot_ptr, val));
+                    } else {
+                        self.private_slot_cache
+                            .remove(&(code_addr, obj_alias, index));
+                    }
+                } else {
+                    self.private_slot_cache.clear();
+                }
             }
             S::InPrivate(dst, index, rhs) => {
                 let rhs_known = reg_ty(rhs).is_object();
@@ -1661,6 +1980,291 @@ impl Emitter<'_, '_> {
                     .icmp_imm(IntCC::UnsignedGreaterThan, res, 1);
                 self.check(deopt, miss);
                 reg(dst).set_bool(self.builder, res);
+            }
+            S::ForOfInit(src) => {
+                const SHAPE_OFFSET: i32 =
+                    (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+                let depth = usize::from(op.iter_depth);
+                let slot = frame.for_of_slots[depth];
+                let meta = ArrayIteratorMeta::new(&frame.function.realm);
+                if let Some((array_shape_inline, ap_valid_ptr, ip_valid_ptr, _, _)) =
+                    meta.inline_fast_ptrs()
+                {
+                    self.dependencies.for_of_metas.push(Box::new(meta));
+                    let arr = reg(src).get_pair(self.builder);
+                    if !reg_ty(src).is_object() {
+                        let tag = self.tag(arr.bits);
+                        let not_obj = self.builder.ins().icmp_imm(
+                            IntCC::NotEqual,
+                            tag,
+                            jit_tag(JsValue::JIT_FIRST_POINTER_TAG),
+                        );
+                        self.check(not_obj, miss);
+                    }
+                    let obj_ptr = self
+                        .builder
+                        .ins()
+                        .band_imm(arr.bits, JsValue::JIT_POINTER_MASK as i64);
+                    let raw_shape = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        obj_ptr,
+                        SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+                    );
+                    let wrong_shape = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        raw_shape,
+                        array_shape_inline as i64,
+                    );
+                    self.check(wrong_shape, miss);
+                    let ap_addr = self.word(ap_valid_ptr);
+                    let ap_valid =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), ap_addr, 0);
+                    let ip_addr = self.word(ip_valid_ptr);
+                    let ip_valid =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), ip_addr, 0);
+                    let both_valid = self.builder.ins().band(ap_valid, ip_valid);
+                    let invalid = self.builder.ins().icmp_imm(IntCC::Equal, both_valid, 0);
+                    self.check(invalid, miss);
+                    slot.arr.set(self.builder, arr);
+                    let zero_i32 = self.builder.ins().iconst(types::I32, 0);
+                    self.builder.def_var(slot.idx, zero_i32);
+                    let undef = self.immediate(JsValue::undefined().jit_bits());
+                    slot.val.set(self.builder, undef);
+                    let zero_i8 = self.builder.ins().iconst(types::I8, 0);
+                    self.builder.def_var(slot.done, zero_i8);
+                } else {
+                    self.builder.ins().jump(miss, &[]);
+                    next = None;
+                }
+            }
+            S::ForOfNext => {
+                const SHAPE_OFFSET: i32 =
+                    (JsObject::JIT_PROPERTIES_OFFSET + offset_of!(PropertyMap, shape)) as i32;
+                const INDEXED_OFFSET: i32 = (JsObject::JIT_PROPERTIES_OFFSET
+                    + PropertyMap::INDEXED_PROPERTIES_OFFSET)
+                    as i32;
+                let depth = usize::from(op.iter_depth) - 1;
+                let slot = frame.for_of_slots[depth];
+                let meta = ArrayIteratorMeta::new(&frame.function.realm);
+                if let Some((array_shape_inline, _, ip_valid_ptr, _, _)) = meta.inline_fast_ptrs() {
+                    self.dependencies.for_of_metas.push(Box::new(meta));
+                    let done_flag = self.builder.use_var(slot.done);
+                    let already_done = self.builder.ins().icmp_imm(IntCC::NotEqual, done_flag, 0);
+                    let step_block = self.builder.create_block();
+                    let next_done = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(already_done, next_done, &[], step_block, &[]);
+
+                    self.builder.switch_to_block(step_block);
+                    let ip_addr = self.word(ip_valid_ptr);
+                    let ip_valid =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), ip_addr, 0);
+                    let ip_invalid = self.builder.ins().icmp_imm(IntCC::Equal, ip_valid, 0);
+                    self.check(ip_invalid, miss);
+
+                    let arr = slot.arr.get(self.builder);
+                    let obj_ptr = self
+                        .builder
+                        .ins()
+                        .band_imm(arr.bits, JsValue::JIT_POINTER_MASK as i64);
+                    let raw_shape = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        obj_ptr,
+                        SHAPE_OFFSET + Shape::JIT_SHARED_POINTER_OFFSET as i32,
+                    );
+                    let wrong_shape = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        raw_shape,
+                        array_shape_inline as i64,
+                    );
+                    self.check(wrong_shape, miss);
+
+                    let len_bits = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        obj_ptr,
+                        JsObject::JIT_PAYLOAD_OFFSET as i32,
+                    );
+                    let len_tag = self.tag(len_bits);
+                    let len_not_i32 = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        len_tag,
+                        jit_tag(JsValue::JIT_INT32_TAG),
+                    );
+                    self.check(len_not_i32, miss);
+                    let len32 = self.builder.ins().ireduce(types::I32, len_bits);
+                    let len_invalid = self.builder.ins().icmp_imm(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        len32,
+                        i64::from(i32::MAX),
+                    );
+                    self.check(len_invalid, miss);
+                    let len64 = self.builder.ins().uextend(WORD, len32);
+
+                    let idx32 = self.builder.use_var(slot.idx);
+                    let idx = self.builder.ins().uextend(WORD, idx32);
+                    let at_end =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len64);
+                    let finish_block = self.builder.create_block();
+                    let load_block = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(at_end, finish_block, &[], load_block, &[]);
+
+                    self.builder.switch_to_block(finish_block);
+                    let one_i8 = self.builder.ins().iconst(types::I8, 1);
+                    self.builder.def_var(slot.done, one_i8);
+                    let undef = self.immediate(JsValue::undefined().jit_bits());
+                    slot.val.set(self.builder, undef);
+                    self.builder.ins().jump(next_done, &[]);
+
+                    self.builder.switch_to_block(load_block);
+                    let raw =
+                        self.builder
+                            .ins()
+                            .load(WORD, MemFlags::trusted(), obj_ptr, INDEXED_OFFSET);
+                    let (tag, hdr) = readable_dense_storage(
+                        self.builder,
+                        raw,
+                        IndexedProperties::JIT_DENSE_READONLY_ELEMENT_TAG,
+                        miss,
+                    );
+                    let vec_len = self.builder.ins().load(
+                        WORD,
+                        MemFlags::trusted(),
+                        hdr,
+                        IndexedProperties::JIT_THIN_VEC_LEN_OFFSET as i32,
+                    );
+                    let len_mismatch = self.builder.ins().icmp(IntCC::NotEqual, vec_len, len64);
+                    self.check(len_mismatch, miss);
+
+                    let is_i32 = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        tag,
+                        IndexedProperties::JIT_DENSE_I32_TAG,
+                    );
+                    let i32_block = self.builder.create_block();
+                    let check_f64 = self.builder.create_block();
+                    let f64_block = self.builder.create_block();
+                    let elem_block = self.builder.create_block();
+                    let got_val = self.builder.create_block();
+                    self.builder.append_block_param(got_val, WORD);
+                    self.builder
+                        .ins()
+                        .brif(is_i32, i32_block, &[], check_f64, &[]);
+
+                    self.builder.switch_to_block(i32_block);
+                    let i32_off = self.builder.ins().ishl_imm(idx, 2);
+                    let i32_addr = self.builder.ins().iadd(hdr, i32_off);
+                    let v32 = self.builder.ins().load(
+                        types::I32,
+                        MemFlags::trusted(),
+                        i32_addr,
+                        IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+                    );
+                    let boxed = self.integer_value(v32);
+                    self.builder.ins().jump(got_val, &[boxed.bits.into()]);
+
+                    self.builder.switch_to_block(check_f64);
+                    let is_float = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        tag,
+                        IndexedProperties::JIT_DENSE_F64_TAG,
+                    );
+                    self.builder
+                        .ins()
+                        .brif(is_float, f64_block, &[], elem_block, &[]);
+
+                    self.builder.switch_to_block(f64_block);
+                    let f64_off = self.builder.ins().ishl_imm(idx, 3);
+                    let f64_addr = self.builder.ins().iadd(hdr, f64_off);
+                    let vf64 = self.builder.ins().load(
+                        types::F64,
+                        MemFlags::trusted(),
+                        f64_addr,
+                        IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i32,
+                    );
+                    let fbits = self.float_bits(vf64);
+                    self.builder.ins().jump(got_val, &[fbits.into()]);
+
+                    self.builder.switch_to_block(elem_block);
+                    let elem_off = self.builder.ins().ishl_imm(idx, 3);
+                    let elem_base = self.builder.ins().iadd(hdr, elem_off);
+                    let elem_slot = self.builder.ins().iadd_imm(
+                        elem_base,
+                        IndexedProperties::JIT_THIN_VEC_DATA_OFFSET as i64,
+                    );
+                    self.retain_slot_no_gc(elem_slot, false, got_val, miss);
+
+                    self.builder.switch_to_block(got_val);
+                    let val_bits = self.builder.block_params(got_val)[0];
+                    slot.val.set(self.builder, Pair { bits: val_bits });
+                    let next_idx32 = self.builder.ins().iadd_imm(idx32, 1);
+                    self.builder.def_var(slot.idx, next_idx32);
+                    self.builder.ins().jump(next_done, &[]);
+
+                    self.builder.switch_to_block(next_done);
+                } else {
+                    self.builder.ins().jump(miss, &[]);
+                    next = None;
+                }
+            }
+            S::ForOfDone(dst) => {
+                let depth = usize::from(op.iter_depth) - 1;
+                let slot = frame.for_of_slots[depth];
+                let done_i8 = self.builder.use_var(slot.done);
+                reg(dst).set_bool(self.builder, done_i8);
+            }
+            S::ForOfValue(dst) => {
+                let depth = usize::from(op.iter_depth) - 1;
+                let slot = frame.for_of_slots[depth];
+                let val = slot.val.get(self.builder);
+                reg(dst).set_pair(self.builder, val);
+            }
+            S::ForOfReturn(val_reg, called_reg) => {
+                let depth = usize::from(op.iter_depth) - 1;
+                let slot = frame.for_of_slots[depth];
+                let done_flag = self.builder.use_var(slot.done);
+                let is_done = self.builder.ins().icmp_imm(IntCC::NotEqual, done_flag, 0);
+                let check_return = self.builder.create_block();
+                let closed = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(is_done, closed, &[], check_return, &[]);
+
+                self.builder.switch_to_block(check_return);
+                let meta = ArrayIteratorMeta::new(&frame.function.realm);
+                if let Some((_, _, ip_valid_ptr, _, _)) = meta.inline_fast_ptrs() {
+                    self.dependencies.for_of_metas.push(Box::new(meta));
+                    let ip_addr = self.word(ip_valid_ptr);
+                    let ip_valid =
+                        self.builder
+                            .ins()
+                            .load(types::I8, MemFlags::trusted(), ip_addr, 0);
+                    let ip_invalid = self.builder.ins().icmp_imm(IntCC::Equal, ip_valid, 0);
+                    self.check(ip_invalid, miss);
+                    self.builder.ins().jump(closed, &[]);
+                } else {
+                    self.builder.ins().jump(miss, &[]);
+                }
+
+                self.builder.switch_to_block(closed);
+                let undef = self.immediate(JsValue::undefined().jit_bits());
+                slot.val.set(self.builder, undef);
+                reg(val_reg).set_pair(self.builder, undef);
+                let zero_i8 = self.builder.ins().iconst(types::I8, 0);
+                reg(called_reg).set_bool(self.builder, zero_i8);
             }
             S::Power(dst, left, right) => {
                 let base = self.read_f64(reg(left), reg_ty(left), miss);

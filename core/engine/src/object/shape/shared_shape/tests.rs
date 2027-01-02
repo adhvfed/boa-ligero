@@ -6,7 +6,7 @@ use crate::{
     property::PropertyKey,
 };
 
-use super::{SharedShape, TransitionKey};
+use super::{SharedShape, TransitionKey, forward_transition::ForwardTransition};
 
 #[test]
 fn test_prune_property_on_counter_limit() {
@@ -249,7 +249,8 @@ fn replaying_a_detached_prefix_respects_the_property_transition_limit() {
     let prototype = JsObject::with_null_proto();
     let target = root.change_prototype_transition(Some(prototype.clone()));
     let attributes = SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE;
-    let cached: Vec<_> = (0..256)
+    let limit = ForwardTransition::property_limit(target.property_count());
+    let cached: Vec<_> = (0..limit)
         .map(|index| {
             target
                 .try_insert_property_transition(TransitionKey {
@@ -520,12 +521,13 @@ fn diverse_keys_keep_live_transitions_but_do_not_share_private_layouts() {
         });
         shape
     };
-    let live: Vec<_> = (0..256).map(append).collect();
+    let limit = ForwardTransition::property_limit(parent.property_count());
+    let live: Vec<_> = (0..limit).map(append).collect();
     assert!(live.iter().all(Shape::is_shared));
-    assert!(append(256).is_unique());
+    assert!(append(limit).is_unique());
     assert_eq!(append(0).to_addr_usize(), live[0].to_addr_usize());
-    let mut first = append(257);
-    let second = append(257);
+    let mut first = append(limit + 1);
+    let second = append(limit + 1);
     let extra = PropertyKey::from(crate::js_string!("extra"));
     first.insert_property_transition(TransitionKey {
         property_key: extra.clone(),
@@ -535,12 +537,12 @@ fn diverse_keys_keep_live_transitions_but_do_not_share_private_layouts() {
     assert!(second.lookup(&extra).is_none());
     assert_eq!(
         parent.forward_transitions().property_transitions_count().0,
-        256
+        limit
     );
 
     drop(live);
     boa_gc::force_collect();
-    assert!((0..256).any(|_| append(258).is_shared()));
+    assert!((0..256).any(|_| append(limit + 2).is_shared()));
 }
 
 #[test]

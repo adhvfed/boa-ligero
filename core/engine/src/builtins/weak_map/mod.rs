@@ -71,6 +71,20 @@ impl NativeWeakMap {
             .and_then(|entry| entry.value().map(|v| v.clone()))
     }
 
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn get_object_with<R>(
+        &self,
+        key: &Gc<ErasedVTableObject>,
+        f: impl FnOnce(&JsValue) -> R,
+    ) -> Option<R> {
+        self.objects.get_with(key, f)
+    }
+
     pub(crate) fn insert_symbol(&mut self, key: &JsSymbol, value: JsValue) {
         let symbols = self.symbols.get_mut();
         Self::prune_dead_symbols(symbols);

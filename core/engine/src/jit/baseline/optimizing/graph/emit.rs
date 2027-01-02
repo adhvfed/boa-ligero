@@ -56,38 +56,43 @@ use super::{
         Function, GlobalSlot, LeanContract, NativeTarget, ObjectRoots, RootSlots, SavedFrame,
         ShapeTarget, Tier, Value as NativeValue, WrittenGlobals, WrittenProperties,
     },
-    ACCUMULATOR_LOCATION, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache, ClassOrigin,
-    ConcatThird, ConstInstanceOfInfo, ConstructKind, ConstructSite, DirectConstructMeta,
-    DirectInitConstructMeta, Equality, FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT,
-    FieldRepContext, FloatDemandHint, FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic,
-    KnownType, LazyEnvArgs, LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, MaterializeTemplate,
-    ObjectLiteralMeta, Operation, OrdinaryConstructSite, RegUnboxedKind, Selected, Step,
-    StoreCache, UniqueOwnCache, UniqueOwnSlot, VClosureAbs, ValueClasses, ValueTypes,
-    VirtualClosureSite, VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable,
-    VirtualTypeContext, VirtualTypeTarget, append_owned_string, array_pop, array_push,
-    array_push_dense_grow, array_range, binding_env_poison_flag, captured_slot,
+    ACCUMULATOR_LOCATION, ArrayIteratorMeta, ArrayProtoMeta, BindingRef, Call, CapturedSlotsCache,
+    ClassOrigin, ConcatThird, ConstInstanceOfInfo, ConstructKind, ConstructSite, DataViewKind,
+    DataViewSiteCache, DirectConstructMeta, DirectInitConstructMeta, Equality,
+    FRAME_BINDING_INIT_DEF_VAR, FRAME_BINDING_INIT_WANT_SLOT, FieldRepContext, FloatDemandHint,
+    FrameBindingInit, InstanceOfCache, InstanceOfSlot, Intrinsic, KnownType, LazyEnvArgs,
+    LazyVmEnv, MAX_LIVE_OWNERS, MAX_REGISTERS, MaterializeTemplate, ObjectAssignSiteCache,
+    ObjectLiteralMeta, Operation, OrdinaryConstructSite, PrivateFieldSiteCache, RegUnboxedKind,
+    Selected, Step, StoreCache, UniqueOwnCache, UniqueOwnSlot, VClosureAbs, ValueClasses,
+    ValueTypes, VirtualClosureSite, VirtualConstructGuard, VirtualConstructMeta, VirtualStateTable,
+    VirtualTypeContext, VirtualTypeTarget, append_owned_string, array_join_jit, array_pop,
+    array_push, array_push_dense_grow, array_range, binding_env_poison_flag, captured_slot,
     concat_string_range, concat_strings, concat_strings_3, concat_strings_3_into_slot,
     construct_initialized_direct, construct_initialized_direct_2, construct_ordinary_receiver,
-    def_var_binding, define_own_property, drop_lazy_vm_env, equal,
-    fetch_captured_slots_batch_cached, find_const_instanceof_miss_chain, float_rem,
-    frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured, get_function,
-    get_private_field, global, global_declarative_slot, in_private, init_frame_binding,
-    init_frame_bindings_batch, inspect_const_instanceof, instance_of, is_proper_tail_return,
-    is_speculative_length_i32, is_speculative_store_ic, length, lexical_this,
-    mark_object_storage_non_gc_owned_jit, materialize_lazy_vm_env, materialize_live_virtual_object,
-    materialize_live_virtual_object_1, materialize_live_virtual_object_2,
-    materialize_live_virtual_object_2_any, materialize_live_virtual_object_2_prim,
-    materialize_live_virtual_object_2_prim_slack, materialize_live_virtual_object_2_slack,
-    materialize_live_virtual_object_3, materialize_live_virtual_object_3_prim,
-    materialize_live_virtual_object_state, materialize_virtual_arguments,
-    materialize_virtual_array, materialize_virtual_closure, materialize_virtual_object,
-    materialize_virtual_object_state, math_pow, math_random, new_array, new_array_one,
-    new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
-    new_object_literal_i32_array_concat3, push_array, read, read_indexed, read_unique,
-    set_private_field, string_char_at, string_char_code_at, to_string_primitive, truthy,
-    type_name_index, type_of, verify_const_deps, verify_const_deps_inner, verify_field_reps,
-    verify_field_reps_inner, write, write_captured, write_dense_element_slot, write_global,
-    write_global_declarative, write_indexed, write_new_object_slot, write_object_slot, write_slot,
+    dataview_get_cached, dataview_get_jit, dataview_set_jit, def_var_binding, define_own_property,
+    drop_lazy_vm_env, equal, fetch_captured_slots_batch_cached, find_const_instanceof_miss_chain,
+    float_rem, frame_binding_env_poison_flag, frame_captured_slot, frame_write_captured,
+    get_function, get_private_field, get_private_field_cached, global, global_declarative_slot,
+    in_private, init_frame_binding, init_frame_bindings_batch, inspect_const_instanceof,
+    instance_of, is_proper_tail_return, is_speculative_length_i32, is_speculative_store_ic, length,
+    lexical_this, map_get_jit, map_has_jit, map_set_jit, mark_object_storage_non_gc_owned_jit,
+    materialize_lazy_vm_env, materialize_live_virtual_object, materialize_live_virtual_object_1,
+    materialize_live_virtual_object_2, materialize_live_virtual_object_2_any,
+    materialize_live_virtual_object_2_prim, materialize_live_virtual_object_2_prim_slack,
+    materialize_live_virtual_object_2_slack, materialize_live_virtual_object_3,
+    materialize_live_virtual_object_3_prim, materialize_live_virtual_object_state,
+    materialize_virtual_arguments, materialize_virtual_array, materialize_virtual_closure,
+    materialize_virtual_object, materialize_virtual_object_state, math_pow, math_random, new_array,
+    new_array_one, new_empty_object, new_i32_array, new_i32_array_into_slot, new_object_literal,
+    new_object_literal_i32_array_concat3, object_assign_cached_jit, object_assign_jit,
+    object_keys_jit, push_array, read, read_indexed, read_property_by_string, read_unique,
+    set_add_jit, set_has_jit, set_private_field, set_private_field_cached, string_char_at,
+    string_char_code_at, string_index_of_jit, string_slice_jit, string_split_jit,
+    to_string_primitive, truthy, type_name_index, type_of, verify_const_deps,
+    verify_const_deps_inner, verify_field_reps, verify_field_reps_inner, weakmap_get_jit,
+    weakmap_has_jit, weakmap_set_jit, write, write_captured, write_dense_element_slot,
+    write_global, write_global_declarative, write_indexed, write_new_object_slot,
+    write_object_slot, write_slot,
 };
 #[cfg(not(feature = "trace"))]
 use super::{
@@ -714,6 +719,11 @@ pub(in super::super) struct Dependencies {
         clippy::vec_box,
         reason = "each metadata address is embedded in generated code before the vec finishes growing"
     )]
+    for_of_metas: Vec<Box<ArrayIteratorMeta>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each metadata address is embedded in generated code before the vec finishes growing"
+    )]
     direct_construct_caches: Vec<Box<DirectConstructMeta>>,
     #[allow(
         clippy::vec_box,
@@ -757,6 +767,22 @@ pub(in super::super) struct Dependencies {
         reason = "each cache address is embedded in generated code before the vec finishes growing"
     )]
     fast_call_caches: Vec<Box<FastCallCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    #[unsafe_ignore_trace]
+    private_field_caches: Vec<Box<PrivateFieldSiteCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    dataview_caches: Vec<Box<DataViewSiteCache>>,
+    #[allow(
+        clippy::vec_box,
+        reason = "each cache address is embedded in generated code before the vec finishes growing"
+    )]
+    object_assign_caches: Vec<Box<ObjectAssignSiteCache>>,
     #[unsafe_ignore_trace]
     targets: Vec<Rc<NativeTarget>>,
     #[unsafe_ignore_trace]
@@ -1199,6 +1225,7 @@ pub(in super::super) fn compile(
         active_frames: Vec::new(),
         call_result: ScratchSlot::default(),
         slot_cache: FxHashMap::default(),
+        private_slot_cache: FxHashMap::default(),
         return_slot_cache: ReturnMerge::Disabled,
         collect_next_return_slot_cache: false,
         last_return_slot_cache: None,
@@ -2250,6 +2277,9 @@ struct Emitter<'a, 'b> {
     /// Straight-line / single-predecessor property value cache for the current
     /// frame, keyed by `(receiver_alias, property_name)`.
     slot_cache: FxHashMap<(u32, JsString), CachedSlot>,
+    /// Straight-line basic-block cache for private field reads/writes:
+    /// `(code_ptr, obj_alias, private_name_index) -> (slot_ptr, value)`.
+    private_slot_cache: FxHashMap<(usize, u32, usize), (Value, Pair)>,
     /// Intersected `slot_cache` entries (keyed by `(receiver_alias, property_name)`)
     /// observed across all `Step::Return` paths of a single-arm inlined callee.
     return_slot_cache: ReturnMerge<FxHashMap<(u32, JsString), CachedSlot>>,

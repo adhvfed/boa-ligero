@@ -613,6 +613,13 @@ impl JsValue {
         drop(self);
     }
 
+    /// Creates a new `0` integer value in a `const` context.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn integer_zero() -> Self {
+        Self::from_inner(inner::InnerValue::integer32(0))
+    }
+
     /// Creates a new `undefined` value.
     ///
     /// # Examples

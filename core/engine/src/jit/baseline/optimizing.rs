@@ -147,6 +147,13 @@ struct LoopDeopt {
 /// chain. Keeping `ObjectRoots` out-of-line in the caller's stack frame lets
 /// `OptimizingTier::run` register it once with `boa_gc::with_roots` without
 /// aliasing `&mut Activation` in helper or loop-deopt paths.
+struct ExitArrayIterator {
+    array: JsObject,
+    next_index: u64,
+    last_value: JsValue,
+    done: bool,
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent runtime flags for the active JIT invocation"
@@ -180,6 +187,8 @@ struct Activation {
     exit_frames: Vec<Snapshot>,
     construct_exit_indices: Vec<usize>,
     exit_environments: Vec<(usize, EnvironmentStack)>,
+    pending_exit_iterators: Vec<ExitArrayIterator>,
+    exit_iterators: Vec<(usize, Vec<ExitArrayIterator>)>,
     #[allow(
         clippy::vec_box,
         reason = "boxed JsValue pointers must remain stable across Vec growth during deopt materialization"
@@ -467,6 +476,8 @@ impl Activation {
                 exit_frames: _,
                 construct_exit_indices: _,
                 exit_environments: _,
+                pending_exit_iterators: _,
+                exit_iterators: _,
                 exit_virtuals: _,
                 call_exit: _,
                 loop_deopt: _,
@@ -515,6 +526,8 @@ impl Activation {
             (&raw mut (*ptr).exit_frames).write(Vec::new());
             (&raw mut (*ptr).construct_exit_indices).write(Vec::new());
             (&raw mut (*ptr).exit_environments).write(Vec::new());
+            (&raw mut (*ptr).pending_exit_iterators).write(Vec::new());
+            (&raw mut (*ptr).exit_iterators).write(Vec::new());
             (&raw mut (*ptr).exit_virtuals).write(Vec::new());
             (&raw mut (*ptr).call_exit).write(None);
             (&raw mut (*ptr).loop_deopt).write(None);
@@ -589,6 +602,21 @@ impl Activation {
     unsafe fn push_object_bits_unrooted_raw(&self, obj_bits: u64) -> u64 {
         // SAFETY: `objects` remains valid for the duration of the activation.
         unsafe { (*self.objects).push_object_bits_unrooted_raw(obj_bits) }
+    }
+
+    fn push_value_bits(&self, value: JsValue) -> u64 {
+        let bits = value.jit_bits();
+        if (bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
+            return bits;
+        }
+        if value.is_object() {
+            let out = self.push_object_bits(value.into_object().expect("checked object"));
+            if out == 0 { DEOPT_SENTINEL } else { out }
+        } else if self.roots.push(value).is_null() {
+            DEOPT_SENTINEL
+        } else {
+            bits
+        }
     }
 
     fn push_root(&self, value: JsValue) -> *const JsValue {
@@ -1831,6 +1859,8 @@ extern "C" fn rollback_pure_construct_exit(
         activation.exit_frames.clear();
         activation.construct_exit_indices.clear();
         activation.exit_environments.clear();
+        activation.pending_exit_iterators.clear();
+        activation.exit_iterators.clear();
         activation.exit_virtuals.clear();
         activation.call_exit = None;
     }
@@ -1878,6 +1908,27 @@ impl ExitSite {
     }
 }
 
+extern "C" fn record_exit_array_iterator(
+    activation: *mut Activation,
+    arr_bits: u64,
+    next_idx: u64,
+    val_bits: u64,
+    done: u8,
+) {
+    // SAFETY: `activation`, `arr_bits`, and `val_bits` are live during cold exit capture.
+    let activation = unsafe { &mut *activation };
+    let array = unsafe { Value::from_bits(arr_bits).clone_value() }
+        .into_object()
+        .expect("for-of array iterator receiver");
+    let last_value = unsafe { Value::from_bits(val_bits).clone_value() };
+    activation.pending_exit_iterators.push(ExitArrayIterator {
+        array,
+        next_index: next_idx,
+        last_value,
+        done: done != 0,
+    });
+}
+
 extern "C" fn capture_exit_frame<const LOOP_DEOPT: bool>(
     activation: *mut Activation,
     function: *const Function,
@@ -1894,6 +1945,7 @@ extern "C" fn capture_exit_frame<const LOOP_DEOPT: bool>(
         && boundary.outcome.is_some()
         && !boundary.resumed_nested
     {
+        activation.pending_exit_iterators.clear();
         return;
     }
     let function = unsafe { &*function };
@@ -1949,6 +2001,10 @@ extern "C" fn capture_exit_frame<const LOOP_DEOPT: bool>(
     }
     if site.is_construct() {
         activation.construct_exit_indices.push(idx);
+    }
+    if !activation.pending_exit_iterators.is_empty() {
+        let iters = std::mem::take(&mut activation.pending_exit_iterators);
+        activation.exit_iterators.push((idx, iters));
     }
     activation.exit_frames.push(snapshot);
 }
@@ -2074,10 +2130,24 @@ impl Snapshot {
         if let Some(environments) = environments {
             *ctx.vm.frame_mut().environments_mut() = environments;
         }
-        self.restore_state(ctx);
+        self.restore_state(ctx, Vec::new());
     }
 
-    fn restore_state(self, ctx: &mut Context) {
+    fn restore_with_iterators(
+        self,
+        ctx: &mut Context,
+        entry: bool,
+        is_construct: bool,
+        environments: Option<EnvironmentStack>,
+        iterators: Vec<ExitArrayIterator>,
+    ) {
+        self.restore(ctx, entry, is_construct, environments);
+        if !iterators.is_empty() {
+            restore_exit_iterators(ctx, iterators);
+        }
+    }
+
+    fn restore_state(self, ctx: &mut Context, iterators: Vec<ExitArrayIterator>) {
         let frame = ctx.vm.frame_mut();
         frame.pc = self.pc;
         frame.loop_iteration_count = self.loop_iterations;
@@ -2092,6 +2162,45 @@ impl Snapshot {
             ctx.vm.stack.push(value);
         }
         ctx.vm.set_return_value(self.accumulator);
+        if !iterators.is_empty() {
+            restore_exit_iterators(ctx, iterators);
+        }
+    }
+}
+
+fn restore_exit_iterators(ctx: &mut Context, iterators: Vec<ExitArrayIterator>) {
+    use crate::{
+        builtins::{
+            array::ArrayIterator,
+            iterable::{IteratorRecord, create_iter_result_object},
+        },
+        property::{PropertyKey, PropertyNameKind},
+    };
+
+    let iter_proto = ctx.intrinsics().objects().iterator_prototypes().array();
+    let next_key: PropertyKey = crate::js_string!("next").into();
+    let next_method = iter_proto
+        .borrow()
+        .properties()
+        .shape
+        .lookup(&next_key)
+        .map_or_else(JsValue::undefined, |slot| {
+            iter_proto.borrow().properties().storage[slot.index as usize].clone()
+        });
+    for iter in iterators {
+        let arr_opt = (!iter.done).then_some(iter.array);
+        let iterator_obj = ArrayIterator::create_array_iterator_at(
+            arr_opt,
+            PropertyNameKind::Value,
+            iter.next_index,
+            ctx,
+        );
+        let last_result = create_iter_result_object(iter.last_value, iter.done, ctx)
+            .into_object()
+            .expect("iterator result object");
+        let record =
+            IteratorRecord::from_parts(iterator_obj, next_method.clone(), iter.done, last_result);
+        ctx.vm.push_iterator(record);
     }
 }
 
@@ -2729,6 +2838,10 @@ fn try_fast_construct(
             (*activation)
                 .exit_environments
                 .retain(|(idx, _)| *idx < exit_base);
+            (*activation).pending_exit_iterators.clear();
+            (*activation)
+                .exit_iterators
+                .retain(|(idx, _)| *idx < exit_base);
             (*activation).call_exit = saved_call_exit;
         }
         if !tail_call_bounced && !stack_overflow {
@@ -3259,6 +3372,8 @@ fn try_fast_call(
         let construct_indices =
             std::mem::take(unsafe { &mut (*activation).construct_exit_indices });
         let mut exit_environments = std::mem::take(unsafe { &mut (*activation).exit_environments });
+        let mut exit_iterators = std::mem::take(unsafe { &mut (*activation).exit_iterators });
+        unsafe { (*activation).pending_exit_iterators.clear() };
         let tail_call_bounced =
             unsafe { std::mem::replace(&mut (*activation).tail_call_bounced, false) };
         let stack_overflow = unsafe { std::mem::replace(&mut (*activation).stack_overflow, false) };
@@ -3307,11 +3422,16 @@ fn try_fast_call(
                 .iter()
                 .position(|(idx, _)| *idx == orig_idx)
                 .map(|pos| exit_environments.swap_remove(pos).1);
-            exit_frame.restore(
+            let iterators = exit_iterators
+                .iter()
+                .position(|(idx, _)| *idx == orig_idx)
+                .map_or_else(Vec::new, |pos| exit_iterators.swap_remove(pos).1);
+            exit_frame.restore_with_iterators(
                 ctx,
                 false,
                 construct_indices.contains(&orig_idx),
                 environments,
+                iterators,
             );
         }
         let before_obj_epoch = JsObject::object_mutation_epoch();
@@ -6711,6 +6831,8 @@ impl PreparedEntry {
         });
         let construct_indices = std::mem::take(&mut activation.construct_exit_indices);
         let mut exit_environments = std::mem::take(&mut activation.exit_environments);
+        let mut exit_iterators = std::mem::take(&mut activation.exit_iterators);
+        activation.pending_exit_iterators.clear();
         with_roots(objects, || {
             if !PREPARED {
                 ctx.vm.frame_mut().pc = continuation;
@@ -6718,6 +6840,10 @@ impl PreparedEntry {
             let total = frames.len();
             for (orig_idx, frame) in frames.into_iter().enumerate().rev() {
                 let is_entry = orig_idx + 1 == total;
+                let iterators = exit_iterators
+                    .iter()
+                    .position(|(idx, _)| *idx == orig_idx)
+                    .map_or_else(Vec::new, |pos| exit_iterators.swap_remove(pos).1);
                 if PREPARED && is_entry {
                     let current = ctx.vm.frame_mut();
                     current.mark_jit_entry_attempted();
@@ -6728,17 +6854,18 @@ impl PreparedEntry {
                     {
                         current.mark_this_value_cached();
                     }
-                    frame.restore_state(ctx);
+                    frame.restore_state(ctx, iterators);
                 } else {
                     let environments = exit_environments
                         .iter()
                         .position(|(idx, _)| *idx == orig_idx)
                         .map(|pos| exit_environments.swap_remove(pos).1);
-                    frame.restore(
+                    frame.restore_with_iterators(
                         ctx,
                         is_entry,
                         construct_indices.contains(&orig_idx),
                         environments,
+                        iterators,
                     );
                 }
             }
@@ -7062,21 +7189,45 @@ pub(in crate::jit) fn try_call_with_viability(
     {
         return try_function_prototype_call(ctx, argc, pc, next, viable);
     }
-    if let Some(kind) = graph::Intrinsic::of(callee, argc) {
-        with_native_backend(ctx, |ctx, backend| {
-            let Some(tier) = backend.optimizing.as_mut() else {
-                return;
-            };
-            let site = (ctx.vm.frame().code_block().debug_id, pc);
-            if tier.intrinsics.len() < MAX_SITES {
-                tier.intrinsics.entry(site).or_insert_with(|| {
-                    (
-                        ctx.vm.stack.calling_convention_get_function(argc).clone(),
-                        kind,
-                    )
-                });
-            }
-        });
+    if ctx.vm.frame().realm.addr() == ctx.active_jit_realm_addr {
+        if let Some(kind) = graph::Intrinsic::of(callee, argc) {
+            let same_realm = callee
+                .as_object_borrowed()
+                .and_then(|object| {
+                    object
+                        .downcast_ref::<NativeFunctionObject>()
+                        .map(|native| native.realm.as_ref() == Some(&ctx.vm.frame().realm))
+                })
+                .unwrap_or(false);
+            with_native_backend(ctx, |ctx, backend| {
+                let Some(tier) = backend.optimizing.as_mut() else {
+                    return;
+                };
+                let site = (ctx.vm.frame().code_block().debug_id, pc);
+                if same_realm {
+                    if tier.intrinsics.len() < MAX_SITES {
+                        tier.intrinsics.entry(site).or_insert_with(|| {
+                            (
+                                ctx.vm.stack.calling_convention_get_function(argc).clone(),
+                                kind,
+                            )
+                        });
+                    }
+                } else if tier.boundary_calls.len() < MAX_SITES {
+                    tier.boundary_calls.insert(site);
+                }
+            });
+        } else if callee.is_callable() {
+            with_native_backend(ctx, |ctx, backend| {
+                let Some(tier) = backend.optimizing.as_mut() else {
+                    return;
+                };
+                let site = (ctx.vm.frame().code_block().debug_id, pc);
+                if tier.boundary_calls.len() < MAX_SITES {
+                    tier.boundary_calls.insert(site);
+                }
+            });
+        }
     }
     None
 }

@@ -885,6 +885,7 @@ impl Emitter<'_, '_> {
                     (&next_callers[..], None, true)
                 };
                 self.slot_cache.clear();
+                self.private_slot_cache.clear();
                 self.function(
                     ctor_fn,
                     ctor_selected,

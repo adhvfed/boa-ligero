@@ -2,7 +2,9 @@
 
 use crate::{
     Context, JsData, JsResult, JsValue,
-    builtins::map::ordered_map::{EmptySlots, IterationLocks, MapKey},
+    builtins::map::ordered_map::{
+        EmptySlots, IterationLocks, MapKey, OrderedCollectionBuildHasher,
+    },
 };
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::IndexSet;
@@ -11,7 +13,7 @@ use std::{fmt::Debug, rc::Rc};
 /// A type wrapping `indexmap::IndexSet`
 #[derive(Default, Clone, Finalize, JsData)]
 pub struct OrderedSet {
-    inner: IndexSet<MapKey>,
+    inner: IndexSet<MapKey, OrderedCollectionBuildHasher>,
     locks: IterationLocks,
     empty: EmptySlots,
 }
@@ -41,7 +43,7 @@ impl OrderedSet {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            inner: IndexSet::with_capacity(capacity),
+            inner: IndexSet::with_capacity_and_hasher(capacity, OrderedCollectionBuildHasher),
             locks: IterationLocks::default(),
             empty: EmptySlots::default(),
         }
@@ -83,6 +85,16 @@ impl OrderedSet {
     pub fn add(&mut self, value: JsValue) -> bool {
         self.compact_if_idle();
         self.inner.insert(MapKey::Key(value))
+    }
+
+    /// Add `value` without cloning it when already present.
+    #[inline]
+    pub(crate) fn add_ref(&mut self, value: &JsValue) -> bool {
+        self.compact_if_idle();
+        if self.inner.contains(value) {
+            return false;
+        }
+        self.inner.insert(MapKey::Key(value.clone()))
     }
 
     /// Delete the `value` from the set and return true if successful

@@ -62,6 +62,32 @@ impl ArrayIterator {
         }
     }
 
+    /// Creates an `ArrayIterator` starting at an explicit `next_index` (or
+    /// exhausted when `array` is `None`), used when materializing a virtual
+    /// `for..of` iterator on JIT deoptimization.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn create_array_iterator_at(
+        array: Option<JsObject>,
+        kind: PropertyNameKind,
+        next_index: u64,
+        context: &Context,
+    ) -> JsObject {
+        JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            context.intrinsics().objects().iterator_prototypes().array(),
+            Self {
+                array,
+                next_index,
+                kind,
+            },
+        )
+        .upcast()
+    }
+
     /// `CreateArrayIterator( array, kind )`
     ///
     /// Creates a new iterator over the given array.

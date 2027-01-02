@@ -195,20 +195,42 @@ impl ForwardTransition {
     }
 
     /// A dynamic insertion may see a different key on every object.
-    /// Once a map is full, periodically retry pruning even if no new
-    /// transition can be inserted. Live transitions remain reusable.
-    pub(super) fn has_property_capacity(&self) -> bool {
-        // Allow one full pruning interval of distinct alternatives.
-        const LIMIT: usize = u8::MAX as usize + 1;
+    /// Depth-0 shapes (such as the empty `{}` object shape for a prototype)
+    /// fan out across all distinct first-property names in a realm and web
+    /// application, so they get a larger transition table than deeper shapes.
+    /// Once full, prune dead weak entries immediately if any insertions have
+    /// occurred since the last prune so collected shapes never force live
+    /// objects into `UniqueShape`.
+    pub(super) const ROOT_PROPERTY_LIMIT: usize = 4096;
+    pub(super) const DEEP_PROPERTY_LIMIT: usize = u8::MAX as usize + 1;
+
+    #[inline]
+    pub(super) const fn property_limit(property_count: u32) -> usize {
+        if property_count == 0 {
+            Self::ROOT_PROPERTY_LIMIT
+        } else {
+            Self::DEEP_PROPERTY_LIMIT
+        }
+    }
+
+    pub(super) fn has_property_capacity(&self, property_count: u32) -> bool {
+        let limit = Self::property_limit(property_count);
         let mut this = self.inner.borrow_mut();
         let Some(transitions) = this.properties.as_deref_mut() else {
             return true;
         };
-        if transitions.map.len() < LIMIT {
+        if transitions.map.len() < limit {
             return true;
         }
+        if transitions.insertion_count_since_prune > 0 {
+            transitions.insertion_count_since_prune = 0;
+            transitions.map.retain(|_, v| v.is_upgradable());
+            if transitions.map.len() < limit {
+                return true;
+            }
+        }
         transitions.prune_if_due();
-        transitions.map.len() < LIMIT
+        transitions.map.len() < limit
     }
 
     /// Get the prototype transition recorded for the address of `key`, return [`None`] otherwise.

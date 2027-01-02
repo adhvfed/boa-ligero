@@ -1345,7 +1345,10 @@ impl SharedShape {
         if let Some(shape) = self.cached_insertion(&key) {
             return Ok(shape);
         }
-        if !self.forward_transitions().has_property_capacity() {
+        if !self
+            .forward_transitions()
+            .has_property_capacity(self.property_count())
+        {
             return Err(key);
         }
         Ok(self.new_insertion(key))
@@ -1797,6 +1800,44 @@ impl SharedShape {
     #[inline]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
         self.index_of(key).map(|(_, slot)| slot)
+    }
+
+    /// Zero-clone string-key lookup optimized for small shapes (`<= 8` properties),
+    /// comparing `JsString` pointers before content equality to skip `PropertyKey`
+    /// cloning and hash probing.
+    #[inline]
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn lookup_str(&self, key: &crate::JsString) -> Option<Slot> {
+        let property_count = self.property_count();
+        if property_count == 0 {
+            return None;
+        }
+        if property_count <= 8 {
+            let property_table_inner = self.property_table().inner().borrow();
+            for (idx, (entry_key, entry_slot)) in property_table_inner.keys
+                [..property_count as usize]
+                .iter()
+                .enumerate()
+            {
+                if let PropertyKey::String(entry_str) = entry_key
+                    && (crate::JsString::ptr_eq(entry_str, key) || entry_str == key)
+                {
+                    let mut slot = *entry_slot;
+                    if let Some(attributes) = self.inner.attributes.as_deref()
+                        && let Some(attributes) = attributes.get(idx)
+                    {
+                        slot.attributes = *attributes;
+                    }
+                    return Some(slot);
+                }
+            }
+            return None;
+        }
+        self.lookup(&PropertyKey::String(key.clone()))
     }
 
     /// The index of a property in insertion order, and its slot with its attributes in this shape.

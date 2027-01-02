@@ -641,6 +641,10 @@ impl Emitter<'_, '_> {
                 push_vobj_boxed_fields(&mut slots, vobj);
             }
         }
+        for iter_slot in &frame.for_of_slots {
+            slots.push(iter_slot.arr);
+            slots.push(iter_slot.val);
+        }
         let total_owners = slots.len() + lazy_own_count + ancestor_own_count;
         if total_owners > MAX_LIVE_OWNERS {
             self.builder.ins().jump(done, &[]);

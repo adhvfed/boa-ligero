@@ -447,6 +447,14 @@ impl Emitter<'_, '_> {
         );
         let site = self.builder.ins().iconst(WORD, site.0.cast_signed());
         let iterations = snapshot.loop_iterations.unwrap_or_else(|| self.word(0));
+        for &(arr, idx, val, done) in &snapshot.iter_slots {
+            let idx64 = self.builder.ins().uextend(WORD, idx);
+            self.invoke(
+                self.signatures.record_exit_iter,
+                runtime::record_exit_array_iterator as *const () as usize,
+                &[self.activation, arr, idx64, val, done],
+            );
+        }
         self.invoke(
             self.signatures.capture,
             runtime::capture_exit_frame::<LOOP_DEOPT> as *const () as usize,

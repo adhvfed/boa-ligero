@@ -1237,6 +1237,9 @@ impl Array {
                         context,
                     )
                 }),
+                IndexedPropertiesRef::DenseElement(elements) => elements
+                    .get(..len)
+                    .and_then(|slice| Self::try_join_dense_latin1_strings(slice, bytes, context)),
                 _ => None,
             };
             if let Some(joined) = joined {
@@ -1314,6 +1317,172 @@ impl Array {
             return Ok(StaticJsStrings::EMPTY_STRING);
         }
         element.to_string(context)
+    }
+
+    /// Zero-clone fast path for joining a dense array of Latin-1 strings (and
+    /// null/undefined entries) with a Latin-1 separator.
+    fn try_join_dense_latin1_strings(
+        elements: &[JsValue],
+        separator: &[u8],
+        context: &mut Context,
+    ) -> Option<JsResult<JsString>> {
+        let mut total_len =
+            (elements.len().saturating_sub(1) as u64).saturating_mul(separator.len() as u64);
+        for elem in elements {
+            if let Some(s) = elem.as_string_borrowed() {
+                let s_str = s.as_str();
+                let bytes = s_str.as_latin1()?;
+                total_len = total_len.saturating_add(bytes.len() as u64);
+            } else if !elem.is_null_or_undefined() {
+                return None;
+            }
+        }
+        if total_len > String::MAX_STRING_LENGTH as u64 {
+            return Some(Err(JsNativeError::range()
+                .with_message("Invalid string length")
+                .into()));
+        }
+        if let Err(err) = context.consume_native_loop_iterations(elements.len() as u64) {
+            return Some(Err(err));
+        }
+        if let Err(err) = context.charge_native_work(total_len) {
+            return Some(Err(err.into()));
+        }
+        let mut result = Latin1JsStringBuilder::with_capacity(total_len as usize);
+        for (i, elem) in elements.iter().enumerate() {
+            if i != 0 && !separator.is_empty() {
+                result.extend_from_slice(separator);
+            }
+            if let Some(s) = elem.as_string_borrowed() {
+                let s_str = s.as_str();
+                let bytes = s_str.as_latin1().expect("checked Latin-1 above");
+                result.extend_from_slice(bytes);
+            }
+        }
+        // SAFETY: All pieces and separator were verified to be Latin-1.
+        Some(Ok(unsafe { result.build_as_latin1() }))
+    }
+
+    /// Spec-exact fast path for `Array.prototype.join` used by the optimizing
+    /// JIT intrinsic. Handles dense arrays of Latin-1 strings/nullish or i32s
+    /// with a Latin-1 separator and no observable JS side effects.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn try_join_dense_jit(
+        this: &JsValue,
+        sep: Option<&JsValue>,
+        context: &Context,
+    ) -> Option<JsString> {
+        if context.exceeds_runtime_limits() {
+            return None;
+        }
+        let object = this.as_object_borrowed()?;
+        if !object.is_array() {
+            return None;
+        }
+        let sep_borrow = match sep {
+            None => None,
+            Some(v) if v.is_undefined() => None,
+            Some(v) => Some(v.as_string_borrowed()?),
+        };
+        let sep_str = sep_borrow.as_ref().map(|s| s.as_str());
+        let sep_bytes: &[u8] = match &sep_str {
+            None => b",",
+            Some(s) => s.as_latin1()?,
+        };
+        let array = object.try_borrow().ok()?;
+        if array.properties().shape.to_addr_usize()
+            != context
+                .intrinsics()
+                .templates()
+                .array()
+                .shape()
+                .to_addr_usize()
+        {
+            return None;
+        }
+        let len = usize::try_from(array.properties().storage[0].as_i32()?).ok()?;
+        if len == 0 {
+            return Some(StaticJsStrings::EMPTY_STRING);
+        }
+        if context.requires_execution_checkpoints() && len > 1024 {
+            return None;
+        }
+        match array.properties().indexed_properties().as_ref() {
+            IndexedPropertiesRef::DenseElement(elements) if elements.len() == len => {
+                if len == 1 {
+                    let elem = &elements[0];
+                    if let Some(s) = elem.as_string_borrowed() {
+                        return Some(s.clone());
+                    }
+                    if elem.is_null_or_undefined() {
+                        return Some(StaticJsStrings::EMPTY_STRING);
+                    }
+                    return None;
+                }
+                let mut total_len = ((len - 1) as u64).saturating_mul(sep_bytes.len() as u64);
+                for elem in elements {
+                    if let Some(s) = elem.as_string_borrowed() {
+                        let s_str = s.as_str();
+                        let bytes = s_str.as_latin1()?;
+                        total_len = total_len.saturating_add(bytes.len() as u64);
+                    } else if !elem.is_null_or_undefined() {
+                        return None;
+                    }
+                }
+                if total_len > String::MAX_STRING_LENGTH as u64
+                    || (context.requires_execution_checkpoints()
+                        && total_len > NATIVE_WORK_CHUNK as u64)
+                {
+                    return None;
+                }
+                let mut result = Latin1JsStringBuilder::with_capacity(total_len as usize);
+                for (i, elem) in elements.iter().enumerate() {
+                    if i != 0 && !sep_bytes.is_empty() {
+                        result.extend_from_slice(sep_bytes);
+                    }
+                    if let Some(s) = elem.as_string_borrowed() {
+                        let s_str = s.as_str();
+                        let bytes = s_str.as_latin1().expect("checked Latin-1");
+                        result.extend_from_slice(bytes);
+                    }
+                }
+                // SAFETY: All pieces and separator were verified to be Latin-1.
+                Some(unsafe { result.build_as_latin1() })
+            }
+            IndexedPropertiesRef::DenseI32(numbers) if numbers.len() == len => {
+                if context.requires_execution_checkpoints() && sep_bytes.len() > NATIVE_WORK_CHUNK {
+                    return None;
+                }
+                let min_len = (len as u64)
+                    .saturating_add(((len - 1) as u64).saturating_mul(sep_bytes.len() as u64));
+                if min_len > String::MAX_STRING_LENGTH as u64
+                    || (context.requires_execution_checkpoints()
+                        && min_len > NATIVE_WORK_CHUNK as u64)
+                {
+                    return None;
+                }
+                let mut buf = itoa::Buffer::new();
+                let mut result = Latin1JsStringBuilder::with_capacity(len.min(1024) * 4);
+                for (i, &n) in numbers.iter().enumerate() {
+                    if i != 0 && !sep_bytes.is_empty() {
+                        result.extend_from_slice(sep_bytes);
+                    }
+                    let digits = buf.format(n).as_bytes();
+                    if result.len() as u64 + digits.len() as u64 > String::MAX_STRING_LENGTH as u64
+                    {
+                        return None;
+                    }
+                    result.extend_from_slice(digits);
+                }
+                // SAFETY: Separator is Latin-1 and decimal digits are ASCII.
+                Some(unsafe { result.build_as_latin1() })
+            }
+            _ => None,
+        }
     }
 
     /// Formats unboxed numbers into the result instead of allocating a string
@@ -3341,6 +3510,17 @@ impl Array {
             return Ok(obj.into());
         }
 
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(any(feature = "trace", feature = "jsvalue-enum"))
+        ))]
+        if let Some(cmp) = comparefn.as_ref()
+            && let Some(result) = Self::sort_integers(&obj, len, cmp, true, context)
+        {
+            return Ok(result);
+        }
+
         // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
         let sort_compare =
             |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
@@ -3443,6 +3623,17 @@ impl Array {
 
         // 3. Let len be ? LengthOfArrayLike(O).
         let len = o.length_of_array_like(context)?;
+
+        #[cfg(all(
+            feature = "jit",
+            target_pointer_width = "64",
+            not(any(feature = "trace", feature = "jsvalue-enum"))
+        ))]
+        if let Some(cmp) = comparefn.as_ref()
+            && let Some(result) = Self::sort_integers(&o, len, cmp, false, context)
+        {
+            return Ok(result);
+        }
 
         // 4. Let A be ? ArrayCreate(len).
         let arr = Array::array_create(len, None, context)?;

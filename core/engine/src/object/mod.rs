@@ -70,6 +70,41 @@ thread_local! {
     /// cleared before removal in `take_private_elements`.
     static PRIVATE_HOT_CACHE: UnsafeCell<[PrivateHotCacheEntry; PRIVATE_HOT_CACHE_SIZE]> =
         const { UnsafeCell::new([PrivateHotCacheEntry::EMPTY; PRIVATE_HOT_CACHE_SIZE]) };
+
+    /// Monotonic epoch bumped whenever any `Vec<PrivateSlot>` buffer in `PRIVATE_ELEMENTS`
+    /// is potentially reallocated or removed (on finalization). Never bumped on in-place
+    /// private field reads or writes, allowing JIT inline caches to validate cached
+    /// `*mut PrivateSlot` pointers with a single 64-bit load and compare.
+    static PRIVATE_ELEMENTS_EPOCH: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Returns the current private-elements structural epoch for this thread.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[inline]
+pub(crate) fn private_elements_epoch() -> u64 {
+    PRIVATE_ELEMENTS_EPOCH.with(Cell::get)
+}
+
+/// Returns a raw pointer to the thread-local private-elements structural epoch word.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[inline]
+pub(crate) fn private_elements_epoch_ptr() -> *const u64 {
+    PRIVATE_ELEMENTS_EPOCH.with(Cell::as_ptr).cast_const()
+}
+
+#[inline]
+fn bump_private_elements_epoch() {
+    let _ = PRIVATE_ELEMENTS_EPOCH.try_with(|epoch| {
+        epoch.set(epoch.get().wrapping_add(1).max(1));
+    });
 }
 
 #[inline]
@@ -494,6 +529,7 @@ pub(crate) struct PrivateSlot {
 }
 
 fn take_private_elements(key: usize) -> Option<Vec<PrivateSlot>> {
+    bump_private_elements_epoch();
     invalidate_private_hot_cache(key);
     PRIVATE_ELEMENTS
         .try_with(|table| table.borrow_mut().remove(&key).map(UnsafeCell::into_inner))
@@ -570,7 +606,11 @@ impl<T: ?Sized> Object<T> {
         PRIVATE_ELEMENTS.with(|table| {
             table.borrow_mut().get_mut(&key).map(|cell| {
                 let slots = cell.get_mut();
+                let prev_ptr = slots.as_mut_ptr();
                 let result = f(slots);
+                if slots.as_mut_ptr() != prev_ptr {
+                    bump_private_elements_epoch();
+                }
                 update_private_hot_cache(key, slots.as_mut_ptr(), slots.len());
                 result
             })
@@ -590,7 +630,11 @@ impl<T: ?Sized> Object<T> {
                 .entry(key)
                 .or_insert_with(|| UnsafeCell::new(Vec::with_capacity(4)))
                 .get_mut();
+            let prev_ptr = slots.as_mut_ptr();
             let result = f(slots);
+            if slots.as_mut_ptr() != prev_ptr {
+                bump_private_elements_epoch();
+            }
             update_private_hot_cache(key, slots.as_mut_ptr(), slots.len());
             result
         })

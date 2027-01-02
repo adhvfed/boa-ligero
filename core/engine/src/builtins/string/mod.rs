@@ -2408,6 +2408,12 @@ impl String {
 
         let separator_len = separator.len();
         let elements = if lim > 1
+            && !context.requires_execution_checkpoints()
+            && let (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(&[needle])) =
+                (text.variant(), separator.variant())
+        {
+            Self::split_latin1_single_byte(&this_str, hay, needle, lim)
+        } else if lim > 1
             && let Some(finder) = PreparedLatin1Search::new(text, separator)
         {
             Self::split_at_matches(&this_str, separator_len, lim, context, |start, context| {
@@ -2424,6 +2430,107 @@ impl String {
             None => Array::create_array_from_list([this_str.into()], context),
         }
         .into())
+    }
+
+    fn split_latin1_single_byte(
+        text: &JsString,
+        hay: &[u8],
+        needle: u8,
+        limit: usize,
+    ) -> Option<DenseElementVec> {
+        let mut iter = memchr::memchr_iter(needle, hay);
+        let first = iter.next()?;
+        let mut elements = DenseElementVec::new();
+        // SAFETY: `first` is a valid index in `hay` (`<= text.len()`).
+        elements.push(unsafe { JsString::slice_unchecked(text, 0, first) }.into());
+        if elements.len() == limit {
+            return Some(elements);
+        }
+        let mut start = first + 1;
+        for pos in iter {
+            // SAFETY: `start <= pos <= hay.len() == text.len()`.
+            elements.push(unsafe { JsString::slice_unchecked(text, start, pos) }.into());
+            if elements.len() == limit {
+                return Some(elements);
+            }
+            start = pos + 1;
+        }
+        // SAFETY: `start <= hay.len() == text.len()`.
+        elements.push(unsafe { JsString::slice_unchecked(text, start, hay.len()) }.into());
+        Some(elements)
+    }
+
+    /// Spec-exact fast path for `String.prototype.split(sep [, limit])` when
+    /// receiver and separator are both `JsString` and limit is omitted or a
+    /// non-negative i32, used by the optimizing JIT intrinsic.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn try_split_string_jit(
+        this_str: &JsString,
+        sep_str: &JsString,
+        limit: usize,
+        context: &Context,
+    ) -> Option<JsObject> {
+        if context.exceeds_runtime_limits() {
+            return None;
+        }
+        if limit == 0 {
+            return Some(Array::create_array_from_list([], context));
+        }
+        if this_str.is_empty() {
+            return Some(Array::create_array_from_list(
+                [this_str.clone().into()],
+                context,
+            ));
+        }
+        let text = this_str.as_str();
+        let sep = sep_str.as_str();
+        if sep.is_empty() {
+            return None;
+        }
+        if context.requires_execution_checkpoints() {
+            return None;
+        }
+        let elements = if limit > 1
+            && let (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(&[needle])) =
+                (text.variant(), sep.variant())
+        {
+            Self::split_latin1_single_byte(this_str, hay, needle, limit)
+        } else {
+            let Some(mut end) = text.index_of(sep, 0) else {
+                return Some(Array::create_array_from_list(
+                    [this_str.clone().into()],
+                    context,
+                ));
+            };
+            let mut elements = DenseElementVec::new();
+            let mut start = 0;
+            let sep_len = sep.len();
+            loop {
+                // SAFETY: `start <= end <= text.len()`.
+                elements.push(unsafe { JsString::slice_unchecked(this_str, start, end) }.into());
+                if elements.len() == limit {
+                    break;
+                }
+                start = end + sep_len;
+                let Some(next) = text.index_of(sep, start) else {
+                    // SAFETY: `start <= text.len()`.
+                    elements.push(
+                        unsafe { JsString::slice_unchecked(this_str, start, text.len()) }.into(),
+                    );
+                    break;
+                };
+                end = next;
+            }
+            Some(elements)
+        };
+        Some(match elements {
+            Some(elements) => Array::create_array_from_dense_elements(elements, context),
+            None => Array::create_array_from_list([this_str.clone().into()], context),
+        })
     }
 
     fn split_at_matches(

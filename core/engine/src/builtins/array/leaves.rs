@@ -95,6 +95,80 @@ impl Array {
                 .into(),
         )
     }
+
+    /// Pure arithmetic comparator sort on a packed `DenseI32` array.
+    ///
+    /// Copies the packed `i32` elements out, sorts them with the compiled
+    /// integer callback kernel (zero JS frames or boxing), and writes them back
+    /// only if every comparison succeeded without overflow or preemption.
+    pub(super) fn sort_integers(
+        object: &crate::JsObject,
+        length: u64,
+        callback: &crate::JsObject,
+        in_place: bool,
+        context: &mut Context,
+    ) -> Option<JsValue> {
+        if length < 16 || !object.is_array() || boa_gc::jit::has_active_borrows() {
+            return None;
+        }
+        let loop_limit = context.runtime_limits().loop_iteration_limit();
+        if loop_limit != u64::MAX
+            && length > loop_limit.saturating_sub(context.vm.frame().loop_iteration_count)
+        {
+            return None;
+        }
+        let mut sorted: Vec<i32> = {
+            let array = object.try_borrow().ok()?;
+            let len = plain_dense_length(&array, context)?;
+            if len as u64 != length {
+                return None;
+            }
+            let IndexedPropertiesRef::DenseI32(values) =
+                array.properties().indexed_properties().as_ref()
+            else {
+                return None;
+            };
+            values.as_slice().to_vec()
+        };
+        let ok = context.with_integer_callback(callback, |call, _boolean| {
+            super::stable_sort::stable_sort_by(&mut sorted, |&x, &y| {
+                call(x, y).map(|diff| diff.cmp(&0)).ok_or(())
+            })
+            .ok()
+        })?;
+        let () = ok;
+        if in_place {
+            let mut array = object.try_borrow_mut().ok()?;
+            let IndexedPropertiesMut::DenseI32(values) =
+                array.properties_mut().indexed_properties_mut().as_mut()
+            else {
+                return None;
+            };
+            if values.len() != sorted.len() {
+                return None;
+            }
+            values.as_mut_slice().copy_from_slice(&sorted);
+            drop(array);
+            Some(object.clone().into())
+        } else {
+            let mut dense = DenseI32Vec::with_capacity(sorted.len());
+            for v in sorted {
+                dense.push(v);
+            }
+            Some(
+                context
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .create_with_indexed_properties(
+                        Array,
+                        [JsValue::new(dense.len())],
+                        IndexedProperties::dense_i32(dense),
+                    )
+                    .into(),
+            )
+        }
+    }
 }
 
 /// How far a prototype chain goes before a leaf gives up on it.

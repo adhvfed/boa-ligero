@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Signatures {
     pub(super) capture: SigRef,
+    pub(super) record_exit_iter: SigRef,
     pub(super) restore_boundary: SigRef,
     pub(super) mark_construct: SigRef,
     pub(super) clone: SigRef,
@@ -28,8 +29,6 @@ pub(super) struct Signatures {
     pub(super) materialize_virtual_closure: SigRef,
     pub(super) drop_lazy_vm_env: SigRef,
     pub(super) instance_of: SigRef,
-    pub(super) get_private_field: SigRef,
-    pub(super) set_private_field: SigRef,
     pub(super) in_private: SigRef,
     pub(super) push_array: SigRef,
     pub(super) float_rem: SigRef,
@@ -66,6 +65,7 @@ impl Signatures {
         };
         Self {
             capture: signature(&[WORD; 6], None),
+            record_exit_iter: signature(&[WORD, WORD, WORD, WORD, types::I8], None),
             restore_boundary: signature(&[WORD; 2], None),
             mark_construct: signature(&[WORD], None),
             clone: signature(&[WORD; 2], Some(WORD)),
@@ -93,8 +93,6 @@ impl Signatures {
             ),
             drop_lazy_vm_env: signature(&[WORD; 2], None),
             instance_of: signature(&[WORD; 3], Some(types::I8)),
-            get_private_field: signature(&[WORD; 5], Some(types::I8)),
-            set_private_field: signature(&[WORD; 5], Some(types::I8)),
             in_private: signature(&[WORD; 4], Some(types::I8)),
             push_array: signature(&[WORD; 2], Some(types::I8)),
             float_rem: signature(&[types::F64, types::F64], Some(types::F64)),

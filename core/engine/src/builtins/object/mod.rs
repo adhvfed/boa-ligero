@@ -192,7 +192,209 @@ impl BuiltInConstructor for OrdinaryObject {
     }
 }
 
+/// Cached transition plan for `Object.assign(emptyObj, src1, ...)` with
+/// monomorphic source shapes and a clean prototype chain.
+#[cfg(all(
+    feature = "jit",
+    target_pointer_width = "64",
+    not(feature = "jsvalue-enum")
+))]
+#[derive(Finalize, Trace)]
+pub(crate) struct ObjectAssignPlan {
+    #[unsafe_ignore_trace]
+    empty_shape_addr: usize,
+    #[unsafe_ignore_trace]
+    src_shape_addrs: Vec<usize>,
+    #[unsafe_ignore_trace]
+    proto_chain: Option<std::rc::Rc<crate::object::shape::chain::ChainCell>>,
+    final_shape: crate::object::shape::Shape,
+    /// `(source_index, slot_index)` for each slot of `final_shape` in order.
+    #[unsafe_ignore_trace]
+    copy_plan: Vec<(u8, u16)>,
+}
+
 impl OrdinaryObject {
+    /// Executes `Object.assign(to, ...sources)` using a cached shape transition
+    /// plan when `to` is an empty ordinary object and all sources match the
+    /// cached `SharedShape`s, falling back to `try_assign_plain_sources` and
+    /// populating the cache on first hit.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn try_assign_cached(
+        plan_cell: &std::cell::RefCell<Option<ObjectAssignPlan>>,
+        to: &JsObject,
+        sources: &[JsValue],
+        context: &Context,
+    ) -> bool {
+        if sources.len() <= 4
+            && !sources.is_empty()
+            && to.is_ordinary()
+            && let Ok(plan_ref) = plan_cell.try_borrow()
+            && let Some(plan) = plan_ref.as_ref()
+            && plan.src_shape_addrs.len() == sources.len()
+            && plan.proto_chain.as_ref().is_none_or(|cell| cell.is_valid())
+            && let Ok(mut to_mut) = to.try_borrow_mut()
+            && to_mut.extensible()
+            && to_mut.properties().storage.is_empty()
+            && to_mut.properties().indexed_properties().is_known_empty()
+            && to_mut.properties().shape.to_addr_usize() == plan.empty_shape_addr
+        {
+            let mut src_objs = [None, None, None, None];
+            let mut matched = true;
+            for (i, source) in sources.iter().enumerate() {
+                let expected = plan.src_shape_addrs[i];
+                if expected == 0 {
+                    if !source.is_null_or_undefined() {
+                        matched = false;
+                        break;
+                    }
+                    continue;
+                }
+                let Some(from) = source.as_object_borrowed() else {
+                    matched = false;
+                    break;
+                };
+                if JsObject::equals(to, &from) || !from.is_ordinary() {
+                    matched = false;
+                    break;
+                }
+                let Ok(from_ref) = from.try_borrow() else {
+                    matched = false;
+                    break;
+                };
+                let fp = from_ref.properties();
+                if !fp.indexed_properties().is_known_empty() || fp.shape.to_addr_usize() != expected
+                {
+                    matched = false;
+                    break;
+                }
+                drop(from_ref);
+                src_objs[i] = Some(from);
+            }
+            if matched {
+                let to_props = to_mut.properties_mut();
+                // Copy winning slot values directly in final-shape order.
+                for &(src_idx, slot_idx) in &plan.copy_plan {
+                    let from = src_objs[src_idx as usize]
+                        .as_ref()
+                        .expect("matched source object");
+                    let from_ref = from.borrow();
+                    let val = &from_ref.properties().storage[slot_idx as usize];
+                    to_props.storage.push_cloned(val);
+                }
+                to_props.set_shape(plan.final_shape.clone());
+                to_props.sync_inline_storage_bit();
+                return true;
+            }
+        }
+
+        // Snapshot pre-mutation shape metadata to populate the plan cache if
+        // `to` starts empty and `try_assign_plain_sources` succeeds.
+        let can_cache = sources.len() <= 4
+            && !sources.is_empty()
+            && to.is_ordinary()
+            && plan_cell.try_borrow().is_ok_and(|p| p.is_none());
+        let pre = if can_cache {
+            (|| -> Option<(usize, Vec<usize>, Option<std::rc::Rc<crate::object::shape::chain::ChainCell>>)> {
+                let to_ref = to.try_borrow().ok()?;
+                let tp = to_ref.properties();
+                if !tp.storage.is_empty()
+                    || !tp.indexed_properties().is_known_empty()
+                    || !tp.shape.is_shared()
+                {
+                    return None;
+                }
+                let empty_shape_addr = tp.shape.to_addr_usize();
+                let proto_chain = match to_ref.prototype() {
+                    None => None,
+                    Some(proto) => Some(crate::object::shape::chain::ChainCell::of_chain(&proto)?),
+                };
+                let mut src_addrs = Vec::with_capacity(sources.len());
+                for source in sources {
+                    if source.is_null_or_undefined() {
+                        src_addrs.push(0);
+                    } else {
+                        let from = source.as_object_borrowed()?;
+                        if !from.is_ordinary() {
+                            return None;
+                        }
+                        let from_ref = from.try_borrow().ok()?;
+                        let fp = from_ref.properties();
+                        if !fp.shape.is_shared() || !fp.indexed_properties().is_known_empty() {
+                            return None;
+                        }
+                        src_addrs.push(fp.shape.to_addr_usize());
+                    }
+                }
+                Some((empty_shape_addr, src_addrs, proto_chain))
+            })()
+        } else {
+            None
+        };
+
+        if !Self::try_assign_plain_sources(to, sources, context) {
+            return false;
+        }
+
+        if let Some((empty_shape_addr, src_shape_addrs, proto_chain)) = pre
+            && let Ok(mut slot) = plan_cell.try_borrow_mut()
+            && slot.is_none()
+            && let Ok(to_ref) = to.try_borrow()
+            && to_ref.properties().shape.is_shared()
+        {
+            use crate::object::shape::slot::SlotAttributes;
+            let final_shape = to_ref.properties().shape.as_shape().clone();
+            let final_len = to_ref.properties().storage.len();
+            let mut copy_plan = vec![(u8::MAX, 0u16); final_len];
+            let mut valid = true;
+            for (src_idx, source) in sources.iter().enumerate() {
+                if source.is_null_or_undefined() {
+                    continue;
+                }
+                let Some(from) = source.as_object_borrowed() else {
+                    valid = false;
+                    break;
+                };
+                let Ok(from_ref) = from.try_borrow() else {
+                    valid = false;
+                    break;
+                };
+                from_ref.properties().shape.with_named_slots(|slots| {
+                    for (key, s) in slots.iter() {
+                        if !s.attributes.contains(SlotAttributes::ENUMERABLE) {
+                            continue;
+                        }
+                        if let Some(dst_slot) = final_shape.lookup(key)
+                            && (dst_slot.index as usize) < final_len
+                            && let Ok(src_slot) = u16::try_from(s.index)
+                        {
+                            copy_plan[dst_slot.index as usize] = (src_idx as u8, src_slot);
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                });
+                if !valid {
+                    break;
+                }
+            }
+            if valid && copy_plan.iter().all(|&(si, _)| si != u8::MAX) {
+                *slot = Some(ObjectAssignPlan {
+                    empty_shape_addr,
+                    src_shape_addrs,
+                    proto_chain,
+                    final_shape,
+                    copy_plan,
+                });
+            }
+        }
+        true
+    }
+
     /// `get Object.prototype.__proto__`
     ///
     /// The `__proto__` getter function exposes the value of the
@@ -951,6 +1153,327 @@ impl OrdinaryObject {
             .pipe(Ok)
     }
 
+    /// Spec-exact fast path for `Object.assign` copying one plain ordinary
+    /// source object without indexed properties, accessors, or prototype
+    /// collisions into an ordinary extensible target.
+    pub(crate) fn try_assign_plain_source(
+        to: &JsObject,
+        from: &JsObject,
+        context: &Context,
+    ) -> bool {
+        use crate::object::shape::slot::SlotAttributes;
+
+        if JsObject::equals(to, from) || !to.is_ordinary() || !from.is_ordinary() {
+            return false;
+        }
+        let Ok(from_ref) = from.try_borrow() else {
+            return false;
+        };
+        let from_props = from_ref.properties();
+        if !from_props.indexed_properties().is_known_empty() {
+            return false;
+        }
+        let from_storage = &from_props.storage;
+        if from_storage.is_empty() {
+            return true;
+        }
+        if context.requires_execution_checkpoints() && from_storage.len() > 256 {
+            return false;
+        }
+        let Ok(mut to_mut) = to.try_borrow_mut() else {
+            return false;
+        };
+        if !to_mut.extensible() {
+            return false;
+        }
+        let to_proto = to_mut.prototype();
+        let proto_borrow = match &to_proto {
+            None => None,
+            Some(proto) => {
+                // Only fast-path single-level prototypes (e.g. standard `Object.prototype`)
+                // so a deeper chain cannot hide an inherited setter or read-only property.
+                if JsObject::equals(proto, to) || JsObject::equals(proto, from) {
+                    return false;
+                }
+                let Ok(borrowed) = proto.try_borrow() else {
+                    return false;
+                };
+                if borrowed.prototype().is_some() {
+                    return false;
+                }
+                Some(borrowed)
+            }
+        };
+
+        let to_props = to_mut.properties_mut();
+        let default_attrs =
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+
+        // First validate all keys/slots of `from` before mutating `to`, so any
+        // accessor, non-writable target slot, or prototype collision cleanly
+        // falls back to the general `[[OwnPropertyKeys]]` / `[[Set]]` path.
+        let mut can_clone_shape = to_props.storage.is_empty()
+            && to_props.indexed_properties().is_known_empty()
+            && from_props.shape.is_shared()
+            && from_props.shape.prototype() == to_proto;
+
+        let valid = from_props.shape.with_named_slots(|slots| {
+            let mut slot_idx = 0usize;
+            for (key, slot) in slots.iter() {
+                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+                    can_clone_shape = false;
+                    continue;
+                }
+                if slot.attributes.is_accessor_descriptor() {
+                    return false;
+                }
+                if can_clone_shape
+                    && (slot.attributes != default_attrs || slot.index as usize != slot_idx)
+                {
+                    can_clone_shape = false;
+                }
+                slot_idx += 1;
+
+                if let Some(existing) = to_props.shape.lookup(key) {
+                    if existing.attributes.is_accessor_descriptor()
+                        || !existing.attributes.contains(SlotAttributes::WRITABLE)
+                    {
+                        return false;
+                    }
+                } else if let Some(proto) = &proto_borrow
+                    && proto.properties().shape.lookup(key).is_some()
+                {
+                    return false;
+                }
+            }
+            if can_clone_shape && slot_idx != from_storage.len() {
+                can_clone_shape = false;
+            }
+            true
+        });
+        if !valid {
+            return false;
+        }
+
+        if can_clone_shape {
+            for value in from_storage.iter() {
+                to_props.storage.push_cloned(value);
+            }
+            to_props.set_shape(from_props.shape.as_shape().clone());
+            to_props.sync_inline_storage_bit();
+            return true;
+        }
+
+        from_props.shape.with_named_slots(|slots| {
+            for (key, slot) in slots.iter() {
+                if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+                    continue;
+                }
+                let value = &from_storage[slot.index as usize];
+                if let Some(existing) = to_props.shape.lookup(key) {
+                    to_props.write_slot(existing.index as usize, value.clone());
+                } else {
+                    let inserted = to_props.try_insert_default_named(key, value);
+                    debug_assert!(inserted);
+                }
+            }
+        });
+        true
+    }
+
+    /// Spec-exact atomic fast path for `Object.assign(target, ...sources)` used
+    /// by the optimizing JIT intrinsic. Pre-validates all sources before
+    /// mutating `to`, so any bailout leaves `to` completely unchanged.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn try_assign_plain_sources(
+        to: &JsObject,
+        sources: &[JsValue],
+        context: &Context,
+    ) -> bool {
+        use crate::object::shape::slot::SlotAttributes;
+
+        if !to.is_ordinary() {
+            return false;
+        }
+        let Ok(mut to_mut) = to.try_borrow_mut() else {
+            return false;
+        };
+        if !to_mut.extensible() {
+            return false;
+        }
+        let to_proto = to_mut.prototype();
+        let proto_borrow = match &to_proto {
+            None => None,
+            Some(proto) => {
+                if JsObject::equals(proto, to) {
+                    return false;
+                }
+                let Ok(borrowed) = proto.try_borrow() else {
+                    return false;
+                };
+                if borrowed.prototype().is_some() {
+                    return false;
+                }
+                Some(borrowed)
+            }
+        };
+
+        let to_props = to_mut.properties_mut();
+        let check_work = context.requires_execution_checkpoints();
+        let mut total_slots = 0usize;
+
+        // Pass 1: validate every source before touching `to`.
+        for source in sources {
+            if source.is_null_or_undefined() {
+                continue;
+            }
+            let Some(from) = source.as_object_borrowed() else {
+                return false;
+            };
+            if JsObject::equals(to, &from)
+                || !from.is_ordinary()
+                || to_proto
+                    .as_ref()
+                    .is_some_and(|proto| JsObject::equals(proto, &from))
+            {
+                return false;
+            }
+            let Ok(from_ref) = from.try_borrow() else {
+                return false;
+            };
+            let from_props = from_ref.properties();
+            if !from_props.indexed_properties().is_known_empty() {
+                return false;
+            }
+            total_slots = total_slots.saturating_add(from_props.storage.len());
+            if check_work && total_slots > 256 {
+                return false;
+            }
+            let valid = from_props.shape.with_named_slots(|slots| {
+                for (key, slot) in slots.iter() {
+                    if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+                        continue;
+                    }
+                    if slot.attributes.is_accessor_descriptor() {
+                        return false;
+                    }
+                    if let Some(existing) = to_props.shape.lookup(key) {
+                        if existing.attributes.is_accessor_descriptor()
+                            || !existing.attributes.contains(SlotAttributes::WRITABLE)
+                        {
+                            return false;
+                        }
+                    } else if let Some(proto) = &proto_borrow
+                        && proto.properties().shape.lookup(key).is_some()
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !valid {
+                return false;
+            }
+        }
+
+        let default_attrs =
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+
+        // Pass 2: apply every validated source in order.
+        for source in sources {
+            if source.is_null_or_undefined() {
+                continue;
+            }
+            let from = source.as_object_borrowed().expect("validated object");
+            let from_ref = from.borrow();
+            let from_props = from_ref.properties();
+            let from_storage = &from_props.storage;
+            if from_storage.is_empty() {
+                continue;
+            }
+            let can_clone_shape = to_props.storage.is_empty()
+                && to_props.indexed_properties().is_known_empty()
+                && from_props.shape.is_shared()
+                && from_props.shape.prototype() == to_proto
+                && from_props.shape.with_named_slots(|slots| {
+                    let mut idx = 0usize;
+                    for (_, slot) in slots.iter() {
+                        if slot.attributes != default_attrs || slot.index as usize != idx {
+                            return false;
+                        }
+                        idx += 1;
+                    }
+                    idx == from_storage.len()
+                });
+            if can_clone_shape {
+                for value in from_storage.iter() {
+                    to_props.storage.push_cloned(value);
+                }
+                to_props.set_shape(from_props.shape.as_shape().clone());
+                to_props.sync_inline_storage_bit();
+                continue;
+            }
+            from_props.shape.with_named_slots(|slots| {
+                for (key, slot) in slots.iter() {
+                    if !slot.attributes.contains(SlotAttributes::ENUMERABLE) {
+                        continue;
+                    }
+                    let value = &from_storage[slot.index as usize];
+                    if let Some(existing) = to_props.shape.lookup(key) {
+                        to_props.write_slot(existing.index as usize, value.clone());
+                    } else {
+                        let inserted = to_props.try_insert_default_named(key, value);
+                        debug_assert!(inserted);
+                    }
+                }
+            });
+        }
+        true
+    }
+
+    /// Spec-exact fast path for `Object.keys(obj)` on a plain ordinary object
+    /// with no indexed properties, building the result array directly without
+    /// an intermediate `Vec<JsValue>` copy.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    pub(crate) fn try_keys_ordinary(obj: &JsObject, context: &Context) -> Option<JsObject> {
+        use crate::object::{DenseElementVec, shape::slot::SlotAttributes};
+
+        if !obj.is_ordinary() {
+            return None;
+        }
+        let elements = {
+            let object = obj.try_borrow().ok()?;
+            let properties = object.properties();
+            if !properties.indexed_properties().is_known_empty() {
+                return None;
+            }
+            properties.shape.with_named_slots(|slots| {
+                let slots = slots.iter();
+                if context.requires_execution_checkpoints() && slots.len() > 256 {
+                    return None;
+                }
+                let mut elements = DenseElementVec::with_capacity(slots.len());
+                for (key, slot) in slots {
+                    if let PropertyKey::String(key) = key
+                        && slot.attributes.contains(SlotAttributes::ENUMERABLE)
+                    {
+                        elements.push(key.clone().into());
+                    }
+                }
+                Some(elements)
+            })?
+        };
+        Some(Array::create_array_from_dense_elements(elements, context))
+    }
+
     /// `Object.assign( target, ...sources )`
     ///
     /// This method copies all enumerable own properties from one or more
@@ -975,6 +1498,12 @@ impl OrdinaryObject {
         for source in &args[1..] {
             // 3.a. If nextSource is neither undefined nor null, then
             if !source.is_null_or_undefined() {
+                // Fast path: plain ordinary source with no borrow or JS side effects.
+                if let Some(from) = source.as_object_borrowed()
+                    && Self::try_assign_plain_source(&to, &from, context)
+                {
+                    continue;
+                }
                 // 3.a.i. Let from be ! ToObject(nextSource).
                 let from = source
                     .to_object(context)

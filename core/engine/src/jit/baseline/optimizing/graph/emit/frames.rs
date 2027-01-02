@@ -314,6 +314,22 @@ impl Frame<'_> {
             },
             SnapshotInputs::Stack,
         );
+        let iter_slots = if op_index < self.function.plan.operations.len() {
+            let depth = usize::from(self.function.plan.operations[op_index].iter_depth);
+            self.for_of_slots[..depth]
+                .iter()
+                .map(|slot| {
+                    (
+                        slot.arr.get(builder).bits,
+                        builder.use_var(slot.idx),
+                        slot.val.get(builder).bits,
+                        builder.use_var(slot.done),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Snapshot {
             function: std::ptr::from_ref::<Function>(&**self.function),
             inputs,
@@ -324,6 +340,7 @@ impl Frame<'_> {
             live_registers: live,
             state,
             is_construct: self.is_construct,
+            iter_slots,
         }
     }
 }
@@ -487,6 +504,7 @@ pub(super) struct Snapshot {
     pub(super) live_registers: u64,
     pub(super) state: Vec<Option<SnapshotValue>>,
     pub(super) is_construct: bool,
+    pub(super) iter_slots: Vec<(Value, Value, Value, Value)>,
 }
 
 #[derive(Clone)]

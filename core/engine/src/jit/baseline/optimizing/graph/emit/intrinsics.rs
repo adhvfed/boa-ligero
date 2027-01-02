@@ -285,6 +285,574 @@ impl Emitter<'_, '_> {
                 let arg = frame.operands[first + 2].get(self.builder);
                 self.primitive_string::<false>(arg, miss)
             }
+            Intrinsic::MapGet(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let bits = self.helper(
+                    self.signatures.construct_receiver,
+                    map_get_jit as *const () as usize,
+                    &[self.activation, receiver.bits, key.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                Pair { bits }
+            }
+            Intrinsic::MapHas(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let res = self.helper(
+                    self.signatures.push_array,
+                    map_has_jit as *const () as usize,
+                    &[receiver.bits, key.bits],
+                );
+                let failed = self.builder.ins().icmp_imm(IntCC::Equal, res, 2);
+                self.check(failed, miss);
+                Self::box_bool_value(self.builder, res)
+            }
+            Intrinsic::MapSet(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let val = if a >= 2 {
+                    frame.operands[first + 3].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let ok = self.helper(
+                    self.signatures.array_pop,
+                    map_set_jit as *const () as usize,
+                    &[self.activation, receiver.bits, key.bits, val.bits],
+                );
+                self.require_nonzero(ok, miss);
+                receiver
+            }
+            Intrinsic::SetHas(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let res = self.helper(
+                    self.signatures.push_array,
+                    set_has_jit as *const () as usize,
+                    &[receiver.bits, key.bits],
+                );
+                let failed = self.builder.ins().icmp_imm(IntCC::Equal, res, 2);
+                self.check(failed, miss);
+                Self::box_bool_value(self.builder, res)
+            }
+            Intrinsic::SetAdd(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let ok = self.helper(
+                    self.signatures.instance_of,
+                    set_add_jit as *const () as usize,
+                    &[self.activation, receiver.bits, key.bits],
+                );
+                self.require_nonzero(ok, miss);
+                receiver
+            }
+            Intrinsic::WeakMapGet(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let bits = self.helper(
+                    self.signatures.construct_receiver,
+                    weakmap_get_jit as *const () as usize,
+                    &[self.activation, receiver.bits, key.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                Pair { bits }
+            }
+            Intrinsic::WeakMapHas(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let res = self.helper(
+                    self.signatures.push_array,
+                    weakmap_has_jit as *const () as usize,
+                    &[receiver.bits, key.bits],
+                );
+                let failed = self.builder.ins().icmp_imm(IntCC::Equal, res, 2);
+                self.check(failed, miss);
+                Self::box_bool_value(self.builder, res)
+            }
+            Intrinsic::WeakMapSet(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let key = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let val = if a >= 2 {
+                    frame.operands[first + 3].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let ok = self.helper(
+                    self.signatures.instance_of,
+                    weakmap_set_jit as *const () as usize,
+                    &[receiver.bits, key.bits, val.bits],
+                );
+                self.require_nonzero(ok, miss);
+                self.invalidate_slot_cache_gc();
+                receiver
+            }
+            Intrinsic::DataViewGet(dv_kind, a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let idx = frame.operands[first + 2].get(self.builder);
+                let idx_ty = frame.types.operand(op_index, first + 2);
+                let le = if a >= 2 {
+                    frame.operands[first + 3].get(self.builder)
+                } else {
+                    self.immediate(JsValue::new(false).jit_bits())
+                };
+                let le_const = if a < 2 {
+                    Some(false)
+                } else if let Some(bits) = frame.types.operand(op_index, first + 3).as_const_bits()
+                {
+                    if bits == JsValue::new(true).jit_bits() {
+                        Some(true)
+                    } else if bits == JsValue::new(false).jit_bits()
+                        || bits == JsValue::undefined().jit_bits()
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let cache = Box::new(DataViewSiteCache::new());
+                let cache_addr = std::ptr::from_ref(&*cache) as usize;
+                self.dependencies.dataview_caches.push(cache);
+                let cache_ptr = self.word(cache_addr);
+                let helper_ptr = match dv_kind {
+                    DataViewKind::Int8 => dataview_get_cached::<0> as *const () as usize,
+                    DataViewKind::Uint8 => dataview_get_cached::<1> as *const () as usize,
+                    DataViewKind::Int16 => dataview_get_cached::<2> as *const () as usize,
+                    DataViewKind::Uint16 => dataview_get_cached::<3> as *const () as usize,
+                    DataViewKind::Int32 => dataview_get_cached::<4> as *const () as usize,
+                    DataViewKind::Uint32 => dataview_get_cached::<5> as *const () as usize,
+                    DataViewKind::Float32 => dataview_get_cached::<6> as *const () as usize,
+                    DataViewKind::Float64 => dataview_get_cached::<7> as *const () as usize,
+                };
+                let elem_size: i64 = match dv_kind {
+                    DataViewKind::Int8 | DataViewKind::Uint8 => 1,
+                    DataViewKind::Int16 | DataViewKind::Uint16 => 2,
+                    DataViewKind::Int32 | DataViewKind::Uint32 | DataViewKind::Float32 => 4,
+                    DataViewKind::Float64 => 8,
+                };
+                let slow = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                let joined = self.builder.create_block();
+                self.builder.append_block_param(joined, WORD);
+
+                // Fast path: check cached DataView identity, non-negative i32 index,
+                // non-null ArrayBuffer data pointer, and view bounds.
+                let cached_dv = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_ptr,
+                    offset_of!(DataViewSiteCache, dv_bits) as i32,
+                );
+                let dv_miss = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::NotEqual, receiver.bits, cached_dv);
+                self.check(dv_miss, slow);
+
+                if !idx_ty.is_int32() {
+                    let idx_tag = self.tag(idx.bits);
+                    let not_i32 = self.builder.ins().icmp_imm(
+                        IntCC::NotEqual,
+                        idx_tag,
+                        jit_tag(JsValue::JIT_INT32_TAG),
+                    );
+                    self.check(not_i32, slow);
+                }
+                let idx_i32 = self.builder.ins().ireduce(types::I32, idx.bits);
+                let neg = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThan, idx_i32, 0);
+                self.check(neg, slow);
+
+                let data_slot = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_ptr,
+                    offset_of!(DataViewSiteCache, data_slot) as i32,
+                );
+                let buf_ptr = self
+                    .builder
+                    .ins()
+                    .load(WORD, MemFlags::trusted(), data_slot, 0);
+                let detached = self.builder.ins().icmp_imm(IntCC::Equal, buf_ptr, 0);
+                self.check(detached, slow);
+
+                let idx64 = self.builder.ins().uextend(WORD, idx_i32);
+                let end = self.builder.ins().iadd_imm(idx64, elem_size);
+                let byte_len = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_ptr,
+                    offset_of!(DataViewSiteCache, byte_len) as i32,
+                );
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, end, byte_len);
+                self.check(oob, slow);
+
+                // Resolve endianness: compile-time constant when known, else check exact bool.
+                let needs_swap: Option<Value> = if elem_size == 1 {
+                    None
+                } else if let Some(is_le) = le_const {
+                    if cfg!(target_endian = "little") == is_le {
+                        None
+                    } else {
+                        Some(self.builder.ins().iconst(types::I8, 1))
+                    }
+                } else {
+                    let is_true = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        le.bits,
+                        JsValue::new(true).jit_bits() as i64,
+                    );
+                    let is_false = self.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        le.bits,
+                        JsValue::new(false).jit_bits() as i64,
+                    );
+                    let is_bool = self.builder.ins().bor(is_true, is_false);
+                    let not_bool = self.builder.ins().icmp_imm(IntCC::Equal, is_bool, 0);
+                    self.check(not_bool, slow);
+                    Some(if cfg!(target_endian = "little") {
+                        is_false
+                    } else {
+                        is_true
+                    })
+                };
+
+                let byte_offset = self.builder.ins().load(
+                    WORD,
+                    MemFlags::trusted(),
+                    cache_ptr,
+                    offset_of!(DataViewSiteCache, byte_offset) as i32,
+                );
+                let off = self.builder.ins().iadd(byte_offset, idx64);
+                let addr = self.builder.ins().iadd(buf_ptr, off);
+                let fast_pair = match dv_kind {
+                    DataViewKind::Int8 => {
+                        let v = self
+                            .builder
+                            .ins()
+                            .sload8(types::I32, MemFlags::trusted(), addr, 0);
+                        self.integer_value(v)
+                    }
+                    DataViewKind::Uint8 => {
+                        let v = self
+                            .builder
+                            .ins()
+                            .uload8(types::I32, MemFlags::trusted(), addr, 0);
+                        self.integer_value(v)
+                    }
+                    DataViewKind::Int16 => {
+                        let raw = self
+                            .builder
+                            .ins()
+                            .load(types::I16, MemFlags::trusted(), addr, 0);
+                        let raw = match needs_swap {
+                            None => raw,
+                            Some(swap) => {
+                                let swapped = self.builder.ins().bswap(raw);
+                                self.builder.ins().select(swap, swapped, raw)
+                            }
+                        };
+                        let v = self.builder.ins().sextend(types::I32, raw);
+                        self.integer_value(v)
+                    }
+                    DataViewKind::Uint16 => {
+                        let raw = self
+                            .builder
+                            .ins()
+                            .load(types::I16, MemFlags::trusted(), addr, 0);
+                        let raw = match needs_swap {
+                            None => raw,
+                            Some(swap) => {
+                                let swapped = self.builder.ins().bswap(raw);
+                                self.builder.ins().select(swap, swapped, raw)
+                            }
+                        };
+                        let v = self.builder.ins().uextend(types::I32, raw);
+                        self.integer_value(v)
+                    }
+                    DataViewKind::Int32 => {
+                        let raw = self
+                            .builder
+                            .ins()
+                            .load(types::I32, MemFlags::trusted(), addr, 0);
+                        let raw = match needs_swap {
+                            None => raw,
+                            Some(swap) => {
+                                let swapped = self.builder.ins().bswap(raw);
+                                self.builder.ins().select(swap, swapped, raw)
+                            }
+                        };
+                        self.integer_value(raw)
+                    }
+                    DataViewKind::Uint32 => {
+                        let raw = self
+                            .builder
+                            .ins()
+                            .load(types::I32, MemFlags::trusted(), addr, 0);
+                        let raw = match needs_swap {
+                            None => raw,
+                            Some(swap) => {
+                                let swapped = self.builder.ins().bswap(raw);
+                                self.builder.ins().select(swap, swapped, raw)
+                            }
+                        };
+                        let fits_i32 =
+                            self.builder
+                                .ins()
+                                .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, 0);
+                        let int_bits = self.integer_value(raw).bits;
+                        let f = self.builder.ins().fcvt_from_uint(types::F64, raw);
+                        let float_bits = self.float_bits(f);
+                        Pair {
+                            bits: self.builder.ins().select(fits_i32, int_bits, float_bits),
+                        }
+                    }
+                    DataViewKind::Float32 => {
+                        let raw = self
+                            .builder
+                            .ins()
+                            .load(types::I32, MemFlags::trusted(), addr, 0);
+                        let raw = match needs_swap {
+                            None => raw,
+                            Some(swap) => {
+                                let swapped = self.builder.ins().bswap(raw);
+                                self.builder.ins().select(swap, swapped, raw)
+                            }
+                        };
+                        let f32v = self.builder.ins().bitcast(types::F32, MemFlags::new(), raw);
+                        let f64v = self.builder.ins().fpromote(types::F64, f32v);
+                        Pair {
+                            bits: self.float_bits(f64v),
+                        }
+                    }
+                    DataViewKind::Float64 => {
+                        let raw = self
+                            .builder
+                            .ins()
+                            .load(types::I64, MemFlags::trusted(), addr, 0);
+                        let raw = match needs_swap {
+                            None => raw,
+                            Some(swap) => {
+                                let swapped = self.builder.ins().bswap(raw);
+                                self.builder.ins().select(swap, swapped, raw)
+                            }
+                        };
+                        let f64v = self.builder.ins().bitcast(types::F64, MemFlags::new(), raw);
+                        Pair {
+                            bits: self.float_bits(f64v),
+                        }
+                    }
+                };
+                self.builder.ins().jump(joined, &[fast_pair.bits.into()]);
+
+                self.builder.switch_to_block(slow);
+                self.with_cold(|this| {
+                    let bits = this.helper(
+                        this.signatures.read,
+                        helper_ptr,
+                        &[cache_ptr, receiver.bits, idx.bits, le.bits],
+                    );
+                    let failed = this.builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        bits,
+                        runtime::DEOPT_SENTINEL as i64,
+                    );
+                    this.check(failed, miss);
+                    this.builder.ins().jump(joined, &[bits.into()]);
+                });
+
+                self.builder.switch_to_block(joined);
+                Pair::block_params(self.builder, joined)
+            }
+            Intrinsic::DataViewSet(dv_kind, a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let idx = frame.operands[first + 2].get(self.builder);
+                let val = frame.operands[first + 3].get(self.builder);
+                let le = if a >= 3 {
+                    frame.operands[first + 4].get(self.builder)
+                } else {
+                    self.immediate(JsValue::new(false).jit_bits())
+                };
+                let helper_ptr = match dv_kind {
+                    DataViewKind::Int8 => dataview_set_jit::<0> as *const () as usize,
+                    DataViewKind::Uint8 => dataview_set_jit::<1> as *const () as usize,
+                    DataViewKind::Int16 => dataview_set_jit::<2> as *const () as usize,
+                    DataViewKind::Uint16 => dataview_set_jit::<3> as *const () as usize,
+                    DataViewKind::Int32 => dataview_set_jit::<4> as *const () as usize,
+                    DataViewKind::Uint32 => dataview_set_jit::<5> as *const () as usize,
+                    DataViewKind::Float32 => dataview_set_jit::<6> as *const () as usize,
+                    DataViewKind::Float64 => dataview_set_jit::<7> as *const () as usize,
+                };
+                let ok = self.helper(
+                    self.signatures.array_pop,
+                    helper_ptr,
+                    &[receiver.bits, idx.bits, val.bits, le.bits],
+                );
+                self.require_nonzero(ok, miss);
+                self.immediate(JsValue::undefined().jit_bits())
+            }
+            Intrinsic::StringIndexOf(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let search = frame.operands[first + 2].get(self.builder);
+                let pos = if a >= 2 {
+                    frame.operands[first + 3].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let bits = self.helper(
+                    self.signatures.read,
+                    string_index_of_jit as *const () as usize,
+                    &[self.activation, receiver.bits, search.bits, pos.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                Pair { bits }
+            }
+            Intrinsic::StringSlice(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let start = frame.operands[first + 2].get(self.builder);
+                let end = if a >= 2 {
+                    frame.operands[first + 3].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let bits = self.helper(
+                    self.signatures.read,
+                    string_slice_jit as *const () as usize,
+                    &[self.activation, receiver.bits, start.bits, end.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                self.invalidate_slot_cache_gc();
+                Pair { bits }
+            }
+            Intrinsic::StringSplit(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let sep = frame.operands[first + 2].get(self.builder);
+                let lim = if a >= 2 {
+                    frame.operands[first + 3].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let bits = self.helper(
+                    self.signatures.read,
+                    string_split_jit as *const () as usize,
+                    &[self.activation, receiver.bits, sep.bits, lim.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                self.invalidate_slot_cache_gc();
+                Pair { bits }
+            }
+            Intrinsic::ArrayJoin(a) => {
+                let receiver = frame.operands[first].get(self.builder);
+                let sep = if a >= 1 {
+                    frame.operands[first + 2].get(self.builder)
+                } else {
+                    self.immediate(JsValue::undefined().jit_bits())
+                };
+                let bits = self.helper(
+                    self.signatures.construct_receiver,
+                    array_join_jit as *const () as usize,
+                    &[self.activation, receiver.bits, sep.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                self.invalidate_slot_cache_gc();
+                Pair { bits }
+            }
+            Intrinsic::ObjectKeys => {
+                let arg = frame.operands[first + 2].get(self.builder);
+                let bits = self.helper(
+                    self.signatures.clone,
+                    object_keys_jit as *const () as usize,
+                    &[self.activation, arg.bits],
+                );
+                let failed =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, bits, runtime::DEOPT_SENTINEL as i64);
+                self.check(failed, miss);
+                self.invalidate_slot_cache_gc();
+                Pair { bits }
+            }
+            Intrinsic::ObjectAssign(_) => {
+                let target = frame.operands[first + 2].get(self.builder);
+                let spilled =
+                    self.spill_borrowed_values(&frame.operands[first + 2..op.depth], Slot::get);
+                let count = self.word(argc);
+                let cache = Box::new(ObjectAssignSiteCache::new());
+                let cache_ptr = self.word(std::ptr::from_ref(&*cache) as usize);
+                self.dependencies.object_assign_caches.push(cache);
+                let ok = self.helper(
+                    self.signatures.array_pop,
+                    object_assign_cached_jit as *const () as usize,
+                    &[self.activation, cache_ptr, spilled, count],
+                );
+                self.require_nonzero(ok, miss);
+                self.clobber_global_values();
+                self.invalidate_slot_cache_all();
+                target
+            }
             Intrinsic::Sqrt
             | Intrinsic::Floor
             | Intrinsic::Ceil

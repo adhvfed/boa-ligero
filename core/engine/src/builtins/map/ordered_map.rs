@@ -3,11 +3,73 @@
 use crate::{Context, JsData, JsResult, JsValue, vm::NATIVE_WORK_CHUNK};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::{Equivalent, IndexMap};
+use rustc_hash::FxHasher;
 use std::{
     fmt::Debug,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     rc::Rc,
 };
+
+/// Fast non-cryptographic hasher with a SplitMix64/Murmur3 finalizer avalanche.
+///
+/// Plain `FxHasher` lacks right-shift mixing, so `f64::to_bits()` values for
+/// small integers (`0..255`, which have 44 trailing zero bits) collide heavily
+/// in `SwissTable`'s low bucket bits. Adding a 2-instruction finalizer in
+/// `finish()` distributes entropy uniformly across both low bucket bits and
+/// high `h2` control-byte bits while remaining ~10x faster than `SipHash`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OrderedCollectionBuildHasher;
+
+pub(crate) struct OrderedCollectionHasher(FxHasher);
+
+impl BuildHasher for OrderedCollectionBuildHasher {
+    type Hasher = OrderedCollectionHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        OrderedCollectionHasher(FxHasher::default())
+    }
+}
+
+impl Hasher for OrderedCollectionHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0.finish();
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0.write_u8(i);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0.write_u16(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0.write_u32(i);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0.write_u64(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0.write_usize(i);
+    }
+}
 
 /// A collection owns one reference and each active iterator owns another.
 /// Releasing an iterator's reference needs no borrow of the collection.
@@ -144,7 +206,7 @@ impl Equivalent<MapKey> for JsValue {
 /// A structure wrapping `indexmap::IndexMap`.
 #[derive(Clone, Finalize, JsData)]
 pub struct OrderedMap<V> {
-    map: IndexMap<MapKey, Option<V>>,
+    map: IndexMap<MapKey, Option<V>, OrderedCollectionBuildHasher>,
     locks: IterationLocks,
     empty: EmptySlots,
 }
@@ -175,7 +237,7 @@ impl<V> OrderedMap<V> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            map: IndexMap::new(),
+            map: IndexMap::with_hasher(OrderedCollectionBuildHasher),
             locks: IterationLocks::default(),
             empty: EmptySlots::default(),
         }
@@ -185,7 +247,7 @@ impl<V> OrderedMap<V> {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            map: IndexMap::with_capacity(capacity),
+            map: IndexMap::with_capacity_and_hasher(capacity, OrderedCollectionBuildHasher),
             locks: IterationLocks::default(),
             empty: EmptySlots::default(),
         }
@@ -228,6 +290,18 @@ impl<V> OrderedMap<V> {
     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
         self.compact_if_idle();
         self.map.insert(MapKey::Key(key), Some(value)).flatten()
+    }
+
+    /// Update an existing entry in place without cloning `key`, or insert a new
+    /// entry cloning `key` only on miss.
+    #[inline]
+    pub(crate) fn insert_or_update(&mut self, key: &JsValue, value: V) {
+        self.compact_if_idle();
+        if let Some(slot) = self.map.get_mut(key) {
+            *slot = Some(value);
+        } else {
+            self.map.insert(MapKey::Key(key.clone()), Some(value));
+        }
     }
 
     /// Remove the key-value pair equivalent to `key` and return

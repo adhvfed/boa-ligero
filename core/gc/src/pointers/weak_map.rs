@@ -55,6 +55,15 @@ impl<K: Trace + ?Sized, V: Trace> WeakMap<K, V> {
     pub fn get<'a>(&'a self, key: &Gc<K>) -> Option<GcRef<'a, Ephemeron<K, V>>> {
         GcRef::try_map(self.inner.borrow(), |inner| inner.get(key))
     }
+
+    /// Reads the value associated with `key` in place without mapping `GcRef`
+    /// or cloning `V` when the caller only inspects it.
+    #[inline]
+    pub fn get_with<R>(&self, key: &Gc<K>, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let inner = self.inner.borrow();
+        let entry = inner.get(key)?;
+        entry.value().map(|v| f(&*v))
+    }
 }
 
 /// A hash map where the bucket type is an <code>[Ephemeron]\<K, V\></code>.

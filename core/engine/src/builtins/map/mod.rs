@@ -33,7 +33,7 @@ mod map_iterator;
 pub(crate) use map_iterator::MapIterator;
 
 pub mod ordered_map;
-use ordered_map::OrderedMap;
+pub(crate) use ordered_map::OrderedMap;
 
 #[cfg(test)]
 mod tests;

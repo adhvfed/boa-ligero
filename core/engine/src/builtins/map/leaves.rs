@@ -3,24 +3,29 @@
 //! The receiver must be a map, and then no step can run user code or throw. A key is hashed
 //! and compared by its value, whatever it is. The tests compare each leaf with its built-in.
 
-use super::{Map, OrderedMap, canonicalize_keyed_collection_key};
+use super::{Map, OrderedMap};
 use crate::{
     Context, JsValue,
+    builtins::canonicalize_keyed_collection_key_ref,
     native_function::{NativeFunctionPointer, leaf::LeafFunction},
 };
 
 fn get(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let map = object.downcast_ref::<OrderedMap<JsValue>>()?;
-    let key = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
-    Some(map.get(&key).cloned().unwrap_or_default())
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
+    Some(map.get(key).cloned().unwrap_or_default())
 }
 
 fn has(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let map = object.downcast_ref::<OrderedMap<JsValue>>()?;
-    let key = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
-    Some(map.contains_key(&key).into())
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
+    Some(map.contains_key(key).into())
 }
 
 fn set(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
@@ -29,9 +34,11 @@ fn set(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     if context.requires_execution_checkpoints() && map.will_compact() {
         return None;
     }
-    let key = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
     let value = args.get(1).cloned().unwrap_or_default();
-    map.insert(key, value);
+    map.insert_or_update(key, value);
     drop(map);
     Some(this.clone())
 }
@@ -42,8 +49,10 @@ fn delete(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue
     if context.requires_execution_checkpoints() && map.will_compact() {
         return None;
     }
-    let key = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
-    Some(map.remove(&key).is_some().into())
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
+    Some(map.remove(key).is_some().into())
 }
 
 /// Each leaf with its built-in.

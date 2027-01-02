@@ -3,17 +3,20 @@
 //! The receiver must be a set, and then no step can run user code or throw. The tests compare
 //! each leaf with its built-in.
 
-use super::{OrderedSet, Set, canonicalize_keyed_collection_key};
+use super::{OrderedSet, Set};
 use crate::{
     Context, JsValue,
+    builtins::canonicalize_keyed_collection_key_ref,
     native_function::{NativeFunctionPointer, leaf::LeafFunction},
 };
 
 fn has(this: &JsValue, args: &[JsValue], _: &Context) -> Option<JsValue> {
     let object = this.as_object_borrowed()?;
     let set = object.downcast_ref::<OrderedSet>()?;
-    let value = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
-    Some(set.contains(&value).into())
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let value = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
+    Some(set.contains(value).into())
 }
 
 fn add(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
@@ -22,8 +25,10 @@ fn add(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue> {
     if context.requires_execution_checkpoints() && set.will_compact() {
         return None;
     }
-    let value = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
-    set.add(value);
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let value = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
+    set.add_ref(value);
     drop(set);
     Some(this.clone())
 }
@@ -34,8 +39,10 @@ fn delete(this: &JsValue, args: &[JsValue], context: &Context) -> Option<JsValue
     if context.requires_execution_checkpoints() && set.will_compact() {
         return None;
     }
-    let value = canonicalize_keyed_collection_key(args.first().cloned().unwrap_or_default());
-    Some(set.delete(&value).into())
+    let undef = JsValue::undefined();
+    let zero = JsValue::integer_zero();
+    let value = canonicalize_keyed_collection_key_ref(args.first().unwrap_or(&undef), &zero);
+    Some(set.delete(value).into())
 }
 
 /// Each leaf with its built-in.

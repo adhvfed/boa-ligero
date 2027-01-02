@@ -648,6 +648,31 @@ impl IteratorRecord {
         }
     }
 
+    /// Creates an `IteratorRecord` with explicit `done` state and last result
+    /// object, used when materializing a virtual `for..of` iterator on JIT deopt.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_parts(
+        iterator: JsObject,
+        next_method: JsValue,
+        done: bool,
+        last_result: JsObject,
+    ) -> Self {
+        Self {
+            iterator,
+            next_method,
+            done,
+            last_result: IteratorResult {
+                object: last_result,
+            },
+        }
+    }
+
     /// Get the `[[Iterator]]` field of the `IteratorRecord`.
     pub(crate) const fn iterator(&self) -> &JsObject {
         &self.iterator

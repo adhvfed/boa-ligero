@@ -258,6 +258,20 @@ pub(crate) fn canonicalize_keyed_collection_key(value: JsValue) -> JsValue {
     }
 }
 
+/// Borrowed form of [`canonicalize_keyed_collection_key`] that avoids cloning
+/// reference-counted keys (strings, objects, symbols, bigints) on lookup.
+#[inline]
+pub(crate) fn canonicalize_keyed_collection_key_ref<'a>(
+    value: &'a JsValue,
+    zero: &'a JsValue,
+) -> &'a JsValue {
+    if value.as_i32().is_none() && value.as_number().is_some_and(|n| n == 0.0) {
+        zero
+    } else {
+        value
+    }
+}
+
 impl Realm {
     /// Abstract operation [`CreateIntrinsics ( realmRec )`][spec]
     ///

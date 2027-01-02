@@ -18,7 +18,7 @@ mod tests;
 
 pub mod ordered_set;
 
-use self::ordered_set::OrderedSet;
+pub(crate) use self::ordered_set::OrderedSet;
 use super::iterable::IteratorHint;
 use crate::{
     Context, JsArgs, JsResult, JsString, JsValue,

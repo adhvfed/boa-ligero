@@ -49,8 +49,8 @@ use crate::{
 
 use super::super::primitive::{Binary, Primitive};
 use super::{
-    Activation, ConstructFeedback, ConstructTarget, Feedback, Function, Key, MAX_ARGUMENTS,
-    MAX_FRAMES, MAX_ROOTS, NativeTarget, ShapeTarget, Tier, Value, WrittenGlobals,
+    Activation, ConstructFeedback, ConstructTarget, DEOPT_SENTINEL, Feedback, Function, Key,
+    MAX_ARGUMENTS, MAX_FRAMES, MAX_ROOTS, NativeTarget, ShapeTarget, Tier, Value, WrittenGlobals,
     WrittenProperties,
 };
 
@@ -445,6 +445,153 @@ impl ArrayProtoMeta {
     }
 }
 
+/// Prototype-chain & built-in guards for optimizing-JIT `for..of` over dense arrays.
+#[derive(Finalize, Trace)]
+pub(super) struct ArrayIteratorMeta {
+    #[unsafe_ignore_trace]
+    array_shape_addr: usize,
+    #[unsafe_ignore_trace]
+    array_proto_chain: Option<Rc<ChainCell>>,
+    #[unsafe_ignore_trace]
+    iter_proto_chain: Option<Rc<ChainCell>>,
+    array_proto: Option<JsObject>,
+    object_proto: Option<JsObject>,
+    iter_proto: Option<JsObject>,
+}
+
+impl ArrayIteratorMeta {
+    pub(super) fn new(realm: &crate::realm::Realm) -> Self {
+        use crate::builtins::array::ArrayIterator;
+
+        type VerifiedIterChains = (Rc<ChainCell>, Rc<ChainCell>, JsObject, JsObject, JsObject);
+
+        let array_shape = realm.intrinsics().templates().array().shape();
+        let array_shape_addr = array_shape.to_addr_usize();
+        let verified = (|| -> Option<VerifiedIterChains> {
+            let array_proto = array_shape.prototype()?;
+            if !array_proto.uses_ordinary_property_reads() {
+                return None;
+            }
+            let object_proto = array_proto.try_borrow().ok()?.shape().prototype()?;
+            if !object_proto.uses_ordinary_property_reads()
+                || object_proto
+                    .try_borrow()
+                    .ok()?
+                    .shape()
+                    .prototype()
+                    .is_some()
+            {
+                return None;
+            }
+            // Verify `Array.prototype[Symbol.iterator]` is pristine `Array::values`.
+            {
+                let ap_ref = array_proto.try_borrow().ok()?;
+                let slot = ap_ref
+                    .properties()
+                    .shape
+                    .lookup(&JsSymbol::iterator().into())?;
+                if slot.attributes.is_accessor_descriptor() {
+                    return None;
+                }
+                let val = &ap_ref.properties().storage[slot.index as usize];
+                let func = val.as_object_borrowed()?;
+                let native = func.downcast_ref::<NativeFunctionObject>()?;
+                if !native.f.is_pointer(Array::values) {
+                    return None;
+                }
+            }
+            // Verify `%ArrayIteratorPrototype%.next` is pristine `ArrayIterator::next`
+            // and no `return` property exists on `%ArrayIteratorPrototype%`'s prototype chain.
+            let iter_proto = realm.intrinsics().objects().iterator_prototypes().array();
+            if !iter_proto.uses_ordinary_property_reads() {
+                return None;
+            }
+            {
+                let ip_ref = iter_proto.try_borrow().ok()?;
+                let next_key: PropertyKey = crate::js_string!("next").into();
+                let next_slot = ip_ref.properties().shape.lookup(&next_key)?;
+                if next_slot.attributes.is_accessor_descriptor() {
+                    return None;
+                }
+                let next_val = &ip_ref.properties().storage[next_slot.index as usize];
+                let next_fn = next_val.as_object_borrowed()?;
+                let native = next_fn.downcast_ref::<NativeFunctionObject>()?;
+                if !native.f.is_pointer(ArrayIterator::next) {
+                    return None;
+                }
+            }
+            let return_key: PropertyKey = crate::js_string!("return").into();
+            let mut cur = Some(iter_proto.clone());
+            for _ in 0..4 {
+                let Some(obj) = cur else {
+                    break;
+                };
+                if !obj.uses_ordinary_property_reads() {
+                    return None;
+                }
+                let b = obj.try_borrow().ok()?;
+                if b.properties().shape.lookup(&return_key).is_some() {
+                    return None;
+                }
+                cur = b.shape().prototype();
+            }
+            if cur.is_some() {
+                return None;
+            }
+            let array_proto_chain = ChainCell::of_chain(&array_proto)?;
+            let iter_proto_chain = ChainCell::of_chain(&iter_proto)?;
+            if !array_proto_chain.is_valid() || !iter_proto_chain.is_valid() {
+                return None;
+            }
+            Some((
+                array_proto_chain,
+                iter_proto_chain,
+                array_proto,
+                object_proto,
+                iter_proto,
+            ))
+        })();
+        match verified {
+            Some((array_proto_chain, iter_proto_chain, array_proto, object_proto, iter_proto)) => {
+                Self {
+                    array_shape_addr,
+                    array_proto_chain: Some(array_proto_chain),
+                    iter_proto_chain: Some(iter_proto_chain),
+                    array_proto: Some(array_proto),
+                    object_proto: Some(object_proto),
+                    iter_proto: Some(iter_proto),
+                }
+            }
+            None => Self {
+                array_shape_addr,
+                array_proto_chain: None,
+                iter_proto_chain: None,
+                array_proto: None,
+                object_proto: None,
+                iter_proto: None,
+            },
+        }
+    }
+
+    pub(super) fn inline_fast_ptrs(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        let ap_chain = self.array_proto_chain.as_ref()?;
+        let ip_chain = self.iter_proto_chain.as_ref()?;
+        let ap_obj = self.array_proto.as_ref()?;
+        let op_obj = self.object_proto.as_ref()?;
+        let array_proto_ptr =
+            (JsValue::from(ap_obj.clone()).jit_bits() & JsValue::JIT_POINTER_MASK) as usize;
+        let object_proto_ptr =
+            (JsValue::from(op_obj.clone()).jit_bits() & JsValue::JIT_POINTER_MASK) as usize;
+        Some((
+            (self.array_shape_addr - SharedShape::JIT_VALUE_OFFSET) | Shape::JIT_INLINE_STORAGE_BIT,
+            ap_chain.valid_ptr() as usize,
+            ip_chain.valid_ptr() as usize,
+            array_proto_ptr,
+            object_proto_ptr,
+        ))
+    }
+}
+
 /// The results of `typeof`, in the order of the tier's table of names.
 pub(super) const TYPE_NAMES: [&str; 8] = [
     "undefined",
@@ -515,6 +662,11 @@ enum Step {
     GetPrivate(RegisterOperand, RegisterOperand, usize),
     SetPrivate(RegisterOperand, RegisterOperand, usize),
     InPrivate(RegisterOperand, usize, RegisterOperand),
+    ForOfInit(RegisterOperand),
+    ForOfNext,
+    ForOfDone(RegisterOperand),
+    ForOfValue(RegisterOperand),
+    ForOfReturn(RegisterOperand, RegisterOperand),
     EmptyObject(RegisterOperand),
     DefineOwnProperty(RegisterOperand, RegisterOperand, usize),
     NewArray(RegisterOperand),
@@ -643,6 +795,11 @@ impl Step {
                 name_index,
             } => Self::SetPrivate(object, value, name_index.into()),
             I::InPrivate { dst, index, rhs } => Self::InPrivate(dst, index.into(), rhs),
+            I::GetIterator { src } => Self::ForOfInit(src),
+            I::IteratorNext => Self::ForOfNext,
+            I::IteratorDone { dst } => Self::ForOfDone(dst),
+            I::IteratorValue { dst } => Self::ForOfValue(dst),
+            I::IteratorReturn { value, called } => Self::ForOfReturn(value, called),
             I::StoreEmptyObject { dst } => Self::EmptyObject(dst),
             I::DefineOwnPropertyByName {
                 object,
@@ -871,6 +1028,8 @@ impl Step {
             | Self::GetFunction(dst, _)
             | Self::VirtualArguments(dst, _)
             | Self::Literal(dst, _)
+            | Self::ForOfDone(dst)
+            | Self::ForOfValue(dst)
             | Self::Primitive(Primitive::Constant(dst, _)) => (0, bit(dst)),
             Self::NewI32Array(dst, _, (tmp, _)) => (0, bit(dst) | bit(tmp)),
             Self::ConcatRange(dst, first, last) => {
@@ -883,6 +1042,7 @@ impl Step {
             },
             Self::Accumulator(src)
             | Self::Push(src)
+            | Self::ForOfInit(src)
             | Self::StoreGlobal(src, ..)
             | Self::StoreCapturedGlobal(src, _)
             | Self::StoreCaptured(src, _)
@@ -921,7 +1081,9 @@ impl Step {
                 (bit(object) | bit(src), 0)
             }
             Self::StoreIndexed(object, key, src, _) => (bit(object) | bit(key) | bit(src), 0),
-            Self::Pop(None)
+            Self::ForOfReturn(val, called) => (0, bit(val) | bit(called)),
+            Self::ForOfNext
+            | Self::Pop(None)
             | Self::CaptureGlobalLocator(None, ..)
             | Self::CaptureCapturedLocator(None, _)
             | Self::PopBinding
@@ -951,6 +1113,7 @@ struct Operation {
     next: u32,
     target: Option<u32>,
     depth: usize,
+    iter_depth: u8,
     bindings: ArrayVec<BindingRef, MAX_BINDINGS>,
     step: Step,
     is_tail_call: bool,
@@ -1111,6 +1274,7 @@ pub(super) struct Plan {
     operations: Vec<Operation>,
     loops: Box<[super::loops::Site]>,
     pub(super) stack: usize,
+    pub(super) max_iter_depth: u8,
     pub(super) bytecodes: usize,
     pub(super) has_loop_count: bool,
     pub(super) has_nested_calls: bool,
@@ -1204,7 +1368,7 @@ impl Plan {
     }
 
     pub(super) fn inlineable(&self) -> bool {
-        !self.needs_vm_frame && self.bytecodes <= MAX_INLINE_BYTECODES
+        !self.needs_vm_frame && self.max_iter_depth == 0 && self.bytecodes <= MAX_INLINE_BYTECODES
     }
 
     fn call_inline_depth(&self, loop_root: bool, is_fn_call: bool) -> usize {
@@ -1256,7 +1420,7 @@ impl Plan {
     }
 
     pub(super) fn mono_inlineable(&self) -> bool {
-        if self.needs_vm_frame {
+        if self.needs_vm_frame || self.max_iter_depth != 0 {
             return false;
         }
         if self.has_loop_count {
@@ -1269,7 +1433,7 @@ impl Plan {
     }
 
     pub(super) fn loop_root_mono_inlineable(&self) -> bool {
-        if self.needs_vm_frame {
+        if self.needs_vm_frame || self.max_iter_depth != 0 {
             return false;
         }
         if self.has_loop_count {
@@ -1356,9 +1520,10 @@ impl Plan {
     }
 
     pub(super) fn new(code: &CodeBlock) -> Option<Self> {
+        const MAX_FOR_OF_DEPTH: u8 = 2;
+
         if !code.is_ordinary()
             || code.is_class_constructor()
-            || !code.handlers.is_empty()
             || code.has_sloppy_direct_eval()
             || code.has_binding_identifier()
             || code.register_count as usize > MAX_REGISTERS
@@ -1367,6 +1532,38 @@ impl Plan {
         }
 
         let baseline = super::super::Plan::new(code).ok()?;
+        let mut forbidden_handler_pcs = FxHashSet::default();
+        if !code.handlers.is_empty() {
+            // Only admit exception handlers generated by `compile_for_of_iteration`:
+            // body handlers start at `IteratorValue` with handler target `MaybeException`,
+            // and their nested close handlers start at `IteratorReturn`.
+            let op_at = |pc: u32| {
+                baseline
+                    .operations
+                    .binary_search_by_key(&pc, |op| op.pc)
+                    .ok()
+                    .map(|idx| &baseline.operations[idx].instruction)
+            };
+            for h in &code.handlers {
+                let is_body = matches!(
+                    op_at(h.start.as_u32()),
+                    Some(Instruction::IteratorValue { .. })
+                ) && matches!(
+                    op_at(h.end.as_u32()),
+                    Some(Instruction::MaybeException { .. })
+                );
+                let is_close = matches!(
+                    op_at(h.start.as_u32()),
+                    Some(Instruction::IteratorReturn { .. })
+                );
+                if !is_body && !is_close {
+                    return None;
+                }
+                if is_body {
+                    forbidden_handler_pcs.insert(h.end.as_u32());
+                }
+            }
+        }
         #[cfg(not(feature = "trace"))]
         if baseline.has_fused_regexp_loop(code) {
             return None;
@@ -1383,7 +1580,7 @@ impl Plan {
         {
             return None;
         }
-        let mut pending = vec![(0, 0, ArrayVec::<BindingRef, MAX_BINDINGS>::new())];
+        let mut pending = vec![(0, 0, 0u8, ArrayVec::<BindingRef, MAX_BINDINGS>::new())];
         let mut operations: Vec<Option<Operation>> =
             (0..baseline.operations.len()).map(|_| None).collect();
         let (own_scope_stack_idx, own_scope_bindings) = if code.has_function_scope() {
@@ -1399,6 +1596,7 @@ impl Plan {
             operations: Vec::new(),
             loops: Box::default(),
             stack: 0,
+            max_iter_depth: 0,
             bytecodes: baseline.operations.len(),
             has_loop_count: false,
             has_nested_calls: false,
@@ -1425,13 +1623,19 @@ impl Plan {
             reads_args: 0,
             writes_args: 0,
         };
-        while let Some((pc, depth, bindings)) = pending.pop() {
+        while let Some((pc, depth, iter_depth, bindings)) = pending.pop() {
+            if forbidden_handler_pcs.contains(&pc) {
+                return None;
+            }
             let index = baseline
                 .operations
                 .binary_search_by_key(&pc, |op| op.pc)
                 .ok()?;
             if let Some(operation) = &operations[index] {
-                if operation.depth != depth || operation.bindings != bindings {
+                if operation.depth != depth
+                    || operation.iter_depth != iter_depth
+                    || operation.bindings != bindings
+                {
                     return None;
                 }
                 continue;
@@ -1444,6 +1648,29 @@ impl Plan {
             if after > MAX_OPERANDS || (op.targets.len() > 1 && !matches!(step, Step::Interpret)) {
                 return None;
             }
+            let after_iter_depth = match step {
+                Step::ForOfInit(_) => {
+                    if iter_depth >= MAX_FOR_OF_DEPTH {
+                        return None;
+                    }
+                    iter_depth + 1
+                }
+                Step::ForOfNext | Step::ForOfDone(_) | Step::ForOfValue(_) => {
+                    if iter_depth == 0 {
+                        return None;
+                    }
+                    iter_depth
+                }
+                Step::ForOfReturn(..) => {
+                    if iter_depth == 0 {
+                        return None;
+                    }
+                    iter_depth - 1
+                }
+                Step::Return if iter_depth != 0 => return None,
+                _ => iter_depth,
+            };
+            plan.max_iter_depth = plan.max_iter_depth.max(after_iter_depth);
             let mut after_bindings = bindings.clone();
             match step {
                 Step::CaptureGlobalLocator(_, binding_index, cache) => {
@@ -1485,7 +1712,7 @@ impl Plan {
                 target
                     .into_iter()
                     .chain(fallthrough)
-                    .map(|successor| (successor, after, after_bindings.clone())),
+                    .map(|successor| (successor, after, after_iter_depth, after_bindings.clone())),
             );
             plan.stack = plan.stack.max(depth).max(after);
             plan.has_loop_count |= matches!(step, Step::LoopIteration);
@@ -1506,6 +1733,7 @@ impl Plan {
                 next: op.next,
                 target,
                 depth,
+                iter_depth,
                 bindings,
                 step,
                 is_tail_call,
@@ -2240,6 +2468,7 @@ impl Plan {
                         next: end.next,
                         target: None,
                         depth: start.depth,
+                        iter_depth: start.iter_depth,
                         bindings: start.bindings.clone(),
                         step: Step::NewI32Array(arr, array_index, (tmp, last_val)),
                         is_tail_call: false,
@@ -2310,6 +2539,7 @@ impl Plan {
                             next: op2.next,
                             target: None,
                             depth: op.depth,
+                            iter_depth: op.iter_depth,
                             bindings: op.bindings.clone(),
                             step: Step::Concat3(dst, a, b, ConcatThird::Literal(c, lit_idx)),
                             is_tail_call: false,
@@ -2347,6 +2577,7 @@ impl Plan {
                             next: op2.next,
                             target: None,
                             depth: op.depth,
+                            iter_depth: op.iter_depth,
                             bindings: op.bindings.clone(),
                             step: Step::Concat3(dst, a, b, ConcatThird::Register(rhs2)),
                             is_tail_call: false,
@@ -2909,6 +3140,11 @@ impl Plan {
                     | Step::Length(_, _, _)
                     | Step::GetPrivate(_, _, _)
                     | Step::InPrivate(_, _, _)
+                    | Step::ForOfInit(_)
+                    | Step::ForOfNext
+                    | Step::ForOfDone(_)
+                    | Step::ForOfValue(_)
+                    | Step::ForOfReturn(..)
                     | Step::LoadIndexed(..)
                     | Step::Global(_, _, _)
                     | Step::Captured(_, _)
@@ -3876,9 +4112,11 @@ impl ValueTypes {
                     }
                 }
             },
-            Step::Equal(..) | Step::Not(_) | Step::InstanceOf(..) | Step::InPrivate(..) => {
-                KnownType::Bool
-            }
+            Step::Equal(..)
+            | Step::Not(_)
+            | Step::InstanceOf(..)
+            | Step::InPrivate(..)
+            | Step::ForOfDone(_) => KnownType::Bool,
             Step::TypeOf(_) => KnownType::TypeName,
             Step::Negate(src) => {
                 if self.is_float_demanded(op_idx) || reg(src).is_float() {
@@ -4513,6 +4751,13 @@ impl Plan {
                     }
                     state[d] = KnownType::Bool;
                 }
+                Step::ForOfInit(_) | Step::ForOfNext => {}
+                Step::ForOfDone(dst) => state[reg(dst)] = KnownType::Bool,
+                Step::ForOfValue(dst) => state[reg(dst)] = KnownType::Any,
+                Step::ForOfReturn(val, called) => {
+                    state[reg(val)] = KnownType::Nullish;
+                    state[reg(called)] = KnownType::Bool;
+                }
                 Step::Not(val) => state[reg(val)] = KnownType::Bool,
                 Step::Negate(val) => {
                     let t = state[reg(val)];
@@ -4646,7 +4891,17 @@ impl Plan {
                     let first = op.depth - argc - 2;
                     let result_type = if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
                         match kind {
-                            Intrinsic::ArrayPush | Intrinsic::MathImul => KnownType::Int32,
+                            Intrinsic::ArrayPush
+                            | Intrinsic::MathImul
+                            | Intrinsic::StringIndexOf(_)
+                            | Intrinsic::DataViewGet(
+                                DataViewKind::Int8
+                                | DataViewKind::Uint8
+                                | DataViewKind::Int16
+                                | DataViewKind::Uint16
+                                | DataViewKind::Int32,
+                                _,
+                            ) => KnownType::Int32,
                             Intrinsic::Sqrt | Intrinsic::MathRandom | Intrinsic::MathPow => {
                                 KnownType::Float
                             }
@@ -4656,11 +4911,32 @@ impl Plan {
                             | Intrinsic::Abs
                             | Intrinsic::Min
                             | Intrinsic::Max
-                            | Intrinsic::StringCharCodeAt => KnownType::Number,
-                            Intrinsic::StringCharAt | Intrinsic::String => KnownType::String,
+                            | Intrinsic::StringCharCodeAt
+                            | Intrinsic::DataViewGet(
+                                DataViewKind::Uint32
+                                | DataViewKind::Float32
+                                | DataViewKind::Float64,
+                                _,
+                            ) => KnownType::Number,
+                            Intrinsic::MapHas(_)
+                            | Intrinsic::SetHas(_)
+                            | Intrinsic::WeakMapHas(_) => KnownType::Bool,
+                            Intrinsic::DataViewSet(..) => KnownType::Nullish,
+                            Intrinsic::StringCharAt
+                            | Intrinsic::String
+                            | Intrinsic::StringSlice(_)
+                            | Intrinsic::ArrayJoin(_) => KnownType::String,
                             Intrinsic::ArrayPop
                             | Intrinsic::ArraySlice(_)
-                            | Intrinsic::ArraySplice(_) => KnownType::Any,
+                            | Intrinsic::ArraySplice(_)
+                            | Intrinsic::MapGet(_)
+                            | Intrinsic::MapSet(_)
+                            | Intrinsic::SetAdd(_)
+                            | Intrinsic::WeakMapGet(_)
+                            | Intrinsic::WeakMapSet(_)
+                            | Intrinsic::StringSplit(_)
+                            | Intrinsic::ObjectKeys
+                            | Intrinsic::ObjectAssign(_) => KnownType::Any,
                         }
                     } else if let Some(site) = selected.calls.get(&op.pc)
                         && !site.boundary
@@ -6337,6 +6613,20 @@ struct CallSite {
     fn_call: Option<u64>,
 }
 
+/// Numeric element type for `DataView.prototype.get*` / `set*` intrinsics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum DataViewKind {
+    Int8 = 0,
+    Uint8 = 1,
+    Int16 = 2,
+    Uint16 = 3,
+    Int32 = 4,
+    Uint32 = 5,
+    Float32 = 6,
+    Float64 = 7,
+}
+
 /// A built-in function that optimized code computes without a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Intrinsic {
@@ -6354,18 +6644,37 @@ pub(super) enum Intrinsic {
     ArrayPop,
     ArraySlice(usize),
     ArraySplice(usize),
+    ArrayJoin(usize),
     StringCharCodeAt,
     StringCharAt,
+    StringIndexOf(usize),
+    StringSlice(usize),
+    StringSplit(usize),
     String,
+    MapGet(usize),
+    MapHas(usize),
+    MapSet(usize),
+    SetHas(usize),
+    SetAdd(usize),
+    WeakMapGet(usize),
+    WeakMapHas(usize),
+    WeakMapSet(usize),
+    DataViewGet(DataViewKind, usize),
+    DataViewSet(DataViewKind, usize),
+    ObjectKeys,
+    ObjectAssign(usize),
 }
 
 impl Intrinsic {
     /// The built-in that a callee is, when it takes `arguments` arguments.
     pub(super) fn of(callee: &JsValue, arguments: usize) -> Option<Self> {
-        use crate::builtins::{array::Array, math::Math, string::String as JsStringBuiltin};
+        use crate::builtins::{
+            array::Array, dataview::DataView, map::Map, math::Math, object::OrdinaryObject,
+            set::Set, string::String as JsStringBuiltin, weak_map::WeakMap,
+        };
         let object = callee.as_object_borrowed()?;
         let native = object.downcast_ref::<NativeFunctionObject>()?;
-        let candidates: [(NativeFunctionPointer, Self); 17] = [
+        let candidates: &[(NativeFunctionPointer, Self)] = &[
             (Math::sqrt, Self::Sqrt),
             (Math::floor, Self::Floor),
             (Math::ceil, Self::Ceil),
@@ -6380,26 +6689,174 @@ impl Intrinsic {
             (Array::pop, Self::ArrayPop),
             (Array::slice, Self::ArraySlice(arguments)),
             (Array::splice, Self::ArraySplice(arguments)),
+            (Array::join, Self::ArrayJoin(arguments)),
             (JsStringBuiltin::char_code_at, Self::StringCharCodeAt),
             (JsStringBuiltin::char_at, Self::StringCharAt),
+            (JsStringBuiltin::index_of, Self::StringIndexOf(arguments)),
+            (JsStringBuiltin::slice, Self::StringSlice(arguments)),
+            (JsStringBuiltin::split, Self::StringSplit(arguments)),
             (
                 <JsStringBuiltin as BuiltInConstructor>::constructor,
                 Self::String,
             ),
+            (Map::get, Self::MapGet(arguments)),
+            (Map::has, Self::MapHas(arguments)),
+            (Map::set, Self::MapSet(arguments)),
+            (Set::has, Self::SetHas(arguments)),
+            (Set::add, Self::SetAdd(arguments)),
+            (WeakMap::get, Self::WeakMapGet(arguments)),
+            (WeakMap::has, Self::WeakMapHas(arguments)),
+            (WeakMap::set, Self::WeakMapSet(arguments)),
+            (
+                DataView::get_int8,
+                Self::DataViewGet(DataViewKind::Int8, arguments),
+            ),
+            (
+                DataView::get_uint8,
+                Self::DataViewGet(DataViewKind::Uint8, arguments),
+            ),
+            (
+                DataView::get_int16,
+                Self::DataViewGet(DataViewKind::Int16, arguments),
+            ),
+            (
+                DataView::get_uint16,
+                Self::DataViewGet(DataViewKind::Uint16, arguments),
+            ),
+            (
+                DataView::get_int32,
+                Self::DataViewGet(DataViewKind::Int32, arguments),
+            ),
+            (
+                DataView::get_uint32,
+                Self::DataViewGet(DataViewKind::Uint32, arguments),
+            ),
+            (
+                DataView::get_float32,
+                Self::DataViewGet(DataViewKind::Float32, arguments),
+            ),
+            (
+                DataView::get_float64,
+                Self::DataViewGet(DataViewKind::Float64, arguments),
+            ),
+            (
+                DataView::set_int8,
+                Self::DataViewSet(DataViewKind::Int8, arguments),
+            ),
+            (
+                DataView::set_uint8,
+                Self::DataViewSet(DataViewKind::Uint8, arguments),
+            ),
+            (
+                DataView::set_int16,
+                Self::DataViewSet(DataViewKind::Int16, arguments),
+            ),
+            (
+                DataView::set_uint16,
+                Self::DataViewSet(DataViewKind::Uint16, arguments),
+            ),
+            (
+                DataView::set_int32,
+                Self::DataViewSet(DataViewKind::Int32, arguments),
+            ),
+            (
+                DataView::set_uint32,
+                Self::DataViewSet(DataViewKind::Uint32, arguments),
+            ),
+            (
+                DataView::set_float32,
+                Self::DataViewSet(DataViewKind::Float32, arguments),
+            ),
+            (
+                DataView::set_float64,
+                Self::DataViewSet(DataViewKind::Float64, arguments),
+            ),
+            (OrdinaryObject::keys, Self::ObjectKeys),
+            (OrdinaryObject::assign, Self::ObjectAssign(arguments)),
         ];
-        let (_, kind) = candidates
-            .into_iter()
+        let &(_, kind) = candidates
+            .iter()
             .find(|(function, _)| native.f.is_pointer(*function))?;
-        (arguments == kind.arguments() && arguments <= 8).then_some(kind)
+        let valid_argc = match kind {
+            Self::MapGet(a)
+            | Self::MapHas(a)
+            | Self::SetHas(a)
+            | Self::SetAdd(a)
+            | Self::WeakMapGet(a)
+            | Self::WeakMapHas(a)
+            | Self::ArrayJoin(a) => a <= 1,
+            Self::MapSet(a) | Self::WeakMapSet(a) => a <= 2,
+            Self::DataViewGet(_, a)
+            | Self::StringIndexOf(a)
+            | Self::StringSlice(a)
+            | Self::StringSplit(a) => (1..=2).contains(&a),
+            Self::DataViewSet(_, a) => (2..=3).contains(&a),
+            Self::ObjectAssign(a) => (1..=8).contains(&a),
+            _ => arguments == kind.arguments() && arguments <= 8,
+        };
+        valid_argc.then_some(kind)
     }
 
-    const fn arguments(self) -> usize {
+    pub(super) const fn arguments(self) -> usize {
         match self {
             Self::MathRandom | Self::ArrayPop => 0,
-            Self::ArraySlice(argc) | Self::ArraySplice(argc) => argc,
+            Self::ArraySlice(argc)
+            | Self::ArraySplice(argc)
+            | Self::ArrayJoin(argc)
+            | Self::StringIndexOf(argc)
+            | Self::StringSlice(argc)
+            | Self::StringSplit(argc)
+            | Self::MapGet(argc)
+            | Self::MapHas(argc)
+            | Self::MapSet(argc)
+            | Self::SetHas(argc)
+            | Self::SetAdd(argc)
+            | Self::WeakMapGet(argc)
+            | Self::WeakMapHas(argc)
+            | Self::WeakMapSet(argc)
+            | Self::DataViewGet(_, argc)
+            | Self::DataViewSet(_, argc)
+            | Self::ObjectAssign(argc) => argc,
             Self::Min | Self::Max | Self::MathPow | Self::MathImul => 2,
             _ => 1,
         }
+    }
+
+    /// Whether executing this intrinsic may allocate GC-managed memory or
+    /// strings that require GC-safe slot-cache invalidation.
+    pub(super) const fn may_allocate_gc(self) -> bool {
+        matches!(
+            self,
+            Self::String
+                | Self::ArraySlice(_)
+                | Self::ArraySplice(_)
+                | Self::ArrayJoin(_)
+                | Self::StringSlice(_)
+                | Self::StringSplit(_)
+                | Self::WeakMapSet(_)
+                | Self::ObjectKeys
+                | Self::ObjectAssign(_)
+        )
+    }
+
+    /// Whether executing this intrinsic may mutate arbitrary ordinary object
+    /// properties or shapes (requiring full shape/property clobbering).
+    pub(super) const fn mutates_arbitrary_objects(self) -> bool {
+        matches!(self, Self::ObjectAssign(_))
+    }
+
+    /// Whether executing this intrinsic may return a value aliasing an input
+    /// object or container entry.
+    pub(super) const fn result_may_alias(self) -> bool {
+        matches!(
+            self,
+            Self::MapGet(_)
+                | Self::MapSet(_)
+                | Self::SetAdd(_)
+                | Self::WeakMapGet(_)
+                | Self::WeakMapSet(_)
+                | Self::ObjectAssign(_)
+        )
     }
 }
 
@@ -6918,7 +7375,15 @@ pub(super) fn seed_feedback(tier: &mut Tier, function: &Function) {
                 };
                 for val in cached_values_for_origin(function, &classes, origin, 6) {
                     if let Some(kind) = Intrinsic::of(&val, argc) {
-                        if tier.intrinsics.len() < super::MAX_SITES {
+                        let same_realm = val
+                            .as_object_borrowed()
+                            .and_then(|object| {
+                                object
+                                    .downcast_ref::<NativeFunctionObject>()
+                                    .map(|native| native.realm.as_ref() == Some(&function.realm))
+                            })
+                            .unwrap_or(false);
+                        if same_realm && tier.intrinsics.len() < super::MAX_SITES {
                             tier.intrinsics.entry(site).or_insert((val, kind));
                         }
                         break;
@@ -7718,6 +8183,9 @@ pub(super) fn estimate_shape_target(
                     if let Some((_, kind)) = tier.intrinsics.get(&(function.code().debug_id, op.pc))
                         && kind.arguments() == argc
                     {
+                        if kind.mutates_arbitrary_objects() {
+                            return false;
+                        }
                         if matches!(
                             kind,
                             Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
@@ -8543,13 +9011,14 @@ fn choose(
                     selected.constructs.insert(op.pc, site);
                 } else {
                     all_constructs_pure = false;
-                    let boundary = tier
-                        .boundary_calls
-                        .contains(&(function.code().debug_id, op.pc))
-                        || matches!(
-                            tier.construct_sites.get(&(function.code().debug_id, op.pc)),
-                            Some(ConstructFeedback::Polymorphic)
-                        );
+                    let boundary = op.iter_depth == 0
+                        && (tier
+                            .boundary_calls
+                            .contains(&(function.code().debug_id, op.pc))
+                            || matches!(
+                                tier.construct_sites.get(&(function.code().debug_id, op.pc)),
+                                Some(ConstructFeedback::Polymorphic)
+                            ));
                     if boundary {
                         may_allocate_gc = true;
                         selected.materializes = true;
@@ -8692,7 +9161,14 @@ fn choose(
                     tier.intrinsics.get(&(function.code().debug_id, op.pc))
                     && kind.arguments() == argc
                 {
-                    if matches!(
+                    if kind.mutates_arbitrary_objects() {
+                        preserves_shapes = false;
+                        preserves_shapes_as_staged_ctor = false;
+                        stable_shape_preservation = false;
+                        stable_shape_preservation_as_staged_ctor = false;
+                        written_properties = WrittenProperties::All;
+                        written_properties_as_staged_ctor = WrittenProperties::All;
+                    } else if matches!(
                         kind,
                         Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
                     ) {
@@ -8700,10 +9176,7 @@ fn choose(
                         written_properties.insert(&length);
                         written_properties_as_staged_ctor.insert(&length);
                     }
-                    if matches!(
-                        kind,
-                        Intrinsic::String | Intrinsic::ArraySlice(_) | Intrinsic::ArraySplice(_)
-                    ) {
+                    if kind.may_allocate_gc() {
                         may_allocate_gc = true;
                     }
                     selected.depth = selected.depth.max(2);
@@ -8712,9 +9185,10 @@ fn choose(
                         .insert(op.pc, (callee.jit_bits(), *kind));
                     continue;
                 }
-                let mut boundary = tier
-                    .boundary_calls
-                    .contains(&(function.code().debug_id, op.pc));
+                let mut boundary = op.iter_depth == 0
+                    && tier
+                        .boundary_calls
+                        .contains(&(function.code().debug_id, op.pc));
                 if boundary {
                     selected.materializes = true;
                     may_allocate_gc = true;
@@ -8755,6 +9229,9 @@ fn choose(
                     if callee.prefers_indexed_scan(tier.backend_id)
                         || (callee.plan.needs_vm_frame && !callee.plan.lazy_vm_env)
                     {
+                        if op.iter_depth > 0 {
+                            continue;
+                        }
                         selected.materializes = true;
                         may_allocate_gc = true;
                         preserves_shapes = false;
@@ -9070,6 +9547,9 @@ fn choose(
                         && artifact.enabled.get() != 0
                     {
                         let callee_materializes = artifact.may_materialize();
+                        if op.iter_depth > 0 && callee_materializes {
+                            continue;
+                        }
                         let shape_target = (!callee_materializes)
                             .then(|| {
                                 candidate
@@ -11524,6 +12004,157 @@ extern "C" fn write_global_declarative(function: *const Function, binding: usize
     1
 }
 
+/// Per-site monomorphic inline cache for `GetPrivate` / `SetPrivate` in
+/// optimizing JIT code. Validated against `PRIVATE_ELEMENTS_EPOCH`, `callee_bits`,
+/// and `obj_bits` before dereferencing `slot_ptr`.
+#[repr(C)]
+pub(super) struct PrivateFieldSiteCache {
+    pub(super) epoch: Cell<u64>,
+    pub(super) callee_bits: Cell<u64>,
+    pub(super) obj_bits: Cell<u64>,
+    pub(super) slot_ptr: Cell<*mut crate::object::PrivateSlot>,
+}
+
+impl PrivateFieldSiteCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            epoch: Cell::new(0),
+            callee_bits: Cell::new(0),
+            obj_bits: Cell::new(0),
+            slot_ptr: Cell::new(ptr::null_mut()),
+        }
+    }
+}
+
+/// Zero-GC fast path for `GetPrivateField` that also populates `site_cache`
+/// for inline Cranelift loads when the target is a private data field.
+/// Writes `[value_bits, slot_ptr_or_zero]` into `out_bits[0..2]`.
+extern "C" fn get_private_field_cached(
+    code: *const CodeBlock,
+    index: usize,
+    callee_bits: u64,
+    obj_bits: u64,
+    site_cache: *const PrivateFieldSiteCache,
+    out_bits: *mut u64,
+) -> u8 {
+    // SAFETY: `code`, `site_cache`, `callee_bits`, `obj_bits`, and `out_bits`
+    // remain live and valid for the duration of this synchronous helper call.
+    let code = unsafe { &*code };
+    let Some(callee_val) = (unsafe { object_value_from_bits(&callee_bits) }) else {
+        return 0;
+    };
+    let Some(callee_obj) = callee_val.as_object_borrowed() else {
+        return 0;
+    };
+    let Some(ordinary) = callee_obj.try_downcast_ref::<OrdinaryFunction>() else {
+        return 0;
+    };
+    let Some(obj_val) = (unsafe { object_value_from_bits(&obj_bits) }) else {
+        return 0;
+    };
+    let Some(obj) = obj_val.as_object_borrowed() else {
+        return 0;
+    };
+    let cache = &code.private_name_caches[index];
+    let Some((kind_tag, key_or_brand, depth, slot)) = ordinary
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)
+    else {
+        return 0;
+    };
+    let (bits, slot_ptr_word) = match kind_tag {
+        crate::environments::PRIVATE_KIND_FIELD => {
+            let Some(slot_ptr) =
+                obj.try_find_private_field_slot_cached(key_or_brand, cache.slot_hint())
+            else {
+                return 0;
+            };
+            let site_cache = unsafe { &*site_cache };
+            site_cache
+                .epoch
+                .set(crate::object::private_elements_epoch());
+            site_cache.callee_bits.set(callee_bits);
+            site_cache.obj_bits.set(obj_bits);
+            site_cache.slot_ptr.set(slot_ptr);
+            // SAFETY: `slot_ptr` is live in `PRIVATE_ELEMENTS` for `obj`.
+            (
+                unsafe { (*slot_ptr).value.jit_bits() },
+                slot_ptr as usize as u64,
+            )
+        }
+        crate::environments::PRIVATE_KIND_METHOD
+            if obj.has_private_key_cached(key_or_brand, cache.slot_hint()) == Some(true) =>
+        {
+            let Some(bits) = ordinary
+                .environments
+                .resolve_private_method_jit_bits_at(depth, slot)
+            else {
+                return 0;
+            };
+            (bits, 0)
+        }
+        _ => return 0,
+    };
+    // SAFETY: Caller supplies an aligned writable `[u64; 2]` buffer.
+    unsafe {
+        out_bits.write(bits);
+        out_bits.add(1).write(slot_ptr_word);
+    }
+    1
+}
+
+/// Zero-GC fast path for `SetPrivateField` that also populates `site_cache`
+/// for inline Cranelift primitive writes.
+extern "C" fn set_private_field_cached(
+    code: *const CodeBlock,
+    index: usize,
+    callee_bits: u64,
+    obj_bits: u64,
+    value_bits: u64,
+    site_cache: *const PrivateFieldSiteCache,
+) -> u8 {
+    // SAFETY: `code`, `site_cache`, `callee_bits`, `obj_bits`, and `value_bits`
+    // remain live and valid for the duration of this synchronous helper call.
+    let code = unsafe { &*code };
+    let Some(callee_val) = (unsafe { object_value_from_bits(&callee_bits) }) else {
+        return 0;
+    };
+    let Some(callee_obj) = callee_val.as_object_borrowed() else {
+        return 0;
+    };
+    let Some(ordinary) = callee_obj.try_downcast_ref::<OrdinaryFunction>() else {
+        return 0;
+    };
+    let Some(obj_val) = (unsafe { object_value_from_bits(&obj_bits) }) else {
+        return 0;
+    };
+    let Some(obj) = obj_val.as_object_borrowed() else {
+        return 0;
+    };
+    let cache = &code.private_name_caches[index];
+    let Some((crate::environments::PRIVATE_KIND_FIELD, key, _, _)) = ordinary
+        .environments
+        .resolve_private_fast(code.constant_string_ref(cache.name as usize), cache)
+    else {
+        return 0;
+    };
+    let Some(slot_ptr) = obj.try_find_private_field_slot_cached(key, cache.slot_hint()) else {
+        return 0;
+    };
+    let site_cache = unsafe { &*site_cache };
+    site_cache
+        .epoch
+        .set(crate::object::private_elements_epoch());
+    site_cache.callee_bits.set(callee_bits);
+    site_cache.obj_bits.set(obj_bits);
+    site_cache.slot_ptr.set(slot_ptr);
+    let value = unsafe { Value::from_bits(value_bits).clone_value() };
+    // SAFETY: `slot_ptr` points to a live `PrivateSlot` in `PRIVATE_ELEMENTS` for `obj`.
+    let old = unsafe { ptr::replace(&raw mut (*slot_ptr).value, value) };
+    drop(old);
+    1
+}
+
 /// Zero-GC fast path for `GetPrivateField` on an already-object receiver.
 ///
 /// Writes raw uncloned NaN-boxed `JsValue` bits to `*out_bits` and returns `1` on hit
@@ -12605,6 +13236,90 @@ pub(super) fn read_mapped_arguments_index(object: &JsObject, index: u32) -> Opti
     object.properties().get_indexed_data_property(index)
 }
 
+extern "C" fn read_property_by_string(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    key_bits: u64,
+    out: *mut Value,
+) -> u8 {
+    // SAFETY: live receiver_bits and key_bits remain valid for the activation.
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(key_str) = (unsafe { value_from_bits(&key_bits) }).as_string_borrowed() else {
+        return 0;
+    };
+    if !object.uses_ordinary_named_reads() {
+        return 0;
+    }
+    let is_numeric_prefix = key_str
+        .code_unit_at(0)
+        .is_some_and(|u| (u16::from(b'0')..=u16::from(b'9')).contains(&u));
+    if is_numeric_prefix && matches!(PropertyKey::from(key_str.clone()), PropertyKey::Index(_)) {
+        return 0;
+    }
+
+    let mut current_owned: Option<JsObject> = None;
+    for depth in 0..8 {
+        let cur: &JsObject = if depth == 0 {
+            &object
+        } else {
+            let Some(ref owned) = current_owned else {
+                // SAFETY: caller provides a valid writable Value slot.
+                unsafe {
+                    out.write(Value::from_bits(JsValue::undefined().jit_bits()));
+                }
+                return 1;
+            };
+            owned
+        };
+        if !cur.uses_ordinary_named_reads() {
+            return 0;
+        }
+        let Ok(borrowed) = cur.try_borrow() else {
+            return 0;
+        };
+        if let Some(slot) = borrowed.properties().shape.lookup_str(&key_str) {
+            if slot.attributes.is_accessor_descriptor() {
+                return 0;
+            }
+            let value = &borrowed.properties().storage[slot.index as usize];
+            let bits = value.jit_bits();
+            if (bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
+                // SAFETY: caller provides a valid writable Value slot.
+                unsafe {
+                    out.write(Value::from_bits(bits));
+                }
+                return 1;
+            }
+            let cloned = value.clone();
+            drop(borrowed);
+            let rooted = unsafe { (*activation).push_value_bits(cloned) };
+            if rooted == DEOPT_SENTINEL {
+                return 0;
+            }
+            // SAFETY: caller provides a valid writable Value slot.
+            unsafe {
+                out.write(Value::from_bits(rooted));
+            }
+            return 1;
+        }
+        let next_proto = borrowed.prototype();
+        drop(borrowed);
+        current_owned = next_proto;
+        if current_owned.is_none() {
+            // SAFETY: caller provides a valid writable Value slot.
+            unsafe {
+                out.write(Value::from_bits(JsValue::undefined().jit_bits()));
+            }
+            return 1;
+        }
+    }
+    0
+}
+
 extern "C" fn read_indexed(
     activation: *mut Activation,
     receiver_bits: u64,
@@ -13136,6 +13851,770 @@ fn string_index(bits: u64) -> Option<IntegerOrInfinity> {
     } else {
         value.as_number().map(IntegerOrInfinity::from)
     }
+}
+
+extern "C" fn map_get_jit(activation: *mut Activation, receiver_bits: u64, key_bits: u64) -> u64 {
+    use crate::builtins::{canonicalize_keyed_collection_key_ref, map::OrderedMap};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(map) = object.downcast_ref::<OrderedMap<JsValue>>() else {
+        return DEOPT_SENTINEL;
+    };
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    let Some(val) = map.get(key) else {
+        return JsValue::undefined().jit_bits();
+    };
+    let bits = val.jit_bits();
+    if (bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
+        return bits;
+    }
+    let cloned = val.clone();
+    drop(map);
+    unsafe { (*activation).push_value_bits(cloned) }
+}
+
+extern "C" fn map_has_jit(receiver_bits: u64, key_bits: u64) -> u8 {
+    use crate::builtins::{canonicalize_keyed_collection_key_ref, map::OrderedMap};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 2;
+    };
+    let Some(map) = object.downcast_ref::<OrderedMap<JsValue>>() else {
+        return 2;
+    };
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    u8::from(map.contains_key(key))
+}
+
+extern "C" fn map_set_jit(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> u8 {
+    use crate::builtins::{canonicalize_keyed_collection_key_ref, map::OrderedMap};
+
+    let context = unsafe { &*(*activation).context };
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(mut map) = object.downcast_mut::<OrderedMap<JsValue>>() else {
+        return 0;
+    };
+    if context.requires_execution_checkpoints() && map.will_compact() {
+        return 0;
+    }
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    let val = unsafe { Value::from_bits(val_bits).clone_value() };
+    map.insert_or_update(key, val);
+    1
+}
+
+extern "C" fn set_has_jit(receiver_bits: u64, key_bits: u64) -> u8 {
+    use crate::builtins::{canonicalize_keyed_collection_key_ref, set::OrderedSet};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 2;
+    };
+    let Some(set) = object.downcast_ref::<OrderedSet>() else {
+        return 2;
+    };
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    u8::from(set.contains(key))
+}
+
+extern "C" fn set_add_jit(activation: *mut Activation, receiver_bits: u64, key_bits: u64) -> u8 {
+    use crate::builtins::{canonicalize_keyed_collection_key_ref, set::OrderedSet};
+
+    let context = unsafe { &*(*activation).context };
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(mut set) = object.downcast_mut::<OrderedSet>() else {
+        return 0;
+    };
+    if context.requires_execution_checkpoints() && set.will_compact() {
+        return 0;
+    }
+    let zero = JsValue::integer_zero();
+    let key = canonicalize_keyed_collection_key_ref(unsafe { value_from_bits(&key_bits) }, &zero);
+    set.add_ref(key);
+    1
+}
+
+extern "C" fn weakmap_get_jit(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    use crate::builtins::{symbol::is_registered_symbol, weak_map::NativeWeakMap};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(map) = object.downcast_ref::<NativeWeakMap>() else {
+        return DEOPT_SENTINEL;
+    };
+    let key = unsafe { value_from_bits(&key_bits) };
+    if let Some(obj) = key.as_object_borrowed() {
+        let result = map.get_object_with(obj.inner(), |val| {
+            let bits = val.jit_bits();
+            if (bits & JsValue::JIT_KIND_MASK) < JsValue::JIT_FIRST_POINTER_TAG {
+                (bits, None)
+            } else {
+                (0, Some(val.clone()))
+            }
+        });
+        drop(map);
+        return match result {
+            None => JsValue::undefined().jit_bits(),
+            Some((bits, None)) => bits,
+            Some((_, Some(val))) => unsafe { (*activation).push_value_bits(val) },
+        };
+    }
+    let found = if let Some(sym) = key.as_symbol()
+        && !is_registered_symbol(&sym)
+    {
+        map.get_symbol(&sym)
+    } else {
+        return JsValue::undefined().jit_bits();
+    };
+    drop(map);
+    match found {
+        None => JsValue::undefined().jit_bits(),
+        Some(val) => unsafe { (*activation).push_value_bits(val) },
+    }
+}
+
+extern "C" fn weakmap_has_jit(receiver_bits: u64, key_bits: u64) -> u8 {
+    use crate::builtins::{symbol::is_registered_symbol, weak_map::NativeWeakMap};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 2;
+    };
+    let Some(map) = object.downcast_ref::<NativeWeakMap>() else {
+        return 2;
+    };
+    let key = unsafe { value_from_bits(&key_bits) };
+    if let Some(obj) = key.as_object_borrowed() {
+        u8::from(map.contains_object(obj.inner()))
+    } else if let Some(sym) = key.as_symbol()
+        && !is_registered_symbol(&sym)
+    {
+        u8::from(map.contains_symbol(&sym))
+    } else {
+        0
+    }
+}
+
+extern "C" fn weakmap_set_jit(receiver_bits: u64, key_bits: u64, val_bits: u64) -> u8 {
+    use crate::builtins::weak_map::NativeWeakMap;
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(mut map) = object.downcast_mut::<NativeWeakMap>() else {
+        return 0;
+    };
+    let key = unsafe { value_from_bits(&key_bits) };
+    let Some(key_obj) = key.as_object_borrowed() else {
+        return 0;
+    };
+    let val = unsafe { Value::from_bits(val_bits).clone_value() };
+    map.insert_object(key_obj.inner(), val);
+    1
+}
+
+#[inline]
+fn dataview_index(bits: u64) -> Option<u64> {
+    if (bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
+        return None;
+    }
+    let val = unsafe { JsValue::from_jit_primitive(bits) };
+    if let Some(i) = val.as_i32() {
+        return u64::try_from(i).ok();
+    }
+    if val.is_undefined() {
+        return Some(0);
+    }
+    let n = val.as_number()?;
+    if n.is_nan() || n == 0.0 {
+        return Some(0);
+    }
+    if !n.is_finite() || n < 0.0 || n > 9_007_199_254_740_991.0 {
+        return None;
+    }
+    Some(n.trunc() as u64)
+}
+
+/// Per-site monomorphic inline cache for `DataView.prototype.get*` in
+/// optimizing JIT code. Keeps the cached `DataView` object alive (via `Trace`)
+/// for the artifact's lifetime so `dv_bits` cannot alias a freed object and
+/// `data_slot` (`ArrayBuffer::jit_data_ptr_slot`) always points to a valid
+/// attached-or-nulled pointer cell.
+#[repr(C)]
+pub(super) struct DataViewSiteCache {
+    pub(super) dv_bits: Cell<u64>,
+    pub(super) data_slot: Cell<*const *mut u8>,
+    pub(super) byte_offset: Cell<u64>,
+    pub(super) byte_len: Cell<u64>,
+    keepalive: std::cell::RefCell<Option<JsObject>>,
+}
+
+impl DataViewSiteCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            dv_bits: Cell::new(0),
+            data_slot: Cell::new(ptr::null()),
+            byte_offset: Cell::new(0),
+            byte_len: Cell::new(0),
+            keepalive: std::cell::RefCell::new(None),
+        }
+    }
+}
+
+impl Finalize for DataViewSiteCache {}
+
+// SAFETY: `keepalive` is traced if populated.
+unsafe impl Trace for DataViewSiteCache {
+    boa_gc::custom_trace!(this, mark, {
+        if let Some(obj) = this.keepalive.borrow().as_ref() {
+            mark(obj);
+        }
+    });
+}
+
+/// Per-site shape-transition plan cache for `Object.assign(empty, ...sources)`.
+#[derive(Finalize)]
+pub(super) struct ObjectAssignSiteCache {
+    plan: std::cell::RefCell<Option<crate::builtins::object::ObjectAssignPlan>>,
+}
+
+// SAFETY: `ObjectAssignSiteCache` traces the `ObjectAssignPlan` inside `plan` if populated.
+unsafe impl Trace for ObjectAssignSiteCache {
+    boa_gc::custom_trace!(this, mark, {
+        if let Ok(plan) = this.plan.try_borrow()
+            && let Some(ref p) = *plan
+        {
+            mark(p);
+        }
+    });
+}
+
+impl ObjectAssignSiteCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            plan: std::cell::RefCell::new(None),
+        }
+    }
+}
+
+extern "C" fn dataview_get_cached<const KIND: u8>(
+    cache: *const DataViewSiteCache,
+    receiver_bits: u64,
+    idx_bits: u64,
+    le_bits: u64,
+) -> u64 {
+    use crate::builtins::{array_buffer::BufferObject, dataview::DataView};
+
+    let bits = dataview_get_jit::<KIND>(receiver_bits, idx_bits, le_bits);
+    if bits == DEOPT_SENTINEL {
+        return DEOPT_SENTINEL;
+    }
+    let cache = unsafe { &*cache };
+    if cache.dv_bits.get() == 0
+        && let Some(object) = (unsafe { object_value_from_bits(&receiver_bits) })
+            .and_then(JsValue::as_object_borrowed)
+    {
+        let info = object.downcast_ref::<DataView>().and_then(|view| {
+            let BufferObject::Buffer(ref buf_obj) = view.viewed_array_buffer else {
+                return None;
+            };
+            let buf_ref = buf_obj.try_borrow().ok()?;
+            let bytes = buf_ref.data().bytes()?;
+            buf_ref.data().jit_data_ptr()?;
+            if view.is_out_of_bounds(bytes.len()) {
+                return None;
+            }
+            Some((
+                buf_ref.data().jit_data_ptr_slot(),
+                view.byte_length(bytes.len()),
+                view.byte_offset,
+            ))
+        });
+        if let Some((data_slot, byte_len, byte_offset)) = info
+            && let Ok(mut keep) = cache.keepalive.try_borrow_mut()
+        {
+            *keep = Some(object.clone());
+            cache.data_slot.set(data_slot);
+            cache.byte_offset.set(byte_offset);
+            cache.byte_len.set(byte_len);
+            cache.dv_bits.set(receiver_bits);
+        }
+    }
+    bits
+}
+
+extern "C" fn object_assign_cached_jit(
+    activation: *mut Activation,
+    cache: *const ObjectAssignSiteCache,
+    words: *const JsValue,
+    arg_count: usize,
+) -> u8 {
+    // SAFETY: generated code spills `arg_count` arguments into a live aligned stack slot.
+    let (activation, cache, args) = unsafe {
+        (
+            &*activation,
+            &*cache,
+            std::slice::from_raw_parts(words, arg_count),
+        )
+    };
+    let context = unsafe { &*activation.context };
+    if context.exceeds_runtime_limits() || args.is_empty() {
+        return 0;
+    }
+    let Some(to) = args[0].as_object_borrowed() else {
+        return 0;
+    };
+    if args.len() == 1 {
+        return 1;
+    }
+    u8::from(OrdinaryObject::try_assign_cached(
+        &cache.plan,
+        &to,
+        &args[1..],
+        context,
+    ))
+}
+
+extern "C" fn dataview_get_jit<const KIND: u8>(
+    receiver_bits: u64,
+    idx_bits: u64,
+    le_bits: u64,
+) -> u64 {
+    use crate::builtins::{array_buffer::BufferObject, dataview::DataView};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(view) = object.downcast_ref::<DataView>() else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(get_index) = dataview_index(idx_bits) else {
+        return DEOPT_SENTINEL;
+    };
+    let is_le = unsafe { value_from_bits(&le_bits) }.to_boolean();
+    let BufferObject::Buffer(ref buf_obj) = view.viewed_array_buffer else {
+        return DEOPT_SENTINEL;
+    };
+    let Ok(buf_ref) = buf_obj.try_borrow() else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(bytes) = buf_ref.data().bytes() else {
+        return DEOPT_SENTINEL;
+    };
+    if view.is_out_of_bounds(bytes.len()) {
+        return DEOPT_SENTINEL;
+    }
+    let elem_size: u64 = match KIND {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4..=6 => 4,
+        7 => 8,
+        _ => return DEOPT_SENTINEL,
+    };
+    let view_size = view.byte_length(bytes.len());
+    if get_index.saturating_add(elem_size) > view_size {
+        return DEOPT_SENTINEL;
+    }
+    let pos = (get_index + view.byte_offset) as usize;
+    let slice = &bytes[pos..pos + elem_size as usize];
+    let val: JsValue = match KIND {
+        0 => JsValue::new(i32::from(slice[0] as i8)),
+        1 => JsValue::new(i32::from(slice[0])),
+        2 => {
+            let b: [u8; 2] = slice.try_into().expect("2 bytes");
+            let v = if is_le {
+                i16::from_le_bytes(b)
+            } else {
+                i16::from_be_bytes(b)
+            };
+            JsValue::new(i32::from(v))
+        }
+        3 => {
+            let b: [u8; 2] = slice.try_into().expect("2 bytes");
+            let v = if is_le {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            };
+            JsValue::new(i32::from(v))
+        }
+        4 => {
+            let b: [u8; 4] = slice.try_into().expect("4 bytes");
+            let v = if is_le {
+                i32::from_le_bytes(b)
+            } else {
+                i32::from_be_bytes(b)
+            };
+            JsValue::new(v)
+        }
+        5 => {
+            let b: [u8; 4] = slice.try_into().expect("4 bytes");
+            let v = if is_le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            };
+            JsValue::new(v)
+        }
+        6 => {
+            let b: [u8; 4] = slice.try_into().expect("4 bytes");
+            let v = if is_le {
+                f32::from_le_bytes(b)
+            } else {
+                f32::from_be_bytes(b)
+            };
+            JsValue::new(f64::from(v))
+        }
+        7 => {
+            let b: [u8; 8] = slice.try_into().expect("8 bytes");
+            let v = if is_le {
+                f64::from_le_bytes(b)
+            } else {
+                f64::from_be_bytes(b)
+            };
+            JsValue::new(v)
+        }
+        _ => return DEOPT_SENTINEL,
+    };
+    val.jit_bits()
+}
+
+extern "C" fn dataview_set_jit<const KIND: u8>(
+    receiver_bits: u64,
+    idx_bits: u64,
+    val_bits: u64,
+    le_bits: u64,
+) -> u8 {
+    use crate::builtins::{array_buffer::BufferObject, dataview::DataView};
+
+    let Some(object) =
+        (unsafe { object_value_from_bits(&receiver_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return 0;
+    };
+    let Some(view) = object.downcast_ref::<DataView>() else {
+        return 0;
+    };
+    let Some(get_index) = dataview_index(idx_bits) else {
+        return 0;
+    };
+    if (val_bits & JsValue::JIT_KIND_MASK) >= JsValue::JIT_FIRST_POINTER_TAG {
+        return 0;
+    }
+    let val = unsafe { JsValue::from_jit_primitive(val_bits) };
+    let num = if let Some(i) = val.as_i32() {
+        f64::from(i)
+    } else if let Some(n) = val.as_number() {
+        n
+    } else {
+        return 0;
+    };
+    let is_le = unsafe { value_from_bits(&le_bits) }.to_boolean();
+    let BufferObject::Buffer(ref buf_obj) = view.viewed_array_buffer else {
+        return 0;
+    };
+    let Ok(mut buf_mut) = buf_obj.try_borrow_mut() else {
+        return 0;
+    };
+    if buf_mut.data().is_immutable() {
+        return 0;
+    }
+    let Some(bytes) = buf_mut.data_mut().bytes_mut() else {
+        return 0;
+    };
+    if view.is_out_of_bounds(bytes.len()) {
+        return 0;
+    }
+    let elem_size: u64 = match KIND {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4..=6 => 4,
+        7 => 8,
+        _ => return 0,
+    };
+    let view_size = view.byte_length(bytes.len());
+    if get_index.saturating_add(elem_size) > view_size {
+        return 0;
+    }
+    let pos = (get_index + view.byte_offset) as usize;
+    let slice = &mut bytes[pos..pos + elem_size as usize];
+    let to_i32 = || -> i32 {
+        if let Some(i) = val.as_i32() {
+            i
+        } else {
+            crate::builtins::number::f64_to_int32(num)
+        }
+    };
+    match KIND {
+        0 => slice[0] = (to_i32() as i8) as u8,
+        1 => slice[0] = to_i32() as u8,
+        2 => {
+            let v = to_i32() as i16;
+            slice.copy_from_slice(&if is_le {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            });
+        }
+        3 => {
+            let v = to_i32() as u16;
+            slice.copy_from_slice(&if is_le {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            });
+        }
+        4 => {
+            let v = to_i32();
+            slice.copy_from_slice(&if is_le {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            });
+        }
+        5 => {
+            let v = to_i32() as u32;
+            slice.copy_from_slice(&if is_le {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            });
+        }
+        6 => {
+            let v = num as f32;
+            slice.copy_from_slice(&if is_le {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            });
+        }
+        7 => {
+            slice.copy_from_slice(&if is_le {
+                num.to_le_bytes()
+            } else {
+                num.to_be_bytes()
+            });
+        }
+        _ => return 0,
+    }
+    1
+}
+
+extern "C" fn string_index_of_jit(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    search_bits: u64,
+    pos_bits: u64,
+) -> u64 {
+    let context = unsafe { &*(*activation).context };
+    let Some(hay) = (unsafe { value_from_bits(&receiver_bits) }).as_string_borrowed() else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(needle) = (unsafe { value_from_bits(&search_bits) }).as_string_borrowed() else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(pos) = string_index(pos_bits) else {
+        return DEOPT_SENTINEL;
+    };
+    let len = hay.len() as i64;
+    let start = pos.clamp_finite(0, len) as usize;
+    if context.requires_execution_checkpoints()
+        && hay.len().saturating_sub(start) > crate::vm::NATIVE_WORK_CHUNK
+    {
+        return DEOPT_SENTINEL;
+    }
+    let found = hay.as_str().index_of(needle.as_str(), start);
+    let idx = found.map_or(-1i32, |i| i as i32);
+    JsValue::new(idx).jit_bits()
+}
+
+extern "C" fn string_slice_jit(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    start_bits: u64,
+    end_bits: u64,
+) -> u64 {
+    let Some(string) = (unsafe { value_from_bits(&receiver_bits) }).as_string_borrowed() else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(start_val) = string_index(start_bits) else {
+        return DEOPT_SENTINEL;
+    };
+    let len = string.len() as i64;
+    let from = match start_val {
+        IntegerOrInfinity::Integer(i) if i < 0 => (len + i).max(0),
+        IntegerOrInfinity::Integer(i) => i.min(len),
+        IntegerOrInfinity::PositiveInfinity => len,
+        IntegerOrInfinity::NegativeInfinity => 0,
+    } as usize;
+    let to = if end_bits == JsValue::undefined().jit_bits() {
+        len as usize
+    } else {
+        let Some(end_val) = string_index(end_bits) else {
+            return DEOPT_SENTINEL;
+        };
+        let to_i64 = match end_val {
+            IntegerOrInfinity::Integer(i) if i < 0 => (len + i).max(0),
+            IntegerOrInfinity::Integer(i) => i.min(len),
+            IntegerOrInfinity::PositiveInfinity => len,
+            IntegerOrInfinity::NegativeInfinity => 0,
+        };
+        to_i64 as usize
+    };
+    let result: JsValue = if from >= to {
+        StaticJsStrings::EMPTY_STRING.into()
+    } else {
+        // SAFETY: `from < to <= string.len()`.
+        unsafe { JsString::slice_unchecked(&string, from, to) }.into()
+    };
+    let bits = result.jit_bits();
+    if unsafe { (*activation).roots.push(result) }.is_null() {
+        DEOPT_SENTINEL
+    } else {
+        bits
+    }
+}
+
+extern "C" fn string_split_jit(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    sep_bits: u64,
+    lim_bits: u64,
+) -> u64 {
+    let activation = unsafe { &*activation };
+    if activation.objects_is_full() {
+        return DEOPT_SENTINEL;
+    }
+    let context = unsafe { &*activation.context };
+    let Some(string) = (unsafe { value_from_bits(&receiver_bits) }).as_string_borrowed() else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(sep) = (unsafe { value_from_bits(&sep_bits) }).as_string_borrowed() else {
+        return DEOPT_SENTINEL;
+    };
+    let limit = if lim_bits == JsValue::undefined().jit_bits() {
+        u32::MAX as usize
+    } else if (lim_bits & JsValue::JIT_KIND_MASK) == JsValue::JIT_INT32_TAG {
+        let i = unsafe { JsValue::from_jit_primitive(lim_bits) }
+            .as_i32()
+            .expect("checked i32");
+        if i < 0 {
+            return DEOPT_SENTINEL;
+        }
+        i as usize
+    } else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(arr) =
+        crate::builtins::string::String::try_split_string_jit(&string, &sep, limit, context)
+    else {
+        return DEOPT_SENTINEL;
+    };
+    let bits = activation.push_object_bits(arr);
+    if bits == 0 { DEOPT_SENTINEL } else { bits }
+}
+
+extern "C" fn array_join_jit(
+    activation: *mut Activation,
+    receiver_bits: u64,
+    sep_bits: u64,
+) -> u64 {
+    let activation = unsafe { &*activation };
+    let context = unsafe { &*activation.context };
+    let this_val = unsafe { value_from_bits(&receiver_bits) };
+    let sep_val = unsafe { value_from_bits(&sep_bits) };
+    let Some(joined) = Array::try_join_dense_jit(this_val, Some(sep_val), context) else {
+        return DEOPT_SENTINEL;
+    };
+    let val: JsValue = joined.into();
+    let bits = val.jit_bits();
+    if activation.roots.push(val).is_null() {
+        DEOPT_SENTINEL
+    } else {
+        bits
+    }
+}
+
+extern "C" fn object_keys_jit(activation: *mut Activation, arg_bits: u64) -> u64 {
+    let activation = unsafe { &*activation };
+    if activation.objects_is_full() {
+        return DEOPT_SENTINEL;
+    }
+    let context = unsafe { &*activation.context };
+    if context.exceeds_runtime_limits() {
+        return DEOPT_SENTINEL;
+    }
+    let Some(obj) =
+        (unsafe { object_value_from_bits(&arg_bits) }).and_then(JsValue::as_object_borrowed)
+    else {
+        return DEOPT_SENTINEL;
+    };
+    let Some(arr) = OrdinaryObject::try_keys_ordinary(&obj, context) else {
+        return DEOPT_SENTINEL;
+    };
+    let bits = activation.push_object_bits(arr);
+    if bits == 0 { DEOPT_SENTINEL } else { bits }
+}
+
+extern "C" fn object_assign_jit(
+    activation: *mut Activation,
+    words: *const JsValue,
+    arg_count: usize,
+) -> u8 {
+    // SAFETY: generated code spills `arg_count` arguments into a live aligned stack slot.
+    let (activation, args) =
+        unsafe { (&*activation, std::slice::from_raw_parts(words, arg_count)) };
+    let context = unsafe { &*activation.context };
+    if context.exceeds_runtime_limits() || args.is_empty() {
+        return 0;
+    }
+    let Some(to) = args[0].as_object_borrowed() else {
+        return 0;
+    };
+    if args.len() == 1 {
+        return 1;
+    }
+    u8::from(OrdinaryObject::try_assign_plain_sources(
+        &to,
+        &args[1..],
+        context,
+    ))
 }
 
 extern "C" fn string_char_code_at(receiver_bits: u64, arg_bits: u64) -> u64 {

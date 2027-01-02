@@ -327,6 +327,15 @@ pub(super) struct VirtualArguments {
     pub(super) mapped: bool,
 }
 
+/// Virtual array iterator registers for one active `for..of` loop nesting level.
+#[derive(Clone, Copy)]
+pub(super) struct ForOfSlot {
+    pub(super) arr: Slot,
+    pub(super) idx: Variable,
+    pub(super) val: Slot,
+    pub(super) done: Variable,
+}
+
 pub(super) struct Frame<'a> {
     pub(super) typed_read: Cell<Option<arrays::TypedRead>>,
     pub(super) function: &'a Gc<Function>,
@@ -454,4 +463,6 @@ pub(super) struct Frame<'a> {
     pub(super) vclosure_tail_input_slots: Option<Vec<Slot>>,
     /// Dynamic call depth when this virtual closure frame has tail-call back-edges.
     pub(super) vclosure_tail_depth_var: Option<Variable>,
+    /// Active virtual array iterator slots for `for..of` loops in this frame.
+    pub(super) for_of_slots: Vec<ForOfSlot>,
 }

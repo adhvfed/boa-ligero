@@ -160,12 +160,7 @@ pub(super) fn compute_frame_return_transient_calls(
                             mutated.insert(&length_name);
                             stack_mask &= !pop_mask;
                             acc = false;
-                        } else if !matches!(
-                            kind,
-                            Intrinsic::String
-                                | Intrinsic::ArraySlice(_)
-                                | Intrinsic::ArraySplice(_)
-                        ) {
+                        } else if !kind.may_allocate_gc() && !kind.mutates_arbitrary_objects() {
                             stack_mask &= !pop_mask;
                             acc = false;
                         } else {
@@ -253,6 +248,13 @@ pub(super) fn compute_frame_return_transient_calls(
                     }
                     continue;
                 }
+                Step::ForOfInit(src) => {
+                    if (reg_mask & (1_u64 << u32::from(src))) != 0 {
+                        ok = false;
+                        break;
+                    }
+                    reg_mask &= !op.writes;
+                }
                 Step::StoreGlobal(..)
                 | Step::StoreCaptured(..)
                 | Step::StoreCapturedGlobal(..)
@@ -263,6 +265,10 @@ pub(super) fn compute_frame_return_transient_calls(
                 | Step::GetPrivate(_, _, _)
                 | Step::SetPrivate(_, _, _)
                 | Step::InPrivate(_, _, _)
+                | Step::ForOfNext
+                | Step::ForOfDone(_)
+                | Step::ForOfValue(_)
+                | Step::ForOfReturn(..)
                 | Step::LoadIndexed(..)
                 | Step::Global(_, _, _)
                 | Step::Captured(_, _)
@@ -576,19 +582,17 @@ pub(super) fn compute_frame_transient_shared_loads(
                                 break;
                             }
                             false
-                        } else if matches!(
-                            intr,
-                            Intrinsic::String
-                                | Intrinsic::ArraySlice(_)
-                                | Intrinsic::ArraySplice(_)
-                        ) {
+                        } else if intr.mutates_arbitrary_objects() {
+                            transient = false;
+                            break;
+                        } else if intr.may_allocate_gc() {
                             if !can_cross_gc {
                                 transient = false;
                                 break;
                             }
                             true
                         } else {
-                            false
+                            intr.result_may_alias()
                         }
                     } else if let Some(site) = selected.calls.get(&op.pc)
                         && !site.boundary
@@ -949,6 +953,13 @@ pub(super) fn compute_frame_transient_shared_loads(
                     }
                     continue;
                 }
+                Step::ForOfInit(src) => {
+                    if (reg_mask & (1_u64 << u32::from(src))) != 0 {
+                        transient = false;
+                        break;
+                    }
+                    reg_mask &= !op.writes;
+                }
                 Step::CaptureGlobalLocator(..)
                 | Step::CaptureCapturedLocator(..)
                 | Step::Load(_, _, _)
@@ -956,6 +967,10 @@ pub(super) fn compute_frame_transient_shared_loads(
                 | Step::GetPrivate(_, _, _)
                 | Step::SetPrivate(_, _, _)
                 | Step::InPrivate(_, _, _)
+                | Step::ForOfNext
+                | Step::ForOfDone(_)
+                | Step::ForOfValue(_)
+                | Step::ForOfReturn(..)
                 | Step::LoadIndexed(..)
                 | Step::Global(_, _, _)
                 | Step::Captured(_, _)
@@ -1587,10 +1602,7 @@ fn op_is_gc_free_base(
                 return true;
             }
             if let Some((_, intr)) = selected.intrinsics.get(&op.pc) {
-                return !matches!(
-                    intr,
-                    Intrinsic::String | Intrinsic::ArraySlice(_) | Intrinsic::ArraySplice(_)
-                );
+                return !intr.may_allocate_gc();
             }
             if let Some(site) = selected.calls.get(&op.pc) {
                 return !site.boundary
@@ -2090,16 +2102,11 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     let pop_mask = ((1_u64 << (argc + 2)) - 1) << first;
                     let result_may_alias = if let Some((_, intr)) = selected.intrinsics.get(&op.pc)
                     {
-                        if matches!(
-                            intr,
-                            Intrinsic::String
-                                | Intrinsic::ArraySlice(_)
-                                | Intrinsic::ArraySplice(_)
-                        ) {
+                        if intr.may_allocate_gc() || intr.mutates_arbitrary_objects() {
                             ok = false;
                             break;
                         }
-                        false
+                        intr.result_may_alias()
                     } else if let Some(site) = selected.virtual_closures.get(&op.pc)
                         && !site.selected.may_allocate_gc
                         && !site.has_tail_calls
@@ -2240,6 +2247,13 @@ pub(super) fn compute_frame_no_gc_object_loads(
                     }
                     continue;
                 }
+                Step::ForOfInit(src) => {
+                    if (reg_mask & (1_u64 << u32::from(src))) != 0 {
+                        ok = false;
+                        break;
+                    }
+                    reg_mask &= !op.writes;
+                }
                 Step::StoreIndexed(..)
                 | Step::StoreCaptured(..)
                 | Step::StoreGlobal(..)
@@ -2251,6 +2265,10 @@ pub(super) fn compute_frame_no_gc_object_loads(
                 | Step::GetPrivate(..)
                 | Step::SetPrivate(..)
                 | Step::InPrivate(..)
+                | Step::ForOfNext
+                | Step::ForOfDone(..)
+                | Step::ForOfValue(..)
+                | Step::ForOfReturn(..)
                 | Step::LoadIndexed(..)
                 | Step::Global(..)
                 | Step::Captured(..)

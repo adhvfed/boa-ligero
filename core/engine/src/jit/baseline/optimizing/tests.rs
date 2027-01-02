@@ -14342,7 +14342,10 @@ fn wide_registers_survive_a_materialized_call_and_collection() {
             )
             .unwrap();
     });
-    assert!(stats.entries > 10 && stats.boundaries > 0, "{stats:?}");
+    assert!(
+        stats.entries > 10 && stats.materialized_calls > 0,
+        "{stats:?}"
+    );
 }
 
 #[test]
@@ -15451,6 +15454,226 @@ fn growing_virtual_merge_loss_materialization_guards_widened_field_rep() {
         [out[0], out[1], out[2], out[3], rFloat, rObj].join(",");
         "#,
         "8,8,6,6,2.5,99",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn wave7a_for_of_dense_arrays_mutations_deopts_and_iterator_close() {
+    let stats = differential(
+        r#"
+        function sumI32(arr) {
+            let s = 0;
+            for (const x of arr) s += x;
+            return s;
+        }
+        function sumF64(arr) {
+            let s = 0;
+            for (const x of arr) s += x;
+            return s;
+        }
+        function sumObjs(arr) {
+            let s = 0;
+            for (const x of arr) s += x.v;
+            return s;
+        }
+        function nestedBreak(a, b) {
+            let s = 0;
+            for (const x of a) {
+                for (const y of b) {
+                    if (y === 3) break;
+                    s += x * 10 + y;
+                }
+            }
+            return s;
+        }
+        function earlyReturn(arr, target) {
+            let s = 0;
+            for (const x of arr) {
+                s += x;
+                if (x === target) return s;
+            }
+            return -1;
+        }
+        function mutateDuringLoop(arr) {
+            let s = 0;
+            for (const x of arr) {
+                s += x;
+                if (x === 2) arr.push(10);
+            }
+            return s;
+        }
+        function shrinkDuringLoop(arr) {
+            let s = 0;
+            for (const x of arr) {
+                s += x;
+                if (x === 2) arr.length = 2;
+            }
+            return s;
+        }
+        const i32s = [1, 2, 3, 4, 5, 6, 7, 8];
+        const f64s = [1.5, 2.5, 3.25, 4.75];
+        const objs = [{ v: 1 }, { v: 2 }, { v: 3 }, { v: 4 }];
+        let r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0;
+        for (let i = 0; i < 64; i++) {
+            r1 = sumI32(i32s);
+            r2 = sumF64(f64s);
+            r3 = sumObjs(objs);
+            r4 = nestedBreak([1, 2], [1, 2, 3, 4]);
+            r5 = earlyReturn(i32s, 4);
+        }
+        // Empty array, sparse array, non-array iterable (Set), and in-loop mutations:
+        const rEmpty = sumI32([]);
+        const sparse = [1, , 3];
+        const rSparse = (() => {
+            let out = "";
+            for (const x of sparse) out += String(x) + ":";
+            return out;
+        })();
+        const rSet = sumI32(new Set([10, 20, 30]));
+        const rPush = mutateDuringLoop([1, 2, 3]);
+        const rShrink = shrinkDuringLoop([1, 2, 3, 4]);
+
+        // Monkey-patch %ArrayIteratorPrototype%.return and verify break calls it!
+        const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+        let returnCalls = 0;
+        iterProto.return = function() {
+            returnCalls++;
+            return { value: undefined, done: true };
+        };
+        let rBreakWithReturn = 0;
+        try {
+            rBreakWithReturn = nestedBreak([1, 2], [1, 2, 3, 4]);
+        } finally {
+            delete iterProto.return;
+        }
+        [r1, r2, r3, r4, r5, rEmpty, rSparse, rSet, rPush, rShrink, rBreakWithReturn, returnCalls].join("|");
+        "#,
+        "36|12|10|66|10|0|1:undefined:3:|60|16|3|66|2",
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn wave7a_dataview_object_assign_private_fields_and_collections() {
+    let stats = differential(
+        r#"
+        // 1. DataView cached reads (LE, BE, dynamic LE, byteOffset, OOB, polymorphic)
+        const buf = new ArrayBuffer(32);
+        const dv1 = new DataView(buf, 4, 24);
+        const dv2 = new DataView(buf, 8, 20);
+        dv1.setInt32(0, 0x12345678, true);
+        dv1.setInt32(4, -42, false);
+        dv1.setFloat64(8, 3.5, true);
+        dv1.setUint16(16, 0xabcd, false);
+        function readDv(dv, le) {
+            return dv.getInt32(0, true) + dv.getInt32(4, false) + dv.getFloat64(8, le) + dv.getUint16(16, false);
+        }
+        let dvSum = 0;
+        for (let i = 0; i < 64; i++) {
+            dvSum = readDv(dv1, true);
+        }
+        const dvPoly = readDv(dv2, true);
+        let dvOob = "no";
+        try { dv1.getInt32(22, true); } catch (e) { dvOob = e.name; }
+
+        // 2. Object.assign cached multi-source transitions + overlapping keys + getters
+        const srcA = { a: 1, b: 2 };
+        const srcB = { b: 20, c: 30 };
+        function merge(x, y) {
+            return Object.assign({}, x, y);
+        }
+        let merged;
+        for (let i = 0; i < 64; i++) {
+            merged = merge(srcA, srcB);
+        }
+        let getterHits = 0;
+        const srcGetter = { get c() { getterHits++; return 99; } };
+        const mergedGetter = merge(srcA, srcGetter);
+
+        // 3. Private fields: aliasing, load-store forwarding, object values
+        class Counter {
+            #x;
+            #y;
+            constructor(x, y) { this.#x = x; this.#y = y; }
+            step(other, d) {
+                const before = this.#x;
+                other.#x = other.#x + d;
+                // Must NOT return stale `before` when `other === this`!
+                this.#y = this.#x + before;
+                return this.#x + this.#y;
+            }
+            setObj(v) { this.#y = v; return this.#y; }
+            has(o) { return #x in o; }
+        }
+        const c1 = new Counter(1, 0);
+        const c2 = new Counter(10, 0);
+        let privSame = 0, privDiff = 0;
+        for (let i = 0; i < 64; i++) {
+            c1.step(c2, 1);
+            privSame = c1.step(c1, 2);
+            privDiff = c2.step(c1, 3);
+        }
+        const privObj = c1.setObj({ k: 7 }).k;
+        const privIn = c1.has(c2) && !c1.has({});
+
+        // 4. Map/Set integer keys (-0 vs +0), WeakMap primitives, String/Array intrinsics
+        const m = new Map();
+        const s = new Set();
+        const wm = new WeakMap();
+        const keys = [];
+        for (let i = 0; i < 256; i++) {
+            m.set(i, i * 2);
+            s.add(i);
+            const o = { id: i };
+            keys.push(o);
+            wm.set(o, i + 1);
+        }
+        m.set(-0, 999);
+        function checkCollections() {
+            let acc = 0;
+            for (let i = 0; i < 256; i++) {
+                acc += m.get(i) + (s.has(i) ? 1 : 0) + wm.get(keys[i]);
+            }
+            return acc;
+        }
+        let colAcc = 0;
+        for (let i = 0; i < 16; i++) colAcc = checkCollections();
+
+        // 5. Array.sort integers, String.split/indexOf/slice, Array.join, Object.keys + obj[k]
+        const nums = [5, -3, 0, 100, -100, 5, 2, 1];
+        nums.sort((a, b) => a - b);
+        function textWork(str, obj) {
+            const parts = str.split(",");
+            const idx = str.indexOf("gamma");
+            const sub = str.slice(idx, idx + 5);
+            const joined = parts.join("-");
+            const ks = Object.keys(obj);
+            let sum = 0;
+            for (let i = 0; i < ks.length; i++) sum += obj[ks[i]];
+            return sub + ":" + joined + ":" + sum;
+        }
+        let txt = "";
+        const rec = { alpha: 1, beta: 2, gamma: 3 };
+        for (let i = 0; i < 64; i++) txt = textWork("alpha,beta,gamma", rec);
+
+        [
+            dvSum,
+            Number.isFinite(dvPoly),
+            dvOob,
+            merged.a + merged.b + merged.c,
+            mergedGetter.c,
+            getterHits,
+            privSame,
+            privDiff,
+            privObj,
+            privIn,
+            colAcc,
+            nums.join(","),
+            txt,
+        ].join("|");
+        "#,
+        "305463838.5|true|RangeError|51|99|1|952|222|7|true|99431|-100,-3,0,1,2,5,5,100|gamma:alpha-beta-gamma:6",
     );
     assert!(stats.entries > 0, "{stats:?}");
 }

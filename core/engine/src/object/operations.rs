@@ -1306,6 +1306,29 @@ impl JsObject {
         Some(unsafe { (*slot).value.clone() })
     }
 
+    /// Finds the live `*mut PrivateSlot` for a private field on `self` using
+    /// `PRIVATE_HOT_CACHE` and `slot_hint`, returning `None` if absent.
+    #[cfg(all(
+        feature = "jit",
+        target_pointer_width = "64",
+        not(feature = "jsvalue-enum")
+    ))]
+    #[inline]
+    pub(crate) fn try_find_private_field_slot_cached(
+        &self,
+        key: usize,
+        slot_hint: &std::cell::Cell<u32>,
+    ) -> Option<*mut PrivateSlot> {
+        let obj_addr = {
+            let object = self.try_borrow().ok()?;
+            if !object.properties.storage.has_private_elements() {
+                return None;
+            }
+            object.private_elements_key()
+        };
+        super::find_private_slot_ptr(obj_addr, key, slot_hint)
+    }
+
     /// Cached O(1) fast path returning raw NaN-boxed `JsValue` bits of a private field without
     /// cloning, for optimizing JIT callers that immediately retain the returned bits.
     #[cfg(all(

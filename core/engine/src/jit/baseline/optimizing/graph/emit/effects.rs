@@ -113,6 +113,11 @@ impl Emitter<'_, '_> {
             | Step::GetPrivate(..)
             | Step::SetPrivate(..)
             | Step::InPrivate(..)
+            | Step::ForOfInit(..)
+            | Step::ForOfNext
+            | Step::ForOfDone(..)
+            | Step::ForOfValue(..)
+            | Step::ForOfReturn(..)
             | Step::EmptyObject(_)
             | Step::NewArray(_)
             | Step::NewI32Array(..)
@@ -288,7 +293,9 @@ impl Emitter<'_, '_> {
                     }
                     clobbered
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    if matches!(
+                    if kind.mutates_arbitrary_objects() {
+                        KnownValidMasks::ALL
+                    } else if matches!(
                         kind,
                         Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
                     ) {
@@ -449,6 +456,11 @@ impl Emitter<'_, '_> {
             | Step::GetPrivate(..)
             | Step::SetPrivate(..)
             | Step::InPrivate(..)
+            | Step::ForOfInit(..)
+            | Step::ForOfNext
+            | Step::ForOfDone(..)
+            | Step::ForOfValue(..)
+            | Step::ForOfReturn(..)
             | Step::EmptyObject(_)
             | Step::NewArray(_)
             | Step::NewI32Array(..)
@@ -568,7 +580,10 @@ impl Emitter<'_, '_> {
                         }
                     }
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    if matches!(
+                    if kind.mutates_arbitrary_objects() {
+                        mutated.record_all();
+                        *clobbers_shapes = true;
+                    } else if matches!(
                         kind,
                         Intrinsic::ArrayPush | Intrinsic::ArrayPop | Intrinsic::ArraySplice(_)
                     ) && frame
@@ -649,6 +664,11 @@ impl Emitter<'_, '_> {
             | Step::GetPrivate(..)
             | Step::SetPrivate(..)
             | Step::InPrivate(..)
+            | Step::ForOfInit(..)
+            | Step::ForOfNext
+            | Step::ForOfDone(..)
+            | Step::ForOfValue(..)
+            | Step::ForOfReturn(..)
             | Step::LoadIndexed(..)
             | Step::Global(..)
             | Step::CaptureGlobalLocator(..)
@@ -682,13 +702,7 @@ impl Emitter<'_, '_> {
                             _ => true,
                         })
                 } else if let Some((_, kind)) = selected.intrinsics.get(&op.pc) {
-                    matches!(
-                        kind,
-                        Intrinsic::String
-                            | Intrinsic::ArrayPush
-                            | Intrinsic::ArraySlice(_)
-                            | Intrinsic::ArraySplice(_)
-                    )
+                    kind.may_allocate_gc() || matches!(kind, Intrinsic::ArrayPush)
                 } else {
                     true
                 }

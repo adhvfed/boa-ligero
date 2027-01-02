@@ -200,6 +200,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn invalidate_slot_cache_all(&mut self) {
         self.slot_cache.clear();
+        self.private_slot_cache.clear();
         self.downgrade_hoisted_dense_arrays();
         self.slot_cache_mutated.record_all();
         self.slot_cache_allocated = true;
@@ -208,6 +209,7 @@ impl Emitter<'_, '_> {
     pub(super) fn invalidate_slot_cache_gc(&mut self) {
         self.slot_cache
             .retain(|_, entry| entry.kind == SlotCacheKind::Rooted || entry.non_owning);
+        self.private_slot_cache.clear();
         self.slot_cache_allocated = true;
     }
 

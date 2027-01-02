@@ -360,6 +360,7 @@ impl Emitter<'_, '_> {
         };
         let loop_sites: FxHashMap<_, _> = if construct_miss.is_none()
             && !function.plan.has_virtual_arguments
+            && function.plan.max_iter_depth == 0
             && selected.virtual_closures.is_empty()
             && self.vclosure_frames.is_empty()
             && vclosure.is_none()
@@ -1305,6 +1306,22 @@ impl Emitter<'_, '_> {
                 || (!self.vclosure_frames.is_empty() && lazy_vm_env.is_some()),
             vclosure_tail_input_slots: vclosure_tail_input_slots.clone(),
             vclosure_tail_depth_var,
+            for_of_slots: (0..function.plan.max_iter_depth)
+                .map(|_| {
+                    let idx = self.builder.declare_var(types::I32);
+                    let zero_i32 = self.builder.ins().iconst(types::I32, 0);
+                    self.builder.def_var(idx, zero_i32);
+                    let done = self.builder.declare_var(types::I8);
+                    let zero_i8 = self.builder.ins().iconst(types::I8, 0);
+                    self.builder.def_var(done, zero_i8);
+                    ForOfSlot {
+                        arr: Slot::new(self.builder, undefined),
+                        idx,
+                        val: Slot::new(self.builder, undefined),
+                        done,
+                    }
+                })
+                .collect(),
         };
         let mut own_defined_vclosures: Vec<u32> = Vec::new();
         if !selected.virtual_closures.is_empty() {
@@ -1408,10 +1425,12 @@ impl Emitter<'_, '_> {
         let mut saved_value_knowledge: FxHashMap<u32, ValueKnowledge> = FxHashMap::default();
         if opaque.contains(&0) {
             self.slot_cache.clear();
+            self.private_slot_cache.clear();
             self.known_arrays.clear();
             self.value_knowledge.clear();
         } else {
             saved_caches.insert(0, std::mem::take(&mut self.slot_cache));
+            self.private_slot_cache.clear();
             saved_known_arrays.insert(0, std::mem::take(&mut self.known_arrays));
             saved_value_knowledge.insert(0, std::mem::take(&mut self.value_knowledge));
         }
@@ -1719,6 +1738,14 @@ impl Emitter<'_, '_> {
             } else {
                 saved_masks.remove(&operation.pc).unwrap_or_default()
             };
+            if op_index == 0
+                || pred_count[op_index] > 1
+                || backward_targets.contains(&operation.pc)
+                || ops[op_index - 1].next != operation.pc
+                || !ops[op_index - 1].step.falls_through()
+            {
+                self.private_slot_cache.clear();
+            }
             if backward_targets.contains(&operation.pc) {
                 self.known_valid_masks.inherited |= stable_methods;
                 self.known_valid_masks.const_global |= stable_const_globals;
@@ -2595,12 +2622,14 @@ impl Emitter<'_, '_> {
                 }
                 (None, None) => {
                     self.slot_cache.clear();
+                    self.private_slot_cache.clear();
                     self.known_arrays.clear();
                     self.value_knowledge.clear();
                 }
             }
         }
         self.slot_cache.clear();
+        self.private_slot_cache.clear();
         self.known_arrays.clear();
         self.known_valid_masks = KnownValidMasks::default();
         self.value_knowledge = outer_value_knowledge;
